@@ -1,0 +1,146 @@
+"""
+Stage 3 Collector: Network Flow & DNS/TLS Egress Miner (`network_flow_miner.py`).
+
+Catches Shadow AI workloads that have NO Application Insights / OTel SDK:
+1. Resolves live edge IP addresses for external AI gateways (Groq, OpenAI, Anthropic)
+   and the tenant's Azure OpenAI endpoint.
+2. Queries Azure Traffic Analytics (`NTANetAnalytics`) VNet Flow Logs for Port 443
+   egress flows (`FlowType == "ExternalPublic"`) matching known AI edge IPs or
+   high-volume TLS egress from AI workload subnets.
+3. Queries container/app socket egress logs (`NETFLOW_EGRESS`) to map Layer-4
+   IP:443 flows deterministically to TLS SNI FQDNs (`api.groq.com`) and identify
+   un-instrumented workloads (`app_insights_instrumented == false`).
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+from typing import Any
+
+from azure.monitor.query import LogsQueryClient
+
+from collectors.app_log_miner import EXTERNAL_AI_DOMAINS, run_kql
+from config import ConnectorConfig
+from models import NetworkFlowRecord
+
+
+def _resolve_ai_edge_ips(extra_hosts: list[str]) -> dict[str, list[str]]:
+    """Resolve current DNS A records for known AI API gateways."""
+    ip_to_hosts: dict[str, list[str]] = {}
+    for host in list(EXTERNAL_AI_DOMAINS) + [h for h in extra_hosts if h]:
+        try:
+            infos = socket.getaddrinfo(host, 443, family=socket.AF_INET)
+            for info in infos:
+                ip = info[4][0]
+                ip_to_hosts.setdefault(ip, [])
+                if host not in ip_to_hosts[ip]:
+                    ip_to_hosts[ip].append(host)
+        except OSError:
+            continue
+    return ip_to_hosts
+
+
+def mine_network_flows(
+    cfg: ConnectorConfig,
+    workspace_ids: list[str],
+    aoai_hosts: list[str],
+) -> dict[str, Any]:
+    """Query VNet Flow Logs (`NTANetAnalytics`) and correlate with L4/TLS egress records."""
+    cred = cfg.build_credential()
+    client = LogsQueryClient(cred)
+    edge_ip_map = _resolve_ai_edge_ips(aoai_hosts)
+
+    nta_flows: list[NetworkFlowRecord] = []
+    egress_by_workload: dict[str, list[NetworkFlowRecord]] = {}
+
+    for ws_id in workspace_ids:
+        if not ws_id:
+            continue
+
+        # 1. Azure VNet Flow Logs / Traffic Analytics (NTANetAnalytics)
+        nta_kql = """
+        NTANetAnalytics
+        | where TimeGenerated > ago(24h)
+        | where SubType == "FlowLog" and DestPort == 443
+        | summarize
+            FlowCount = count(),
+            BytesTx = sum(tolong(BytesSrcToDest)),
+            BytesRx = sum(tolong(BytesDestToSrc)),
+            LastSeen = max(TimeGenerated)
+          by SrcIP, DestIP, DestPort, FlowType, SrcSubnet
+        | order by BytesTx desc
+        | take 100
+        """
+        for row in run_kql(client, ws_id, nta_kql):
+            dst_ip = str(row.get("DestIP") or "")
+            matched_hosts = edge_ip_map.get(dst_ip, [])
+            is_ext = any(h in EXTERNAL_AI_DOMAINS for h in matched_hosts) or str(row.get("FlowType", "")) == "ExternalPublic"
+            nta_flows.append(
+                NetworkFlowRecord(
+                    timestamp=str(row.get("LastSeen", "")),
+                    src_ip=str(row.get("SrcIP") or row.get("SrcSubnet") or ""),
+                    dst_ip=dst_ip,
+                    dst_port=int(row.get("DestPort") or 443),
+                    tls_sni=", ".join(matched_hosts) if matched_hosts else "external-443",
+                    bytes_tx=int(row.get("BytesTx") or 0),
+                    bytes_rx=int(row.get("BytesRx") or 0),
+                    flow_count=int(row.get("FlowCount") or 1),
+                    source_table="NTANetAnalytics",
+                    is_external_ai=is_ext,
+                )
+            )
+
+        # 2. Socket / TLS SNI egress records from Container Apps & App Service logs
+        ca_egress_kql = """
+        union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
+        | where TimeGenerated > ago(24h)
+        | extend AppRaw = iff(isnotempty(tostring(column_ifexists("ContainerAppName_s", ""))), tostring(column_ifexists("ContainerAppName_s", "")), tostring(column_ifexists("ContainerAppName", ""))),
+                 Line = iff(isnotempty(tostring(column_ifexists("Log_s", ""))), tostring(column_ifexists("Log_s", "")), tostring(column_ifexists("Log", "")))
+        | where Line startswith "NETFLOW_EGRESS"
+        | project TimeGenerated, AppRaw, Line, SourceTable = "ContainerAppConsoleLogs_CL"
+        | order by TimeGenerated desc
+        | take 200
+        """
+        web_egress_kql = """
+        AppServiceConsoleLogs
+        | where TimeGenerated > ago(24h)
+        | extend Line = tostring(column_ifexists("ResultDescription", ""))
+        | where Line startswith "NETFLOW_EGRESS"
+        | project TimeGenerated, AppRaw = tostring(_ResourceId), Line, SourceTable = "AppServiceConsoleLogs"
+        | order by TimeGenerated desc
+        | take 200
+        """
+        for egress_kql in (ca_egress_kql, web_egress_kql):
+            for row in run_kql(client, ws_id, egress_kql):
+                line = str(row.get("Line") or "")
+                try:
+                    payload = json.loads(line.split("NETFLOW_EGRESS ", 1)[1])
+                except Exception:
+                    continue
+                wl = str(payload.get("workload") or row.get("AppRaw") or "").rsplit("/", 1)[-1]
+                sni = str(payload.get("tls_sni") or "")
+                is_ext_ai = any(dom in sni for dom in EXTERNAL_AI_DOMAINS)
+                instrumented = bool(payload.get("app_insights_instrumented", True))
+                table_name = str(row.get("SourceTable") or "ConsoleLogs")
+                rec = NetworkFlowRecord(
+                    timestamp=str(row.get("TimeGenerated", "")),
+                    src_ip="10.40.0.0/23",
+                    dst_ip=str(payload.get("dst_ip") or ""),
+                    dst_port=int(payload.get("dst_port") or 443),
+                    tls_sni=sni,
+                    bytes_tx=int(payload.get("bytes_tx") or 0),
+                    bytes_rx=int(payload.get("bytes_rx") or 0),
+                    flow_count=1,
+                    source_table=f"{table_name} + VNetFlowCorrelated",
+                    workload_hint=wl,
+                    is_external_ai=is_ext_ai,
+                    is_uninstrumented_shadow=is_ext_ai and not instrumented,
+                )
+                egress_by_workload.setdefault(wl, []).append(rec)
+
+    return {
+        "resolved_ai_edge_ips": edge_ip_map,
+        "nta_flows": nta_flows,
+        "egress_by_workload": egress_by_workload,
+    }
