@@ -1,0 +1,11 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+azure-identity==1.19.0
+azure-mgmt-resourcegraph==8.0.0
+azure-mgmt-cognitiveservices==13.6.0
+azure-mgmt-authorization==4.0.0
+azure-mgmt-monitor==6.0.2
+azure-monitor-query==1.4.1
+httpx==0.28.1
+six==1.17.0
