@@ -1,520 +1,574 @@
 import React, { useMemo, useState } from 'react'
 import {
   Activity,
-  ArrowRight,
   Bot,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Circle,
   EyeOff,
-  Lock,
   Network,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
-import { describeWorkloadPlainly, formatKindLabel } from '../../data/fallbackPosture'
-
-const RISK_ORDER = { CRITICAL: 0, HIGH: 1, GUARDED: 2, SAFE: 3 }
+import {
+  describeWorkloadPlainly,
+  formatResourceKind,
+  isRiskyWorkload,
+  splitRiskyAndSafe,
+  summarizeLogScopes,
+  summarizeWorkloadControls,
+  evaluateWorkloadControlCell,
+} from '../../utils/postureAdapter'
 
 const RISK_PILL = {
-  CRITICAL: 'bg-rose-50 text-rose-700 border-rose-200',
-  HIGH: 'bg-orange-50 text-orange-700 border-orange-200',
-  GUARDED: 'bg-amber-50 text-amber-800 border-amber-200',
-  SAFE: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  CRITICAL: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
+  HIGH: 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]',
+  GUARDED: 'border-[#F2C94C]/25 bg-[#3B2E1D] text-[#F2C94C]',
+  SAFE: 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]',
 }
 
-const CARD_WASH = {
-  rose: 'wash-rose border-rose-200/80',
-  apricot: 'wash-apricot border-orange-200/80',
-  lavender: 'wash-lavender border-violet-200/80',
-  sky: 'wash-sky border-sky-200/80',
-  mint: 'wash-mint border-emerald-200/80',
+function getScopeBadgeStyle(badge) {
+  if (badge === 'OTel Spans') return 'border-[#529CCA]/25 bg-[#1E3244] text-[#529CCA]'
+  if (badge === 'App / Console Logs') return 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]'
+  if (badge === 'VNet :443 Flow') return 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]'
+  if (badge === 'AzureDiagnostics') return 'border-[#529CCA]/25 bg-[#1B252E] text-[#529CCA]'
+  return 'border-white/[0.08] bg-[#2A2A29] text-[#9B9A97]'
 }
 
-const FRAMEWORK_SUMMARY = [
-  { key: 'OWASP_ASI', label: 'OWASP Agentic (2026)', tone: 'bg-orange-500' },
-  { key: 'OWASP_LLM', label: 'OWASP LLM (2025)', tone: 'bg-sky-600' },
-  { key: 'MITRE_ATLAS', label: 'MITRE ATLAS', tone: 'bg-violet-600' },
-]
+function getAuthPosture(w) {
+  const roles = Array.isArray(w?.managed_identity_roles) ? w.managed_identity_roles : []
+  if (roles.some((r) => r?.is_privileged)) {
+    return { label: 'Over-privileged MI', tone: 'text-[#FF7369]' }
+  }
+  if (roles.length > 0) {
+    return { label: 'Scoped MI', tone: 'text-[#4DAB9A]' }
+  }
+  if (w?.local_auth_enabled === true) {
+    return { label: 'Local API key', tone: 'text-[#F2C94C]' }
+  }
+  return { label: 'Static / external key', tone: 'text-[#FFA344]' }
+}
+
+function getArchitectureLabel(w) {
+  if (w?.workload_kind === 'NATIVE_MODEL_SERVICE') return 'Native AI Service'
+  if (w?.is_multi_agent) return `Multi-Agent (${(w.sub_agents || []).length || 1})`
+  if (w?.is_agent) return 'Single Agent'
+  return 'Non-Agent LLM'
+}
+
+const DRIFT_BADGE = {
+  REGRESSION_DETECTED: {
+    label: 'Regression detected',
+    cls: 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]',
+  },
+  IMPROVED: {
+    label: 'Posture improved',
+    cls: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
+  },
+  UNCHANGED: {
+    label: 'Steady posture',
+    cls: 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]',
+  },
+  BASELINE_ESTABLISHED: {
+    label: 'Baseline captured',
+    cls: 'border-white/[0.12] bg-[#2A2A29] text-[#E6E6E5]',
+  },
+}
+
+const DRIFT_EVENT_PILL = {
+  CRITICAL: 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]',
+  HIGH: 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]',
+  GUARDED: 'border-[#F2C94C]/30 bg-[#3B2E1D] text-[#F2C94C]',
+  SAFE: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
+  INFO: 'border-white/[0.10] bg-[#2A2A29] text-[#9B9A97]',
+}
 
 export default function TriageOverview({
   posture,
-  checklist = {},
+  drift = null,
   onOpenXray,
-  onOpenTopology,
-  onOpenRemediation,
-  onOpenRbacProof,
+  onOpenBenchmarks,
 }) {
-  const [checklistOpen, setChecklistOpen] = useState(true)
-  const [showAllAssets, setShowAllAssets] = useState(false)
+  const [scopeFilter, setScopeFilter] = useState('ALL')
 
   const workloads = posture?.workloads || []
   const matrix = posture?.framework_matrix || []
 
-  const sortedWorkloads = useMemo(() => {
-    return [...workloads].sort((a, b) => {
-      const rankDiff = (RISK_ORDER[a.risk_level] ?? 9) - (RISK_ORDER[b.risk_level] ?? 9)
-      if (rankDiff !== 0) return rankDiff
-      return (b.risk_score ?? 0) - (a.risk_score ?? 0)
-    })
-  }, [workloads])
-
-  const priorityWorkloads = useMemo(
-    () => sortedWorkloads.filter((w) => w.risk_level === 'CRITICAL' || w.risk_level === 'HIGH'),
-    [sortedWorkloads]
-  )
-  const secondaryWorkloads = useMemo(
-    () => sortedWorkloads.filter((w) => w.risk_level !== 'CRITICAL' && w.risk_level !== 'HIGH'),
-    [sortedWorkloads]
+  const { risky, safeAndNative, agents, nonAgents, shadowApps } = useMemo(
+    () => splitRiskyAndSafe(workloads),
+    [workloads]
   )
 
-  const frameworkStats = useMemo(() => {
-    return FRAMEWORK_SUMMARY.map((fw) => {
-      const items = matrix.filter((m) => m.framework === fw.key)
-      const passCount = items.filter((m) => m.status === 'PASS').length
-      const failCount = items.filter((m) => m.status === 'FAIL').length
-      const total = items.length
-      const passPct = total > 0 ? Math.round((passCount / total) * 100) : 0
-      return { ...fw, passCount, failCount, total, passPct }
-    })
-  }, [matrix])
+  const riskyCount = risky.length
+  const safeCount = workloads.filter((w) => w.risk_level === 'SAFE').length
+  const nativeServiceCount = workloads.filter(
+    (w) => w.workload_kind === 'NATIVE_MODEL_SERVICE'
+  ).length
+  const totalForBar = Math.max(1, workloads.length)
+  const riskyPct = Math.round((riskyCount / totalForBar) * 100)
+  const safePct = Math.max(0, 100 - riskyPct)
 
-  const checklistSteps = [
-    {
-      key: 'inspectedXray',
-      title: 'Inspect a flagged workload in Behavior X-Ray',
-      detail: 'Trace multi-agent tool calls or port-443 shadow egress.',
-      actionLabel: 'Inspect X-Ray',
-      onClick: () => onOpenXray(priorityWorkloads[0]?.id || workloads[0]?.id),
-    },
-    {
-      key: 'openedTopology',
-      title: 'Explore blast radius in Interactive topology',
-      detail: 'Follow Azure scope to autonomous agents, hosts, and RBAC.',
-      actionLabel: 'Open topology',
-      onClick: () => onOpenTopology(priorityWorkloads[0]?.id || workloads[0]?.id),
-    },
-    {
-      key: 'movedRemediation',
-      title: 'Triage a finding on Remediation board',
-      detail: 'Move an open finding into remediation or verified resolved.',
-      actionLabel: 'Open board',
-      onClick: () => onOpenRemediation(),
-    },
-    {
-      key: 'verifiedRbac',
-      title: 'Verify Reader-only Service Principal proof',
-      detail: 'Confirm Control-Plane */read with DataActions: [].',
-      actionLabel: 'Inspect proof',
-      onClick: () => onOpenRbacProof(),
-    },
-  ]
-
-  const completedSteps = checklistSteps.filter((s) => Boolean(checklist[s.key])).length
-  const checklistPct = Math.round((completedSteps / checklistSteps.length) * 100)
+  const agentCount = agents.length
+  const multiAgentCount = agents.filter((w) => Boolean(w.is_multi_agent)).length
+  const nonAgentAppCount = nonAgents.length
+  const shadowCount = shadowApps.length
+  const blindspotCount = workloads.filter(
+    (w) => w.app_insights_enabled === false && w.workload_kind !== 'NATIVE_MODEL_SERVICE'
+  ).length
   const egressKb = ((posture?.external_egress_bytes_24h ?? 0) / 1024).toFixed(1)
-  const visibleSecondary = showAllAssets ? secondaryWorkloads : secondaryWorkloads.slice(0, 3)
+
+  const filteredWorkloads = useMemo(() => {
+    const ordered = [
+      ...risky,
+      ...[...safeAndNative].sort((a, b) => {
+        const aSafe = a.risk_level === 'SAFE' ? 0 : 1
+        const bSafe = b.risk_level === 'SAFE' ? 0 : 1
+        if (aSafe !== bSafe) return aSafe - bSafe
+        return (a.risk_score ?? 0) - (b.risk_score ?? 0)
+      }),
+    ]
+    return ordered.filter((w) => {
+      if (scopeFilter === 'RISKY') return isRiskyWorkload(w)
+      if (scopeFilter === 'SAFE') return !isRiskyWorkload(w)
+      if (scopeFilter === 'AGENTS') return Boolean(w.is_agent)
+      if (scopeFilter === 'NON_AGENTS') {
+        return !w.is_agent && w.workload_kind !== 'NATIVE_MODEL_SERVICE'
+      }
+      if (scopeFilter === 'LOGS_SHADOW') return Boolean(w.is_shadow_ai)
+      return true
+    })
+  }, [risky, safeAndNative, scopeFilter])
+
+  const filteredRisky = useMemo(
+    () => filteredWorkloads.filter((w) => isRiskyWorkload(w)),
+    [filteredWorkloads]
+  )
+  const filteredSafe = useMemo(
+    () => filteredWorkloads.filter((w) => !isRiskyWorkload(w)),
+    [filteredWorkloads]
+  )
+
+  const renderWorkloadRow = (w) => {
+    const plain = describeWorkloadPlainly(w)
+    const { badges, telemetryBlindspot } = summarizeLogScopes(w)
+    const ctrlSummary = summarizeWorkloadControls(w)
+    const isRisky = isRiskyWorkload(w)
+    const isSafe = w.risk_level === 'SAFE'
+    const totalTokens = (w.tokens_in_24h ?? 0) + (w.tokens_out_24h ?? 0)
+    const externalHosts = (w.network_egress_hosts || []).filter(
+      (h) => !String(h).endsWith('.openai.azure.com')
+    )
+    const toolsCount = (w.tools_observed || []).length
+    const authPosture = getAuthPosture(w)
+    const tokenSummary =
+      !w.app_insights_enabled && totalTokens === 0
+        ? 'tokens unlogged'
+        : `${totalTokens.toLocaleString()} tok`
+    const noLogsCount =
+      w.app_insights_enabled === false && w.workload_kind !== 'NATIVE_MODEL_SERVICE'
+        ? matrix.filter((ctrl) => evaluateWorkloadControlCell(w, ctrl).status === 'NO LOGS').length
+        : 0
+
+    return (
+      <tr
+        key={w.id}
+        onClick={() => onOpenXray?.(w.id)}
+        className="cursor-pointer border-b border-white/[0.06] transition hover:bg-[#252525]/70"
+      >
+        {/* 1. AI Use Case & Verdict */}
+        <td className="px-4 py-4 align-top">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-semibold tabular-nums ${
+                RISK_PILL[w.risk_level] || RISK_PILL.GUARDED
+              }`}
+            >
+              {isRisky
+                ? `RISKY · ${w.risk_level} ${w.risk_score}`
+                : `${isSafe ? 'SAFE' : 'GUARDED'} · ${w.risk_score}`}
+            </span>
+            <span className="rounded-md border border-white/[0.08] bg-[#252525] px-2 py-0.5 text-[10.5px] font-semibold text-[#E6E6E5]">
+              {getArchitectureLabel(w)}
+            </span>
+          </div>
+
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span className="font-sans text-[13px] font-semibold tracking-[-0.015em] text-[#F0F0EF]">
+              {w.name}
+            </span>
+            <span className="rounded-md border border-white/[0.08] bg-[#2A2A29] px-1.5 py-0.5 text-[10px] font-medium text-[#9B9A97]">
+              {formatResourceKind(w.resource_type)}
+            </span>
+          </div>
+
+          <p className="mt-1 max-w-[310px] text-[11.5px] leading-snug text-[#9B9A97]">
+            {plain.headline}
+          </p>
+        </td>
+
+        {/* 2. Discovery & Log Scope */}
+        <td className="px-4 py-4 align-top">
+          <div className="flex flex-wrap gap-1">
+            {badges.map((b) => (
+              <span
+                key={b}
+                className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${getScopeBadgeStyle(
+                  b
+                )}`}
+              >
+                {b}
+              </span>
+            ))}
+          </div>
+          {telemetryBlindspot && (
+            <div className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-[#FF7369]/25 bg-[#3D2222] px-1.5 py-0.5 text-[10px] font-semibold text-[#FF7369]">
+              <EyeOff className="h-3 w-3" /> Telemetry OFF → VNet Caught
+            </div>
+          )}
+        </td>
+
+        {/* 3. Runtime Behaviour */}
+        <td className="px-4 py-4 align-top">
+          <div className="truncate font-mono text-[11px] font-medium text-[#E6E6E5]">
+            {(w.models || []).join(', ') || '—'}
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+            {externalHosts.length > 0 ? (
+              <span className="font-mono text-[10.5px] text-[#9A6DD7]">
+                {externalHosts[0]}:443
+              </span>
+            ) : (
+              <span className="text-[#4DAB9A]">Azure OpenAI only</span>
+            )}
+          </div>
+          <div className="mt-1 font-sans text-[11px] text-[#9B9A97] tabular-nums">
+            {(w.call_count_24h ?? 0).toLocaleString()} calls · {tokenSummary} ·{' '}
+            {toolsCount > 0 ? `${toolsCount} tools` : '0 tools'} ·{' '}
+            <span className={`font-medium ${authPosture.tone}`}>{authPosture.label}</span>
+          </div>
+        </td>
+
+        {/* 4. MITRE & OWASP */}
+        <td className="px-4 py-4 align-top">
+          {ctrlSummary.isCompliant ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                onOpenBenchmarks?.(w.id)
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#4DAB9A]/25 bg-[#1F352E] px-2 py-1 text-[11px] font-semibold text-[#4DAB9A] transition hover:bg-[#254038] tabular-nums"
+            >
+              <CheckCircle2 className="h-3 w-3" />
+              <span>0 fails · {matrix.length}/{matrix.length} Pass ✓</span>
+            </button>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onOpenBenchmarks?.(w.id)
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#FF7369]/25 bg-[#3D2222] px-2 py-0.5 text-[11px] font-semibold text-[#FF7369] transition hover:border-[#FF7369]/45 tabular-nums"
+                >
+                  <span>{ctrlSummary.failRulesCount} rules breached</span>
+                </button>
+                {noLogsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onOpenBenchmarks?.(w.id)
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#F2C94C]/30 bg-[#3B2E1D] px-2 py-0.5 text-[10.5px] font-semibold text-[#F2C94C] transition hover:border-[#F2C94C]/55 tabular-nums"
+                  >
+                    <span>NO LOGS: {noLogsCount} blindspots</span>
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {ctrlSummary.allFailedIds.slice(0, 3).map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onOpenBenchmarks?.(w.id)
+                    }}
+                    className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-[#E6E6E5] hover:border-white/[0.16]"
+                  >
+                    {id}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </td>
+
+        {/* 5. Inspect */}
+        <td className="whitespace-nowrap px-4 py-4 text-right align-top">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              onOpenXray?.(w.id)
+            }}
+            className="rounded-lg bg-[#E6E6E5] px-2.5 py-1 text-[11px] font-semibold text-[#191919] shadow-xs transition hover:bg-[#F2F2F0]"
+          >
+            Inspect X-Ray →
+          </button>
+        </td>
+      </tr>
+    )
+  }
 
   return (
     <div className="space-y-5">
-      {/* Step indicator */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E7E1D8] bg-white/80 px-4 py-2.5 text-xs text-[#5C564F]">
-        <div className="flex items-center gap-2">
-          <span className="rounded-full bg-[#F5ECE5] px-2.5 py-0.5 font-medium text-[#9A421E]">
-            Step 1 of 3 · Triage
-          </span>
-          <span>Review critical AI exposure, verify read-only access, and launch deep inspection.</span>
+      {/* Top 4 Sculpted Executive KPI Cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="studio-kpi studio-kpi-rose flex min-h-[138px] flex-col justify-between rounded-2xl p-5">
+          <div>
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>Risky vs. Non-Risky Use Cases</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
+                <ShieldAlert className="h-4 w-4 text-[#FF7369]" />
+              </span>
+            </div>
+            <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
+              <span className="font-display text-[36px] leading-none font-semibold tracking-[-0.035em] text-[#F0F0EF] tabular-nums">
+                {riskyCount}
+              </span>
+              <span className="font-sans text-sm font-medium tracking-[-0.01em] text-[#9B9A97]">
+                risky
+              </span>
+              <span className="font-sans text-xs font-medium text-[#4DAB9A] tabular-nums">
+                · {safeCount} safe (+ {nativeServiceCount} infra)
+              </span>
+            </div>
+          </div>
+          <div className="mt-4 border-t border-white/[0.06] pt-3">
+            <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[#2F2F2F]">
+              <div className="h-full bg-[#FF7369]" style={{ width: `${riskyPct}%` }} />
+              <div className="h-full bg-[#4DAB9A]" style={{ width: `${safePct}%` }} />
+            </div>
+          </div>
         </div>
-        <span className="font-mono text-[11px] tabular-nums text-[#746D65]">
-          {posture?.total_workloads ?? 0} discovered assets · {(posture?.total_tokens_24h ?? 0).toLocaleString()} tokens (24h)
-        </span>
-      </div>
 
-      {/* 4 Soft-Colorful OKLCH KPI Payoff Cards */}
-      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="wash-apricot rounded-2xl border border-[#E9D7CA] p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-medium text-[#6C4938]">
-            <span>Posture score</span>
-            <ShieldAlert className="h-4 w-4 text-[#C65B2B]" />
+        <div className="studio-kpi studio-kpi-sky flex min-h-[138px] flex-col justify-between rounded-2xl p-5">
+          <div>
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>Agents vs. Non-Agents</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
+                <Bot className="h-4 w-4 text-[#529CCA]" />
+              </span>
+            </div>
+            <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
+              <span className="font-display text-[36px] leading-none font-semibold tracking-[-0.035em] text-[#F0F0EF] tabular-nums">
+                {agentCount}
+              </span>
+              <span className="font-sans text-sm font-medium tracking-[-0.01em] text-[#9B9A97]">
+                agents ({multiAgentCount} multi-agent)
+              </span>
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
-            <span className="font-editorial text-3xl tracking-tight text-[#1A1816] tabular-nums">
-              {posture?.org_risk_score ?? 0}
-            </span>
-            <span className="text-xs font-medium text-[#6C5F55] tabular-nums">/ 100 risk index</span>
-          </div>
-          <p className="mt-1.5 text-xs text-[#5E544C] tabular-nums">
-            {posture?.risky_count ?? 0} high-risk · {posture?.safe_count ?? 0} compliant baseline
+          <p className="mt-4 border-t border-white/[0.06] pt-3 text-xs text-[#9B9A97] tabular-nums">
+            {nonAgentAppCount} plain LLM · {(posture?.total_tokens_24h ?? 0).toLocaleString()} tokens (24h)
           </p>
         </div>
 
-        <div className="wash-lavender rounded-2xl border border-[#DCD4EA] p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-medium text-[#4F416D]">
-            <span>Shadow AI caught</span>
-            <Network className="h-4 w-4 text-[#6B4CA8]" />
+        <div className="studio-kpi studio-kpi-lavender flex min-h-[138px] flex-col justify-between rounded-2xl p-5">
+          <div>
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>Non-Native AI Caught via Logs</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
+                <Network className="h-4 w-4 text-[#9A6DD7]" />
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2">
+              <span className="font-display text-[36px] leading-none font-semibold tracking-[-0.035em] text-[#F0F0EF] tabular-nums">
+                {shadowCount}
+              </span>
+              <span className="font-sans text-sm font-medium tracking-[-0.01em] text-[#9B9A97]">
+                caught
+              </span>
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
-            <span className="font-editorial text-3xl tracking-tight text-[#1A1816] tabular-nums">
-              {posture?.shadow_count ?? 0}
-            </span>
-            <span className="text-xs font-medium text-[#5D5668]">unlogged or external</span>
-          </div>
-          <p className="mt-1.5 text-xs text-[#564F62] tabular-nums">
-            {egressKb} KB external egress via TLS SNI & flow logs
-          </p>
-        </div>
-
-        <div className="wash-sky rounded-2xl border border-[#CFE0EC] p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-medium text-[#2F536C]">
-            <span>Autonomous agents</span>
-            <Bot className="h-4 w-4 text-[#2C6C94]" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
-            <span className="font-editorial text-3xl tracking-tight text-[#1A1816] tabular-nums">
-              {posture?.agent_count ?? 0}
-            </span>
-            <span className="text-xs font-medium text-[#52606B] tabular-nums">
-              active ({posture?.multi_agent_count ?? 0} multi-agent crew)
-            </span>
-          </div>
-          <p className="mt-1.5 text-xs text-[#4D5A64]">
-            Tracked via OpenTelemetry GenAI spans & tool calls
+          <p className="mt-4 border-t border-white/[0.06] pt-3 text-xs text-[#9B9A97] tabular-nums">
+            {blindspotCount} with App Insights OFF · {egressKb} KB egress
           </p>
         </div>
 
         <button
           type="button"
-          onClick={onOpenRbacProof}
-          data-cursor-label="Verify RBAC"
-          data-cursor-tone="mint"
-          className="wash-mint group rounded-2xl border border-[#CBE0D6] p-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-[#9EC9B5]"
+          onClick={() => onOpenBenchmarks?.()}
+          className="studio-kpi studio-kpi-mint group flex min-h-[138px] flex-col justify-between rounded-2xl p-5 text-left transition hover:border-[#4DAB9A]/35"
         >
-          <div className="flex items-center justify-between text-xs font-medium text-[#275A47]">
-            <span>Reader-only credential</span>
-            <Lock className="h-4 w-4 text-[#2E8B6E]" />
+          <div>
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>MITRE ATLAS & OWASP Benchmark</span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
+                <ShieldCheck className="h-4 w-4 text-[#4DAB9A]" />
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2">
+              <span className="font-display text-[36px] leading-none font-semibold tracking-[-0.035em] text-[#F0F0EF] tabular-nums">
+                {matrix.length}
+              </span>
+              <span className="font-sans text-sm font-medium tracking-[-0.01em] text-[#9B9A97]">
+                controls
+              </span>
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
-            <span className="font-editorial text-3xl tracking-tight text-[#1A1816] tabular-nums">
-              0
+          <p className="mt-4 flex items-center justify-between border-t border-white/[0.06] pt-3 text-xs text-[#9B9A97] tabular-nums">
+            <span>
+              {safeCount} baseline · {riskyCount} risky flagged
             </span>
-            <span className="text-xs font-medium text-[#3F5E52]">write permissions</span>
-          </div>
-          <p className="mt-1.5 flex items-center justify-between text-xs text-[#385B4D]">
-            <span>Control-plane */read verified</span>
-            <span className="font-medium text-[#236A52] group-hover:underline">Inspect proof →</span>
+            <span className="font-semibold text-[#4DAB9A] group-hover:underline">
+              Open Matrix →
+            </span>
           </p>
         </button>
       </div>
 
-      {/* Collapsible Quick-Start Guided Checklist */}
-      <section className="rounded-2xl border border-[#E7E1D8] bg-white/90 p-4 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <span className="rounded-full bg-[#F3EFE8] px-2.5 py-1 font-mono text-xs font-semibold text-[#1A1816] tabular-nums">
-              {completedSteps}/4
-            </span>
+      {/* Main Centerpiece: Categorized AI Use Cases — Risky vs. Non-Risky (Safe) Executive Table */}
+      <section className="studio-card overflow-hidden rounded-2xl">
+        <div className="space-y-3 px-4 py-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 className="text-sm font-semibold text-[#1A1816]">Quick-start guided checklist</h2>
-              <p className="text-xs text-[#6B645C]">
-                Completing real triage actions updates this workspace progress automatically.
+              <h2 className="text-sm font-semibold text-[#F0F0EF]">
+                Categorized AI Use Cases — Risky vs. Non-Risky (Safe)
+              </h2>
+              <p className="mt-0.5 text-xs text-[#9B9A97]">
+                Correlated live across ARM Resource Graph, OpenTelemetry GenAI traces, App/Console logs, and VNet port-443 flows.
               </p>
             </div>
-          </div>
 
-          <div className="flex items-center gap-3">
-            <div className="hidden h-2 w-28 overflow-hidden rounded-full bg-[#EFEAE1] sm:block">
-              <div
-                className="h-full rounded-full bg-[#2E8B6E] transition-all duration-300"
-                style={{ width: `${checklistPct}%` }}
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => setChecklistOpen((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] px-2.5 py-1 text-xs font-medium text-[#4A453F] hover:bg-[#F2EDE4]"
-            >
-              {checklistOpen ? (
-                <>
-                  Hide <ChevronUp className="h-3.5 w-3.5" />
-                </>
-              ) : (
-                <>
-                  Show <ChevronDown className="h-3.5 w-3.5" />
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {checklistOpen && (
-          <div className="mt-3.5 grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-4">
-            {checklistSteps.map((step) => {
-              const done = Boolean(checklist[step.key])
-              return (
-                <button
-                  key={step.key}
-                  type="button"
-                  onClick={step.onClick}
-                  className={`flex flex-col justify-between rounded-xl border p-3 text-left transition ${
-                    done
-                      ? 'border-emerald-200 bg-emerald-50/50'
-                      : 'border-[#E9E3DA] bg-[#FAF8F5] hover:border-[#D4CBC0] hover:bg-white'
+            {drift && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#9B9A97]">
+                  <Activity className="h-3.5 w-3.5 text-[#529CCA]" />
+                  <span>Posture Drift</span>
+                </span>
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${
+                    (DRIFT_BADGE[drift.status] || DRIFT_BADGE.BASELINE_ESTABLISHED).cls
                   }`}
                 >
-                  <div className="flex items-start gap-2">
-                    {done ? (
-                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#2E8B6E]" />
-                    ) : (
-                      <Circle className="mt-0.5 h-4 w-4 shrink-0 text-[#9B938A]" />
-                    )}
-                    <div>
-                      <div className="text-xs font-semibold text-[#1A1816]">{step.title}</div>
-                      <p className="mt-1 text-[11px] leading-relaxed text-[#665F58]">{step.detail}</p>
-                    </div>
-                  </div>
-                  <div className="mt-2.5 flex items-center justify-end text-[11px] font-medium text-[#9A421E]">
-                    {done ? 'Completed · Revisit →' : `${step.actionLabel} →`}
-                  </div>
+                  {(DRIFT_BADGE[drift.status] || DRIFT_BADGE.BASELINE_ESTABLISHED).label}
+                </span>
+                {drift.has_baseline && (
+                  <span className="rounded-full border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
+                    Risk {drift.org_risk_delta >= 0 ? `+${drift.org_risk_delta}` : drift.org_risk_delta}
+                  </span>
+                )}
+                <span className="font-mono text-[11px] text-[#9B9A97] tabular-nums">
+                  {drift.current_scan_id ? `Scan #${drift.current_scan_id} · ` : ''}
+                  {drift.total_scans_recorded || 1} snapshot
+                  {(drift.total_scans_recorded || 1) === 1 ? '' : 's'}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {drift && Array.isArray(drift.events) && drift.events.length > 0 && (
+            <div className="studio-well flex flex-wrap items-center gap-1.5 rounded-xl px-3 py-2">
+              {drift.events.slice(0, 5).map((ev) => (
+                <button
+                  key={ev.drift_id}
+                  type="button"
+                  onClick={() => onOpenXray?.(ev.workload_id)}
+                  title={ev.detail}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:brightness-110 ${
+                    DRIFT_EVENT_PILL[ev.severity] || DRIFT_EVENT_PILL.INFO
+                  }`}
+                >
+                  <span className="font-mono text-[9.5px] uppercase">{ev.severity}</span>
+                  <span className="font-semibold">{ev.workload_name}</span>
+                  <span className="opacity-85">· {ev.title}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="studio-well inline-flex flex-wrap items-center gap-1 rounded-xl p-1">
+            {[
+              { key: 'ALL', label: `All Scopes (${workloads.length})` },
+              { key: 'RISKY', label: `Risky (${risky.length})` },
+              { key: 'SAFE', label: `Non-Risky & Guarded (${safeAndNative.length})` },
+              { key: 'AGENTS', label: `Agents (${agents.length})` },
+              { key: 'NON_AGENTS', label: `Non-Agents (${nonAgentAppCount})` },
+              { key: 'LOGS_SHADOW', label: `Caught via App / Network Logs (${shadowApps.length})` },
+            ].map((pill) => {
+              const active = scopeFilter === pill.key
+              return (
+                <button
+                  key={pill.key}
+                  type="button"
+                  onClick={() => setScopeFilter(pill.key)}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition tabular-nums ${
+                    active
+                      ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
+                      : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                  }`}
+                >
+                  {pill.label}
                 </button>
               )
             })}
           </div>
-        )}
-      </section>
+        </div>
 
-      {/* Main Content Split: Needs Attention + Side Compliance Summary */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Left 8 cols: Prioritized Needs Attention Escalation Cards */}
-        <section className="space-y-3.5 lg:col-span-8">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-semibold text-[#1A1816]">Needs attention first</h2>
-              <p className="text-xs text-[#6B645C]">
-                Workloads ranked by live risk score, autonomous blast radius, and shadow egress.
-              </p>
-            </div>
-            <span className="rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-xs font-medium text-rose-700 tabular-nums">
-              {priorityWorkloads.length} critical & high escalations
-            </span>
-          </div>
-
-          <div className="space-y-3">
-            {priorityWorkloads.map((w) => {
-              const plain = describeWorkloadPlainly(w)
-              const failingCount = (w.findings || []).filter((f) => !f.passed).length
-              const totalTokens = (w.tokens_in_24h || 0) + (w.tokens_out_24h || 0)
-              const washClass = CARD_WASH[plain.surfaceTone] || 'bg-white border-[#E7E1D8]'
-
-              return (
-                <article
-                  key={w.id}
-                  className={`${washClass} rounded-2xl border p-4 shadow-sm transition hover:shadow-md`}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="font-mono text-sm font-semibold text-[#1A1816]">{w.name}</h3>
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
-                            RISK_PILL[w.risk_level] || RISK_PILL.GUARDED
-                          }`}
-                        >
-                          {w.risk_level} · {w.risk_score}
-                        </span>
-                        <span className="rounded-full border border-[#E5DFD5] bg-white/80 px-2 py-0.5 text-[11px] font-medium text-[#4D4740]">
-                          {formatKindLabel(w.workload_kind)}
-                        </span>
-                        {!w.app_insights_enabled && w.workload_kind !== 'NATIVE_MODEL_SERVICE' && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-rose-700">
-                            <EyeOff className="h-3 w-3" /> App Insights disabled
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-sm font-semibold text-[#1A1816]">{plain.headline}</p>
-                      <p className="text-xs leading-relaxed text-[#4E4842]">{plain.whyFlagged}</p>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2 rounded-xl border border-[#E5DFD5] bg-white/85 px-3 py-2 text-xs tabular-nums">
-                      <div>
-                        <div className="text-[10px] text-[#787068]">24h calls</div>
-                        <div className="font-semibold text-[#1A1816]">{w.call_count_24h ?? 0}</div>
-                      </div>
-                      <div className="h-6 w-px bg-[#E5DFD5]" />
-                      <div>
-                        <div className="text-[10px] text-[#787068]">Tokens</div>
-                        <div className="font-semibold text-[#1A1816]">{totalTokens.toLocaleString()}</div>
-                      </div>
-                      <div className="h-6 w-px bg-[#E5DFD5]" />
-                      <div>
-                        <div className="text-[10px] text-[#787068]">Failing</div>
-                        <div className="font-semibold text-rose-700">{failingCount}</div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-black/5 pt-3">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {(w.discovery_sources || []).map((src) => (
-                        <span
-                          key={src}
-                          className="rounded-md border border-[#E2DBD0] bg-white/80 px-2 py-0.5 text-[11px] text-[#4E4842]"
-                        >
-                          {src}
-                        </span>
-                      ))}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onOpenTopology(w.id)}
-                        className="inline-flex items-center gap-1 rounded-xl border border-[#DDD5C9] bg-white px-3 py-1.5 text-xs font-medium text-[#2F2B27] hover:bg-[#F5F1EA]"
-                      >
-                        View in topology →
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenXray(w.id)}
-                        data-cursor-label="Inspect X-Ray"
-                        data-cursor-tone="apricot"
-                        className="inline-flex items-center gap-1 rounded-xl bg-[#1A1816] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#332E2A]"
-                      >
-                        Inspect X-Ray →
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              )
-            })}
-          </div>
-
-          {/* Remaining guarded / safe workloads */}
-          {secondaryWorkloads.length > 0 && (
-            <div className="rounded-2xl border border-[#E7E1D8] bg-white/90 p-4 shadow-sm">
-              <div className="mb-3 flex items-center justify-between">
-                <h3 className="text-xs font-semibold text-[#3C3732]">
-                  Guarded & compliant workloads ({secondaryWorkloads.length})
-                </h3>
-                {secondaryWorkloads.length > 3 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowAllAssets((v) => !v)}
-                    className="text-xs font-medium text-[#9A421E] hover:underline"
-                  >
-                    {showAllAssets ? 'Show fewer' : 'Show all'}
-                  </button>
-                )}
-              </div>
-              <div className="divide-y divide-[#EFEAE1]">
-                {visibleSecondary.map((w) => {
-                  const plain = describeWorkloadPlainly(w)
-                  return (
-                    <div
-                      key={w.id}
-                      className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0"
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left">
+            <thead>
+              <tr className="border-y border-white/[0.07] bg-[#151515] text-[11px] font-semibold uppercase tracking-wide text-[#9B9A97]">
+                <th className="px-4 py-2.5">AI Use Case & Verdict</th>
+                <th className="px-4 py-2.5">Discovery & Log Scope</th>
+                <th className="px-4 py-2.5">Runtime Behaviour</th>
+                <th className="px-4 py-2.5">MITRE & OWASP</th>
+                <th className="px-4 py-2.5 text-right">Inspect</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRisky.length > 0 && (
+                <>
+                  <tr className="border-b border-[#FF7369]/20 bg-[#251C1D]/90">
+                    <td
+                      colSpan={5}
+                      className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#FF7369] tabular-nums"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-xs font-semibold text-[#1A1816]">{w.name}</span>
-                          <span
-                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
-                              RISK_PILL[w.risk_level] || RISK_PILL.SAFE
-                            }`}
-                          >
-                            {w.risk_level} · {w.risk_score}
-                          </span>
-                          <span className="text-[11px] text-[#6B645C]">
-                            {formatKindLabel(w.workload_kind)}
-                          </span>
-                        </div>
-                        <p className="mt-0.5 truncate text-xs text-[#5C564F]">{plain.headline}</p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => onOpenTopology(w.id)}
-                          className="rounded-lg border border-[#E4DDD3] bg-[#FAF8F5] px-2.5 py-1 text-[11px] font-medium text-[#3D3833] hover:bg-[#F0EBE2]"
-                        >
-                          Topology
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenXray(w.id)}
-                          className="rounded-lg border border-[#E4DDD3] bg-white px-2.5 py-1 text-[11px] font-medium text-[#1A1816] hover:bg-[#F5F1EA]"
-                        >
-                          Inspect X-Ray →
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-        </section>
+                      RISKY AI USE CASES — REQUIRES GOVERNANCE ({filteredRisky.length})
+                    </td>
+                  </tr>
+                  {filteredRisky.map(renderWorkloadRow)}
+                </>
+              )}
 
-        {/* Right 4 cols: Framework Pass/Fail Summary + Least-Privilege Snapshot */}
-        <aside className="space-y-4 lg:col-span-4">
-          <div className="rounded-2xl border border-[#E7E1D8] bg-white/95 p-4 shadow-sm">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-[#1A1816]">Compliance benchmarks</h2>
-              <ShieldCheck className="h-4 w-4 text-[#2E8B6E]" />
-            </div>
-            <p className="mt-1 text-xs text-[#6B645C]">
-              Live pass/fail ratios mapped from Azure telemetry to AI security standards.
-            </p>
+              {filteredSafe.length > 0 && (
+                <>
+                  <tr className="border-b border-[#4DAB9A]/20 bg-[#1B2522]/90">
+                    <td
+                      colSpan={5}
+                      className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#4DAB9A] tabular-nums"
+                    >
+                      NON-RISKY (SAFE) BASELINE & NATIVE INFRASTRUCTURE ({filteredSafe.length})
+                    </td>
+                  </tr>
+                  {filteredSafe.map(renderWorkloadRow)}
+                </>
+              )}
 
-            <div className="mt-4 space-y-3.5">
-              {frameworkStats.map((fw) => (
-                <div key={fw.key} className="rounded-xl border border-[#EDE7DE] bg-[#FAF8F5] p-3">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-[#1A1816]">{fw.label}</span>
-                    <span className="font-mono text-[11px] text-[#4D4740] tabular-nums">
-                      {fw.passCount}/{fw.total} pass · {fw.failCount} fail
-                    </span>
-                  </div>
-                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#E8E2D8]">
-                    <div
-                      className={`h-full rounded-full ${fw.tone} transition-all duration-300`}
-                      style={{ width: `${fw.passPct}%` }}
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              onClick={onOpenRemediation}
-              className="mt-4 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#F4ECE3] px-3.5 py-2 text-xs font-semibold text-[#8A3B1B] transition hover:bg-[#ECDCCF]"
-            >
-              Open remediation board <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          <div className="rounded-2xl border border-[#E7E1D8] bg-[#FAF8F5] p-4 shadow-sm">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#1A1816]">
-              <Activity className="h-4 w-4 text-[#C65B2B]" />
-              <span>How the 3-stage crawl works</span>
-            </div>
-            <ol className="mt-2.5 space-y-2 text-xs text-[#57514B]">
-              <li className="flex gap-2">
-                <span className="font-mono text-[11px] font-semibold text-[#9A421E] tabular-nums">01</span>
-                <span>ARM Resource Graph inventories Container Apps, App Services, OpenAI accounts, and RBAC roles.</span>
-              </li>
-              <li className="flex gap-2">
-                <span className="font-mono text-[11px] font-semibold text-[#6B4CA8] tabular-nums">02</span>
-                <span>OpenTelemetry GenAI spans reconstruct multi-agent handoffs, tool calls, and token usage.</span>
-              </li>
-              <li className="flex gap-2">
-                <span className="font-mono text-[11px] font-semibold text-[#2E8B6E] tabular-nums">03</span>
-                <span>VNet Flow & TLS SNI logs catch unlogged port-443 shadow endpoints even with telemetry off.</span>
-              </li>
-            </ol>
-          </div>
-        </aside>
-      </div>
+              {filteredWorkloads.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-xs text-[#9B9A97]">
+                    No workloads match the selected discovery scope filter.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   )
 }

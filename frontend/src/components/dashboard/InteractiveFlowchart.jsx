@@ -13,12 +13,12 @@ import {
 } from 'lucide-react'
 import FlowNodeInspector from './FlowNodeInspector'
 
-const NODE_W = 216
-const NODE_H = 80
-const COL_X = [32, 296, 560, 824]
+const NODE_W = 210
+const NODE_H = 78
+const COL_X = [14, 244, 474, 704]
 const TOP_OFFSET = 64
-const ROW_PITCH = 98
-const BOTTOM_CLEARANCE = 92
+const ROW_PITCH = 92
+const BOTTOM_CLEARANCE = 90
 
 const COLUMNS = [
   { index: 0, title: '01 · Azure scope' },
@@ -42,44 +42,44 @@ const NODE_TONES = {
     label: 'Safe',
     washClass: 'wash-mint',
     headerStyle: undefined,
-    border: 'border-[#B9E2CE]',
-    selectedRing: 'ring-2 ring-[#2E8B6E]/35 border-[#2E8B6E]',
-    badgeBg: 'bg-[#E6F6EE] text-[#1D6B4F]',
-    dot: 'bg-[#2E8B6E]',
-    portBorder: 'border-[#64B798]',
+    border: 'border-white/[0.09]',
+    selectedRing: 'ring-2 ring-[#4DAB9A]/40 border-[#4DAB9A]/60',
+    badgeBg: 'bg-[#1F352E] text-[#4DAB9A] border border-[#4DAB9A]/25',
+    dot: 'bg-[#4DAB9A]',
+    portBorder: 'border-[#4DAB9A]',
   },
   GUARDED: {
     label: 'Guarded',
-    washClass: 'wash-apricot',
+    washClass: 'wash-sky',
     headerStyle: undefined,
-    border: 'border-[#F0CCA7]',
-    selectedRing: 'ring-2 ring-[#D97724]/30 border-[#D97724]',
-    badgeBg: 'bg-[#FFF3E3] text-[#9A5218]',
-    dot: 'bg-[#D97724]',
-    portBorder: 'border-[#E59B56]',
+    border: 'border-white/[0.09]',
+    selectedRing: 'ring-2 ring-[#529CCA]/40 border-[#529CCA]/60',
+    badgeBg: 'bg-[#1E3244] text-[#529CCA] border border-[#529CCA]/25',
+    dot: 'bg-[#529CCA]',
+    portBorder: 'border-[#529CCA]',
   },
   HIGH: {
     label: 'High',
     washClass: '',
     headerStyle: {
-      background:
-        'linear-gradient(135deg, oklch(0.955 0.045 38) 0%, oklch(0.985 0.015 55) 100%)',
+      background: 'linear-gradient(135deg, #33231A 0%, #231E1B 100%)',
+      borderBottomColor: 'rgba(255, 163, 68, 0.22)',
     },
-    border: 'border-[#F0B8A2]',
-    selectedRing: 'ring-2 ring-[#E05D38]/30 border-[#E05D38]',
-    badgeBg: 'bg-[#FFEBE4] text-[#A23B1E]',
-    dot: 'bg-[#E05D38]',
-    portBorder: 'border-[#E58465]',
+    border: 'border-white/[0.09]',
+    selectedRing: 'ring-2 ring-[#FFA344]/40 border-[#FFA344]/60',
+    badgeBg: 'bg-[#3F2A1D] text-[#FFA344] border border-[#FFA344]/25',
+    dot: 'bg-[#FFA344]',
+    portBorder: 'border-[#FFA344]',
   },
   CRITICAL: {
     label: 'Critical',
     washClass: 'wash-rose',
     headerStyle: undefined,
-    border: 'border-[#F0B8C3]',
-    selectedRing: 'ring-2 ring-[#D93D59]/35 border-[#D93D59]',
-    badgeBg: 'bg-[#FFECEF] text-[#9D243B]',
-    dot: 'bg-[#D93D59]',
-    portBorder: 'border-[#E06C82]',
+    border: 'border-white/[0.09]',
+    selectedRing: 'ring-2 ring-[#FF7369]/40 border-[#FF7369]/60',
+    badgeBg: 'bg-[#3D2222] text-[#FF7369] border border-[#FF7369]/25',
+    dot: 'bg-[#FF7369]',
+    portBorder: 'border-[#FF7369]',
   },
 }
 
@@ -121,20 +121,27 @@ function computeCanonicalLayout(nodes) {
     buckets[col].push(node)
   })
 
-  const maxRows = Math.max(1, ...buckets.map((b) => b.length))
-  const bandHeight = maxRows * ROW_PITCH - (ROW_PITCH - NODE_H)
+  const bandHeight = Math.max(
+    NODE_H,
+    ...buckets.map((list, colIdx) => {
+      if (list.length === 0) return 0
+      const colPitch = colIdx === 2 ? 112 : ROW_PITCH
+      return list.length * colPitch - (colPitch - NODE_H)
+    })
+  )
   const canvasHeight = Math.max(580, TOP_OFFSET + bandHeight + BOTTOM_CLEARANCE)
-  const canvasWidth = COL_X[3] + NODE_W + 44
+  const canvasWidth = COL_X[3] + NODE_W + 16
 
   const positions = {}
   buckets.forEach((list, colIdx) => {
     if (list.length === 0) return
-    const colHeight = list.length * ROW_PITCH - (ROW_PITCH - NODE_H)
+    const colPitch = colIdx === 2 ? 112 : ROW_PITCH
+    const colHeight = list.length * colPitch - (colPitch - NODE_H)
     const startY = TOP_OFFSET + Math.max(0, (bandHeight - colHeight) / 2)
     list.forEach((node, rowIdx) => {
       positions[node.id] = {
         x: COL_X[colIdx],
-        y: Math.round(startY + rowIdx * ROW_PITCH),
+        y: Math.round(startY + rowIdx * colPitch),
       }
     })
   })
@@ -155,6 +162,51 @@ function dedupeGraphEdges(edges) {
     }
   })
   return Array.from(seen.values())
+}
+
+function computeEdgeGeometry(p1, p2) {
+  // Same-column vertical or upward arc routing
+  if (Math.abs(p1.x - p2.x) < 36) {
+    if (p2.y > p1.y) {
+      const x1 = p1.x + NODE_W / 2
+      const y1 = p1.y + NODE_H
+      const x2 = p2.x + NODE_W / 2
+      const y2 = p2.y
+      const cy = (y1 + y2) / 2
+      return {
+        pathD: `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`,
+        mx: (x1 + x2) / 2,
+        my: cy,
+      }
+    }
+    const x1 = p1.x + NODE_W
+    const y1 = p1.y + NODE_H / 2
+    const x2 = p2.x + NODE_W
+    const y2 = p2.y + NODE_H / 2
+    const cx = Math.max(x1, x2) + 42
+    return {
+      pathD: `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`,
+      mx: 0.125 * x1 + 0.375 * cx + 0.375 * cx + 0.125 * x2,
+      my: 0.125 * y1 + 0.375 * y1 + 0.375 * y2 + 0.125 * y2,
+    }
+  }
+
+  // Horizontal left-to-right / wrap-around cubic Bezier
+  const x1 = p1.x + NODE_W
+  const y1 = p1.y + NODE_H / 2
+  const x2 = p2.x
+  const y2 = p2.y + NODE_H / 2
+  const dx =
+    x2 >= x1
+      ? Math.max(14, (x2 - x1) * 0.5)
+      : Math.max(48, Math.abs(x2 - x1) * 0.48)
+  const cx1 = x1 + dx
+  const cx2 = x2 - dx
+  return {
+    pathD: `M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`,
+    mx: 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2,
+    my: 0.125 * y1 + 0.375 * y1 + 0.375 * y2 + 0.125 * y2,
+  }
 }
 
 function getConnectedChain(focusNodeId, visibleEdges) {
@@ -197,6 +249,7 @@ export default function InteractiveFlowchart({
   selectedWorkloadId,
   onSelectWorkload,
   onOpenXray,
+  onOpenBenchmarks,
 }) {
   const [filterMode, setFilterMode] = useState('all')
   const [zoom, setZoom] = useState(1)
@@ -337,6 +390,18 @@ export default function InteractiveFlowchart({
     return workloads.find((w) => w.id === selectedNode.workload_id) || null
   }, [selectedNode, workloads])
 
+  const drilldownWorkloadId = useMemo(() => {
+    if (!selectedNode) return null
+    if (selectedNode.workload_id) return selectedNode.workload_id
+    const nodeById = new Map(nodes.map((n) => [n.id, n]))
+    const incoming = edges.filter((e) => e.target === selectedNode.id)
+    for (const edge of incoming) {
+      const src = nodeById.get(edge.source)
+      if (src?.workload_id) return src.workload_id
+    }
+    return null
+  }, [edges, nodes, selectedNode])
+
   const handleSelectNodeFromInspector = useCallback(
     (targetNode) => {
       if (!targetNode) return
@@ -444,8 +509,8 @@ export default function InteractiveFlowchart({
     visibleNodes.forEach((n) => {
       const p = positions[n.id]
       if (!p) return
-      maxX = Math.max(maxX, p.x + NODE_W + 48)
-      maxY = Math.max(maxY, p.y + NODE_H + 96)
+      maxX = Math.max(maxX, p.x + NODE_W + 16)
+      maxY = Math.max(maxY, p.y + NODE_H + 90)
     })
     return { width: maxX, height: maxY }
   }, [canonical.canvasHeight, canonical.canvasWidth, positions, visibleNodes])
@@ -455,34 +520,29 @@ export default function InteractiveFlowchart({
   }
 
   return (
-    <div className="flex flex-col gap-4 lg:flex-row lg:items-stretch">
+    <div className="flex flex-col gap-4 lg:h-[calc(100vh-152px)] lg:min-h-[600px] lg:max-h-[820px] lg:flex-row lg:items-stretch">
       {/* Left / Main Interactive Dotted Canvas */}
       <section
         aria-label="Interactive AI topology canvas"
-        className="relative flex min-h-[620px] flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-hairline,#E7E1D8)] bg-[#FAF8F5] shadow-[0_1px_2px_oklch(0.25_0.02_260_/_0.04),0_12px_28px_-10px_oklch(0.25_0.03_260_/_0.06)]"
+        className="studio-card relative flex min-h-[560px] flex-1 flex-col overflow-hidden rounded-2xl lg:h-full lg:min-h-0"
       >
-        {/* Top Hint Pill + Legend */}
-        <div className="pointer-events-none absolute top-3.5 right-4 left-4 z-20 flex flex-wrap items-center justify-between gap-2">
-          <div className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-[#E7E1D8] bg-white/92 px-3.5 py-1.5 text-xs font-medium text-[#4C463F] shadow-xs backdrop-blur-md">
-            <span className="h-2 w-2 rounded-full bg-[#E06D3B]" />
-            <span>Drag any node to untangle paths · Click a node to inspect its causal proof</span>
-          </div>
-
-          <div className="pointer-events-auto hidden items-center gap-3 rounded-full border border-[#E7E1D8] bg-white/92 px-3.5 py-1.5 text-[11px] font-medium text-[#5B544D] shadow-xs backdrop-blur-md sm:flex">
+        {/* Top-Right Severity Legend Pill */}
+        <div className="pointer-events-none absolute top-3.5 right-4 left-4 z-20 flex items-center justify-end">
+          <div className="pointer-events-auto hidden items-center gap-3 rounded-full border border-white/[0.09] bg-[#252525]/92 px-3.5 py-1.5 text-[11px] font-medium text-[#9B9A97] shadow-sm backdrop-blur-md sm:flex">
             <span className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-[#2E8B6E]" />
+              <span className="h-2 w-2 rounded-full bg-[#4DAB9A]" />
               Safe
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-[#D97724]" />
+              <span className="h-2 w-2 rounded-full bg-[#529CCA]" />
               Guarded
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-[#E05D38]" />
+              <span className="h-2 w-2 rounded-full bg-[#FFA344]" />
               High
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-[#D93D59]" />
+              <span className="h-2 w-2 rounded-full bg-[#FF7369]" />
               Critical
             </span>
           </div>
@@ -515,7 +575,7 @@ export default function InteractiveFlowchart({
                   <div
                     key={col.index}
                     style={{ left: COL_X[col.index], width: NODE_W }}
-                    className="absolute top-0 flex items-center gap-2 rounded-lg border border-[#E7E1D8]/80 bg-white/75 px-2.5 py-1 text-[11px] font-semibold tracking-wide text-[#6E675F] backdrop-blur-xs"
+                    className="absolute top-0 flex items-center rounded-lg border border-white/[0.08] bg-[#252525]/90 px-2 py-1 text-[10px] font-semibold leading-tight text-[#9B9A97] backdrop-blur-xs"
                   >
                     {col.title}
                   </div>
@@ -533,14 +593,7 @@ export default function InteractiveFlowchart({
                   const p2 = positions[edge.target]
                   if (!p1 || !p2) return null
 
-                  const x1 = p1.x + NODE_W
-                  const y1 = p1.y + NODE_H / 2
-                  const x2 = p2.x
-                  const y2 = p2.y + NODE_H / 2
-                  const dx = Math.max(56, Math.abs(x2 - x1) * 0.48)
-                  const cx1 = x1 + dx
-                  const cx2 = x2 - dx
-                  const pathD = `M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`
+                  const { pathD } = computeEdgeGeometry(p1, p2)
 
                   const inChain =
                     !highlightedChain ||
@@ -549,20 +602,17 @@ export default function InteractiveFlowchart({
                   const isEndpointFocused =
                     focusNodeId === edge.source || focusNodeId === edge.target
 
-                  const opacity = highlightedChain
-                    ? inChain || isEdgeHovered
-                      ? 1
-                      : 0.18
-                    : 0.88
-
-                  const strokeColor = edge.risky
-                    ? '#DF5364'
+                  const isDimmedEdge = Boolean(highlightedChain && !inChain && !isEdgeHovered)
+                  const strokeColor = isDimmedEdge
+                    ? 'rgba(255,255,255,0.08)'
+                    : edge.risky
+                    ? '#FF7369'
                     : inChain && highlightedChain
-                    ? '#4F6E9A'
-                    : '#C5BCB0'
+                    ? '#529CCA'
+                    : '#474744'
 
                   return (
-                    <g key={edge.key} style={{ opacity }}>
+                    <g key={edge.key}>
                       {/* Invisible wide hit-target for easy edge hover */}
                       <path
                         d={pathD}
@@ -600,15 +650,7 @@ export default function InteractiveFlowchart({
                   focusNodeId && (focusNodeId === edge.source || focusNodeId === edge.target)
                 if (!isEdgeHovered && !isConnectedToFocus) return null
 
-                const x1 = p1.x + NODE_W
-                const y1 = p1.y + NODE_H / 2
-                const x2 = p2.x
-                const y2 = p2.y + NODE_H / 2
-                const dx = Math.max(56, Math.abs(x2 - x1) * 0.48)
-                const cx1 = x1 + dx
-                const cx2 = x2 - dx
-                const mx = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2
-                const my = 0.125 * y1 + 0.375 * y1 + 0.375 * y2 + 0.125 * y2
+                const { mx, my } = computeEdgeGeometry(p1, p2)
 
                 return (
                   <div
@@ -618,8 +660,8 @@ export default function InteractiveFlowchart({
                     }}
                     className={`pointer-events-none absolute top-0 left-0 z-10 rounded-full border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap shadow-xs ${
                       edge.risky
-                        ? 'border-[#F2B6C0] bg-[#FFF5F7] text-[#9D243B]'
-                        : 'border-[#E7E1D8] bg-white/95 text-[#4C463F]'
+                        ? 'border-[#FF7369]/30 bg-[#3D2222]/95 text-[#FF7369]'
+                        : 'border-white/[0.10] bg-[#252525]/95 text-[#9B9A97]'
                     }`}
                   >
                     {edge.label}
@@ -643,7 +685,7 @@ export default function InteractiveFlowchart({
                     role="button"
                     tabIndex={0}
                     data-node-id={node.id}
-                    data-cursor-label="Drag node"
+                    data-cursor-label="Drag to move"
                     onPointerDown={(e) => handleNodePointerDown(e, node)}
                     onPointerMove={(e) => handleNodePointerMove(e, node)}
                     onPointerUp={(e) => finishPointerInteraction(e, node, true)}
@@ -672,38 +714,38 @@ export default function InteractiveFlowchart({
                         : 'opacity 180ms ease, box-shadow 180ms ease',
                       touchAction: 'none',
                     }}
-                    className={`group absolute top-0 left-0 flex flex-col justify-between rounded-2xl border bg-white/95 select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E06D3B] ${
+                    className={`group absolute top-0 left-0 flex flex-col justify-between rounded-2xl border bg-[#202020]/96 select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFA344] ${
                       isSelected ? tone.selectedRing : tone.border
                     } ${
                       isDragging
-                        ? 'z-30 cursor-grabbing shadow-xl'
-                        : 'z-10 cursor-grab shadow-[0_2px_6px_oklch(0.25_0.02_260_/_0.05),0_8px_18px_-8px_oklch(0.25_0.03_260_/_0.08)] hover:shadow-md'
+                        ? 'z-30 cursor-grabbing shadow-[0_18px_40px_-10px_rgba(0,0,0,0.6)]'
+                        : 'z-10 cursor-grab shadow-[0_2px_6px_rgba(0,0,0,0.28),0_8px_18px_-8px_rgba(0,0,0,0.42)] hover:border-white/[0.16]'
                     } ${isDimmed ? 'opacity-35' : 'opacity-100'}`}
                   >
                     {/* Input Connector Port Dot */}
                     <span
                       aria-hidden="true"
-                      className={`pointer-events-none absolute top-1/2 -left-[5px] h-2.5 w-2.5 -translate-y-1/2 rounded-full border-2 bg-white transition-transform group-hover:scale-110 ${tone.portBorder}`}
+                      className={`pointer-events-none absolute top-1/2 -left-[5px] h-2.5 w-2.5 -translate-y-1/2 rounded-full border-2 bg-[#252525] transition-transform group-hover:scale-110 ${tone.portBorder}`}
                     />
                     {/* Output Connector Port Dot */}
                     <span
                       aria-hidden="true"
-                      className={`pointer-events-none absolute top-1/2 -right-[5px] h-2.5 w-2.5 -translate-y-1/2 rounded-full border-2 bg-white transition-transform group-hover:scale-110 ${tone.portBorder}`}
+                      className={`pointer-events-none absolute top-1/2 -right-[5px] h-2.5 w-2.5 -translate-y-1/2 rounded-full border-2 bg-[#252525] transition-transform group-hover:scale-110 ${tone.portBorder}`}
                     />
 
-                    {/* Soft Pastel Header Wash */}
+                    {/* Dark Semantic Header Wash */}
                     <div
-                      className={`${tone.washClass} flex items-center justify-between gap-1.5 rounded-t-[15px] border-b border-black/[0.05] px-3 py-1.5`}
+                      className={`${tone.washClass} flex items-center justify-between gap-1.5 rounded-t-[15px] border-b border-white/[0.07] px-2.5 py-1.5`}
                       style={tone.headerStyle}
                     >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <Icon className="h-3.5 w-3.5 shrink-0 text-[#4C463F]" />
-                        <span className="truncate text-[10px] font-medium text-[#5B544D]">
+                      <span className="flex min-w-0 flex-1 items-center gap-1">
+                        <Icon className="h-3.5 w-3.5 shrink-0 text-[#9B9A97]" />
+                        <span className="truncate text-[10px] font-medium text-[#9B9A97]">
                           {formatSubtitle(node.subtitle) || node.category}
                         </span>
                       </span>
                       <span
-                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${tone.badgeBg}`}
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[9.5px] leading-none font-semibold whitespace-nowrap ${tone.badgeBg}`}
                       >
                         <span className={`h-1.5 w-1.5 rounded-full ${tone.dot}`} />
                         {tone.label}
@@ -713,7 +755,7 @@ export default function InteractiveFlowchart({
                     {/* Node Title */}
                     <div className="flex flex-1 items-center px-3 py-1.5">
                       <span
-                        className="truncate text-xs font-semibold text-[#1A1816]"
+                        className="truncate font-sans text-[12.5px] font-semibold tracking-[-0.015em] text-[#E6E6E5]"
                         title={node.label}
                       >
                         {node.label}
@@ -730,7 +772,7 @@ export default function InteractiveFlowchart({
         <div className="pointer-events-none absolute right-4 bottom-4 left-4 z-20 flex justify-center">
           <div
             onClick={(e) => e.stopPropagation()}
-            className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-[#E7E1D8] bg-white/92 px-2 py-1.5 shadow-[0_8px_24px_-6px_oklch(0.25_0.03_260_/_0.14)] backdrop-blur-md"
+            className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-white/[0.09] bg-[#252525]/92 px-2 py-1.5 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.55)] backdrop-blur-md"
           >
             {/* Path Filter Pills */}
             <div className="flex items-center gap-1">
@@ -743,8 +785,8 @@ export default function InteractiveFlowchart({
                     onClick={() => setFilterMode(option.id)}
                     className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                       active
-                        ? 'bg-[#1A1816] text-white shadow-2xs'
-                        : 'text-[#5B544D] hover:bg-[#F4F1EC] hover:text-[#1A1816]'
+                        ? 'bg-[#373736] text-[#F0F0EF] shadow-xs'
+                        : 'text-[#9B9A97] hover:bg-[#2F2F2F] hover:text-[#E6E6E5]'
                     }`}
                   >
                     {option.label}
@@ -753,7 +795,7 @@ export default function InteractiveFlowchart({
               })}
             </div>
 
-            <div className="hidden h-4 w-px bg-[#E7E1D8] sm:block" />
+            <div className="hidden h-4 w-px bg-white/[0.09] sm:block" />
 
             {/* Zoom Controls */}
             <div className="flex items-center gap-0.5">
@@ -761,7 +803,7 @@ export default function InteractiveFlowchart({
                 type="button"
                 aria-label="Zoom out"
                 onClick={() => adjustZoom(-0.15)}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-[#5B544D] transition-colors hover:bg-[#F4F1EC] hover:text-[#1A1816]"
+                className="flex h-7 w-7 items-center justify-center rounded-full text-[#9B9A97] transition-colors hover:bg-[#2F2F2F] hover:text-[#E6E6E5]"
               >
                 <Minus className="h-3.5 w-3.5" />
               </button>
@@ -769,7 +811,7 @@ export default function InteractiveFlowchart({
                 type="button"
                 aria-label="Reset zoom to 100%"
                 onClick={() => setZoom(1)}
-                className="min-w-[46px] rounded-full px-2 py-1 text-center text-xs font-semibold text-[#1A1816] tabular-nums transition-colors hover:bg-[#F4F1EC]"
+                className="min-w-[46px] rounded-full px-2 py-1 text-center text-xs font-semibold text-[#E6E6E5] tabular-nums transition-colors hover:bg-[#2F2F2F]"
               >
                 {Math.round(zoom * 100)}%
               </button>
@@ -777,19 +819,19 @@ export default function InteractiveFlowchart({
                 type="button"
                 aria-label="Zoom in"
                 onClick={() => adjustZoom(0.15)}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-[#5B544D] transition-colors hover:bg-[#F4F1EC] hover:text-[#1A1816]"
+                className="flex h-7 w-7 items-center justify-center rounded-full text-[#9B9A97] transition-colors hover:bg-[#2F2F2F] hover:text-[#E6E6E5]"
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            <div className="h-4 w-px bg-[#E7E1D8]" />
+            <div className="h-4 w-px bg-white/[0.09]" />
 
             {/* Reset Layout */}
             <button
               type="button"
               onClick={handleResetLayout}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-[#4C463F] transition-colors hover:bg-[#F4F1EC] hover:text-[#1A1816]"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.10] bg-[#2F2F2F] px-3 py-1 text-xs font-medium text-[#E6E6E5] transition-colors hover:bg-[#3A3A39]"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Reset layout</span>
@@ -799,15 +841,17 @@ export default function InteractiveFlowchart({
       </section>
 
       {/* Right-hand SaaS Configuration & Causal Proof Panel */}
-      <div className="w-full shrink-0 lg:w-[356px] xl:w-[376px]">
+      <div className="w-full min-h-0 shrink-0 lg:h-full lg:w-[328px] xl:w-[336px]">
         <FlowNodeInspector
           node={selectedNode}
           workload={selectedWorkload}
+          drilldownWorkloadId={drilldownWorkloadId}
           nodes={nodes}
           edges={edges}
           workloads={workloads}
           onSelectNode={handleSelectNodeFromInspector}
           onOpenXray={onOpenXray}
+          onOpenBenchmarks={onOpenBenchmarks}
         />
       </div>
     </div>

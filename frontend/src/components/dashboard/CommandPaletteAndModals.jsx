@@ -1,26 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import {
-  ArrowRight,
-  CheckCircle2,
-  Compass,
-  Lock,
-  Search,
-  X,
-} from 'lucide-react'
+import { ArrowRight, CheckCircle2, Compass, Lock, Search, X } from 'lucide-react'
 import { LottieSignal } from '../shared/CardArtworks'
-import { formatKindLabel } from '../../data/fallbackPosture'
+import { formatKindLabel } from '../../utils/postureAdapter'
 
 export function CommandPalette({
   open,
   onClose,
   posture,
   onNavigateTab,
-  onBackToLanding,
+  onOpenOverviewCover,
   onSelectWorkload,
+  onOpenBenchmarks,
   onOpenRbacProof,
-  onRunTests,
+  onOpenSimulate,
   onScan,
-  onResetDemo,
 }) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
@@ -37,25 +30,72 @@ export function CommandPalette({
     const list = []
 
     const views = [
-      { id: 'view-overview', group: 'Views', title: '1. Triage overview', subtitle: 'KPI scorecards, checklist & critical escalations', run: () => onNavigateTab('overview') },
-      { id: 'view-topology', group: 'Views', title: '2. Interactive topology', subtitle: 'Draggable 4-column Azure AI blast-radius graph', run: () => onNavigateTab('topology') },
-      { id: 'view-xray', group: 'Views', title: '3. Behavior X-Ray', subtitle: 'OpenTelemetry agent spans & port-443 TLS SNI proof', run: () => onNavigateTab('xray') },
-      { id: 'view-remediation', group: 'Views', title: '4. Remediation board', subtitle: 'Kanban playbook & OWASP / MITRE compliance matrix', run: () => onNavigateTab('remediation') },
-      { id: 'view-landing', group: 'Views', title: 'Back to landing page', subtitle: 'Return to TangySauce overview', run: () => onBackToLanding() },
+      {
+        id: 'view-overview',
+        group: 'Views',
+        title: '1. Risky vs Safe Table',
+        subtitle: 'Categorized risky vs non-risky AI workloads across discovery scopes',
+        run: () => onNavigateTab('overview'),
+      },
+      {
+        id: 'view-benchmarks',
+        group: 'Views',
+        title: '2. MITRE & OWASP Matrix',
+        subtitle: 'Cross-tab controls × risky vs safe workloads with CLI remediation',
+        run: () => onNavigateTab('benchmarks'),
+      },
+      {
+        id: 'view-xray',
+        group: 'Views',
+        title: '3. Agent & Log X-Ray',
+        subtitle: 'OpenTelemetry spans, app/console logs & VNet port-443 TLS SNI flows',
+        run: () => onNavigateTab('xray'),
+      },
+      {
+        id: 'view-topology',
+        group: 'Views',
+        title: '4. Discovery Topology',
+        subtitle: 'Draggable 4-column Azure AI blast-radius flowchart',
+        run: () => onNavigateTab('topology'),
+      },
+      {
+        id: 'view-cover',
+        group: 'Views',
+        title: 'Overview cover',
+        subtitle: 'Open the executive summary & animated discovery stage',
+        run: () => onOpenOverviewCover(),
+      },
     ]
 
     const actions = [
-      { id: 'act-rbac', group: 'Actions', title: 'Inspect Reader-only RBAC proof', subtitle: 'Verify ClientSecretCredential Actions: ["*/read"], DataActions: []', run: () => onOpenRbacProof() },
-      { id: 'act-tests', group: 'Actions', title: 'Run 16 test cases', subtitle: 'Trigger live Azure AI workload test scenarios', run: () => onRunTests() },
-      { id: 'act-scan', group: 'Actions', title: 'Re-crawl Azure', subtitle: 'Refresh ARM, OTel spans & VNet flow telemetry', run: () => onScan() },
-      { id: 'act-reset', group: 'Actions', title: 'Reset demo state', subtitle: 'Clear checklist, Kanban progress & saved layout', run: () => onResetDemo() },
+      {
+        id: 'act-simulate',
+        group: 'Actions',
+        title: 'Simulate live apps',
+        subtitle: 'Run benign & adversarial live test cases against deployed Azure AI workloads',
+        run: () => onOpenSimulate(),
+      },
+      {
+        id: 'act-rbac',
+        group: 'Actions',
+        title: 'Inspect Reader RBAC proof',
+        subtitle: 'Verify ClientSecretCredential Actions: ["*/read"], DataActions: []',
+        run: () => onOpenRbacProof(),
+      },
+      {
+        id: 'act-scan',
+        group: 'Actions',
+        title: 'Crawl Azure live',
+        subtitle: 'Run live ARM Resource Graph, Log Analytics OTel & VNet Flow crawl',
+        run: () => onScan(),
+      },
     ]
 
     const workloads = (posture?.workloads || []).map((w) => ({
       id: `wl-${w.id}`,
       group: 'Workloads',
       title: w.name,
-      subtitle: `${w.risk_level} (${w.risk_score}) · ${formatKindLabel(w.workload_kind)} · ${(w.models || []).join(', ') || 'No model'}`,
+      subtitle: `${w.risk_level} (${w.risk_score}) · ${formatKindLabel(w)} · ${(w.models || []).join(', ') || 'No model'}`,
       keywords: `${w.id} ${w.name} ${w.workload_kind} ${(w.network_egress_hosts || []).join(' ')} ${(w.tools_observed || []).join(' ')}`,
       run: () => onSelectWorkload(w.id),
     }))
@@ -70,10 +110,12 @@ export function CommandPalette({
           : 'Passing across active workloads',
       keywords: `${ctrl.framework} ${ctrl.control_id} ${ctrl.name} ${(ctrl.failing_workloads || []).join(' ')}`,
       run: () => {
-        if (ctrl.failing_workloads?.length) {
+        if (onOpenBenchmarks) {
+          onOpenBenchmarks(ctrl.failing_workloads?.[0] || null, ctrl.framework)
+        } else if (ctrl.failing_workloads?.length) {
           onSelectWorkload(ctrl.failing_workloads[0])
         } else {
-          onNavigateTab('remediation')
+          onNavigateTab('benchmarks')
         }
       },
     }))
@@ -86,7 +128,17 @@ export function CommandPalette({
       if (hay.includes(q)) list.push(item)
     }
     return list.slice(0, 16)
-  }, [query, posture, onNavigateTab, onBackToLanding, onSelectWorkload, onOpenRbacProof, onRunTests, onScan, onResetDemo])
+  }, [
+    query,
+    posture,
+    onNavigateTab,
+    onOpenOverviewCover,
+    onSelectWorkload,
+    onOpenBenchmarks,
+    onOpenRbacProof,
+    onOpenSimulate,
+    onScan,
+  ])
 
   useEffect(() => {
     if (!open) return
@@ -114,18 +166,18 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-[#1A1816]/35 px-4 pt-20 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-[#121212]/72 px-4 pt-20 backdrop-blur-sm"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"
     >
       <div
-        className="w-full max-w-xl overflow-hidden rounded-2xl border border-[#DFD8CE] bg-[#FAF8F5] shadow-2xl"
+        className="w-full max-w-xl overflow-hidden rounded-2xl border border-white/[0.10] bg-[#202020] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2.5 border-b border-[#E7E1D8] bg-white px-4 py-3">
-          <Search className="h-4 w-4 text-[#746D65]" />
+        <div className="flex items-center gap-2.5 border-b border-white/[0.08] bg-[#252525] px-4 py-3">
+          <Search className="h-4 w-4 text-[#9B9A97]" />
           <input
             type="text"
             autoFocus
@@ -135,12 +187,12 @@ export function CommandPalette({
               setActiveIndex(0)
             }}
             placeholder="Search views, Azure workloads, OWASP / MITRE controls, or actions..."
-            className="w-full bg-transparent text-sm text-[#1A1816] placeholder-[#928A81] focus:outline-none"
+            className="w-full bg-transparent text-sm text-[#E6E6E5] placeholder-[#6E6D6A] focus:outline-none"
           />
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md border border-[#E5DFD5] bg-[#FAF8F5] px-1.5 py-0.5 font-mono text-[10px] text-[#6B645C] hover:text-[#1A1816]"
+            className="rounded-md border border-white/[0.08] bg-[#161616] px-1.5 py-0.5 font-mono text-[10px] text-[#9B9A97] hover:text-[#E6E6E5]"
           >
             ESC
           </button>
@@ -148,7 +200,7 @@ export function CommandPalette({
 
         <div className="max-h-96 overflow-y-auto p-2">
           {items.length === 0 ? (
-            <div className="px-4 py-8 text-center text-xs text-[#746D65]">
+            <div className="px-4 py-8 text-center text-xs text-[#6E6D6A]">
               No matching views, workloads, or compliance controls.
             </div>
           ) : (
@@ -164,33 +216,39 @@ export function CommandPalette({
                     onClose()
                   }}
                   className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left transition ${
-                    selected ? 'bg-white shadow-xs ring-1 ring-[#DED6CA]' : 'hover:bg-white/60'
+                    selected
+                      ? 'bg-[#2F2F2F] ring-1 ring-white/[0.14]'
+                      : 'hover:bg-[#252525]'
                   }`}
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="rounded-md bg-[#EFEAE1] px-1.5 py-0.5 text-[10px] font-medium text-[#5A534B]">
+                      <span className="rounded-md border border-white/[0.08] bg-[#161616] px-1.5 py-0.5 text-[10px] font-medium text-[#9B9A97]">
                         {item.group}
                       </span>
-                      <span className="truncate text-xs font-semibold text-[#1A1816]">
+                      <span className="truncate text-xs font-semibold text-[#F0F0EF]">
                         {item.title}
                       </span>
                     </div>
-                    <p className="mt-0.5 truncate text-[11px] text-[#6B645C]">{item.subtitle}</p>
+                    <p className="mt-0.5 truncate text-[11px] text-[#9B9A97]">{item.subtitle}</p>
                   </div>
-                  <ArrowRight className={`h-3.5 w-3.5 shrink-0 ${selected ? 'text-[#C65B2B]' : 'text-[#A8A097]'}`} />
+                  <ArrowRight
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      selected ? 'text-[#FFA344]' : 'text-[#6E6D6A]'
+                    }`}
+                  />
                 </button>
               )
             })
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-[#E7E1D8] bg-white/80 px-4 py-2 text-[11px] text-[#746D65]">
+        <div className="flex items-center justify-between border-t border-white/[0.08] bg-[#161616] px-4 py-2 text-[11px] text-[#9B9A97]">
           <span className="flex items-center gap-2">
-            <Compass className="h-3.5 w-3.5 text-[#9A421E]" />
+            <Compass className="h-3.5 w-3.5 text-[#FFA344]" />
             Use ↑↓ to navigate, Enter to jump
           </span>
-          <span className="font-mono">⌘K / Ctrl+K</span>
+          <span className="font-mono text-[#9B9A97]">⌘K / Ctrl+K</span>
         </div>
       </div>
     </div>
@@ -216,26 +274,26 @@ export function RbacProofModal({ open, onClose, identity }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#1A1816]/35 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#121212]/72 p-4 backdrop-blur-sm"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label="Reader Service Principal verification"
     >
       <div
-        className="w-full max-w-xl rounded-2xl border border-[#DFD8CE] bg-[#FAF8F5] p-5 shadow-2xl"
+        className="w-full max-w-xl rounded-2xl border border-white/[0.10] bg-[#202020] p-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[#CBE0D6] bg-[#EDF7F2]">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[#4DAB9A]/25 bg-[#1F352E]">
               <LottieSignal src="/lottie/shield-verified.json" loop={false} size={34} />
             </div>
             <div>
-              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+              <span className="inline-flex items-center gap-1 rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-2 py-0.5 text-[11px] font-semibold text-[#4DAB9A]">
                 <Lock className="h-3 w-3" /> Least-privilege verified
               </span>
-              <h2 className="mt-1 text-base font-semibold text-[#1A1816]">
+              <h2 className="mt-1 text-base font-semibold text-[#F0F0EF]">
                 Azure Reader Service Principal proof
               </h2>
             </div>
@@ -244,7 +302,7 @@ export function RbacProofModal({ open, onClose, identity }) {
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-[#E4DDD3] bg-white p-1.5 text-[#6B645C] hover:text-[#1A1816]"
+            className="rounded-lg border border-white/[0.08] bg-[#252525] p-1.5 text-[#9B9A97] hover:text-[#E6E6E5]"
             aria-label="Close modal"
           >
             <X className="h-4 w-4" />
@@ -252,21 +310,21 @@ export function RbacProofModal({ open, onClose, identity }) {
         </div>
 
         <div className="mt-4 space-y-3">
-          <div className="rounded-xl border border-[#E7E1D8] bg-white p-3.5">
-            <div className="text-[11px] font-medium text-[#6B645C]">Credential type</div>
-            <div className="mt-0.5 font-mono text-xs font-semibold text-[#1A1816]">
+          <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+            <div className="text-[11px] font-medium text-[#9B9A97]">Credential type</div>
+            <div className="mt-0.5 font-mono text-xs font-semibold text-[#E6E6E5]">
               ClientSecretCredential (no admin CLI fallback)
             </div>
             <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div className="rounded-lg bg-[#FAF8F5] px-2.5 py-2">
-                <div className="text-[10px] text-[#746D65]">Client ID</div>
-                <div className="mt-0.5 break-all font-mono text-[11px] text-[#1A1816]">
+              <div className="rounded-lg border border-white/[0.06] bg-[#161616] px-2.5 py-2">
+                <div className="text-[10px] text-[#6E6D6A]">Client ID</div>
+                <div className="mt-0.5 break-all font-mono text-[11px] text-[#E6E6E5]">
                   {idInfo.client_id || '—'}
                 </div>
               </div>
-              <div className="rounded-lg bg-[#FAF8F5] px-2.5 py-2">
-                <div className="text-[10px] text-[#746D65]">Principal object ID</div>
-                <div className="mt-0.5 break-all font-mono text-[11px] text-[#1A1816]">
+              <div className="rounded-lg border border-white/[0.06] bg-[#161616] px-2.5 py-2">
+                <div className="text-[10px] text-[#6E6D6A]">Principal object ID</div>
+                <div className="mt-0.5 break-all font-mono text-[11px] text-[#E6E6E5]">
                   {idInfo.principal_object_id || '—'}
                 </div>
               </div>
@@ -274,41 +332,41 @@ export function RbacProofModal({ open, onClose, identity }) {
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="wash-sky rounded-xl border border-[#CFE0EC] p-3.5">
-              <div className="text-[11px] font-medium text-[#2F536C]">Control-plane Actions</div>
-              <div className="mt-1 font-mono text-sm font-semibold text-[#1A1816]">
+            <div className="rounded-xl border border-[#529CCA]/25 bg-[#1B252E] p-3.5">
+              <div className="text-[11px] font-medium text-[#529CCA]">Control-plane Actions</div>
+              <div className="mt-1 font-mono text-sm font-semibold text-[#F0F0EF]">
                 {JSON.stringify(actions)}
               </div>
-              <p className="mt-1 text-[11px] text-[#4C5C68]">
+              <p className="mt-1 text-[11px] text-[#9B9A97]">
                 Permits ARM inventory, Resource Graph, and Log Analytics read queries.
               </p>
             </div>
 
-            <div className="wash-mint rounded-xl border border-[#CBE0D6] p-3.5">
-              <div className="text-[11px] font-medium text-[#275A47]">DataActions</div>
-              <div className="mt-1 font-mono text-sm font-semibold text-[#1A1816]">
+            <div className="rounded-xl border border-[#4DAB9A]/25 bg-[#1B2825] p-3.5">
+              <div className="text-[11px] font-medium text-[#4DAB9A]">DataActions</div>
+              <div className="mt-1 font-mono text-sm font-semibold text-[#F0F0EF]">
                 {JSON.stringify(dataActions)}
               </div>
-              <p className="mt-1 text-[11px] text-[#3B5E50]">
+              <p className="mt-1 text-[11px] text-[#9B9A97]">
                 Empty array confirms zero write access and zero storage-blob reads.
               </p>
             </div>
           </div>
 
           {assignedRoles.length > 0 && (
-            <div className="rounded-xl border border-[#E7E1D8] bg-white p-3.5">
-              <div className="text-[11px] font-medium text-[#6B645C]">Assigned Azure RBAC roles</div>
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+              <div className="text-[11px] font-medium text-[#9B9A97]">Assigned Azure RBAC roles</div>
               <div className="mt-2 space-y-1.5">
                 {assignedRoles.map((role, idx) => (
                   <div
                     key={idx}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#FAF8F5] px-2.5 py-1.5 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#161616] px-2.5 py-1.5 text-xs"
                   >
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#1A1816]">
-                      <CheckCircle2 className="h-3.5 w-3.5 text-[#2E8B6E]" />
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#E6E6E5]">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-[#4DAB9A]" />
                       {role.role_name}
                     </span>
-                    <span className="truncate font-mono text-[10.5px] text-[#6B645C]">
+                    <span className="truncate font-mono text-[10.5px] text-[#9B9A97]">
                       {role.scope}
                     </span>
                   </div>
@@ -317,7 +375,7 @@ export function RbacProofModal({ open, onClose, identity }) {
             </div>
           )}
 
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs leading-relaxed text-[#255140]">
+          <div className="rounded-xl border border-[#4DAB9A]/22 bg-[#1B2825] p-3 text-xs leading-relaxed text-[#E6E6E5]">
             {idInfo.control_vs_data_plane_note ||
               'Verified: Reader role grants control-plane */read with DataActions=[] — zero write or storage-blob access.'}
           </div>
@@ -327,7 +385,7 @@ export function RbacProofModal({ open, onClose, identity }) {
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl bg-[#1A1816] px-4 py-2 text-xs font-semibold text-white hover:bg-[#332E2A]"
+            className="rounded-xl bg-[#E6E6E5] px-4 py-2 text-xs font-semibold text-[#191919] hover:bg-[#F2F2F0]"
           >
             Done
           </button>

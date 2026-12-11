@@ -1,68 +1,36 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  LayoutGrid,
+  Loader2,
   Lock,
-  Menu,
-  Network,
   RefreshCw,
-  RotateCcw,
   Search,
-  ShieldCheck,
-  Sparkles,
-  X,
   Zap,
 } from 'lucide-react'
 import { MotionProvider, CustomCursor, AmbientBackground } from './motion/MotionProvider'
-import { TangyBrandMark } from './components/shared/CardArtworks'
-import { FALLBACK_POSTURE } from './data/fallbackPosture'
+import { TangyBrandMark, LottieSignal } from './components/shared/CardArtworks'
+import { summarizeLogScopes } from './utils/postureAdapter'
 import LandingPage from './components/landing/LandingPage'
 import InteractiveFlowchart from './components/dashboard/InteractiveFlowchart'
 import TriageOverview from './components/dashboard/TriageOverview'
+import BenchmarkMatrixView from './components/dashboard/BenchmarkMatrixView'
 import BehaviorXrayView from './components/dashboard/BehaviorXrayView'
-import RemediationBoard from './components/dashboard/RemediationBoard'
+import LiveTrafficDrawer from './components/dashboard/LiveTrafficDrawer'
 import { CommandPalette, RbacProofModal } from './components/dashboard/CommandPaletteAndModals'
 
-const CHECKLIST_STORAGE_KEY = 'tangysauce_quickstart_v1'
-const VALID_TABS = ['overview', 'topology', 'xray', 'remediation']
+const VALID_TABS = ['overview', 'benchmarks', 'xray', 'topology']
 
-const NAV_TABS = [
-  {
-    id: 'overview',
-    label: '1. Triage overview',
-    title: 'Triage overview',
-    subtitle: 'Prioritize shadow AI, autonomous agent exposure, and read-only RBAC posture.',
-    icon: LayoutGrid,
-  },
-  {
-    id: 'topology',
-    label: '2. Interactive topology',
-    title: 'Interactive topology',
-    subtitle: 'Drag nodes to untangle Azure scope, autonomous agents, external egress, and RBAC.',
-    icon: Network,
-  },
-  {
-    id: 'xray',
-    label: '3. Behavior X-Ray',
-    title: 'Behavior X-Ray',
-    subtitle: 'Inspect OpenTelemetry agent span trees, port-443 TLS SNI flows, and raw Azure proof.',
-    icon: Sparkles,
-  },
-  {
-    id: 'remediation',
-    label: '4. Remediation board',
-    title: 'Remediation board',
-    subtitle: 'Move findings from triage to verified resolved and audit OWASP / MITRE controls.',
-    icon: ShieldCheck,
-  },
+const EXEC_TABS = [
+  { id: 'overview', step: '1', label: 'Risky vs Safe' },
+  { id: 'benchmarks', step: '2', label: 'MITRE & OWASP' },
+  { id: 'xray', step: '3', label: 'Agent & Log X-Ray' },
+  { id: 'topology', step: '4', label: 'Topology' },
 ]
 
 function readInitialMode() {
-  if (typeof window === 'undefined') return 'landing'
+  if (typeof window === 'undefined') return 'dashboard'
   const params = new URLSearchParams(window.location.search)
-  if (params.get('view') === 'dashboard' || window.location.hash === '#studio') {
-    return 'dashboard'
-  }
-  return 'landing'
+  if (params.get('view') === 'landing') return 'landing'
+  return 'dashboard'
 }
 
 function readInitialTab() {
@@ -72,55 +40,32 @@ function readInitialTab() {
   return VALID_TABS.includes(tab) ? tab : 'overview'
 }
 
-function loadChecklist() {
-  try {
-    return JSON.parse(localStorage.getItem(CHECKLIST_STORAGE_KEY) || '{}')
-  } catch {
-    return {}
-  }
-}
-
 export default function App() {
   const [mode, setMode] = useState(readInitialMode)
   const [activeTab, setActiveTab] = useState(readInitialTab)
-  const [posture, setPosture] = useState(FALLBACK_POSTURE)
-  const [connectionState, setConnectionState] = useState('snapshot')
-  const [selectedId, setSelectedId] = useState(() => FALLBACK_POSTURE.workloads?.[0]?.id || '')
-  const [remediationFilter, setRemediationFilter] = useState('ALL')
+  const [posture, setPosture] = useState(null)
+  const [drift, setDrift] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [selectedId, setSelectedId] = useState('')
+  const [xraySubTab, setXraySubTab] = useState('proof')
+  const [benchmarkFocusFramework, setBenchmarkFocusFramework] = useState('ALL')
   const [scanning, setScanning] = useState(false)
-  const [testing, setTesting] = useState(false)
   const [banner, setBanner] = useState('')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [rbacOpen, setRbacOpen] = useState(false)
-  const [mobileNavOpen, setMobileNavOpen] = useState(false)
-  const [checklist, setChecklist] = useState(loadChecklist)
-  const [demoResetCount, setDemoResetCount] = useState(0)
-
-  const markChecklist = useCallback((key) => {
-    setChecklist((prev) => {
-      if (prev[key]) return prev
-      const next = { ...prev, [key]: true }
-      try {
-        localStorage.setItem(CHECKLIST_STORAGE_KEY, JSON.stringify(next))
-      } catch {
-        // Ignore storage errors
-      }
-      return next
-    })
-  }, [])
+  const [simulateOpen, setSimulateOpen] = useState(false)
 
   // Sync URL cleanly via history.replaceState
   useEffect(() => {
     if (typeof window === 'undefined') return
     const url = new URL(window.location.href)
-    if (mode === 'dashboard') {
-      url.searchParams.set('view', 'dashboard')
-      url.searchParams.set('tab', activeTab)
-      if (url.hash === '#studio') url.hash = ''
+    if (mode === 'landing') {
+      url.searchParams.set('view', 'landing')
+      url.searchParams.delete('tab')
     } else {
       url.searchParams.delete('view')
-      url.searchParams.delete('tab')
-      if (url.hash === '#studio') url.hash = ''
+      url.searchParams.set('tab', activeTab)
     }
     const nextUrl = `${url.pathname}${url.search}${url.hash}`
     const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`
@@ -129,34 +74,37 @@ export default function App() {
     }
   }, [mode, activeTab])
 
-  // Track real triage progress when visiting topology or xray
-  useEffect(() => {
-    if (mode !== 'dashboard') return
-    if (activeTab === 'topology') markChecklist('openedTopology')
-    if (activeTab === 'xray') markChecklist('inspectedXray')
-  }, [mode, activeTab, markChecklist])
-
-  // Hydrate from live backend after immediate FALLBACK_POSTURE render
-  useEffect(() => {
-    let cancelled = false
-    async function loadLivePosture() {
-      try {
-        const res = await fetch('/api/posture')
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const data = await res.json()
-        if (cancelled) return
-        setPosture(data)
-        setConnectionState('live')
-        setSelectedId((prev) => prev || data.workloads?.[0]?.id || '')
-      } catch {
-        if (!cancelled) setConnectionState('snapshot')
-      }
-    }
-    loadLivePosture()
-    return () => {
-      cancelled = true
+  const fetchDrift = useCallback(async () => {
+    try {
+      const res = await fetch('/api/drift')
+      if (!res.ok) return
+      const data = await res.json()
+      setDrift(data)
+    } catch {
+      // Drift tracking is supplementary; ignore transient errors
     }
   }, [])
+
+  const fetchLivePosture = useCallback(async () => {
+    setLoading(true)
+    setLoadError('')
+    try {
+      const res = await fetch('/api/posture')
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json()
+      setPosture(data)
+      setSelectedId((prev) => prev || data.workloads?.[0]?.id || '')
+      fetchDrift()
+    } catch (err) {
+      setLoadError(`Unable to reach live Azure connector (${err.message}).`)
+    } finally {
+      setLoading(false)
+    }
+  }, [fetchDrift])
+
+  useEffect(() => {
+    fetchLivePosture()
+  }, [fetchLivePosture])
 
   // Global Cmd+K / Ctrl+K shortcut for Command Palette
   useEffect(() => {
@@ -173,86 +121,61 @@ export default function App() {
   const handleScan = useCallback(async () => {
     setScanning(true)
     setBanner('')
+    setLoadError('')
     try {
       const res = await fetch('/api/scan', { method: 'POST' })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
       setPosture(data)
-      setConnectionState('live')
+      setSelectedId((prev) => prev || data.workloads?.[0]?.id || '')
+      fetchDrift()
       setBanner(
         `Live Azure crawl completed (${data.total_workloads} AI assets verified with Reader SP).`
       )
     } catch (err) {
-      setBanner(`Azure crawl unavailable (${err.message}). Showing cached snapshot.`)
+      setBanner(`Azure crawl error: ${err.message}`)
     } finally {
       setScanning(false)
     }
-  }, [])
-
-  const handleRunTests = useCallback(async () => {
-    setTesting(true)
-    setBanner('')
-    try {
-      const res = await fetch('/api/run-testcases', { method: 'POST' })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json()
-      setBanner(
-        `Executed ${data.passed}/${data.total} live Azure workload test cases. Re-crawl in ~60s for updated telemetry.`
-      )
-    } catch (err) {
-      setBanner(`Test runner error: ${err.message}`)
-    } finally {
-      setTesting(false)
-    }
-  }, [])
+  }, [fetchDrift])
 
   const handleEnterStudio = useCallback((tab = 'overview', workloadId = null) => {
     const nextTab = VALID_TABS.includes(tab) ? tab : 'overview'
     if (workloadId) setSelectedId(workloadId)
+    if (nextTab === 'xray') setXraySubTab('proof')
     setActiveTab(nextTab)
     setMode('dashboard')
-    setMobileNavOpen(false)
   }, [])
 
-  const handleSelectWorkloadForXray = useCallback(
-    (workloadIdOrName) => {
-      const match = (posture?.workloads || []).find(
-        (w) => w.id === workloadIdOrName || w.name === workloadIdOrName
-      )
-      if (match) {
-        setSelectedId(match.id)
+  const handleOpenBenchmarks = useCallback(
+    (workloadId = null, frameworkKey = 'ALL') => {
+      if (workloadId) {
+        const match = (posture?.workloads || []).find(
+          (w) => w.id === workloadId || w.name === workloadId
+        )
+        if (match) setSelectedId(match.id)
       }
-      setActiveTab('xray')
+      setBenchmarkFocusFramework(frameworkKey || 'ALL')
+      setActiveTab('benchmarks')
       setMode('dashboard')
-      setMobileNavOpen(false)
     },
     [posture]
   )
 
-  const handleOpenTopology = useCallback((workloadId = null) => {
-    if (workloadId) setSelectedId(workloadId)
-    setActiveTab('topology')
-    setMobileNavOpen(false)
-  }, [])
-
-  const handleOpenRbacProof = useCallback(() => {
-    setRbacOpen(true)
-    markChecklist('verifiedRbac')
-  }, [markChecklist])
-
-  const handleResetDemo = useCallback(() => {
-    try {
-      localStorage.removeItem(CHECKLIST_STORAGE_KEY)
-      localStorage.removeItem('tangysauce_remediation_kanban_v1')
-    } catch {
-      // Ignore storage errors
-    }
-    setChecklist({})
-    setRemediationFilter('ALL')
-    setSelectedId(posture?.workloads?.[0]?.id || '')
-    setBanner('')
-    setDemoResetCount((c) => c + 1)
-  }, [posture])
+  const handleOpenXray = useCallback(
+    (workloadIdOrName, subTab = 'proof') => {
+      if (workloadIdOrName) {
+        const match = (posture?.workloads || []).find(
+          (w) => w.id === workloadIdOrName || w.name === workloadIdOrName
+        )
+        if (match) setSelectedId(match.id)
+      }
+      setXraySubTab(subTab)
+      setActiveTab('xray')
+      setMode('dashboard')
+    },
+    [posture]
+  )
 
   const selectedWorkload = useMemo(
     () =>
@@ -261,8 +184,29 @@ export default function App() {
     [posture, selectedId]
   )
 
-  const currentTabMeta = NAV_TABS.find((t) => t.id === activeTab) || NAV_TABS[0]
+  const scopeChannelCounts = useMemo(() => {
+    const workloads = posture?.workloads || []
+    let otelCount = 0
+    let appLogCount = 0
+    let vnetCount = 0
+    for (const w of workloads) {
+      const { badges } = summarizeLogScopes(w)
+      if (badges.includes('OTel Spans')) otelCount += 1
+      if (badges.includes('App / Console Logs')) appLogCount += 1
+      if (badges.includes('VNet :443 Flow')) vnetCount += 1
+    }
+    return { otelCount, appLogCount, vnetCount }
+  }, [posture])
+
   const readerVerified = Boolean(posture?.identity?.is_least_privilege_reader)
+  const shellMaxW = activeTab === 'topology' ? 'max-w-[1360px]' : 'max-w-[1140px]'
+  const scannedTime = posture?.scanned_at
+    ? new Date(posture.scanned_at).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })
+    : null
 
   return (
     <MotionProvider mode={mode}>
@@ -277,274 +221,283 @@ export default function App() {
           scanning={scanning}
         />
       ) : (
-        <div className="relative z-10 flex min-h-screen bg-[#FAF8F5] text-[#1A1816]">
-          {/* Mobile Drawer Backdrop */}
-          {mobileNavOpen && (
+        <div className="relative z-10 min-h-screen pb-14 text-[#E6E6E5]">
+          {/* Floating Studio Dock Header */}
+          <header className="sticky top-0 z-30 px-5 pt-3.5 sm:px-8">
+            <div className="landing-edge-fade-top pointer-events-none absolute inset-x-0 top-0 h-20" />
             <div
-              className="fixed inset-0 z-40 bg-[#1A1816]/30 backdrop-blur-xs lg:hidden"
-              onClick={() => setMobileNavOpen(false)}
-            />
-          )}
-
-          {/* Fixed 244px Warm Alabaster Sidebar (Desktop) + Mobile Drawer */}
-          <aside
-            className={`fixed inset-y-0 left-0 z-40 flex w-[244px] shrink-0 flex-col justify-between border-r border-[#E7E1D8] bg-[#FAF8F5]/95 px-3.5 py-4 backdrop-blur-md transition-transform duration-200 lg:static lg:translate-x-0 ${
-              mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
-            }`}
-          >
-            <div className="space-y-4">
-              {/* Brand & Back to landing */}
-              <div className="flex items-start justify-between gap-2 px-1">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <TangyBrandMark size={28} />
-                    <span className="text-sm font-bold tracking-tight text-[#1A1816]">
-                      TangySauce
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setMode('landing')}
-                    className="mt-2 inline-flex items-center text-[11px] font-medium text-[#6B645C] hover:text-[#1A1816]"
-                  >
-                    ← Back to landing
-                  </button>
+              className={`studio-dock relative mx-auto flex ${shellMaxW} flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5 transition-[max-width] duration-300`}
+            >
+              {/* Left: Brand + Overview Cover + Cmd+K */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-2">
+                  <TangyBrandMark size={28} />
+                  <span className="text-sm font-bold tracking-tight text-[#F0F0EF]">
+                    TangySauce
+                  </span>
                 </div>
 
                 <button
                   type="button"
-                  onClick={() => setMobileNavOpen(false)}
-                  className="rounded-lg p-1 text-[#6B645C] hover:bg-[#EFEAE1] lg:hidden"
-                  aria-label="Close navigation"
+                  onClick={() => setMode('landing')}
+                  className="inline-flex items-center gap-1 rounded-full border border-white/[0.10] bg-[#2F2F2F] px-2.5 py-1 text-[11px] font-medium text-[#E6E6E5] transition hover:bg-[#3A3A39]"
                 >
-                  <X className="h-4 w-4" />
+                  <span>Overview</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPaletteOpen(true)}
+                  data-cursor-label="Command palette"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#252525] px-2.5 py-1 text-[11px] text-[#9B9A97] transition hover:border-white/[0.14] hover:text-[#E6E6E5]"
+                >
+                  <Search className="h-3 w-3" />
+                  <kbd className="font-mono text-[10px]">⌘K</kbd>
                 </button>
               </div>
 
-              {/* Cmd+K Search Trigger Pill */}
-              <button
-                type="button"
-                onClick={() => setPaletteOpen(true)}
-                data-cursor-label="Quick jump"
-                className="flex w-full items-center justify-between rounded-xl border border-[#E4DDD3] bg-white px-3 py-2 text-xs text-[#6B645C] shadow-2xs transition hover:border-[#CFC6BA] hover:text-[#1A1816]"
+              {/* Center: 4 Clean Segmented Tabs */}
+              <nav
+                aria-label="Executive studio views"
+                className="studio-well flex flex-wrap items-center gap-1 rounded-xl p-1"
               >
-                <span className="inline-flex items-center gap-2">
-                  <Search className="h-3.5 w-3.5 text-[#8A8279]" />
-                  <span>Search…</span>
-                </span>
-                <kbd className="rounded-md border border-[#E5DFD5] bg-[#FAF8F5] px-1.5 py-0.5 font-mono text-[10px] text-[#5C564F]">
-                  ⌘K
-                </kbd>
-              </button>
-
-              {/* 4 Numbered Cognitive Job Tabs */}
-              <nav className="space-y-1" aria-label="Studio workspace navigation">
-                {NAV_TABS.map((tab) => {
-                  const Icon = tab.icon
+                {EXEC_TABS.map((tab) => {
                   const active = activeTab === tab.id
                   return (
                     <button
                       key={tab.id}
                       type="button"
                       onClick={() => {
+                        if (tab.id === 'xray') setXraySubTab('proof')
                         setActiveTab(tab.id)
-                        setMobileNavOpen(false)
                       }}
-                      className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                         active
-                          ? 'bg-white font-semibold text-[#1A1816] shadow-xs ring-1 ring-[#E4DDD3]'
-                          : 'text-[#5C564F] hover:bg-[#F2EDE4] hover:text-[#1A1816]'
+                          ? 'bg-[#343433] text-[#F0F0EF] shadow-sm'
+                          : 'text-[#9B9A97] hover:text-[#E6E6E5]'
                       }`}
                     >
-                      <Icon
-                        className={`h-4 w-4 shrink-0 ${
-                          active ? 'text-[#C65B2B]' : 'text-[#877F76]'
+                      <span
+                        className={`inline-flex h-4 w-4 items-center justify-center rounded-md text-[10px] font-semibold tabular-nums ${
+                          active
+                            ? 'bg-[#3F3F3E] text-[#E6E6E5]'
+                            : 'bg-[#2C2C2B] text-[#9B9A97]'
                         }`}
-                      />
-                      <span className="truncate">{tab.label}</span>
+                      >
+                        {tab.step}
+                      </span>
+                      <span>{tab.label}</span>
                     </button>
                   )
                 })}
               </nav>
-            </div>
 
-            {/* Sidebar Footer: Reader SP Badge, Connection Pill, Reset Demo */}
-            <div className="space-y-2 border-t border-[#E7E1D8] pt-3.5">
-              <button
-                type="button"
-                onClick={handleOpenRbacProof}
-                data-cursor-label="Inspect proof"
-                data-cursor-tone="mint"
-                className="flex w-full items-center justify-between rounded-xl border border-[#CBE0D6] bg-[#EDF7F2] px-3 py-2 text-left text-xs font-medium text-[#225C47] transition hover:bg-[#E1F2EA]"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Lock className="h-3.5 w-3.5 text-[#2E8B6E]" />
-                  <span>{readerVerified ? 'Reader SP · Verified' : 'Reader SP · Checking'}</span>
-                </span>
-                <span className="text-[10px] font-semibold text-[#2E8B6E]">Proof</span>
-              </button>
-
-              <div className="flex items-center justify-between gap-2 px-1 pt-0.5">
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                    connectionState === 'live'
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                      : 'border-amber-200 bg-amber-50 text-amber-800'
-                  }`}
+              {/* Right: Run test cases + Crawl Azure live */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSimulateOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.10] bg-[#2F2F2F] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:bg-[#3A3A39]"
                 >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      connectionState === 'live' ? 'bg-emerald-500' : 'bg-amber-500'
-                    }`}
-                  />
-                  {connectionState === 'live' ? 'Live Azure' : 'Cached snapshot'}
-                </span>
+                  <Zap className="h-3.5 w-3.5 text-[#9A6DD7]" />
+                  <span>Run test cases</span>
+                </button>
 
                 <button
                   type="button"
-                  onClick={handleResetDemo}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#6B645C] hover:bg-[#EFEAE1] hover:text-[#1A1816]"
+                  onClick={handleScan}
+                  disabled={scanning}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#E6E6E5] px-3.5 py-1.5 text-xs font-semibold text-[#191919] transition hover:bg-[#F2F2F0] disabled:opacity-50"
                 >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>Reset demo</span>
+                  <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                  <span>{scanning ? 'Crawling Azure…' : 'Crawl Azure live'}</span>
                 </button>
               </div>
             </div>
-          </aside>
+          </header>
 
-          {/* Main Workspace Area */}
-          <div className="flex min-w-0 flex-1 flex-col">
-            {/* Compact Workspace Topbar */}
-            <header className="sticky top-0 z-30 border-b border-[#E7E1D8] bg-[#FAF8F5]/90 px-4 py-3 backdrop-blur-md lg:px-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
+          {/* Compact Connected Scopes Strip */}
+          {posture && (
+            <div
+              className={`mx-auto ${shellMaxW} px-5 pt-3.5 sm:px-8 transition-[max-width] duration-300`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="studio-well inline-flex flex-wrap items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px]">
+                  {/* Azure Scope */}
+                  <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-medium text-[#E6E6E5]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#4DAB9A]" />
+                    <span className="font-mono text-[10.5px] text-[#F0F0EF]">
+                      Sub {posture.subscription_id?.slice(0, 8)}…
+                    </span>
+                    <span className="text-[#6E6D6A]">·</span>
+                    <span>
+                      {posture.resource_group} ({posture.location})
+                    </span>
+                  </span>
+
+                  {/* Connector Scope */}
                   <button
                     type="button"
-                    onClick={() => setMobileNavOpen(true)}
-                    className="rounded-xl border border-[#E4DDD3] bg-white p-2 text-[#4A453F] hover:bg-[#F3EFE8] lg:hidden"
-                    aria-label="Open navigation"
+                    onClick={() => setRbacOpen(true)}
+                    data-cursor-label="Inspect RBAC proof"
+                    data-cursor-tone="mint"
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#4DAB9A]/25 bg-[#1B2825] px-2 py-0.5 text-[#4DAB9A] transition hover:bg-[#1F352E]"
                   >
-                    <Menu className="h-4 w-4" />
+                    <Lock className="h-3 w-3 shrink-0" />
+                    <span className="font-semibold">
+                      {readerVerified ? 'Reader SP' : 'Reader SP'}
+                    </span>
+                    <span className="font-mono text-[10.5px] text-[#9B9A97]">
+                      · {(posture.identity?.actions || ['*/read']).join(', ')} · DataActions: []
+                    </span>
                   </button>
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h1 className="text-base font-semibold tracking-tight text-[#1A1816]">
-                        {currentTabMeta.title}
-                      </h1>
-                      <span className="rounded-full border border-[#E4DDD3] bg-white px-2.5 py-0.5 font-mono text-[11px] text-[#5C564F]">
-                        {posture?.resource_group} · {posture?.location}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-xs text-[#6B645C]">{currentTabMeta.subtitle}</p>
+
+                  {/* Discovery & Log Scopes */}
+                  <span className="shrink-0 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-medium text-[#E6E6E5] tabular-nums">
+                    ARM ({posture.total_workloads ?? 0})
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap rounded-md border border-[#529CCA]/25 bg-[#1E3244] px-2 py-0.5 font-medium text-[#529CCA] tabular-nums">
+                    OTel ({scopeChannelCounts.otelCount})
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap rounded-md border border-[#FFA344]/25 bg-[#3F2A1D] px-2 py-0.5 font-medium text-[#FFA344] tabular-nums">
+                    App Logs ({scopeChannelCounts.appLogCount})
+                  </span>
+                  <span className="shrink-0 whitespace-nowrap rounded-md border border-[#9A6DD7]/25 bg-[#312442] px-2 py-0.5 font-medium text-[#9A6DD7] tabular-nums">
+                    VNet :443 ({scopeChannelCounts.vnetCount})
+                  </span>
+                </div>
+
+                {scannedTime && (
+                  <div className="studio-well inline-flex items-center gap-2 rounded-xl px-3 py-1.5 text-[11px] font-medium text-[#9B9A97] tabular-nums">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#4DAB9A]" />
+                    <span>Crawled {scannedTime}</span>
                   </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {banner && (
+            <div
+              className={`mx-auto ${shellMaxW} px-5 pt-3 sm:px-8 transition-[max-width] duration-300`}
+            >
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-[#529CCA]/25 bg-[#1B252E] px-3.5 py-2 text-xs text-[#E6E6E5]">
+                <span>{banner}</span>
+                <button
+                  type="button"
+                  onClick={() => setBanner('')}
+                  className="font-medium text-[#529CCA] hover:underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
+          <main
+            className={`mx-auto ${shellMaxW} px-5 py-5 sm:px-8 transition-[max-width] duration-300`}
+          >
+            {!posture && loading ? (
+              <div className="mx-auto my-12 max-w-xl rounded-2xl border border-white/[0.08] bg-[#202020] p-8 text-center">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-[#FFA344]/25 bg-[#2B211B]">
+                  <LottieSignal src="/lottie/radar-pulse.json" size={32} />
                 </div>
-
-                <div className="flex flex-wrap items-center gap-2">
+                <h2 className="mt-4 text-base font-semibold text-[#F0F0EF]">
+                  Live Azure Reader crawl
+                </h2>
+                <p className="mt-1.5 flex items-center justify-center gap-2 text-xs text-[#9B9A97]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FFA344]" />
+                  <span>
+                    Connecting via Reader-role Service Principal → ARM Resource Graph → Log Analytics OTel → VNet Flow Logs…
+                  </span>
+                </p>
+              </div>
+            ) : !posture && loadError ? (
+              <div className="mx-auto my-12 max-w-xl rounded-2xl border border-[#FF7369]/25 bg-[#2A1D1E] p-6 text-center">
+                <h2 className="text-sm font-semibold text-[#FF7369]">
+                  Live Azure connector unreachable
+                </h2>
+                <p className="mt-1 text-xs text-[#E6E6E5]">{loadError}</p>
+                <div className="mt-4 flex justify-center gap-2">
                   <button
                     type="button"
-                    onClick={handleRunTests}
-                    disabled={testing || scanning}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#DDD5C9] bg-white px-3 py-1.5 text-xs font-medium text-[#1A1816] shadow-2xs transition hover:bg-[#F5F1EA] disabled:opacity-50"
+                    onClick={fetchLivePosture}
+                    className="rounded-xl bg-[#E6E6E5] px-4 py-2 text-xs font-semibold text-[#191919] hover:bg-[#F2F2F0]"
                   >
-                    <Zap className={`h-3.5 w-3.5 text-[#6B4CA8] ${testing ? 'animate-pulse' : ''}`} />
-                    <span>{testing ? 'Running 16 test cases…' : 'Run 16 test cases'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleScan}
-                    disabled={scanning}
-                    data-cursor-label="Crawl Azure"
-                    data-cursor-tone="apricot"
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#1A1816] px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-[#332E2A] disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
-                    <span>{scanning ? 'Crawling Azure…' : 'Re-crawl Azure'}</span>
+                    Retry live crawl
                   </button>
                 </div>
               </div>
-            </header>
-
-            {banner && (
-              <div className="px-4 pt-3 lg:px-6">
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#CFE0EC] bg-[#EEF6FB] px-3.5 py-2 text-xs text-[#214B66]">
-                  <span>{banner}</span>
-                  <button
-                    type="button"
-                    onClick={() => setBanner('')}
-                    className="font-medium text-[#2C6C94] hover:underline"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              </div>
+            ) : activeTab === 'overview' ? (
+              <TriageOverview
+                posture={posture}
+                drift={drift}
+                onOpenXray={(id) => handleOpenXray(id, 'proof')}
+                onOpenBenchmarks={handleOpenBenchmarks}
+              />
+            ) : activeTab === 'benchmarks' ? (
+              <BenchmarkMatrixView
+                posture={posture}
+                selectedId={selectedWorkload?.id}
+                initialFramework={benchmarkFocusFramework}
+                onSelectWorkload={setSelectedId}
+                onOpenXray={(id) => handleOpenXray(id, 'proof')}
+              />
+            ) : activeTab === 'xray' ? (
+              <BehaviorXrayView
+                posture={posture}
+                selectedId={selectedWorkload?.id}
+                onSelect={setSelectedId}
+                initialSubTab={xraySubTab}
+                onOpenBenchmarks={(id) => handleOpenBenchmarks(id)}
+                onOpenTopology={() => handleEnterStudio('topology')}
+              />
+            ) : (
+              <InteractiveFlowchart
+                nodes={posture.graph_nodes || []}
+                edges={posture.graph_edges || []}
+                workloads={posture.workloads || []}
+                selectedWorkloadId={selectedWorkload?.id}
+                onSelectWorkload={setSelectedId}
+                onOpenXray={(id) => handleOpenXray(id || selectedWorkload?.id, 'proof')}
+                onOpenBenchmarks={(id) => handleOpenBenchmarks(id || selectedWorkload?.id)}
+              />
             )}
-
-            <main className="flex-1 px-4 py-5 lg:px-6">
-              {activeTab === 'overview' && (
-                <TriageOverview
-                  posture={posture}
-                  checklist={checklist}
-                  onOpenXray={handleSelectWorkloadForXray}
-                  onOpenTopology={handleOpenTopology}
-                  onOpenRemediation={() => setActiveTab('remediation')}
-                  onOpenRbacProof={handleOpenRbacProof}
-                />
-              )}
-
-              {activeTab === 'topology' && (
-                <InteractiveFlowchart
-                  key={`flow-${demoResetCount}`}
-                  nodes={posture?.graph_nodes || []}
-                  edges={posture?.graph_edges || []}
-                  workloads={posture?.workloads || []}
-                  selectedWorkloadId={selectedWorkload?.id}
-                  onSelectWorkload={setSelectedId}
-                  onOpenXray={(id) => handleSelectWorkloadForXray(id || selectedWorkload?.id)}
-                />
-              )}
-
-              {activeTab === 'xray' && (
-                <BehaviorXrayView
-                  workloads={posture?.workloads || []}
-                  selectedId={selectedWorkload?.id}
-                  onSelect={setSelectedId}
-                  onSendToRemediation={(id) => {
-                    setRemediationFilter(id || 'ALL')
-                    setActiveTab('remediation')
-                  }}
-                />
-              )}
-
-              {activeTab === 'remediation' && (
-                <RemediationBoard
-                  posture={posture}
-                  workloadFilter={remediationFilter}
-                  onChangeWorkloadFilter={setRemediationFilter}
-                  onSelectWorkload={handleSelectWorkloadForXray}
-                  onCardMoved={() => markChecklist('movedRemediation')}
-                  resetSignal={demoResetCount}
-                />
-              )}
-            </main>
-          </div>
+          </main>
         </div>
       )}
+
+      <LiveTrafficDrawer
+        open={simulateOpen}
+        onClose={() => setSimulateOpen(false)}
+        onScan={handleScan}
+        scanning={scanning}
+        onInspectWorkload={(hint) => {
+          const match = (posture?.workloads || []).find(
+            (w) => w.id === hint || w.name.startsWith(hint)
+          )
+          if (match) {
+            handleOpenXray(match.id, 'proof')
+            setSimulateOpen(false)
+          }
+        }}
+      />
 
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         posture={posture}
         onNavigateTab={(tab) => {
+          if (tab === 'xray') setXraySubTab('proof')
           setActiveTab(tab)
           setMode('dashboard')
         }}
-        onBackToLanding={() => setMode('landing')}
-        onSelectWorkload={handleSelectWorkloadForXray}
-        onOpenRbacProof={handleOpenRbacProof}
-        onRunTests={handleRunTests}
+        onOpenOverviewCover={() => setMode('landing')}
+        onSelectWorkload={(id) => handleOpenXray(id, 'proof')}
+        onOpenBenchmarks={handleOpenBenchmarks}
+        onOpenRbacProof={() => setRbacOpen(true)}
+        onOpenSimulate={() => setSimulateOpen(true)}
         onScan={handleScan}
-        onResetDemo={handleResetDemo}
       />
 
       <RbacProofModal
