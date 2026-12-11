@@ -155,3 +155,48 @@ class PostureSummary(BaseModel):
     framework_matrix: list[FrameworkControlStatus] = Field(default_factory=list)
     graph_nodes: list[GraphNode] = Field(default_factory=list)
     graph_edges: list[GraphEdge] = Field(default_factory=list)
+
+
+class ScanSnapshotMeta(BaseModel):
+    scan_id: int
+    scanned_at: str
+    subscription_id: str
+    resource_group: str
+    org_risk_score: int
+    total_workloads: int
+    shadow_count: int
+    agent_count: int
+    risky_count: int
+
+
+class DriftEvent(BaseModel):
+    drift_id: str
+    drift_type: str  # NEW_STEALTH_SHADOW_AI | NEW_SHADOW_AI | NEW_AGENT_WORKLOAD | WORKLOAD_ADDED | WORKLOAD_REMOVED | NEW_TOOLS_EXPOSED | TELEMETRY_DISABLED_REGRESSION | PRIVILEGE_ESCALATION | NEW_BENCHMARK_BREACH | RISK_RESOLVED
+    severity: str  # CRITICAL | HIGH | GUARDED | SAFE | INFO
+    workload_id: str
+    workload_name: str
+    title: str
+    detail: str
+    owasp_agentic: list[str] = Field(default_factory=list)
+    mitre_atlas: list[str] = Field(default_factory=list)
+    previous_value: str = ""
+    current_value: str = ""
+
+
+class PostureDriftReport(BaseModel):
+    has_baseline: bool
+    baseline_scan_id: int | None = None
+    current_scan_id: int | None = None
+    baseline_scanned_at: str | None = None
+    current_scanned_at: str
+    total_scans_recorded: int = 1
+    org_risk_delta: int = 0
+    workload_count_delta: int = 0
+    shadow_count_delta: int = 0
+    agent_count_delta: int = 0
+    risky_count_delta: int = 0
+    new_regressions_count: int = 0
+    resolved_count: int = 0
+    status: str = "BASELINE_ESTABLISHED"  # BASELINE_ESTABLISHED | REGRESSION_DETECTED | IMPROVED | UNCHANGED
+    summary_headline: str = ""
+    events: list[DriftEvent] = Field(default_factory=list)

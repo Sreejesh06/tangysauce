@@ -49,17 +49,17 @@ LLM_CATALOG = [
 ]
 
 ATLAS_CATALOG = [
+    ("AML.T0034", "Cost Harvesting / Loop"),
+    ("AML.T0048", "Autonomous Agent Comm"),
     ("AML.T0051", "LLM Prompt Injection"),
     ("AML.T0061", "AI Agent Tools Abuse"),
-    ("AML.T0048", "Autonomous Agent Comm"),
-    ("AML.T0034", "Cost Harvesting / Loop"),
 ]
 
 
 def _risk_level(score: int) -> str:
     if score >= 80:
         return "CRITICAL"
-    if score >= 56:
+    if score >= 50:
         return "HIGH"
     if score >= 26:
         return "GUARDED"
@@ -229,7 +229,7 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 passed=False,
                 owasp_llm=["LLM02", "LLM03"],
                 owasp_agentic=["ASI10"],
-                mitre_atlas=["AML.T0048"],
+                mitre_atlas=["AML.T0048"] if w.is_agent else [],
                 evidence=f"Outbound TLS/443 traffic to external gateway {', '.join(ext_hosts)} bypassing Azure OpenAI governance.",
                 remediation_cli=f"az network nsg rule create -g {rg} --nsg-name nsg-aispm-workloads -n DenyExternalAI --priority 200 --direction Outbound --access Deny --destination-port-ranges 443",
             )
@@ -274,6 +274,220 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
     return w
 
 
+def _order_sub_agents(w: DiscoveredWorkload) -> list[str]:
+    """Return sub-agents in first-seen trace execution order, then any remaining."""
+    sub_agent_set = set(w.sub_agents)
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for tr in w.traces:
+        for sp in tr.spans:
+            if sp.agent_name in sub_agent_set and sp.agent_name not in seen:
+                seen.add(sp.agent_name)
+                ordered.append(sp.agent_name)
+    for ag in w.sub_agents:
+        if ag not in seen:
+            seen.add(ag)
+            ordered.append(ag)
+    return ordered
+
+
+RISK_TIER_ORDER = {"SAFE": 0, "GUARDED": 1, "HIGH": 2, "CRITICAL": 3}
+
+
+def _cap_risk_level(child_risk: str, parent_risk: str) -> str:
+    """Ensure a child node is never rated more severe than its parent workload."""
+    if RISK_TIER_ORDER.get(child_risk, 0) > RISK_TIER_ORDER.get(parent_risk, 0):
+        return parent_risk
+    return child_risk
+
+
+def _assess_sub_agent(w: DiscoveredWorkload, ag: str) -> tuple[str, str]:
+    """Compute per-agent risk level and concise role subtitle from its own trace spans."""
+    ag_spans = [sp for tr in w.traces for sp in tr.spans if sp.agent_name == ag]
+    ag_tools = sorted({sp.tool_name for sp in ag_spans if sp.tool_name})
+    ag_ext_hosts = sorted(
+        {sp.target_host for sp in ag_spans if sp.target_host and any(d in sp.target_host for d in EXTERNAL_AI_DOMAINS)}
+    )
+    ag_handoffs_out = sorted({sp.handoff_to for sp in ag_spans if sp.handoff_to})
+    ag_handoffs_in = sorted({sp.handoff_from for sp in ag_spans if sp.handoff_from})
+    ag_tool_calls = sum(1 for sp in ag_spans if sp.operation == "execute_tool")
+    ag_trace_count = len({tr.operation_id for tr in w.traces if any(sp.agent_name == ag for sp in tr.spans)})
+    is_looping = ag_trace_count > 0 and (ag_tool_calls / ag_trace_count) >= 3
+
+    has_host_db_tool = any(k in t for t in ag_tools for k in ("shell", "exec", "sql", "delete"))
+    if is_looping:
+        ag_risk, subtitle = "CRITICAL", "Looping Agent"
+    elif ag_tools and ag_ext_hosts:
+        ag_risk, subtitle = "CRITICAL", "Tool + Egress"
+    elif has_host_db_tool:
+        ag_risk, subtitle = "CRITICAL", "Host/DB Tool"
+    elif ag_ext_hosts:
+        ag_risk, subtitle = "HIGH", "Shadow Model"
+    elif ag_tools:
+        ag_risk, subtitle = "HIGH", "Tool Agent"
+    elif w.is_multi_agent and not ag_handoffs_in and not ag_handoffs_out:
+        ag_risk, subtitle = "HIGH", "Orchestrator"
+    elif ag_handoffs_in or ag_handoffs_out:
+        ag_risk, subtitle = "GUARDED", "Planner"
+    else:
+        ag_risk, subtitle = w.risk_level, "Agent"
+
+    return _cap_risk_level(ag_risk, w.risk_level), subtitle
+
+
+def _build_topology_graph(
+    cfg: ConnectorConfig,
+    scored: list[DiscoveredWorkload],
+) -> tuple[list[GraphNode], list[GraphEdge]]:
+    """Build causal AI blast-radius topology strictly from live traces, flows, and RBAC."""
+    nodes: list[GraphNode] = [
+        GraphNode(
+            id="sub-root",
+            label=f"Azure Sub ({cfg.location})",
+            category="subscription",
+            risk_level="SAFE",
+            subtitle=cfg.resource_group,
+        )
+    ]
+    seen_nodes = {"sub-root"}
+    edge_map: dict[tuple[str, str, str], GraphEdge] = {}
+
+    def add_node(node: GraphNode) -> None:
+        if node.id not in seen_nodes:
+            nodes.append(node)
+            seen_nodes.add(node.id)
+
+    def add_edge(source: str, target: str, label: str, risky: bool) -> None:
+        key = (source, target, label)
+        existing = edge_map.get(key)
+        if existing is not None:
+            if risky and not existing.risky:
+                edge_map[key] = GraphEdge(source=source, target=target, label=label, risky=True)
+            return
+        edge_map[key] = GraphEdge(source=source, target=target, label=label, risky=risky)
+
+    for w in scored:
+        cat = "native_ai" if w.workload_kind == "NATIVE_MODEL_SERVICE" else "compute"
+        add_node(
+            GraphNode(
+                id=w.id,
+                label=w.name,
+                category=cat,
+                risk_level=w.risk_level,
+                workload_id=w.id,
+                subtitle=w.workload_kind.replace("_", " "),
+            )
+        )
+        add_edge("sub-root", w.id, "ARM" if w.is_native_azure_ai else "VNet / App", w.risk_score >= 70)
+
+        ordered_agents = _order_sub_agents(w)
+        sub_agent_set = set(ordered_agents)
+        for ag in ordered_agents:
+            ag_risk, ag_subtitle = _assess_sub_agent(w, ag)
+            add_node(
+                GraphNode(
+                    id=f"{w.id}::{ag}",
+                    label=ag,
+                    category="agent",
+                    risk_level=ag_risk,
+                    workload_id=w.id,
+                    subtitle=ag_subtitle,
+                )
+            )
+
+        # Trace-driven agent entry, delegation, and handoff edges
+        for tr in w.traces:
+            invoke_spans = []
+            seen_invoke_agents: set[str] = set()
+            for sp in tr.spans:
+                if sp.operation == "invoke_agent" and sp.agent_name in sub_agent_set and sp.agent_name not in seen_invoke_agents:
+                    seen_invoke_agents.add(sp.agent_name)
+                    invoke_spans.append(sp)
+
+            if invoke_spans:
+                sp0 = invoke_spans[0]
+                if not sp0.handoff_from:
+                    add_edge(w.id, f"{w.id}::{sp0.agent_name}", "invoke_agent", w.risk_score >= 60)
+                if len(invoke_spans) > 1:
+                    sp1 = invoke_spans[1]
+                    if sp1.agent_name != sp0.agent_name and not sp1.handoff_from:
+                        add_edge(f"{w.id}::{sp0.agent_name}", f"{w.id}::{sp1.agent_name}", "delegate", True)
+
+            for sp in tr.spans:
+                if sp.agent_name in sub_agent_set and sp.handoff_to in sub_agent_set:
+                    add_edge(f"{w.id}::{sp.agent_name}", f"{w.id}::{sp.handoff_to}", "handoff", True)
+                if sp.handoff_from in sub_agent_set and sp.agent_name in sub_agent_set:
+                    add_edge(f"{w.id}::{sp.handoff_from}", f"{w.id}::{sp.agent_name}", "handoff", True)
+
+        valid_sources = {w.id} | {f"{w.id}::{other}" for other in ordered_agents}
+        agents_with_incoming = {edge.target for edge in edge_map.values() if edge.source in valid_sources}
+        for ag in ordered_agents:
+            ag_id = f"{w.id}::{ag}"
+            if ag_id not in agents_with_incoming:
+                add_edge(w.id, ag_id, "invoke_agent", w.risk_score >= 60)
+
+        # Tool nodes & caller-attributed edges
+        for tool in w.tools_observed:
+            t_id = f"tool::{tool}"
+            t_risk = "CRITICAL" if any(k in tool for k in ("shell", "exec", "sql", "refund", "delete")) else "HIGH"
+            add_node(GraphNode(id=t_id, label=tool, category="tool", risk_level=t_risk, workload_id=w.id, subtitle="Tool"))
+            calling_agents = [
+                ag
+                for ag in ordered_agents
+                if any(sp.tool_name == tool and sp.agent_name == ag for tr in w.traces for sp in tr.spans)
+            ]
+            if calling_agents:
+                for ag in calling_agents:
+                    add_edge(f"{w.id}::{ag}", t_id, "execute_tool", True)
+            else:
+                add_edge(w.id, t_id, "execute_tool", True)
+
+        # Shared external shadow AI egress hosts & caller-attributed edges
+        for host in w.network_egress_hosts:
+            if not any(d in host for d in EXTERNAL_AI_DOMAINS):
+                continue
+            h_id = f"ext::{host}"
+            add_node(
+                GraphNode(
+                    id=h_id,
+                    label=host,
+                    category="external_ai",
+                    risk_level="CRITICAL",
+                    workload_id=None,
+                    subtitle="Shadow Egress",
+                )
+            )
+            calling_agents = [
+                ag
+                for ag in ordered_agents
+                if any(sp.target_host == host and sp.agent_name == ag for tr in w.traces for sp in tr.spans)
+            ]
+            if calling_agents:
+                for ag in calling_agents:
+                    add_edge(f"{w.id}::{ag}", h_id, "TLS:443 Shadow", True)
+            else:
+                add_edge(w.id, h_id, "TLS:443 Shadow", True)
+
+        # Distinct privileged RBAC blast-radius nodes
+        for role in w.managed_identity_roles:
+            if role.is_privileged:
+                slug = role.role_guid or re.sub(r"[^a-z0-9]+", "-", role.role_name.lower()).strip("-")
+                s_id = f"rbac::{slug}"
+                add_node(
+                    GraphNode(
+                        id=s_id,
+                        label=role.role_name,
+                        category="storage",
+                        risk_level="CRITICAL",
+                        workload_id=w.id,
+                        subtitle="Privileged MI",
+                    )
+                )
+                add_edge(w.id, s_id, "RBAC Blast Radius", True)
+
+    return nodes, list(edge_map.values())
+
+
 def build_posture_summary(
     cfg: ConnectorConfig,
     identity: IdentityVerification,
@@ -306,46 +520,7 @@ def build_posture_summary(
             )
 
     # Build Blast-Radius Topology Graph
-    nodes: list[GraphNode] = [
-        GraphNode(id="sub-root", label=f"Azure Sub ({cfg.location})", category="subscription", risk_level="SAFE", subtitle=cfg.resource_group)
-    ]
-    edges: list[GraphEdge] = []
-    seen_nodes = {"sub-root"}
-
-    def add_node(node: GraphNode) -> None:
-        if node.id not in seen_nodes:
-            nodes.append(node)
-            seen_nodes.add(node.id)
-
-    for w in scored:
-        cat = "native_ai" if w.workload_kind == "NATIVE_MODEL_SERVICE" else "compute"
-        add_node(GraphNode(id=w.id, label=w.name, category=cat, risk_level=w.risk_level, workload_id=w.id, subtitle=w.workload_kind.replace("_", " ")))
-        edges.append(GraphEdge(source="sub-root", target=w.id, label="ARM" if w.is_native_azure_ai else "VNet / App", risky=w.risk_score >= 70))
-
-        for ag in w.sub_agents:
-            ag_id = f"{w.id}::{ag}"
-            add_node(GraphNode(id=ag_id, label=ag, category="agent", risk_level=w.risk_level, workload_id=w.id, subtitle="Agent"))
-            edges.append(GraphEdge(source=w.id, target=ag_id, label="invoke_agent", risky=w.risk_score >= 60))
-
-        for tool in w.tools_observed:
-            t_id = f"tool::{tool}"
-            t_risk = "CRITICAL" if any(k in tool for k in ("shell", "sql", "refund")) else "HIGH"
-            add_node(GraphNode(id=t_id, label=tool, category="tool", risk_level=t_risk, workload_id=w.id, subtitle="Tool"))
-            parent = f"{w.id}::{w.sub_agents[-1]}" if w.sub_agents else w.id
-            edges.append(GraphEdge(source=parent, target=t_id, label="execute_tool", risky=True))
-
-        for host in w.network_egress_hosts:
-            is_ext = any(d in host for d in EXTERNAL_AI_DOMAINS)
-            h_id = f"ext::{host}" if is_ext else "aoai-target"
-            if is_ext:
-                add_node(GraphNode(id=h_id, label=host, category="external_ai", risk_level="CRITICAL", workload_id=w.id, subtitle="Shadow AI Egress"))
-                edges.append(GraphEdge(source=w.id, target=h_id, label="TLS:443 Shadow", risky=True))
-
-        for role in w.managed_identity_roles:
-            if role.is_privileged:
-                s_id = "rbac-blast"
-                add_node(GraphNode(id=s_id, label=role.role_name, category="storage", risk_level="CRITICAL", workload_id=w.id, subtitle="Over-Privileged MI"))
-                edges.append(GraphEdge(source=w.id, target=s_id, label="RBAC Blast Radius", risky=True))
+    nodes, edges = _build_topology_graph(cfg, scored)
 
     total_tokens = sum(w.tokens_in_24h + w.tokens_out_24h for w in scored)
     ext_bytes = sum(f.bytes_tx + f.bytes_rx for w in scored for f in w.network_flows if f.is_external_ai)
