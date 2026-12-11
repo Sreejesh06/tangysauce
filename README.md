@@ -1,5 +1,14 @@
 # TangySauce: Read-Only Azure AI Posture and Agent Governance
 
+[![CI](https://github.com/Sreejesh06/tangysauce/actions/workflows/ci.yml/badge.svg)](https://github.com/Sreejesh06/tangysauce/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![React + Vite](https://img.shields.io/badge/studio-React%2019%20%2B%20Vite-529CCA?logo=react&logoColor=white)
+![Azure RBAC](https://img.shields.io/badge/Azure%20RBAC-Reader%20Only%20(DataActions%3A%20%5B%5D)-4DAB9A)
+![Frameworks](https://img.shields.io/badge/benchmarks-OWASP%20ASI%20%C2%B7%20LLM%20%C2%B7%20MITRE%20ATLAS-FFA344)
+[![License: MIT](https://img.shields.io/badge/license-MIT-9B9A97)](./LICENSE)
+
+[Live Studio](https://ca-aispm-studio.salmonsmoke-e1c3779d.uaenorth.azurecontainerapps.io) · [Architecture Guide](./ARCHITECTURE_GUIDE.md) · [Discovery Pipeline](#three-stage-discovery-and-correlation-pipeline) · [Lab Workloads](#simulated-azure-lab-workloads) · [Quick Start](#running-the-project) · [REST API](#rest-api-endpoints)
+
 Checking Azure OpenAI accounts in the portal only shows managed model deployments. It misses standard web apps calling external APIs like `api.groq.com` or `api.openai.com` over HTTPS, cannot tell a single-turn chat wrapper apart from a tool-calling agent or multi-agent crew, and loses visibility when a container disables Application Insights.
 
 This repository discovers all three tiers across an Azure subscription using a dedicated Microsoft Entra ID Service Principal assigned only the built-in `Reader` role (`acdd72a7-3385-48ef-bd42-f606fba81ae7`, `DataActions: []`). It correlates ARM control-plane inventory, OpenTelemetry GenAI execution traces, and VNet port-443 flow logs, then scores every workload against OWASP Top 10 for Agentic Applications (`ASI01`–`ASI10`, 2026), OWASP Top 10 for LLM Applications (`LLM01`–`LLM10`, 2025), and MITRE ATLAS (`AML.T0034`–`AML.T0061`).
@@ -14,6 +23,30 @@ The codebase splits into two isolated planes so the scanner never needs write or
 At the start of every scan, [connector/auth_verifier.py](./connector/auth_verifier.py) queries `AuthorizationManagementClient` to prove the Service Principal holds only `Reader` (`*/read`) with an empty `DataActions` list. Under Azure RBAC, `Reader` cannot read secret app setting values (`listSecrets` / `listApplicationSettings` require `POST` permissions) and cannot read Storage blobs (`DataActions` are empty). It can query Log Analytics workspaces (`Microsoft.OperationalInsights/workspaces/query/read`), which lets the connector catch Shadow AI from runtime logs and VNet flows without ever touching API keys.
 
 ## Three-Stage Discovery and Correlation Pipeline
+
+```mermaid
+flowchart LR
+  subgraph Azure["Target Azure Subscription"]
+    ARM["Stage 1: ARM, Resource Graph & RBAC"]
+    LOGS["Stage 2: Log Analytics & OTel GenAI Spans"]
+    VNET["Stage 3: VNet :443 Flow Logs & TLS SNI"]
+  end
+
+  SP["Entra ID Reader SP (DataActions: [])"]
+  ARM --> SP
+  LOGS --> SP
+  VNET --> SP
+
+  subgraph Engine["Read-Only Connector & Analyzer"]
+    CORR["3-Layer Workload Correlator"]
+    BENCH["10-Rule OWASP & MITRE Benchmark"]
+    DRIFT["SQLite Scan History & Drift Tracker"]
+  end
+
+  SP --> CORR --> BENCH --> DRIFT
+  BENCH --> UI["FastAPI, aispm CLI & React Studio"]
+  DRIFT --> UI
+```
 
 1. **Stage 1 — Control Plane and Identity ([connector/collectors/arm_discovery.py](./connector/collectors/arm_discovery.py)):** Queries Azure Resource Graph, Cognitive Services, Monitor diagnostic settings, and RBAC role assignments. Inventories Azure OpenAI deployments (`disableLocalAuth`), Container Apps, App Services, environment variable names (to spot missing `APPLICATIONINSIGHTS_CONNECTION_STRING`), and Managed Identity roles (flagging broad permissions like `Contributor` and `Storage Blob Data Contributor`).
 2. **Stage 2 — Application Logs and OpenTelemetry GenAI Spans ([connector/collectors/app_log_miner.py](./connector/collectors/app_log_miner.py)):** Queries `AzureDiagnostics`, `AzureMetrics`, `AppDependencies`, `ContainerAppConsoleLogs_CL`, and `AppServiceConsoleLogs` in Log Analytics. Groups OpenTelemetry GenAI spans (`gen_ai.operation.name`, `gen_ai.agent.name`, `gen_ai.tool.name`, `gen_ai.handoff.*`) by `OperationId` to separate single-turn `chat` apps from `invoke_agent` / `execute_tool` loops, multi-agent handoffs, and runaway retry chains.
@@ -38,6 +71,20 @@ At the start of every scan, [connector/auth_verifier.py](./connector/auth_verifi
 - **3. Agent & Log X-Ray ([BehaviorXrayView.jsx](./frontend/src/components/dashboard/BehaviorXrayView.jsx)):** Reconstructed OpenTelemetry span timelines grouped by `OperationId`, sub-agent handoffs, tool arguments/results, port-443 flow records, and raw Azure JSON proof.
 - **4. Topology ([InteractiveFlowchart.jsx](./frontend/src/components/dashboard/InteractiveFlowchart.jsx) and [FlowNodeInspector.jsx](./frontend/src/components/dashboard/FlowNodeInspector.jsx)):** Draggable blast-radius graph linking the Azure subscription, workloads, individual sub-agents, tools, privileged RBAC roles, and shared external AI endpoints.
 - **Live Traffic Drawer & RBAC Proof Modal ([LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx) and [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx)):** Fire any of the 26 benign or adversarial scenarios directly from the UI, jump between views with `Cmd+K`, and inspect the live `Reader` Service Principal proof.
+
+## Repository Layout
+
+```text
+.
+├── .github/workflows/ci.yml   # Offline pytest, shell syntax, and Vite build checks
+├── infra/                     # Bicep templates, cost budget alerts, and deploy/teardown scripts
+├── workloads/                 # 5 simulated Azure AI apps, OTel emitter, and 26 test scenarios
+├── connector/                 # Read-only RBAC verifier, 3-stage collectors, benchmark & drift engine, CLI
+├── frontend/                  # React 19 + Vite + Tailwind Governance Studio (4 tabs + landing preview)
+├── tests/                     # 30 offline unit, drift, API, and CLI packaging tests
+├── Dockerfile                 # Multi-stage Studio + Connector container image
+└── pyproject.toml             # Standalone azure-aispm / aispm CLI package configuration
+```
 
 ## Environment Configuration (`.env`)
 
@@ -88,9 +135,19 @@ aispm scan --fail-on CRITICAL
 aispm serve --open-browser
 ```
 
-### C. Offline Unit and API Tests
+### C. Deploy Unified Studio & Connector to Azure Container Apps
 
-Run the 29 offline `pytest` checks covering RBAC verification, collector error isolation, workload correlation, all 10 benchmark rules, SQLite drift history, FastAPI routes, and CLI packaging (no Azure credentials needed):
+To share a single public HTTPS URL (`https://ca-aispm-studio.<env>.azurecontainerapps.io`) hosting both the compiled React Studio and the Reader-only Connector API with zero idle cost:
+
+```bash
+./infra/deploy_studio.sh
+```
+
+This builds the root multi-stage [Dockerfile](./Dockerfile) remotely in ACR, binds `CONNECTOR_CLIENT_SECRET` via an encrypted Container App secret (`secretref:connector-sp-secret`) without attaching any Managed Identity, configures Consumption scale-to-zero (`minReplicas: 0`, `maxReplicas: 1`), and tags the container `aispm-role=scanner` so the correlator excludes itself from workload discovery.
+
+### D. Offline Unit and API Tests
+
+Run the 30 offline `pytest` checks covering RBAC verification, collector error isolation, workload correlation, all 10 benchmark rules, SQLite drift history, FastAPI routes, and CLI packaging (no Azure credentials needed):
 
 ```bash
 .venv/bin/pytest -v
