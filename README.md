@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="./docs/assets/banner.svg" alt="TangySauce: Read-Only Azure AI Posture and Agent Governance" width="100%" />
+  <img src="./docs/assets/banner.png" alt="TangySauce: Read-Only Azure AI Posture and Agent Governance" width="100%" />
 
   <br />
   <br />
