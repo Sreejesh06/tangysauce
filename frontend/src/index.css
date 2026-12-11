@@ -1,0 +1,210 @@
+@import "tailwindcss";
+
+@property --card-accent {
+  syntax: "<color>";
+  inherits: false;
+  initial-value: oklch(0.95 0.04 52);
+}
+
+:root {
+  --bg-canvas: #FAF8F5;
+  --bg-panel: #FFFFFF;
+  --bg-elevated: #FFFDF9;
+  --bg-inset: #F2EDE5;
+  --ink-primary: #1A1816;
+  --ink-secondary: #524C44;
+  --ink-muted: #7C756C;
+  --border-hairline: rgba(26, 24, 22, 0.09);
+
+  --accent-apricot: #E06D3B;
+  --accent-lavender: #7C5CBF;
+  --accent-sky: #2B7A9E;
+  --accent-mint: #2E8B6E;
+  --accent-rose: #C84B5A;
+
+  --shadow-whisper: 0 1px 2px oklch(0.25 0.02 260 / 0.04),
+    0 12px 28px -10px oklch(0.25 0.03 260 / 0.06);
+  --shadow-float: 0 2px 6px oklch(0.25 0.02 260 / 0.05),
+    0 18px 40px -12px oklch(0.25 0.03 260 / 0.09);
+}
+
+@layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: 'Manrope', system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: 'Manrope', system-ui, -apple-system, sans-serif;
+    overflow-x: clip;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+.font-editorial {
+  font-family: 'Instrument Serif', Georgia, serif;
+}
+
+.font-sans {
+  font-family: 'Manrope', system-ui, -apple-system, sans-serif;
+}
+
+.font-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.shadow-whisper {
+  box-shadow: var(--shadow-whisper);
+}
+
+.shadow-float {
+  box-shadow: var(--shadow-float);
+}
+
+/* Soft pastel OKLCH card washes — clean perceptual interpolation without gray midpoints */
+.wash-apricot {
+  --card-accent: oklch(0.945 0.048 48);
+  background: linear-gradient(
+    145deg in oklch,
+    var(--card-accent) 0%,
+    oklch(0.985 0.014 68) 58%,
+    #FFFFFF 100%
+  );
+  border-color: oklch(0.84 0.065 48 / 0.55);
+}
+
+.wash-lavender {
+  --card-accent: oklch(0.945 0.042 295);
+  background: linear-gradient(
+    145deg in oklch,
+    var(--card-accent) 0%,
+    oklch(0.982 0.014 300) 58%,
+    #FFFFFF 100%
+  );
+  border-color: oklch(0.84 0.055 295 / 0.55);
+}
+
+.wash-sky {
+  --card-accent: oklch(0.948 0.038 228);
+  background: linear-gradient(
+    145deg in oklch,
+    var(--card-accent) 0%,
+    oklch(0.985 0.012 225) 58%,
+    #FFFFFF 100%
+  );
+  border-color: oklch(0.84 0.05 228 / 0.55);
+}
+
+.wash-mint {
+  --card-accent: oklch(0.948 0.042 162);
+  background: linear-gradient(
+    145deg in oklch,
+    var(--card-accent) 0%,
+    oklch(0.985 0.012 158) 58%,
+    #FFFFFF 100%
+  );
+  border-color: oklch(0.84 0.055 162 / 0.55);
+}
+
+.wash-rose {
+  --card-accent: oklch(0.945 0.046 14);
+  background: linear-gradient(
+    145deg in oklch,
+    var(--card-accent) 0%,
+    oklch(0.985 0.014 22) 58%,
+    #FFFFFF 100%
+  );
+  border-color: oklch(0.84 0.06 14 / 0.55);
+}
+
+/* Subtle 3% warm paper grain overlay */
+.surface-grain {
+  position: relative;
+}
+
+.surface-grain::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 40;
+  opacity: 0.03;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
+/* Subtle dotted flowchart canvas grid */
+.canvas-dots {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(
+    circle,
+    rgba(26, 24, 22, 0.14) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
+}
+
+/* Baseline mask utilities for kinetic typography */
+.motion-line-mask {
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: bottom;
+  padding-bottom: 0.08em;
+  margin-bottom: -0.08em;
+}
+
+.motion-word-mask {
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: bottom;
+  padding-bottom: 0.08em;
+  margin-bottom: -0.08em;
+}
+
+/* Gentle animated flow dash for interactive topology edges */
+@keyframes edgeFlowDash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.edge-flow-animated {
+  stroke-dasharray: 6 6;
+  animation: edgeFlowDash 1.15s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .edge-flow-animated {
+    animation: none !important;
+  }
+
+  .motion-line-mask > *,
+  .motion-word-mask > * {
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}
