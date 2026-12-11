@@ -1,0 +1,287 @@
+"""
+Command-Line Interface for Azure AI-SPM (`aispm` / `azure-aispm`).
+
+Supports onboarding (`init`), Reader RBAC proof (`verify-identity`), CI/CD posture
+benchmarking (`scan --fail-on CRITICAL`), and serving the local dashboard (`serve`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import threading
+import webbrowser
+from pathlib import Path
+
+_PKG_DIR = str(Path(__file__).resolve().parent)
+if _PKG_DIR not in sys.path:
+    sys.path.insert(0, _PKG_DIR)
+
+if __package__:
+    from . import __version__
+else:
+    from __init__ import __version__
+
+import auth_verifier  # noqa: E402
+import config  # noqa: E402
+import main as main_mod  # noqa: E402
+
+FAIL_ON_THRESHOLDS: dict[str, int | None] = {
+    "NONE": None,
+    "GUARDED": 26,
+    "HIGH": 50,
+    "CRITICAL": 80,
+}
+
+
+def _apply_env_file(env_file: str | None) -> None:
+    if env_file:
+        os.environ["AISPM_ENV_FILE"] = str(Path(env_file))
+
+
+def _failing_framework_ids(workload) -> str:
+    ids: list[str] = []
+    seen: set[str] = set()
+    for finding in workload.findings:
+        if finding.passed:
+            continue
+        for cid in (*finding.owasp_agentic, *finding.owasp_llm, *finding.mitre_atlas):
+            if cid not in seen:
+                seen.add(cid)
+                ids.append(cid)
+    return ", ".join(ids) if ids else "-"
+
+
+def _format_scan_table(summary) -> str:
+    lines = [
+        f"Azure AI-SPM Posture Scan — {summary.resource_group} ({summary.location})",
+        (
+            f"Org Risk Score: {summary.org_risk_score}/100 | "
+            f"Workloads: {summary.total_workloads} | "
+            f"Shadow: {summary.shadow_count} | "
+            f"Agents: {summary.agent_count} (Multi-Agent: {summary.multi_agent_count}) | "
+            f"Safe: {summary.safe_count} | Risky: {summary.risky_count}"
+        ),
+        (
+            f"24h Tokens: {summary.total_tokens_24h:,} | "
+            f"External Egress: {summary.external_egress_bytes_24h:,} B | "
+            f"Reader SP Verified: {summary.identity.is_least_privilege_reader}"
+        ),
+        "",
+    ]
+
+    headers = ("Workload", "Risk", "Score", "Kind", "Discovery Sources", "Failing OWASP / MITRE")
+    rows = [
+        (
+            w.name,
+            w.risk_level,
+            str(w.risk_score),
+            w.workload_kind,
+            ", ".join(w.discovery_sources) or "-",
+            _failing_framework_ids(w),
+        )
+        for w in summary.workloads
+    ]
+
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    lines.append(fmt.format(*headers))
+    lines.append(fmt.format(*("-" * w for w in widths)))
+    for row in rows:
+        lines.append(fmt.format(*row))
+    return "\n".join(lines)
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    env_path = Path(args.env_file)
+    if env_path.exists() and not args.force:
+        print(
+            f"Error: {env_path} already exists. Pass --force to overwrite.",
+            file=sys.stderr,
+        )
+        return 1
+
+    sub_id = (args.subscription_id or "").strip()
+    scope_sub = sub_id or "<SUB_ID>"
+    template = "\n".join(
+        [
+            "CONNECTOR_TENANT_ID=",
+            "CONNECTOR_CLIENT_ID=",
+            "CONNECTOR_CLIENT_SECRET=",
+            f"CONNECTOR_SUBSCRIPTION_ID={sub_id}",
+            "AZURE_RESOURCE_GROUP=rg-aispm-demo",
+            "AZURE_LOCATION=uaenorth",
+            "",
+        ]
+    )
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text(template, encoding="utf-8")
+
+    print(f"Wrote starter connector environment file to {env_path}")
+    print("Create a dedicated Read-Only Service Principal with:")
+    print(
+        f'az ad sp create-for-rbac --name "aispm-readonly-connector" --role "Reader" --scopes "/subscriptions/{scope_sub}"'
+    )
+    return 0
+
+
+def _cmd_verify_identity(args: argparse.Namespace) -> int:
+    _apply_env_file(args.env_file)
+    try:
+        cfg = config.ConnectorConfig.from_env()
+    except KeyError as exc:
+        print(
+            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
+            file=sys.stderr,
+        )
+        return 1
+
+    identity = auth_verifier.verify_reader_only_access(cfg)
+    if args.json:
+        print(identity.model_dump_json(indent=2))
+    else:
+        roles = ", ".join(r.get("role_name", "") for r in identity.assigned_roles) or "none"
+        print(f"Client ID               : {identity.client_id}")
+        print(f"Principal Object ID     : {identity.principal_object_id}")
+        print(f"Subscription ID         : {identity.subscription_id}")
+        print(f"Assigned Roles          : {roles}")
+        print(f"Actions                 : {', '.join(identity.actions) or 'none'}")
+        print(f"DataActions             : {', '.join(identity.data_actions) or '[]'}")
+        print(f"Least-Privilege Reader  : {identity.is_least_privilege_reader}")
+        if identity.control_vs_data_plane_note:
+            print(f"Note                    : {identity.control_vs_data_plane_note}")
+    return 0 if identity.is_least_privilege_reader else 1
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    _apply_env_file(args.env_file)
+    try:
+        summary = main_mod.execute_live_scan()
+    except KeyError as exc:
+        print(
+            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
+            file=sys.stderr,
+        )
+        return 1
+
+    payload_json = summary.model_dump_json(indent=2)
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(payload_json + "\n", encoding="utf-8")
+
+    if args.format == "json":
+        print(payload_json)
+    else:
+        print(_format_scan_table(summary))
+
+    threshold = FAIL_ON_THRESHOLDS[args.fail_on]
+    if threshold is not None and any(w.risk_score >= threshold for w in summary.workloads):
+        return 2
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    _apply_env_file(args.env_file)
+    import uvicorn
+
+    if args.open_browser:
+        url = f"http://{args.host}:{args.port}"
+        timer = threading.Timer(1.0, webbrowser.open, args=[url])
+        timer.daemon = True
+        timer.start()
+
+    uvicorn.run(main_mod.app, host=args.host, port=args.port)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="aispm",
+        description="Read-Only Azure AI-SPM & Agentic Runtime Governance Connector CLI",
+    )
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="store_true",
+        help="Print package version and exit",
+    )
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_init = subparsers.add_parser("init", help="Write a starter .env template for the Reader SP")
+    p_init.add_argument("--env-file", default=".env", help="Target .env path (default: .env)")
+    p_init.add_argument("--subscription-id", default="", help="Azure Subscription ID")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing .env file")
+
+    p_verify = subparsers.add_parser(
+        "verify-identity",
+        help="Prove the connector Service Principal holds only the Azure Reader role",
+    )
+    p_verify.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_verify.add_argument("--json", action="store_true", help="Print JSON output")
+
+    p_scan = subparsers.add_parser(
+        "scan",
+        help="Run the 3-stage Azure AI-SPM crawl and MITRE ATLAS / OWASP benchmark",
+    )
+    p_scan.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_scan.add_argument(
+        "--format",
+        choices=["table", "json"],
+        default="table",
+        help="Output format (default: table)",
+    )
+    p_scan.add_argument("--output", default=None, help="Optional path to save JSON posture report")
+    p_scan.add_argument(
+        "--fail-on",
+        type=str.upper,
+        choices=["NONE", "GUARDED", "HIGH", "CRITICAL"],
+        default="NONE",
+        help="Exit 2 if any workload meets or exceeds risk level (default: NONE)",
+    )
+
+    p_serve = subparsers.add_parser(
+        "serve",
+        help="Start the FastAPI connector & bundled Governance Studio UI",
+    )
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    p_serve.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_serve.add_argument(
+        "--open-browser",
+        action="store_true",
+        help="Open the UI in the default browser after startup",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.version:
+        print(f"azure-aispm {__version__}")
+        return 0
+
+    if args.command == "init":
+        return _cmd_init(args)
+    if args.command == "verify-identity":
+        return _cmd_verify_identity(args)
+    if args.command == "scan":
+        return _cmd_scan(args)
+    if args.command == "serve":
+        return _cmd_serve(args)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

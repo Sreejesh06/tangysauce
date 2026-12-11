@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "azure-aispm"
+version = "0.1.0"
+description = "Read-Only Azure AI Security Posture Management (AI-SPM) & Agentic Runtime Governance Connector"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+    "azure-identity>=1.17.0",
+    "azure-mgmt-resourcegraph>=8.0.0",
+    "azure-mgmt-cognitiveservices>=13.5.0",
+    "azure-mgmt-authorization>=4.0.0",
+    "azure-mgmt-monitor>=6.0.0",
+    "azure-monitor-query>=1.4.0",
+    "httpx>=0.27.0",
+    "six>=1.16.0",
+]
+
+[project.scripts]
+aispm = "azure_aispm.cli:main"
+azure-aispm = "azure_aispm.cli:main"
+
+[tool.setuptools]
+packages = ["azure_aispm", "azure_aispm.collectors", "azure_aispm.analyzer"]
+include-package-data = true
+
+[tool.setuptools.package-dir]
+azure_aispm = "connector"
+
+[tool.setuptools.package-data]
+azure_aispm = ["static/*", "static/**/*"]

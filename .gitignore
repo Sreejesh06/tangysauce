@@ -10,9 +10,13 @@ venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
+build/
+/dist/
 
-# Runtime caches
-connector/cache/*.json
+# Runtime caches & packaged UI static bundle
+connector/cache/
+connector/static/
 
 # Frontend
 frontend/node_modules/
