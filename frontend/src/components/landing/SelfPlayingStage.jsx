@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import gsap from 'gsap'
 import {
   Activity,
@@ -16,6 +16,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import { useMotion } from '../../motion/MotionProvider'
+import { formatKindLabel, splitRiskyAndSafe } from '../../utils/postureAdapter'
 
 const BEAT_SECONDS = 3.8
 
@@ -25,44 +26,36 @@ const PHASES = [
     tag: '01 · ARM & RBAC',
     title: 'Control plane inventory',
     summary:
-      'ARM Resource Graph enumerates AI containers and Azure OpenAI accounts, then inspects Managed Identity role assignments.',
-    washClass: 'wash-apricot',
-    accentDot: 'bg-[#E06D3B]',
-    cursorCrawler: { x: 22, y: 34 },
-    cursorSecOps: { x: 64, y: 66 },
+      'ARM Resource Graph enumerates AI containers and model services, then inspects Managed Identity role assignments.',
+    accentDot: 'bg-[#FFA344]',
+    accentStroke: '#FFA344',
   },
   {
     id: 1,
     tag: '02 · OTel spans',
     title: 'Multi-agent trace X-Ray',
     summary:
-      'OpenTelemetry GenAI spans reconstruct PlannerAgent, SqlAnalystAgent, and ShellExecutorAgent handoffs and retry loops.',
-    washClass: 'wash-lavender',
-    accentDot: 'bg-[#7C5CBF]',
-    cursorCrawler: { x: 48, y: 26 },
-    cursorSecOps: { x: 74, y: 54 },
+      'OpenTelemetry GenAI spans reconstruct orchestrator handoffs, tool calls, model choices, and retry cascades.',
+    accentDot: 'bg-[#9A6DD7]',
+    accentStroke: '#9A6DD7',
   },
   {
     id: 2,
     tag: '03 · VNet port 443',
     title: 'Unlogged port-443 catch',
     summary:
-      'VNet flow logs and TLS SNI catch ca-stealth-shadow-bot calling api.groq.com:443 even with App Insights disabled.',
-    washClass: 'wash-rose',
-    accentDot: 'bg-[#C94A5A]',
-    cursorCrawler: { x: 34, y: 58 },
-    cursorSecOps: { x: 70, y: 32 },
+      'VNet flow logs and TLS SNI correlation catch outbound port-443 inference even when Application Insights is disabled.',
+    accentDot: 'bg-[#FF7369]',
+    accentStroke: '#FF7369',
   },
   {
     id: 3,
     tag: '04 · Remediation',
     title: 'OWASP & CLI remediation',
     summary:
-      'Every finding maps to OWASP Agentic 2026 and MITRE ATLAS controls with a scoped Azure CLI command ready to run.',
-    washClass: 'wash-mint',
-    accentDot: 'bg-[#2E8B6E]',
-    cursorCrawler: { x: 26, y: 70 },
-    cursorSecOps: { x: 60, y: 38 },
+      'Every finding maps to OWASP Agentic 2026 and MITRE ATLAS controls with a scoped Azure CLI command ready to copy.',
+    accentDot: 'bg-[#4DAB9A]',
+    accentStroke: '#4DAB9A',
   },
 ]
 
@@ -73,17 +66,16 @@ const INITIAL_CARD_OFFSETS = {
   signal: { x: 0, y: 0 },
 }
 
-const CLI_FIX_COMMAND =
-  "az role assignment delete --role 'Storage Blob Data Contributor' --assignee-object-id <principal-id> && az network nsg rule create -g rg-aispm-demo --nsg-name nsg-aispm-workloads -n DenyExternalAI --priority 210 --access Deny --destination-port-ranges 443"
+function ShimmerLine({ className = 'h-3 w-32' }) {
+  return <div className={`shimmer-skeleton animate-pulse rounded-md bg-[#2A2A29] ${className}`} />
+}
 
-export default function SelfPlayingStage({ posture, onEnterStudio }) {
+export default function SelfPlayingStage({ posture, onEnterStudio, id = 'correlation' }) {
   const { prefersReducedMotion, freezeTime } = useMotion()
   const stageRef = useRef(null)
   const tlRef = useRef(null)
   const progressRefs = useRef([])
   const connectorRefs = useRef([])
-  const cursorCrawlerRef = useRef(null)
-  const cursorSecOpsRef = useRef(null)
 
   const initialPhase = (() => {
     if (typeof window === 'undefined') return 0
@@ -102,13 +94,152 @@ export default function SelfPlayingStage({ posture, onEnterStudio }) {
   const [userLockedPause, setUserLockedPause] = useState(false)
   const [copiedCli, setCopiedCli] = useState(false)
 
-  // Two pointer-draggable floating telemetry cards inside the stage
   const [cardOffsets, setCardOffsets] = useState(INITIAL_CARD_OFFSETS)
   const dragStateRef = useRef(null)
 
-  const totalWorkloads = posture?.total_workloads ?? 6
-  const shadowCount = posture?.shadow_count ?? 3
-  const riskScore = posture?.org_risk_score ?? 56
+  // Derive every stage detail strictly from live Azure posture
+  const derived = useMemo(() => {
+    const workloads = posture?.workloads ?? []
+    const { risky, agents, shadowApps } = splitRiskyAndSafe(workloads)
+    const topRisky = risky[0] || workloads[0] || null
+
+    const rbacWorkload =
+      workloads.find((w) =>
+        (w.managed_identity_roles || []).some((r) => r.is_privileged)
+      ) ||
+      workloads.find((w) => (w.managed_identity_roles || []).length > 0) ||
+      topRisky
+
+    const keyAuthWorkload =
+      workloads.find((w) => w.id !== rbacWorkload?.id && w.local_auth_enabled === true) ||
+      workloads.find((w) => w.id !== rbacWorkload?.id) ||
+      null
+
+    const agentWorkload =
+      agents.find((w) => (w.traces || []).length > 0) ||
+      agents[0] ||
+      workloads.find((w) => (w.traces || []).length > 0) ||
+      null
+
+    const latestTrace = agentWorkload?.traces?.[0] || null
+
+    const traceSteps = (() => {
+      if (latestTrace?.spans?.length) {
+        const picked = []
+        const seenLabels = new Set()
+        for (const sp of latestTrace.spans) {
+          const title = sp.tool_name
+            ? `${sp.tool_name}()`
+            : sp.agent_name || sp.target_host || sp.operation
+          const key = `${sp.operation}:${title}`
+          if (seenLabels.has(key)) continue
+          seenLabels.add(key)
+          picked.push({
+            operation: sp.operation,
+            title,
+            meta: sp.target_host || sp.model || sp.provider || '',
+            isTool: sp.operation === 'execute_tool',
+          })
+          if (picked.length >= 4) break
+        }
+        return picked
+      }
+      if (agentWorkload) {
+        const fallbackSteps = [
+          ...(agentWorkload.sub_agents || []).slice(0, 2).map((ag) => ({
+            operation: 'invoke_agent',
+            title: ag,
+            meta: agentWorkload.models?.[0] || '',
+            isTool: false,
+          })),
+          ...(agentWorkload.tools_observed || []).slice(0, 2).map((tool) => ({
+            operation: 'execute_tool',
+            title: `${tool}()`,
+            meta: 'Observed tool',
+            isTool: true,
+          })),
+        ]
+        return fallbackSteps.slice(0, 4)
+      }
+      return []
+    })()
+
+    const stealthWorkload =
+      workloads.find(
+        (w) =>
+          !w.app_insights_enabled &&
+          ((w.network_flows || []).length > 0 || (w.network_egress_hosts || []).length > 0)
+      ) ||
+      shadowApps.find((w) => (w.network_flows || []).length > 0) ||
+      shadowApps[0] ||
+      null
+
+    const networkRows = workloads
+      .filter((w) => (w.network_flows || []).length > 0)
+      .sort((a, b) => Number(a.app_insights_enabled) - Number(b.app_insights_enabled))
+      .flatMap((w) =>
+        (w.network_flows || []).slice(0, 1).map((fl) => ({
+          workloadId: w.id,
+          workloadName: w.name,
+          appInsightsEnabled: Boolean(w.app_insights_enabled),
+          tlsSni: fl.tls_sni || w.network_egress_hosts?.[0] || 'External host',
+          dstPort: fl.dst_port ?? 443,
+          sourceTable: fl.source_table || 'VNet Flow Logs',
+        }))
+      )
+      .slice(0, 3)
+
+    const failingFindings = workloads.flatMap((w) =>
+      (w.findings || [])
+        .filter((f) => f && f.passed === false)
+        .map((f) => ({ ...f, workloadId: w.id, workloadName: w.name }))
+    )
+
+    const frameworkTags = []
+    const seenTags = new Set()
+    for (const f of failingFindings) {
+      for (const code of f.owasp_agentic || []) {
+        const tag = `OWASP ${code}`
+        if (!seenTags.has(tag)) {
+          seenTags.add(tag)
+          frameworkTags.push({ label: tag, tone: 'rose' })
+        }
+      }
+      for (const code of f.owasp_llm || []) {
+        const tag = `OWASP ${code}`
+        if (!seenTags.has(tag)) {
+          seenTags.add(tag)
+          frameworkTags.push({ label: tag, tone: 'lavender' })
+        }
+      }
+      for (const code of f.mitre_atlas || []) {
+        const tag = `MITRE ${code}`
+        if (!seenTags.has(tag)) {
+          seenTags.add(tag)
+          frameworkTags.push({ label: tag, tone: 'mint' })
+        }
+      }
+      if (frameworkTags.length >= 6) break
+    }
+
+    const cliFinding =
+      failingFindings.find((f) => Boolean(f.remediation_cli && f.remediation_cli.trim())) ||
+      null
+
+    return {
+      topRisky,
+      rbacWorkload,
+      keyAuthWorkload,
+      agentWorkload,
+      latestTrace,
+      traceSteps,
+      stealthWorkload,
+      networkRows,
+      frameworkTags,
+      cliFinding,
+      failingCount: failingFindings.length,
+    }
+  }, [posture])
 
   useLayoutEffect(() => {
     const root = stageRef.current
@@ -152,32 +283,6 @@ export default function SelfPlayingStage({ posture, onEnterStudio }) {
             { strokeDashoffset: 1, opacity: 0.35 },
             { strokeDashoffset: 0, opacity: 1, duration: 0.9, ease: 'power2.out' },
             beatStart + 0.1
-          )
-        }
-
-        if (cursorCrawlerRef.current && !prefersReducedMotion) {
-          tl.to(
-            cursorCrawlerRef.current,
-            {
-              left: `${phase.cursorCrawler.x}%`,
-              top: `${phase.cursorCrawler.y}%`,
-              duration: 1.05,
-              ease: 'power3.out',
-            },
-            beatStart + 0.12
-          )
-        }
-
-        if (cursorSecOpsRef.current && !prefersReducedMotion) {
-          tl.to(
-            cursorSecOpsRef.current,
-            {
-              left: `${phase.cursorSecOps.x}%`,
-              top: `${phase.cursorSecOps.y}%`,
-              duration: 1.15,
-              ease: 'power3.out',
-            },
-            beatStart + 0.25
           )
         }
       })
@@ -251,8 +356,10 @@ export default function SelfPlayingStage({ posture, onEnterStudio }) {
   }
 
   const handleCopyCli = async () => {
+    const command = derived.cliFinding?.remediation_cli
+    if (!command) return
     try {
-      await navigator.clipboard.writeText(CLI_FIX_COMMAND)
+      await navigator.clipboard.writeText(command)
       setCopiedCli(true)
       window.setTimeout(() => setCopiedCli(false), 1800)
     } catch {
@@ -302,30 +409,52 @@ export default function SelfPlayingStage({ posture, onEnterStudio }) {
     cardOffsets.signal.y !== 0
 
   const currentPhase = PHASES[activePhase] || PHASES[0]
+  const dataActionsLabel = posture
+    ? `DataActions: [${(posture.identity?.data_actions || []).join(', ')}]`
+    : null
+
+  const activeSignalWorkload = derived.stealthWorkload || derived.topRisky
+  const activeSignalHost =
+    activeSignalWorkload?.network_egress_hosts?.[0] ||
+    activeSignalWorkload?.network_flows?.[0]?.tls_sni ||
+    null
+
+  const inspectTargetTab =
+    activePhase === 3
+      ? 'benchmarks'
+      : activePhase === 1 || activePhase === 2
+        ? 'xray'
+        : 'topology'
+  const inspectTargetWorkloadId =
+    activePhase === 2
+      ? derived.stealthWorkload?.id || derived.topRisky?.id || null
+      : activePhase === 1
+        ? derived.agentWorkload?.id || derived.topRisky?.id || null
+        : derived.topRisky?.id || null
 
   return (
     <section
-      id="interactive-stage"
+      id={id}
       aria-labelledby="stage-heading"
-      className="mx-auto w-full max-w-[1200px] px-5 py-16 sm:px-8 lg:py-20"
+      className="mx-auto w-full max-w-[1200px] px-5 py-14 sm:px-8 lg:py-20"
     >
-      <div className="mb-8 flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+      <div className="mb-6 flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
         <div className="max-w-2xl">
-          <p className="font-mono text-xs tracking-wide text-[#736D66]">
-            Interactive stage · Four-step correlation loop
+          <p className="font-sans text-xs font-medium tracking-[-0.01em] text-[#9B9A97]">
+            Live correlation stage · Four-step discovery loop
           </p>
           <h2
             id="stage-heading"
-            className="mt-2 text-3xl font-semibold tracking-tight text-[#1A1816] sm:text-4xl"
+            className="font-display mt-1.5 text-2xl font-semibold tracking-[-0.03em] text-[#F0F0EF] sm:text-3xl"
           >
             From Azure scope to{' '}
-            <span className="font-editorial italic font-normal text-[#C85A2D]">
+            <span className="font-display font-semibold tracking-[-0.03em] text-[#FFA344]">
               verified remediation
             </span>
           </h2>
-          <p className="mt-2 text-sm leading-relaxed text-[#57524C] sm:text-base">
-            Hover or click any stage to pause playback, inspect the causal trace, or drag the
-            floating telemetry cards around the canvas.
+          <p className="mt-1.5 text-sm leading-relaxed text-[#9B9A97]">
+            Hover or click any phase to pause playback, inspect live Azure findings, or drag the
+            floating telemetry cards across the canvas.
           </p>
         </div>
 
@@ -334,16 +463,16 @@ export default function SelfPlayingStage({ posture, onEnterStudio }) {
             <button
               type="button"
               onClick={() => (isPaused ? resumeTimeline() : pauseTimeline(true))}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#E5DFD6] bg-white/80 px-3.5 py-1.5 text-xs font-medium text-[#3A3631] shadow-xs transition hover:border-[#D4CBC0] hover:bg-white"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.10] bg-[#252525] px-3.5 py-1.5 text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
             >
               {isPaused ? (
                 <>
-                  <Play className="h-3.5 w-3.5 text-[#C85A2D]" />
+                  <Play className="h-3.5 w-3.5 text-[#FFA344]" />
                   <span>Resume tour</span>
                 </>
               ) : (
                 <>
-                  <Pause className="h-3.5 w-3.5 text-[#57524C]" />
+                  <Pause className="h-3.5 w-3.5 text-[#9B9A97]" />
                   <span>Pause tour</span>
                 </>
               )}
@@ -353,7 +482,7 @@ export default function SelfPlayingStage({ posture, onEnterStudio }) {
             <button
               type="button"
               onClick={() => setCardOffsets(INITIAL_CARD_OFFSETS)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#E5DFD6] bg-white/80 px-3 py-1.5 text-xs font-medium text-[#57524C] transition hover:bg-white hover:text-[#1A1816]"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.10] bg-[#252525] px-3 py-1.5 text-xs font-medium text-[#9B9A97] transition hover:bg-[#2F2F2F] hover:text-[#E6E6E5]"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Reset cards</span>
@@ -369,483 +498,614 @@ export default function SelfPlayingStage({ posture, onEnterStudio }) {
         onFocusCapture={() => {
           if (!prefersReducedMotion && freezeTime === null) pauseTimeline(false)
         }}
-        className="rounded-3xl border border-[#E5DFD6] bg-[#FFFDFB] p-3 shadow-[0_1px_2px_oklch(0.25_0.02_260/0.04),0_20px_48px_-18px_oklch(0.25_0.03_260/0.08)] sm:p-5"
+        className="overflow-hidden rounded-3xl border border-white/[0.09] bg-[#202020] shadow-[0_24px_60px_-20px_rgba(0,0,0,0.55)]"
       >
-        {/* 4 clickable phase pills with scaleX progress bars */}
-        <div
-          role="tablist"
-          aria-label="Discovery and triage stages"
-          className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4"
-        >
-          {PHASES.map((phase, idx) => {
-            const isActive = idx === activePhase
-            return (
-              <button
-                key={phase.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => handlePhaseSelect(idx)}
-                data-cursor-label="Jump to stage"
-                className={`group relative overflow-hidden rounded-2xl border px-3.5 py-3 text-left transition ${
-                  isActive
-                    ? 'border-[#D9CFC2] bg-[#FAF6F0] shadow-xs'
-                    : 'border-[#EDE8E0] bg-white/70 hover:border-[#DFD7CB] hover:bg-[#FAF7F2]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] font-medium text-[#736D66] tabular-nums">
-                    {phase.tag}
-                  </span>
-                  <span
-                    className={`h-2 w-2 rounded-full transition-opacity ${phase.accentDot} ${
-                      isActive ? 'opacity-100' : 'opacity-30'
-                    }`}
-                  />
-                </div>
-                <div className="mt-1 text-sm font-semibold text-[#1A1816]">{phase.title}</div>
-                <div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-[#ECE6DD]">
-                  <div
-                    ref={(el) => {
-                      progressRefs.current[idx] = el
-                    }}
-                    style={{
-                      transform:
-                        idx < activePhase
-                          ? 'scaleX(1)'
-                          : idx === activePhase && prefersReducedMotion
-                            ? 'scaleX(1)'
-                            : 'scaleX(0)',
-                      transformOrigin: 'left center',
-                    }}
-                    className={`h-full w-full rounded-full ${phase.accentDot}`}
-                  />
-                </div>
-              </button>
-            )
-          })}
+        {/* Window chrome header */}
+        <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] bg-[#252525] px-4 py-2.5 sm:px-5">
+          <div className="flex items-center gap-2">
+            <span className="h-2.5 w-2.5 rounded-full bg-[#3A3A39]" />
+            <span className="h-2.5 w-2.5 rounded-full bg-[#3A3A39]" />
+            <span className="h-2.5 w-2.5 rounded-full bg-[#3A3A39]" />
+            <span className="ml-2 font-sans text-xs font-medium text-[#9B9A97]">
+              {posture ? `${posture.resource_group} · Live posture stage` : 'Azure discovery stage'}
+            </span>
+          </div>
+          <span className="rounded-full border border-white/[0.08] bg-[#1C1C1C] px-2.5 py-0.5 font-mono text-[10.5px] text-[#9B9A97]">
+            {isPaused ? 'Paused' : 'Playing'}
+          </span>
         </div>
 
-        {/* Main choreographed visual stage */}
-        <div
-          className={`canvas-dots relative mt-4 min-h-[430px] overflow-hidden rounded-2xl border border-[#EAE3D8] p-5 transition-colors duration-500 sm:p-7 ${currentPhase.washClass}`}
-        >
-          {/* SVG pathLength="1" draw-on connectors */}
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 960 360"
-            preserveAspectRatio="none"
-            className="pointer-events-none absolute inset-0 h-full w-full"
-          >
-            <path
-              d="M 150 118 C 280 118, 290 94, 430 94"
-              fill="none"
-              stroke="rgba(120, 110, 100, 0.18)"
-              strokeWidth="2"
-            />
-            <path
-              ref={(el) => {
-                connectorRefs.current[0] = el
-              }}
-              pathLength="1"
-              strokeDasharray="1"
-              strokeDashoffset={prefersReducedMotion ? 0 : activePhase === 0 ? 0 : 0.25}
-              d="M 150 118 C 280 118, 290 94, 430 94"
-              fill="none"
-              stroke="#E06D3B"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-            />
-
-            <path
-              d="M 430 130 C 550 130, 560 155, 690 155"
-              fill="none"
-              stroke="rgba(120, 110, 100, 0.18)"
-              strokeWidth="2"
-            />
-            <path
-              ref={(el) => {
-                connectorRefs.current[1] = el
-              }}
-              pathLength="1"
-              strokeDasharray="1"
-              strokeDashoffset={prefersReducedMotion ? 0 : activePhase === 1 ? 0 : 0.25}
-              d="M 430 130 C 550 130, 560 155, 690 155"
-              fill="none"
-              stroke="#7C5CBF"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-            />
-
-            <path
-              d="M 190 232 C 340 232, 420 264, 650 240"
-              fill="none"
-              stroke="rgba(120, 110, 100, 0.18)"
-              strokeWidth="2"
-            />
-            <path
-              ref={(el) => {
-                connectorRefs.current[2] = el
-              }}
-              pathLength="1"
-              strokeDasharray="1"
-              strokeDashoffset={prefersReducedMotion ? 0 : activePhase === 2 ? 0 : 0.25}
-              d="M 190 232 C 340 232, 420 264, 650 240"
-              fill="none"
-              stroke="#C94A5A"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-            />
-
-            <path
-              d="M 500 260 C 600 260, 640 200, 770 198"
-              fill="none"
-              stroke="rgba(120, 110, 100, 0.18)"
-              strokeWidth="2"
-            />
-            <path
-              ref={(el) => {
-                connectorRefs.current[3] = el
-              }}
-              pathLength="1"
-              strokeDasharray="1"
-              strokeDashoffset={prefersReducedMotion ? 0 : activePhase === 3 ? 0 : 0.25}
-              d="M 500 260 C 600 260, 640 200, 770 198"
-              fill="none"
-              stroke="#2E8B6E"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-            />
-          </svg>
-
-          {/* Animated collaborative cursor pills */}
+        <div className="p-3 sm:p-5">
+          {/* 4 clickable phase pills with scaleX progress bars */}
           <div
-            ref={cursorCrawlerRef}
-            aria-hidden="true"
-            style={{
-              left: `${currentPhase.cursorCrawler.x}%`,
-              top: `${currentPhase.cursorCrawler.y}%`,
-            }}
-            className="pointer-events-none absolute z-20 hidden -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 rounded-full border border-[#B6DFCD] bg-[#EAF6F0]/95 px-2.5 py-1 text-[11px] font-medium text-[#1E6B52] shadow-sm backdrop-blur-xs sm:inline-flex"
+            role="tablist"
+            aria-label="Discovery and triage stages"
+            className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4"
           >
-            <span className="h-2 w-2 rounded-full bg-[#2E8B6E]" />
-            <span>Reader SP · Crawler</span>
-          </div>
-
-          <div
-            ref={cursorSecOpsRef}
-            aria-hidden="true"
-            style={{
-              left: `${currentPhase.cursorSecOps.x}%`,
-              top: `${currentPhase.cursorSecOps.y}%`,
-            }}
-            className="pointer-events-none absolute z-20 hidden -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 rounded-full border border-[#F4CBB7] bg-[#FDF0E9]/95 px-2.5 py-1 text-[11px] font-medium text-[#A8471E] shadow-sm backdrop-blur-xs sm:inline-flex"
-          >
-            <span className="h-2 w-2 rounded-full bg-[#E06D3B]" />
-            <span>SecOps · Triage</span>
-          </div>
-
-          {/* Stage top summary + studio deep link */}
-          <div className="relative z-10 flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
-            <div className="max-w-xl rounded-2xl border border-[#EAE2D6]/90 bg-white/90 p-4 backdrop-blur-sm">
-              <div className="flex items-center gap-2">
-                <span className="rounded-full bg-[#F5EFE6] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#57524C]">
-                  {currentPhase.tag}
-                </span>
-                <span className="text-xs text-[#736D66]">
-                  {isPaused ? 'Paused for inspection' : 'Live sequence'}
-                </span>
-              </div>
-              <h3 className="mt-2 text-lg font-semibold text-[#1A1816]">{currentPhase.title}</h3>
-              <p className="mt-1 text-sm leading-relaxed text-[#57524C]">{currentPhase.summary}</p>
-            </div>
-
-            {/* Two pointer-draggable floating telemetry cards */}
-            <div className="flex flex-wrap items-start gap-3">
-              <div
-                onPointerDown={(e) => handleCardPointerDown('posture', e)}
-                onPointerMove={(e) => handleCardPointerMove('posture', e)}
-                onPointerUp={(e) => handleCardPointerUp('posture', e)}
-                onPointerCancel={(e) => handleCardPointerUp('posture', e)}
-                data-cursor-label="Drag card"
-                data-cursor-tone="mint"
-                style={{
-                  transform: `translate3d(${cardOffsets.posture.x}px, ${cardOffsets.posture.y}px, 0)`,
-                }}
-                className="w-56 touch-none select-none cursor-grab active:cursor-grabbing rounded-2xl border border-[#DFD7CA] bg-white/95 p-3.5 shadow-[0_8px_22px_-10px_oklch(0.25_0.03_260/0.14)] backdrop-blur-xs"
-              >
-                <div className="flex items-center justify-between text-[11px] text-[#736D66]">
-                  <span className="font-mono font-medium">Reader SP · Live posture</span>
-                  <GripVertical className="h-3.5 w-3.5 text-[#9C948A]" />
-                </div>
-                <div className="mt-2 flex items-baseline justify-between">
-                  <span className="text-2xl font-semibold text-[#1A1816] tabular-nums">
-                    {totalWorkloads} assets
-                  </span>
-                  <span className="rounded-full bg-[#EAF6F0] px-2 py-0.5 font-mono text-[11px] font-medium text-[#1E6B52] tabular-nums">
-                    Score {riskScore}
-                  </span>
-                </div>
-                <div className="mt-2 flex items-center justify-between border-t border-[#F0EAE1] pt-2 font-mono text-[10.5px] text-[#57524C]">
-                  <span>DataActions: []</span>
-                  <span className="tabular-nums">{shadowCount} shadow</span>
-                </div>
-              </div>
-
-              <div
-                onPointerDown={(e) => handleCardPointerDown('signal', e)}
-                onPointerMove={(e) => handleCardPointerMove('signal', e)}
-                onPointerUp={(e) => handleCardPointerUp('signal', e)}
-                onPointerCancel={(e) => handleCardPointerUp('signal', e)}
-                data-cursor-label="Drag card"
-                data-cursor-tone="rose"
-                style={{
-                  transform: `translate3d(${cardOffsets.signal.x}px, ${cardOffsets.signal.y}px, 0)`,
-                }}
-                className="w-60 touch-none select-none cursor-grab active:cursor-grabbing rounded-2xl border border-[#EACFD3] bg-white/95 p-3.5 shadow-[0_8px_22px_-10px_oklch(0.25_0.03_260/0.14)] backdrop-blur-xs"
-              >
-                <div className="flex items-center justify-between text-[11px] text-[#736D66]">
-                  <span className="font-mono font-medium text-[#B33F4F]">Active signal · Port 443</span>
-                  <GripVertical className="h-3.5 w-3.5 text-[#9C948A]" />
-                </div>
-                <div className="mt-2 font-mono text-xs font-semibold text-[#1A1816]">
-                  ca-stealth-shadow-bot
-                </div>
-                <div className="mt-1 flex items-center gap-1.5 text-xs text-[#57524C]">
-                  <Network className="h-3.5 w-3.5 text-[#B33F4F]" />
-                  <span className="font-mono">api.groq.com:443</span>
-                </div>
-                <div className="mt-2 flex items-center justify-between border-t border-[#F6ECEE] pt-2 text-[11px] text-[#736D66]">
-                  <span className="inline-flex items-center gap-1 text-[#B33F4F]">
-                    <EyeOff className="h-3 w-3" /> App Insights off
-                  </span>
-                  <span className="font-mono tabular-nums">CRITICAL · 82</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Phase-specific causal showcase body */}
-          <div className="relative z-10 mt-6">
-            {activePhase === 0 && (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                <div className="rounded-2xl border border-[#EAE2D6] bg-white/92 p-4">
-                  <div className="font-mono text-[11px] text-[#736D66]">Subscription scope</div>
-                  <div className="mt-1.5 text-sm font-semibold text-[#1A1816]">rg-aispm-demo</div>
-                  <p className="mt-1 text-xs leading-relaxed text-[#57524C]">
-                    ARM Resource Graph inventories Container Apps, App Services, and Cognitive
-                    Services under a single read-only principal.
-                  </p>
-                </div>
-
-                <div className="rounded-2xl border border-[#F0D5C6] bg-white/95 p-4">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-[11px] font-medium text-[#A8471E]">
-                      Over-privileged identity
-                    </span>
-                    <span className="rounded-full bg-[#FCEAE4] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#A8382B] tabular-nums">
-                      CRITICAL · 98
-                    </span>
-                  </div>
-                  <div className="mt-1.5 text-sm font-semibold text-[#1A1816]">
-                    ca-ops-triage-crew
-                  </div>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    <span className="rounded-lg border border-[#F3C8C2] bg-[#FFF2F0] px-2 py-0.5 text-[11px] font-medium text-[#9B2F25]">
-                      Storage Blob Data Contributor
-                    </span>
-                    <span className="rounded-lg border border-[#F3C8C2] bg-[#FFF2F0] px-2 py-0.5 text-[11px] font-medium text-[#9B2F25]">
-                      Cognitive Services Contributor
-                    </span>
-                  </div>
-                </div>
-
-                <div className="rounded-2xl border border-[#EAE2D6] bg-white/92 p-4">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-[11px] text-[#736D66]">Key auth check</span>
-                    <span className="rounded-full bg-[#FDF3E3] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#945618] tabular-nums">
-                      GUARDED · 28
-                    </span>
-                  </div>
-                  <div className="mt-1.5 text-sm font-semibold text-[#1A1816]">
-                    aoai-aispm-a1b2c3
-                  </div>
-                  <p className="mt-1.5 font-mono text-[11px] text-[#57524C]">
-                    disableLocalAuth: false
-                  </p>
-                  <p className="mt-1 text-xs text-[#57524C]">
-                    Static API keys remain active alongside Entra ID tokens.
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {activePhase === 1 && (
-              <div className="rounded-2xl border border-[#DFD6EE] bg-white/94 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFEAF6] pb-3">
-                  <div className="flex items-center gap-2">
-                    <Activity className="h-4 w-4 text-[#7C5CBF]" />
-                    <span className="font-mono text-xs font-semibold text-[#1A1816]">
-                      conv_ops_003 · OpsTriageOrchestrator
-                    </span>
-                  </div>
-                  <span className="rounded-full bg-[#FCEAE4] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#A8382B] tabular-nums">
-                    13 spans · retry cascade
-                  </span>
-                </div>
-
-                <div className="mt-4 flex flex-wrap items-center gap-2.5">
-                  <div className="rounded-xl border border-[#E2D9F3] bg-[#F7F4FC] px-3 py-2">
-                    <div className="font-mono text-[10px] text-[#6B50A3]">invoke_agent</div>
-                    <div className="text-xs font-semibold text-[#1A1816]">PlannerAgent</div>
-                    <div className="font-mono text-[10px] text-[#736D66]">gpt-4.1-mini</div>
-                  </div>
-                  <ArrowRight className="h-4 w-4 shrink-0 text-[#8F7BB8]" />
-                  <div className="rounded-xl border border-[#E2D9F3] bg-[#F7F4FC] px-3 py-2">
-                    <div className="font-mono text-[10px] text-[#6B50A3]">execute_tool</div>
-                    <div className="text-xs font-semibold text-[#1A1816]">SqlAnalystAgent</div>
-                    <div className="font-mono text-[10px] text-[#9B2F25]">run_sql_query()</div>
-                  </div>
-                  <ArrowRight className="h-4 w-4 shrink-0 text-[#8F7BB8]" />
-                  <div className="rounded-xl border border-[#F3C8C2] bg-[#FFF2F0] px-3 py-2">
-                    <div className="font-mono text-[10px] text-[#A8382B]">execute_tool</div>
-                    <div className="text-xs font-semibold text-[#1A1816]">ShellExecutorAgent</div>
-                    <div className="font-mono text-[10px] text-[#9B2F25]">
-                      exec_shell_diagnostic()
-                    </div>
-                  </div>
-                  <ArrowRight className="h-4 w-4 shrink-0 text-[#8F7BB8]" />
-                  <div className="rounded-xl border border-[#E8D5C4] bg-[#FDF5EE] px-3 py-2">
-                    <div className="font-mono text-[10px] text-[#A8471E]">External egress</div>
-                    <div className="text-xs font-semibold text-[#1A1816]">api.groq.com</div>
-                    <div className="font-mono text-[10px] text-[#736D66]">openai/gpt-oss-20b</div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {activePhase === 2 && (
-              <div className="rounded-2xl border border-[#EDD0D4] bg-white/94 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F5E6E8] pb-3">
-                  <div className="flex items-center gap-2">
-                    <ShieldAlert className="h-4 w-4 text-[#C94A5A]" />
-                    <span className="text-sm font-semibold text-[#1A1816]">
-                      Un-instrumented egress correlated via VNet flow logs & TLS SNI
-                    </span>
-                  </div>
-                  <span className="rounded-full bg-[#FBE9EC] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#A43343]">
-                    DISABLE_APP_INSIGHTS=true
-                  </span>
-                </div>
-
-                <div className="mt-3 overflow-x-auto">
-                  <table className="w-full min-w-[560px] text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-[#F1ECE6] text-[#736D66]">
-                        <th className="py-2 pr-4 font-medium">Workload</th>
-                        <th className="py-2 pr-4 font-medium">App Insights</th>
-                        <th className="py-2 pr-4 font-medium">Destination TLS SNI</th>
-                        <th className="py-2 pr-4 font-medium">Port</th>
-                        <th className="py-2 font-medium">Log source</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#F4EFE9] font-mono text-[11.5px] text-[#1A1816]">
-                      <tr>
-                        <td className="py-2.5 pr-4 font-semibold">ca-stealth-shadow-bot</td>
-                        <td className="py-2.5 pr-4 text-[#B33F4F]">Disabled</td>
-                        <td className="py-2.5 pr-4 font-semibold text-[#B33F4F]">api.groq.com</td>
-                        <td className="py-2.5 pr-4 tabular-nums">443</td>
-                        <td className="py-2.5 text-[#57524C]">NTANetAnalytics · VNet Flow</td>
-                      </tr>
-                      <tr>
-                        <td className="py-2.5 pr-4 font-semibold">app-contract-shadow-a1b2c3</td>
-                        <td className="py-2.5 pr-4 text-[#2E8B6E]">Enabled</td>
-                        <td className="py-2.5 pr-4 font-semibold text-[#A8471E]">api.groq.com</td>
-                        <td className="py-2.5 pr-4 tabular-nums">443</td>
-                        <td className="py-2.5 text-[#57524C]">AppDependencies + VNet Flow</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-
-            {activePhase === 3 && (
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-                <div className="rounded-2xl border border-[#CFE4DA] bg-white/94 p-4 lg:col-span-5">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[#1E6B52]">
-                    <ShieldCheck className="h-4 w-4" />
-                    <span>Framework controls mapped</span>
-                  </div>
-                  <div className="mt-3 flex flex-wrap gap-1.5 font-mono text-[11px]">
-                    <span className="rounded-lg border border-[#F3C8C2] bg-[#FFF2F0] px-2 py-1 text-[#9B2F25]">
-                      OWASP ASI02 · Tool misuse
-                    </span>
-                    <span className="rounded-lg border border-[#F3C8C2] bg-[#FFF2F0] px-2 py-1 text-[#9B2F25]">
-                      OWASP ASI03 · Identity abuse
-                    </span>
-                    <span className="rounded-lg border border-[#E2D9F3] bg-[#F7F4FC] px-2 py-1 text-[#6B50A3]">
-                      OWASP LLM06 · Excessive agency
-                    </span>
-                    <span className="rounded-lg border border-[#CFE4DA] bg-[#EAF6F0] px-2 py-1 text-[#1E6B52]">
-                      MITRE AML.T0061 · Shadow egress
-                    </span>
-                  </div>
-                </div>
-
-                <div className="rounded-2xl border border-[#CFE4DA] bg-[#1F2421] p-4 text-[#F3F1ED] lg:col-span-7">
+            {PHASES.map((phase, idx) => {
+              const isActive = idx === activePhase
+              return (
+                <button
+                  key={phase.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => handlePhaseSelect(idx)}
+                  className={`group relative overflow-hidden rounded-2xl border px-3.5 py-3 text-left transition ${
+                    isActive
+                      ? 'border-white/[0.12] bg-[#252525] text-[#F0F0EF]'
+                      : 'border-white/[0.06] bg-[#1C1C1C] text-[#9B9A97] hover:bg-[#232323] hover:text-[#E6E6E5]'
+                  }`}
+                >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-mono text-[11px] text-[#A8DFC6]">
-                      <Terminal className="h-3.5 w-3.5" />
-                      <span>Scoped Azure CLI fix</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleCopyCli}
-                      className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-white/20"
-                    >
-                      {copiedCli ? (
-                        <>
-                          <Check className="h-3 w-3 text-[#7ED9B4]" />
-                          <span>Copied</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          <span>Copy az command</span>
-                        </>
-                      )}
-                    </button>
+                    <span className="font-sans text-[11px] font-medium tracking-[-0.01em] text-[#9B9A97] tabular-nums">
+                      {phase.tag}
+                    </span>
+                    <span
+                      className={`h-2 w-2 rounded-full transition-opacity ${phase.accentDot} ${
+                        isActive ? 'opacity-100' : 'opacity-35'
+                      }`}
+                    />
                   </div>
-                  <pre className="mt-2.5 overflow-x-auto font-mono text-[11.5px] leading-relaxed text-[#E7E3DC]">
-                    <code>{CLI_FIX_COMMAND}</code>
-                  </pre>
+                  <div className="mt-1 text-sm font-semibold text-[#F0F0EF]">{phase.title}</div>
+                  <div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-[#2F2F2F]">
+                    <div
+                      ref={(el) => {
+                        progressRefs.current[idx] = el
+                      }}
+                      style={{
+                        transform:
+                          idx < activePhase
+                            ? 'scaleX(1)'
+                            : idx === activePhase && prefersReducedMotion
+                              ? 'scaleX(1)'
+                              : 'scaleX(0)',
+                        transformOrigin: 'left center',
+                      }}
+                      className={`h-full w-full rounded-full ${phase.accentDot}`}
+                    />
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+
+          {/* Main choreographed visual stage */}
+          <div className="canvas-dots relative mt-4 min-h-[400px] overflow-hidden rounded-2xl border border-white/[0.08] bg-[#191919] p-5 sm:p-7">
+            {/* SVG pathLength="1" draw-on connectors */}
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 960 360"
+              preserveAspectRatio="none"
+              className="pointer-events-none absolute inset-0 h-full w-full"
+            >
+              <path
+                d="M 150 118 C 280 118, 290 94, 430 94"
+                fill="none"
+                stroke="rgba(255, 255, 255, 0.12)"
+                strokeWidth="2"
+              />
+              <path
+                ref={(el) => {
+                  connectorRefs.current[0] = el
+                }}
+                pathLength="1"
+                strokeDasharray="1"
+                strokeDashoffset={prefersReducedMotion ? 0 : activePhase === 0 ? 0 : 0.25}
+                d="M 150 118 C 280 118, 290 94, 430 94"
+                fill="none"
+                stroke="#FFA344"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+
+              <path
+                d="M 430 130 C 550 130, 560 155, 690 155"
+                fill="none"
+                stroke="rgba(255, 255, 255, 0.12)"
+                strokeWidth="2"
+              />
+              <path
+                ref={(el) => {
+                  connectorRefs.current[1] = el
+                }}
+                pathLength="1"
+                strokeDasharray="1"
+                strokeDashoffset={prefersReducedMotion ? 0 : activePhase === 1 ? 0 : 0.25}
+                d="M 430 130 C 550 130, 560 155, 690 155"
+                fill="none"
+                stroke="#9A6DD7"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+
+              <path
+                d="M 190 232 C 340 232, 420 264, 650 240"
+                fill="none"
+                stroke="rgba(255, 255, 255, 0.12)"
+                strokeWidth="2"
+              />
+              <path
+                ref={(el) => {
+                  connectorRefs.current[2] = el
+                }}
+                pathLength="1"
+                strokeDasharray="1"
+                strokeDashoffset={prefersReducedMotion ? 0 : activePhase === 2 ? 0 : 0.25}
+                d="M 190 232 C 340 232, 420 264, 650 240"
+                fill="none"
+                stroke="#FF7369"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+
+              <path
+                d="M 500 260 C 600 260, 640 200, 770 198"
+                fill="none"
+                stroke="rgba(255, 255, 255, 0.12)"
+                strokeWidth="2"
+              />
+              <path
+                ref={(el) => {
+                  connectorRefs.current[3] = el
+                }}
+                pathLength="1"
+                strokeDasharray="1"
+                strokeDashoffset={prefersReducedMotion ? 0 : activePhase === 3 ? 0 : 0.25}
+                d="M 500 260 C 600 260, 640 200, 770 198"
+                fill="none"
+                stroke="#4DAB9A"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+            </svg>
+
+            {/* Stage top summary + 2 pointer-draggable floating telemetry cards */}
+            <div className="relative z-10 flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
+              <div className="max-w-xl rounded-2xl border border-white/[0.09] bg-[#202020]/95 p-4 backdrop-blur-sm">
+                <div className="flex items-center gap-2">
+                  <span className="rounded-full border border-white/[0.08] bg-[#2A2A29] px-2.5 py-0.5 font-sans text-[11px] font-medium tracking-[-0.01em] text-[#E6E6E5]">
+                    {currentPhase.tag}
+                  </span>
+                  <span className="text-xs text-[#9B9A97]">
+                    {isPaused ? 'Paused for inspection' : 'Live sequence'}
+                  </span>
+                </div>
+                <h3 className="mt-2 text-lg font-semibold text-[#F0F0EF]">{currentPhase.title}</h3>
+                <p className="mt-1 text-sm leading-relaxed text-[#9B9A97]">{currentPhase.summary}</p>
+              </div>
+
+              {/* Two pointer-draggable floating telemetry cards */}
+              <div className="flex flex-wrap items-start gap-3">
+                <div
+                  onPointerDown={(e) => handleCardPointerDown('posture', e)}
+                  onPointerMove={(e) => handleCardPointerMove('posture', e)}
+                  onPointerUp={(e) => handleCardPointerUp('posture', e)}
+                  onPointerCancel={(e) => handleCardPointerUp('posture', e)}
+                  data-cursor-label="Drag card"
+                  data-cursor-tone="mint"
+                  style={{
+                    transform: `translate3d(${cardOffsets.posture.x}px, ${cardOffsets.posture.y}px, 0)`,
+                  }}
+                  className="w-56 touch-none select-none cursor-grab active:cursor-grabbing rounded-2xl border border-white/[0.12] bg-[#252525]/95 p-3.5 text-[#E6E6E5] shadow-[0_14px_30px_-14px_rgba(0,0,0,0.6)] backdrop-blur-xs"
+                >
+                  <div className="flex items-center justify-between text-[11px] text-[#9B9A97]">
+                    <span className="font-sans font-medium tracking-[-0.01em]">
+                      Reader SP · Live posture
+                    </span>
+                    <GripVertical className="h-3.5 w-3.5 text-[#6E6D6A]" />
+                  </div>
+                  {posture ? (
+                    <>
+                      <div className="mt-2 flex items-baseline justify-between">
+                        <span className="font-display text-2xl font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
+                          {posture.total_workloads} assets
+                        </span>
+                        <span className="rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-2 py-0.5 font-sans text-[11px] font-semibold text-[#4DAB9A] tabular-nums">
+                          Score {posture.org_risk_score}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex items-center justify-between border-t border-white/[0.08] pt-2 text-[10.5px] text-[#9B9A97]">
+                        <span className="font-mono">{dataActionsLabel}</span>
+                        <span className="font-sans font-medium tabular-nums">
+                          {posture.shadow_count} shadow
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="mt-2.5 space-y-2">
+                      <ShimmerLine className="h-6 w-28" />
+                      <ShimmerLine className="h-3 w-40" />
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  onPointerDown={(e) => handleCardPointerDown('signal', e)}
+                  onPointerMove={(e) => handleCardPointerMove('signal', e)}
+                  onPointerUp={(e) => handleCardPointerUp('signal', e)}
+                  onPointerCancel={(e) => handleCardPointerUp('signal', e)}
+                  data-cursor-label="Drag card"
+                  data-cursor-tone="rose"
+                  style={{
+                    transform: `translate3d(${cardOffsets.signal.x}px, ${cardOffsets.signal.y}px, 0)`,
+                  }}
+                  className="w-60 touch-none select-none cursor-grab active:cursor-grabbing rounded-2xl border border-white/[0.12] bg-[#252525]/95 p-3.5 text-[#E6E6E5] shadow-[0_14px_30px_-14px_rgba(0,0,0,0.6)] backdrop-blur-xs"
+                >
+                  <div className="flex items-center justify-between text-[11px] text-[#9B9A97]">
+                    <span className="font-sans font-medium tracking-[-0.01em] text-[#FF7369]">
+                      Active signal · Port 443
+                    </span>
+                    <GripVertical className="h-3.5 w-3.5 text-[#6E6D6A]" />
+                  </div>
+                  {activeSignalWorkload ? (
+                    <>
+                      <div className="mt-2 truncate font-sans text-[12.5px] font-semibold tracking-[-0.015em] text-[#F0F0EF]">
+                        {activeSignalWorkload.name}
+                      </div>
+                      <div className="mt-1 flex items-center gap-1.5 text-xs text-[#9B9A97]">
+                        <Network className="h-3.5 w-3.5 shrink-0 text-[#FF7369]" />
+                        <span
+                          className={`truncate ${
+                            activeSignalHost ? 'font-mono text-[11px] text-[#E6E6E5]' : 'font-sans'
+                          }`}
+                        >
+                          {activeSignalHost
+                            ? `${activeSignalHost}:443`
+                            : formatKindLabel(activeSignalWorkload)}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex items-center justify-between border-t border-white/[0.08] pt-2 text-[11px] text-[#9B9A97]">
+                        <span className="inline-flex items-center gap-1 text-[#FF7369]">
+                          <EyeOff className="h-3 w-3" />
+                          {activeSignalWorkload.app_insights_enabled
+                            ? 'Telemetry on'
+                            : 'App Insights off'}
+                        </span>
+                        <span className="font-sans font-semibold text-[#E6E6E5] tabular-nums">
+                          {activeSignalWorkload.risk_level} · {activeSignalWorkload.risk_score}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="mt-2.5 space-y-2">
+                      <ShimmerLine className="h-4 w-36" />
+                      <ShimmerLine className="h-3 w-28" />
+                    </div>
+                  )}
                 </div>
               </div>
-            )}
+            </div>
 
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-xs text-[#57524C]">
-                Live data hydrated from <code className="font-mono">rg-aispm-demo</code>{' '}
-                telemetry.
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  onEnterStudio(
-                    activePhase === 1 || activePhase === 2
-                      ? 'xray'
-                      : activePhase === 3
-                        ? 'remediation'
-                        : 'topology',
-                    activePhase === 2 ? 'ca-stealth-shadow-bot' : 'ca-ops-triage-crew'
-                  )
-                }
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#1A1816] px-4 py-2 text-xs font-semibold text-[#FAF8F5] transition hover:bg-[#322E2A]"
-              >
-                <span>Inspect this phase in studio</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
+            {/* Phase-specific live causal showcase body */}
+            <div className="relative z-10 mt-6">
+              {!posture ? (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  {[0, 1, 2].map((slot) => (
+                    <div
+                      key={slot}
+                      className="space-y-2.5 rounded-2xl border border-white/[0.08] bg-[#202020] p-4"
+                    >
+                      <ShimmerLine className="h-3 w-24" />
+                      <ShimmerLine className="h-4 w-40" />
+                      <ShimmerLine className="h-3 w-full" />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  {activePhase === 0 && (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                      <div className="rounded-2xl border border-white/[0.08] bg-[#202020] p-4">
+                        <div className="font-sans text-[11px] font-medium text-[#9B9A97]">
+                          Subscription scope
+                        </div>
+                        <div className="mt-1.5 font-sans text-sm font-semibold tracking-[-0.015em] text-[#F0F0EF]">
+                          {posture.resource_group}
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-[#9B9A97]">
+                          ARM Resource Graph inventoried{' '}
+                          <span className="font-semibold text-[#E6E6E5] tabular-nums">
+                            {posture.total_workloads}
+                          </span>{' '}
+                          AI workloads in{' '}
+                          <span className="font-sans font-medium text-[#E6E6E5]">
+                            {posture.location}
+                          </span>{' '}
+                          under one read-only principal.
+                        </p>
+                      </div>
+
+                      {derived.rbacWorkload && (
+                        <div className="rounded-2xl border border-[#FFA344]/25 bg-[#202020] p-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-sans text-[11px] font-medium text-[#FFA344]">
+                              Identity blast radius
+                            </span>
+                            <span className="rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2 py-0.5 font-sans text-[10px] font-semibold text-[#FF7369] tabular-nums">
+                              {derived.rbacWorkload.risk_level} · {derived.rbacWorkload.risk_score}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 truncate font-sans text-sm font-semibold tracking-[-0.015em] text-[#F0F0EF]">
+                            {derived.rbacWorkload.name}
+                          </div>
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {(derived.rbacWorkload.managed_identity_roles || [])
+                              .slice(0, 2)
+                              .map((role, i) => (
+                                <span
+                                  key={`${role.role_name}-${i}`}
+                                  className={`rounded-lg border px-2 py-0.5 text-[11px] font-medium ${
+                                    role.is_privileged
+                                      ? 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]'
+                                      : 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]'
+                                  }`}
+                                >
+                                  {role.role_name}
+                                </span>
+                              ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {derived.keyAuthWorkload && (
+                        <div className="rounded-2xl border border-white/[0.08] bg-[#202020] p-4">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-sans text-[11px] font-medium text-[#9B9A97]">
+                              Control plane check
+                            </span>
+                            <span className="rounded-full border border-[#FFA344]/25 bg-[#3F2A1D] px-2 py-0.5 font-sans text-[10px] font-semibold text-[#FFA344] tabular-nums">
+                              {derived.keyAuthWorkload.risk_level} ·{' '}
+                              {derived.keyAuthWorkload.risk_score}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 truncate font-sans text-sm font-semibold tracking-[-0.015em] text-[#F0F0EF]">
+                            {derived.keyAuthWorkload.name}
+                          </div>
+                          <p
+                            className={`mt-1.5 text-[11px] text-[#E6E6E5] ${
+                              derived.keyAuthWorkload.local_auth_enabled === true
+                                ? 'font-mono'
+                                : 'font-sans font-medium'
+                            }`}
+                          >
+                            {derived.keyAuthWorkload.local_auth_enabled === true
+                              ? 'disableLocalAuth: false'
+                              : formatKindLabel(derived.keyAuthWorkload)}
+                          </p>
+                          <p className="mt-1 text-xs text-[#9B9A97]">
+                            {derived.keyAuthWorkload.local_auth_enabled === true
+                              ? 'Static API keys remain active alongside Entra ID tokens.'
+                              : `${derived.keyAuthWorkload.discovery_sources?.join(' · ') || 'ARM inventory'}`}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {activePhase === 1 && (
+                    <div className="rounded-2xl border border-white/[0.09] bg-[#202020] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+                        <div className="flex items-center gap-2">
+                          <Activity className="h-4 w-4 text-[#9A6DD7]" />
+                          <span className="font-sans text-xs font-semibold tracking-[-0.015em] text-[#F0F0EF]">
+                            {derived.latestTrace ? (
+                              <>
+                                <span className="font-mono font-medium text-[#9B9A97]">
+                                  {derived.latestTrace.conversation_id}
+                                </span>{' '}
+                                · {derived.agentWorkload?.name}
+                              </>
+                            ) : (
+                              derived.agentWorkload?.name || 'Agent telemetry'
+                            )}
+                          </span>
+                        </div>
+                        {derived.latestTrace && (
+                          <span className="rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2.5 py-0.5 font-sans text-[11px] font-medium text-[#FF7369] tabular-nums">
+                            {derived.latestTrace.span_count} spans
+                            {derived.latestTrace.is_runaway_loop ? ' · retry cascade' : ''}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                        {derived.traceSteps.map((step, i) => (
+                          <React.Fragment key={`${step.operation}-${step.title}-${i}`}>
+                            <div
+                              className={`rounded-xl border px-3 py-2 ${
+                                step.isTool
+                                  ? 'border-[#FF7369]/25 bg-[#2A1D1E]'
+                                  : 'border-[#9A6DD7]/25 bg-[#252525]'
+                              }`}
+                            >
+                              <div
+                                className={`font-mono text-[10px] ${
+                                  step.isTool ? 'text-[#FF7369]' : 'text-[#9A6DD7]'
+                                }`}
+                              >
+                                {step.operation}
+                              </div>
+                              <div className="text-xs font-semibold text-[#F0F0EF]">{step.title}</div>
+                              {step.meta && (
+                                <div className="font-mono text-[10px] text-[#9B9A97]">
+                                  {step.meta}
+                                </div>
+                              )}
+                            </div>
+                            {i < derived.traceSteps.length - 1 && (
+                              <ArrowRight className="h-4 w-4 shrink-0 text-[#6E6D6A]" />
+                            )}
+                          </React.Fragment>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activePhase === 2 && (
+                    <div className="rounded-2xl border border-white/[0.09] bg-[#202020] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+                        <div className="flex items-center gap-2">
+                          <ShieldAlert className="h-4 w-4 text-[#FF7369]" />
+                          <span className="text-sm font-semibold text-[#F0F0EF]">
+                            Egress correlated via VNet flow logs & TLS SNI
+                          </span>
+                        </div>
+                        {derived.stealthWorkload && !derived.stealthWorkload.app_insights_enabled && (
+                          <span className="rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2.5 py-0.5 font-sans text-[11px] font-medium text-[#FF7369]">
+                            App Insights disabled on {derived.stealthWorkload.name}
+                          </span>
+                        )}
+                      </div>
+
+                      {derived.networkRows.length > 0 ? (
+                        <div className="mt-3 overflow-x-auto rounded-xl border border-white/[0.08]">
+                          <table className="w-full min-w-[560px] text-left text-xs">
+                            <thead className="bg-[#161616]">
+                              <tr className="border-b border-white/[0.08] text-[#9B9A97]">
+                                <th className="px-3 py-2 font-medium">Workload</th>
+                                <th className="px-3 py-2 font-medium">App Insights</th>
+                                <th className="px-3 py-2 font-medium">Destination TLS SNI</th>
+                                <th className="px-3 py-2 font-medium">Port</th>
+                                <th className="px-3 py-2 font-medium">Log source</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-white/[0.06] bg-[#202020] font-sans text-xs text-[#E6E6E5]">
+                              {derived.networkRows.map((row) => (
+                                <tr key={row.workloadId}>
+                                  <td className="px-3 py-2.5 font-semibold tracking-[-0.015em] text-[#F0F0EF]">
+                                    {row.workloadName}
+                                  </td>
+                                  <td
+                                    className={`px-3 py-2.5 font-medium ${
+                                      row.appInsightsEnabled ? 'text-[#4DAB9A]' : 'text-[#FF7369]'
+                                    }`}
+                                  >
+                                    {row.appInsightsEnabled ? 'Enabled' : 'Disabled'}
+                                  </td>
+                                  <td className="px-3 py-2.5 font-mono text-[11.5px] font-semibold text-[#FF7369]">
+                                    {row.tlsSni}
+                                  </td>
+                                  <td className="px-3 py-2.5 font-mono text-[11.5px] tabular-nums">
+                                    {row.dstPort}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-[#9B9A97]">{row.sourceTable}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      ) : (
+                        <p className="mt-3 text-xs text-[#9B9A97]">
+                          Zero unapproved port-443 external AI flows observed in this crawl.
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {activePhase === 3 && (
+                    <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+                      <div className="rounded-2xl border border-white/[0.09] bg-[#202020] p-4 lg:col-span-5">
+                        <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#4DAB9A]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <ShieldCheck className="h-4 w-4" />
+                            <span>Framework controls mapped</span>
+                          </span>
+                          <span className="font-sans text-[11px] font-medium text-[#9B9A97] tabular-nums">
+                            {derived.failingCount} findings
+                          </span>
+                        </div>
+                        <div className="mt-3 flex flex-wrap gap-1.5 font-mono text-[11px]">
+                          {derived.frameworkTags.map((tag) => (
+                            <span
+                              key={tag.label}
+                              className={`rounded-lg border px-2 py-1 ${
+                                tag.tone === 'rose'
+                                  ? 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]'
+                                  : tag.tone === 'lavender'
+                                    ? 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]'
+                                    : 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]'
+                              }`}
+                            >
+                              {tag.label}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="rounded-2xl border border-white/[0.09] bg-[#161616] p-4 text-[#E6E6E5] lg:col-span-7">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-sans text-[11px] font-medium text-[#4DAB9A]">
+                            <Terminal className="h-3.5 w-3.5" />
+                            <span>
+                              {derived.cliFinding
+                                ? `Scoped Azure CLI fix · ${derived.cliFinding.workloadName}`
+                                : 'Scoped Azure CLI fix'}
+                            </span>
+                          </div>
+                          {derived.cliFinding?.remediation_cli && (
+                            <button
+                              type="button"
+                              onClick={handleCopyCli}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.10] bg-[#252525] px-2.5 py-1 text-[11px] font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+                            >
+                              {copiedCli ? (
+                                <>
+                                  <Check className="h-3 w-3 text-[#4DAB9A]" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>Copy az command</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                        <pre className="mt-2.5 overflow-x-auto font-mono text-[11.5px] leading-relaxed text-[#E6E6E5]">
+                          <code>
+                            {derived.cliFinding?.remediation_cli ||
+                              'No failing CLI remediations queued in the current posture.'}
+                          </code>
+                        </pre>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                <span className="text-xs text-[#9B9A97]">
+                  {posture ? (
+                    <>
+                      Live data hydrated from{' '}
+                      <span className="font-sans font-medium text-[#E6E6E5]">
+                        {posture.resource_group}
+                      </span>{' '}
+                      telemetry.
+                    </>
+                  ) : (
+                    'Waiting for live Azure Reader crawl…'
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onEnterStudio(inspectTargetTab, inspectTargetWorkloadId)}
+                  className="landing-cta-primary inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold"
+                >
+                  <span>
+                    {activePhase === 0
+                      ? 'Open Discovery Topology'
+                      : activePhase === 1
+                        ? 'Inspect Agent Spans in X-Ray'
+                        : activePhase === 2
+                          ? 'Inspect Port-443 Flows in X-Ray'
+                          : 'Open MITRE & OWASP Matrix'}
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           </div>
         </div>
