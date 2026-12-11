@@ -15,18 +15,45 @@ from pathlib import Path
 from azure.identity import ClientSecretCredential
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-CACHE_FILE = Path(__file__).resolve().parent / "cache" / "latest_scan.json"
 
 
-def load_env(env_path: Path = ROOT_DIR / ".env") -> None:
-    if not env_path.exists():
+def _is_repo_checkout() -> bool:
+    return (ROOT_DIR / "connector").is_dir() and (ROOT_DIR / "frontend").is_dir()
+
+
+DEFAULT_DATA_DIR = (
+    Path(__file__).resolve().parent / "cache"
+    if _is_repo_checkout()
+    else Path(os.getenv("AISPM_DATA_DIR", Path.home() / ".azure-aispm"))
+)
+CACHE_FILE = DEFAULT_DATA_DIR / "latest_scan.json"
+HISTORY_DB_FILE = DEFAULT_DATA_DIR / "scan_history.sqlite3"
+
+
+def load_env(env_path: Path | None = None) -> None:
+    candidates: list[Path] = []
+    if env_path is not None:
+        candidates.append(Path(env_path))
+    else:
+        env_override = os.getenv("AISPM_ENV_FILE", "").strip()
+        if env_override:
+            candidates.append(Path(env_override))
+        candidates.append(Path.cwd() / ".env")
+        if _is_repo_checkout():
+            candidates.append(ROOT_DIR / ".env")
+
+    chosen = next((p for p in candidates if p.is_file()), None)
+    if chosen is None:
         return
-    for line in env_path.read_text().splitlines():
+
+    for line in chosen.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ[k.strip()] = v.strip()
+        key = k.strip()
+        if not os.environ.get(key):
+            os.environ[key] = v.strip()
 
 
 @dataclass(frozen=True)
