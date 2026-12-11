@@ -19,14 +19,42 @@ An end-to-end **AI Security Posture Management (AI-SPM)** and **Agentic Runtime 
 3. **TangySauce Governance Studio (`frontend/`):**
    - React + Vite + Tailwind UI on `:5173` featuring an interactive landing walkthrough and a 4-tab studio: **Triage Overview**, **Interactive Topology**, **Behavior X-Ray**, and **Remediation Board**, alongside a live `Reader` RBAC proof modal and `Cmd+K` command palette.
 
-## Quick Start
+## Install & Run as a Python / PyPI CLI (`aispm`)
+
+You can install the Read-Only Connector + compiled Governance Studio UI as a standalone Python package (`azure-aispm`):
+
+```bash
+# Install from PyPI (or build locally via ./scripts/build_package.sh)
+pip install azure-aispm
+
+# 1. Create a starter .env and print the Azure Reader SP creation command:
+aispm init --subscription-id <YOUR_SUBSCRIPTION_ID>
+
+# 2. Verify least-privilege Reader RBAC (zero DataActions):
+aispm verify-identity
+
+# 3. Run a live 3-stage posture scan (exits 2 if any CRITICAL findings exist):
+aispm scan --fail-on CRITICAL
+
+# 4. Launch the Connector API + bundled React UI at http://127.0.0.1:8000:
+aispm serve --open-browser
+```
+
+To build and publish the wheel/sdist locally:
+
+```bash
+./scripts/build_package.sh
+twine upload dist/*
+```
+
+## Quick Start (Lab & Development)
 
 ```bash
 # 1. Copy .env.example -> .env and set GROQ_API_KEY
 # 2. Provision Azure lab (uaenorth, Student-safe caps) + Reader SP:
 ./infra/deploy_lab.sh
 
-# 3. Fire 16 live benign + adversarial test cases:
+# 3. Fire 26 live benign + adversarial test cases:
 .venv/bin/python workloads/run_testcases.py
 
 # 4. Start the Reader-only Connector API (:8000):
@@ -34,6 +62,9 @@ cd connector && ../.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000
 
 # 5. Start the React Executive Dashboard (:5173):
 cd frontend && npm run dev
+
+# 6. Run the offline unit & API test suite:
+.venv/bin/pytest -v
 ```
 
 ## Protecting Student Credits (Teardown)

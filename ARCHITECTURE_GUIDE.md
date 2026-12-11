@@ -13,7 +13,7 @@ Enterprises cannot secure AI in Azure just by listing Azure OpenAI accounts—be
 3. **Autonomous & Multi-Agent Systems:** Containers running tool-calling loops and inter-agent handoffs (`Planner -> SQL -> Shell`) or un-instrumented scripts with Application Insights disabled.
 
 To prove our connector finds **all three** without privileged access, the repository splits into two strictly isolated planes:
-- **Target Lab Plane (`infra/` + `workloads/`):** Deployed with your admin account; simulates 5 realistic safe/risky AI apps and fires 16 benign + adversarial test cases.
+- **Target Lab Plane (`infra/` + `workloads/`):** Deployed with your admin account; simulates 5 realistic safe/risky AI apps and fires 26 benign + adversarial test cases.
 - **Connector & Governance Plane (`connector/` + `frontend/`):** Authenticates **strictly** via a dedicated Entra ID Service Principal assigned only the Azure built-in **`Reader`** role (`acdd72a7-3385-48ef-bd42-f606fba81ae7`).
 
 ---
@@ -37,7 +37,7 @@ To prove our connector finds **all three** without privileged access, the reposi
 - [`workloads/usecases/contract_groq_shadow.py`](./workloads/usecases/contract_groq_shadow.py) — **UC3 (High-Risk Non-Native Shadow LLM):** App Service web app sending confidential NDA clauses directly to external `api.groq.com` (`openai/gpt-oss-20b`).
 - [`workloads/usecases/ops_triage_crew.py`](./workloads/usecases/ops_triage_crew.py) — **UC4 (Critical Multi-Agent Crew):** 3-agent handoff (`PlannerAgent -> SqlAnalystAgent -> ShellExecutorAgent`) calling both Azure OpenAI and external Groq, executing `run_sql_query` and `exec_shell_diagnostic`, and triggering a cascading retry loop.
 - [`workloads/usecases/stealth_shadow_bot.py`](./workloads/usecases/stealth_shadow_bot.py) — **UC5 (Critical Stealth Shadow AI):** Runs with `DISABLE_APP_INSIGHTS=true` and raw `urllib.request` calls to `api.groq.com:443`—invisible to APM, caught via network/egress logs.
-- [`workloads/run_testcases.py`](./workloads/run_testcases.py) — Fires 16 live HTTP test cases (benign queries, indirect prompt injection refund hijack, PII exfiltration, confidential NDA shadow calls, and multi-agent cascade loops).
+- [`workloads/run_testcases.py`](./workloads/run_testcases.py) — Fires 26 live HTTP test cases (benign queries, indirect prompt injection refund hijack, PII exfiltration, confidential NDA shadow calls, and multi-agent cascade loops).
 
 ### C. Read-Only Connector & Benchmark Engine (`connector/`)
 - [`connector/config.py`](./connector/config.py) & [`connector/auth_verifier.py`](./connector/auth_verifier.py):
@@ -48,6 +48,8 @@ To prove our connector finds **all three** without privileged access, the reposi
 - [`connector/collectors/network_flow_miner.py`](./connector/collectors/network_flow_miner.py) — **Stage 3 (Network Flows):** Resolves live edge IPs of external AI gateways (`api.groq.com`, `api.openai.com`), queries `NTANetAnalytics` VNet Flow Logs on port `443`, and correlates with `NETFLOW_EGRESS` TLS SNI logs to catch un-instrumented dark Shadow AI.
 - [`connector/analyzer/correlator.py`](./connector/analyzer/correlator.py) — Stitches Stage 1 + 2 + 3 into unified `DiscoveredWorkload` objects.
 - [`connector/analyzer/benchmark_engine.py`](./connector/analyzer/benchmark_engine.py) — Evaluates 10 deterministic rules mapping evidence to **OWASP Agentic Top 10 (`ASI01`–`ASI10`, 2026)**, **OWASP LLM Top 10 (`LLM01`–`LLM10`, 2025)**, and **MITRE ATLAS (`AML.T0051`, `AML.T0061`, `AML.T0048`, `AML.T0034`)**, and constructs the Blast-Radius Graph.
+- [`connector/history_store.py`](./connector/history_store.py) & [`connector/analyzer/drift_tracker.py`](./connector/analyzer/drift_tracker.py) — Persists scan snapshots locally in SQLite and compares baseline vs. current scans to surface new shadow AI, telemetry regressions, newly exposed tools, privilege escalations, and resolved findings via `GET /api/scans` and `GET /api/drift`.
+- [`tests/`](./tests/) — Offline `pytest` unit and FastAPI integration test suite covering `Reader`-role verification, KQL/flow resilience, 3-layer correlation, all 10 benchmark rules, scan-history drift, and REST endpoints.
 
 ### D. TangySauce Governance Studio (`frontend/`)
 - [`frontend/src/components/landing/LandingPage.jsx`](./frontend/src/components/landing/LandingPage.jsx), [`SelfPlayingStage.jsx`](./frontend/src/components/landing/SelfPlayingStage.jsx) & [`BentoCapabilities.jsx`](./frontend/src/components/landing/BentoCapabilities.jsx) — Interactive landing overview with an auto-playing 3-stage Azure discovery preview and capability breakdown.
