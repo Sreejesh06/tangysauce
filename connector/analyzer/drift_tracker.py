@@ -35,7 +35,7 @@ def _build_added_event(w: DiscoveredWorkload) -> DriftEvent:
             title="New un-instrumented Stealth Shadow AI discovered",
             detail=f"{w.name} appeared with App Insights disabled and outbound AI traffic ({', '.join(w.network_egress_hosts) or 'external :443'}).",
             owasp_agentic=["ASI10"],
-            mitre_atlas=["AML.T0034", "AML.T0048"],
+            mitre_atlas=["AML.T0024", "AML.T0034", "AML.T0040"],
             current_value=f"{w.workload_kind} (score {w.risk_score})",
         )
     if w.is_shadow_ai:
@@ -48,7 +48,7 @@ def _build_added_event(w: DiscoveredWorkload) -> DriftEvent:
             title="New external Shadow AI workload discovered",
             detail=f"{w.name} calls external AI hosts ({', '.join(w.network_egress_hosts) or 'external gateway'}).",
             owasp_agentic=["ASI10"],
-            mitre_atlas=["AML.T0048"],
+            mitre_atlas=["AML.T0024", "AML.T0048"],
             current_value=f"{w.workload_kind} (score {w.risk_score})",
         )
     if w.is_agent:
@@ -112,7 +112,7 @@ def _diff_workload_pair(bw: DiscoveredWorkload, cw: DiscoveredWorkload) -> list[
                 title="New external AI egress destination observed",
                 detail=f"{cw.name} initiated port-443 traffic to external AI host(s): {', '.join(new_ext_hosts)}.",
                 owasp_agentic=["ASI10"],
-                mitre_atlas=["AML.T0048"],
+                mitre_atlas=["AML.T0024", "AML.T0048"],
                 previous_value=", ".join(bw.network_egress_hosts) or "none",
                 current_value=", ".join(cw.network_egress_hosts),
             )
@@ -147,7 +147,7 @@ def _diff_workload_pair(bw: DiscoveredWorkload, cw: DiscoveredWorkload) -> list[
                 title=f"New agent tools exposed ({', '.join(new_tools)})",
                 detail=f"{cw.name} gained {len(new_tools)} new tool capability/capabilities since baseline.",
                 owasp_agentic=["ASI02"],
-                mitre_atlas=["AML.T0061"],
+                mitre_atlas=["AML.T0053"],
                 previous_value=", ".join(bw.tools_observed) or "none",
                 current_value=", ".join(cw.tools_observed),
             )
@@ -173,7 +173,7 @@ def _diff_workload_pair(bw: DiscoveredWorkload, cw: DiscoveredWorkload) -> list[
                 title="Identity or authentication privilege escalation",
                 detail=f"{cw.name}: {'; '.join(reasons)}.",
                 owasp_agentic=["ASI03"],
-                mitre_atlas=["AML.T0061"],
+                mitre_atlas=["AML.T0012"],
                 previous_value=", ".join(sorted(base_priv)) or "least-privilege",
                 current_value=", ".join(sorted(curr_priv)) or "localAuth=true",
             )

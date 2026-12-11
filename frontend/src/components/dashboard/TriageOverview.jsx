@@ -146,7 +146,7 @@ export default function TriageOverview({
     [filteredWorkloads]
   )
 
-  const renderWorkloadRow = (w) => {
+  const renderWorkloadRow = (w, dataTour = undefined) => {
     const plain = describeWorkloadPlainly(w)
     const { badges, telemetryBlindspot } = summarizeLogScopes(w)
     const ctrlSummary = summarizeWorkloadControls(w)
@@ -170,6 +170,7 @@ export default function TriageOverview({
     return (
       <tr
         key={w.id}
+        data-tour={dataTour}
         onClick={() => onOpenXray?.(w.id)}
         className="cursor-pointer border-b border-white/[0.06] transition hover:bg-[#252525]/70"
       >
@@ -432,7 +433,7 @@ export default function TriageOverview({
 
       {/* Main Centerpiece: Categorized AI Use Cases — Risky vs. Non-Risky (Safe) Executive Table */}
       <section data-tour="triage-table" className="studio-card overflow-hidden rounded-2xl">
-        <div className="space-y-3 px-4 py-4">
+        <div data-tour="triage-header" className="space-y-3 px-4 py-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-[#F0F0EF]">
@@ -520,7 +521,7 @@ export default function TriageOverview({
 
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left">
-            <thead>
+            <thead data-tour="triage-thead">
               <tr className="border-y border-white/[0.07] bg-[#151515] text-[11px] font-semibold uppercase tracking-wide text-[#9B9A97]">
                 <th className="px-4 py-2.5">AI Use Case & Verdict</th>
                 <th className="px-4 py-2.5">Discovery & Log Scope</th>
@@ -532,7 +533,7 @@ export default function TriageOverview({
             <tbody>
               {filteredRisky.length > 0 && (
                 <>
-                  <tr className="border-b border-[#FF7369]/20 bg-[#251C1D]/90">
+                  <tr data-tour="triage-group-risky" className="border-b border-[#FF7369]/20 bg-[#251C1D]/90">
                     <td
                       colSpan={5}
                       className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#FF7369] tabular-nums"
@@ -540,7 +541,9 @@ export default function TriageOverview({
                       RISKY AI USE CASES — REQUIRES GOVERNANCE ({filteredRisky.length})
                     </td>
                   </tr>
-                  {filteredRisky.map(renderWorkloadRow)}
+                  {filteredRisky.map((w, idx) =>
+                    renderWorkloadRow(w, idx < 1 ? 'triage-top-rows' : undefined)
+                  )}
                 </>
               )}
 
@@ -554,7 +557,7 @@ export default function TriageOverview({
                       NON-RISKY (SAFE) BASELINE & NATIVE INFRASTRUCTURE ({filteredSafe.length})
                     </td>
                   </tr>
-                  {filteredSafe.map(renderWorkloadRow)}
+                  {filteredSafe.map((w) => renderWorkloadRow(w))}
                 </>
               )}
 

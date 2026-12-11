@@ -1,15 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  Compass,
   Loader2,
   Lock,
   RefreshCw,
   Search,
-  X,
   Zap,
 } from 'lucide-react'
 import { MotionProvider, CustomCursor, AmbientBackground } from './motion/MotionProvider'
-import { TangyBrandMark, LottieSignal } from './components/shared/CardArtworks'
+import { LottieSignal } from './components/shared/CardArtworks'
+import { TangyWordmark } from './components/landing/TangyMascotEmblem'
 import { summarizeLogScopes } from './utils/postureAdapter'
 import LandingPage from './components/landing/LandingPage'
 import InteractiveFlowchart from './components/dashboard/InteractiveFlowchart'
@@ -30,11 +29,18 @@ const EXEC_TABS = [
 ]
 
 function readInitialMode() {
-  if (typeof window === 'undefined') return 'dashboard'
+  if (typeof window === 'undefined') return 'landing'
   const params = new URLSearchParams(window.location.search)
-  if (params.get('tour') === '1') return 'dashboard'
-  if (params.get('view') === 'landing') return 'landing'
-  return 'dashboard'
+  const view = params.get('view')
+  if (
+    params.get('tour') === '1' ||
+    view === 'studio' ||
+    view === 'dashboard' ||
+    VALID_TABS.includes(params.get('tab'))
+  ) {
+    return 'dashboard'
+  }
+  return 'landing'
 }
 
 function readInitialTab() {
@@ -44,18 +50,18 @@ function readInitialTab() {
   return VALID_TABS.includes(tab) ? tab : 'overview'
 }
 
-function readInitialTourOpen() {
-  if (typeof window === 'undefined') return false
-  return new URLSearchParams(window.location.search).get('tour') === '1'
+function readInitialTourStage() {
+  if (typeof window === 'undefined') return 'closed'
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('tour') === '1') return 'active'
+  if (params.has('t')) return 'closed'
+  return 'welcome'
 }
 
-function readInitialTourDismissed() {
-  if (typeof window === 'undefined') return false
-  try {
-    return window.localStorage.getItem('tangysauce_walkthrough_dismissed_v1') === '1'
-  } catch {
-    return false
-  }
+function readInitialTourMode() {
+  if (typeof window === 'undefined') return 'full'
+  const params = new URLSearchParams(window.location.search)
+  return params.get('tour_mode') === 'quick' ? 'quick' : 'full'
 }
 
 export default function App() {
@@ -73,26 +79,25 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [rbacOpen, setRbacOpen] = useState(false)
   const [simulateOpen, setSimulateOpen] = useState(false)
-  const [tourOpen, setTourOpen] = useState(readInitialTourOpen)
+  const [tourStage, setTourStage] = useState(readInitialTourStage)
+  const [tourMode, setTourMode] = useState(readInitialTourMode)
   const [tourStep, setTourStep] = useState(0)
-  const [tourInviteDismissed, setTourInviteDismissed] = useState(readInitialTourDismissed)
   const [benchmarkCellRequest, setBenchmarkCellRequest] = useState(null)
 
-  const isFrozen =
-    typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('t')
+  const tourOpen = tourStage === 'active'
 
   // Sync URL cleanly via history.replaceState
   useEffect(() => {
     if (typeof window === 'undefined') return
     const url = new URL(window.location.href)
     if (mode === 'landing') {
-      url.searchParams.set('view', 'landing')
+      url.searchParams.delete('view')
       url.searchParams.delete('tab')
     } else {
       url.searchParams.delete('view')
       url.searchParams.set('tab', activeTab)
     }
-    if (tourOpen && mode === 'dashboard') {
+    if (tourStage === 'active' && mode === 'dashboard') {
       url.searchParams.set('tour', '1')
     } else {
       url.searchParams.delete('tour')
@@ -102,7 +107,7 @@ export default function App() {
     if (nextUrl !== currentUrl) {
       window.history.replaceState(null, '', nextUrl)
     }
-  }, [mode, activeTab, tourOpen])
+  }, [mode, activeTab, tourStage])
 
   const fetchDrift = useCallback(async () => {
     try {
@@ -207,29 +212,37 @@ export default function App() {
     [posture]
   )
 
-  const handleDismissTourInvite = useCallback(() => {
-    setTourInviteDismissed(true)
+  // Remove any legacy localStorage dismissal keys so the tour always greets on entry
+  useEffect(() => {
     try {
-      window.localStorage.setItem('tangysauce_walkthrough_dismissed_v1', '1')
+      window.localStorage.removeItem('tangysauce_tour_welcome_v2')
+      window.localStorage.removeItem('tangysauce_walkthrough_dismissed_v1')
     } catch {
-      // Ignore storage failures
+      // Ignore storage errors
     }
   }, [])
 
-  const handleStartTour = useCallback(
-    (stepIndex = 0) => {
-      handleDismissTourInvite()
-      setMode('dashboard')
-      setTourStep(stepIndex)
-      setTourOpen(true)
-    },
-    [handleDismissTourInvite]
-  )
+  const handleDismissWelcome = useCallback(() => {
+    setTourStage('closed')
+  }, [])
+
+  const handleStartTour = useCallback((nextMode = 'full', stepIndex = 0) => {
+    setTourMode(nextMode === 'quick' ? 'quick' : 'full')
+    setMode('dashboard')
+    setTourStep(stepIndex)
+    setTourStage('active')
+  }, [])
+
+  const handleChangeTourMode = useCallback((nextMode, nextIndex = 0) => {
+    setTourMode(nextMode === 'quick' ? 'quick' : 'full')
+    if (typeof nextIndex === 'number') {
+      setTourStep(nextIndex)
+    }
+  }, [])
 
   const handleCloseTour = useCallback(() => {
-    setTourOpen(false)
-    handleDismissTourInvite()
-  }, [handleDismissTourInvite])
+    setTourStage('closed')
+  }, [])
 
   const handleCloseOverlays = useCallback(() => {
     setRbacOpen(false)
@@ -285,14 +298,13 @@ export default function App() {
         <LandingPage
           posture={posture}
           onEnterStudio={handleEnterStudio}
-          onStartTour={() => handleStartTour(0)}
           onTriggerScan={handleScan}
           scanning={scanning}
         />
       ) : (
         <div
           className={`relative z-10 min-h-screen ${
-            tourOpen ? 'pb-80' : 'pb-14'
+            tourOpen ? 'pb-96' : 'pb-14'
           } text-[#E6E6E5]`}
         >
           {/* Floating Studio Dock Header */}
@@ -303,12 +315,14 @@ export default function App() {
             >
               {/* Left: Brand + Overview Cover + Cmd+K */}
               <div className="flex flex-wrap items-center gap-2.5">
-                <div className="flex items-center gap-2">
-                  <TangyBrandMark size={28} />
-                  <span className="text-sm font-bold tracking-tight text-[#F0F0EF]">
-                    TangySauce
-                  </span>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setMode('landing')}
+                  className="inline-flex items-center rounded-xl border border-transparent px-1 py-0.5 transition hover:border-white/[0.08] hover:bg-white/[0.03]"
+                  aria-label="TangySauce overview"
+                >
+                  <TangyWordmark size="md" />
+                </button>
 
                 <button
                   type="button"
@@ -330,18 +344,28 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => (tourOpen ? handleCloseTour() : handleStartTour(0))}
-                  data-cursor-label="Interactive walkthrough"
+                  onClick={() => {
+                    if (tourStage === 'active') handleCloseTour()
+                    else if (tourStage === 'welcome') handleDismissWelcome()
+                    else setTourStage('welcome')
+                  }}
+                  data-cursor-label="Interactive mascot guide"
                   data-cursor-tone="apricot"
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
-                    tourOpen
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                    tourStage !== 'closed'
                       ? 'border-[#FFA344]/50 bg-[#3F2A1D] text-[#FFA344]'
                       : 'border-[#FFA344]/35 bg-[#2B211B] text-[#FFA344] hover:bg-[#36281F]'
                   }`}
                 >
-                  <Compass className="h-3 w-3" />
+                  <img
+                    src="/media/mascot-agents.png"
+                    alt=""
+                    className="h-4 w-4 shrink-0 object-contain"
+                  />
                   <span>
-                    {tourOpen ? `Tour active · ${tourStep + 1}/8` : 'Guided tour'}
+                    {tourStage === 'active'
+                      ? `Tour · ${tourStep + 1}/${tourMode === 'quick' ? 4 : 8}`
+                      : 'Guided tour'}
                   </span>
                 </button>
               </div>
@@ -470,47 +494,6 @@ export default function App() {
             </div>
           )}
 
-          {posture && !tourOpen && !tourInviteDismissed && !isFrozen && (
-            <div
-              className={`mx-auto ${shellMaxW} px-5 pt-3 sm:px-8 transition-[max-width] duration-300`}
-            >
-              <div className="studio-card flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#FFA344]/25 bg-gradient-to-r from-[#2B211B]/80 via-[#202020] to-[#202020] px-4 py-2.5">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-[#FFA344]/35 bg-[#3F2A1D] text-[#FFA344]">
-                    <Compass className="h-3.5 w-3.5" />
-                  </span>
-                  <div className="min-w-0 text-xs">
-                    <span className="font-semibold text-[#F0F0EF]">
-                      Interactive Architecture &amp; Evidence Tour
-                    </span>
-                    <span className="mx-1.5 text-[#6E6D6A]">·</span>
-                    <span className="text-[#9B9A97]">
-                      Self-guided 8-stop walkthrough of live Reader RBAC proof, OpenTelemetry agent spans, stealth VNet port-443 flows, and OWASP/MITRE CLI fixes.
-                    </span>
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleStartTour(0)}
-                    className="rounded-lg bg-[#FFA344] px-3 py-1.5 text-xs font-semibold text-[#191919] transition hover:brightness-110"
-                  >
-                    Start guided tour →
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDismissTourInvite}
-                    aria-label="Dismiss tour invitation"
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#252525] px-2.5 py-1.5 text-xs font-medium text-[#9B9A97] transition hover:text-[#E6E6E5]"
-                  >
-                    <X className="h-3 w-3" />
-                    <span>Dismiss</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
           {banner && (
             <div
               className={`mx-auto ${shellMaxW} px-5 pt-3 sm:px-8 transition-[max-width] duration-300`}
@@ -633,7 +616,7 @@ export default function App() {
         onOpenBenchmarks={handleOpenBenchmarks}
         onOpenRbacProof={() => setRbacOpen(true)}
         onOpenSimulate={() => setSimulateOpen(true)}
-        onStartTour={() => handleStartTour(0)}
+        onStartTour={() => handleStartTour('full', 0)}
         onScan={handleScan}
       />
 
@@ -644,9 +627,13 @@ export default function App() {
       />
 
       <GuidedWalkthrough
-        open={tourOpen && mode === 'dashboard'}
+        stage={mode === 'dashboard' && posture ? tourStage : 'closed'}
+        tourMode={tourMode}
         stepIndex={tourStep}
         onStepChange={setTourStep}
+        onStartTour={handleStartTour}
+        onChangeTourMode={handleChangeTourMode}
+        onDismissWelcome={handleDismissWelcome}
         onClose={handleCloseTour}
         posture={posture}
         selectedId={selectedWorkload?.id}

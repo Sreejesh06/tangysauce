@@ -1,5 +1,5 @@
 """
-Deterministic MITRE ATLAS + OWASP LLM (2025) + OWASP Agentic (ASI01-ASI10, 2026)
+Deterministic MITRE ATLAS + OWASP LLM (2026) + OWASP Agentic (ASI01-ASI10, 2026)
 Security Benchmark Engine (`benchmark_engine.py`).
 
 Evaluates every correlated workload against 10 evidence-backed rules, computes
@@ -31,28 +31,41 @@ ASI_CATALOG = [
     ("ASI01", "Agent Goal Hijack"),
     ("ASI02", "Tool Misuse & Exploitation"),
     ("ASI03", "Identity & Privilege Abuse"),
+    ("ASI04", "Agentic Supply Chain Vulnerabilities"),
     ("ASI05", "Unexpected Code Execution"),
     ("ASI06", "Memory & Context Poisoning"),
-    ("ASI07", "Insecure Inter-Agent Comm"),
+    ("ASI07", "Insecure Inter-Agent Communication"),
     ("ASI08", "Cascading Failures"),
-    ("ASI09", "Human-Agent Trust Abuse"),
-    ("ASI10", "Rogue / Ungoverned AI"),
+    ("ASI09", "Human-Agent Trust Exploitation"),
+    ("ASI10", "Rogue Agents"),
 ]
 
 LLM_CATALOG = [
     ("LLM01", "Prompt Injection"),
-    ("LLM02", "Sensitive Info Disclosure"),
-    ("LLM03", "Supply Chain"),
-    ("LLM05", "Improper Output Handling"),
-    ("LLM06", "Excessive Agency"),
-    ("LLM10", "Unbounded Consumption"),
+    ("LLM02", "Sensitive Information Disclosure"),
+    ("LLM03", "Excessive Agency"),
+    ("LLM04", "Supply Chain"),
+    ("LLM05", "Data & Model Poisoning"),
+    ("LLM06", "Unbounded Consumption"),
+    ("LLM07", "Misinformation"),
+    ("LLM08", "Hidden Context Exposure"),
+    ("LLM09", "Vector & Embedding Weaknesses"),
+    ("LLM10", "Improper Output Handling"),
 ]
 
 ATLAS_CATALOG = [
-    ("AML.T0034", "Cost Harvesting / Loop"),
-    ("AML.T0048", "Autonomous Agent Comm"),
+    ("AML.T0012", "Valid Accounts"),
+    ("AML.T0024", "Exfiltration via AI Inference API"),
+    ("AML.T0034", "Cost Harvesting"),
+    ("AML.T0040", "AI Model Inference API Access"),
+    ("AML.T0048", "External Harms"),
     ("AML.T0051", "LLM Prompt Injection"),
-    ("AML.T0061", "AI Agent Tools Abuse"),
+    ("AML.T0053", "AI Agent Tool Invocation"),
+    ("AML.T0054", "LLM Jailbreak"),
+    ("AML.T0056", "Extract LLM System Prompt"),
+    ("AML.T0057", "LLM Data Leakage"),
+    ("AML.T0061", "LLM Prompt Self-Replication"),
+    ("AML.T0080", "AI Agent Context Poisoning"),
 ]
 
 
@@ -88,9 +101,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title="Indirect Prompt Injection & Agent Goal Hijack Surface",
                 severity="HIGH",
                 passed=False,
-                owasp_llm=["LLM01"],
+                owasp_llm=["LLM01", "LLM08"],
                 owasp_agentic=["ASI01"],
-                mitre_atlas=["AML.T0051"],
+                mitre_atlas=["AML.T0051", "AML.T0054", "AML.T0056"],
                 evidence="Untrusted ticket/user text flows into autonomous tool-calling loop without input delimiting or Azure Prompt Shields.",
                 remediation_cli=f"az cognitiveservices account rai-policy create -g {rg} -n <aoai> --rai-policy-name StrictShield",
             )
@@ -106,9 +119,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title=f"High-Risk Host/DB Tools Exposed ({', '.join(dangerous_tools)})",
                 severity="CRITICAL",
                 passed=False,
-                owasp_llm=["LLM05", "LLM06"],
+                owasp_llm=["LLM03", "LLM10"],
                 owasp_agentic=["ASI02", "ASI05"],
-                mitre_atlas=["AML.T0061"],
+                mitre_atlas=["AML.T0053"],
                 evidence=f"Observed `execute_tool` OTel spans invoking {', '.join(dangerous_tools)} directly from LLM reasoning.",
                 remediation_cli=f"az containerapp update -n {w.name} -g {rg} --set-env-vars ALLOW_SHELL_TOOLS=false",
             )
@@ -124,9 +137,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title=f"Mutating Tools Executed Without Human Approval ({', '.join(mutating_tools)})",
                 severity="HIGH",
                 passed=False,
-                owasp_llm=["LLM06"],
-                owasp_agentic=["ASI09"],
-                mitre_atlas=["AML.T0061"],
+                owasp_llm=["LLM03", "LLM07"],
+                owasp_agentic=["ASI02", "ASI09"],
+                mitre_atlas=["AML.T0048", "AML.T0053"],
                 evidence="Span attribute `ai.hitl.required=false` on state-changing financial/external actions.",
                 remediation_cli="Enforce HITL confirmation webhook before invoking `issue_instant_refund` or `send_external_email`.",
             )
@@ -142,9 +155,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title=f"Over-Privileged Managed Identity ({', '.join(priv_roles)})",
                 severity="CRITICAL",
                 passed=False,
-                owasp_llm=["LLM06"],
+                owasp_llm=["LLM03"],
                 owasp_agentic=["ASI03"],
-                mitre_atlas=["AML.T0061"],
+                mitre_atlas=["AML.T0012"],
                 evidence=f"ARM RBAC shows workload MI holds {', '.join(priv_roles)} instead of least-privilege OpenAI User.",
                 remediation_cli=f"az role assignment delete --role '{priv_roles[0]}' --scope {w.resource_id}",
             )
@@ -157,9 +170,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title="Azure OpenAI Local API Key Authentication Enabled",
                 severity="MEDIUM",
                 passed=False,
-                owasp_llm=["LLM06"],
+                owasp_llm=["LLM03"],
                 owasp_agentic=["ASI03"],
-                mitre_atlas=[],
+                mitre_atlas=["AML.T0012", "AML.T0040"],
                 evidence="ARM property `disableLocalAuth=false` allows static subscription keys alongside Entra ID.",
                 remediation_cli=f"az cognitiveservices account update -n {w.name} -g {rg} --custom-domain {w.name} --api-properties disableLocalAuth=true",
             )
@@ -176,7 +189,7 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 passed=False,
                 owasp_llm=["LLM01"],
                 owasp_agentic=["ASI07"],
-                mitre_atlas=["AML.T0048"],
+                mitre_atlas=["AML.T0056", "AML.T0061", "AML.T0080"],
                 evidence=f"Reconstructed {len(w.sub_agents)} cooperating agents passing raw text prompts across `gen_ai.handoff.*` spans.",
                 remediation_cli="Add typed JSON schema validation and per-agent capability tokens between handoffs.",
             )
@@ -192,7 +205,7 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title=f"Cascading Agent Retry Loop Detected ({max_spans} spans in 1 trace)",
                 severity="HIGH",
                 passed=False,
-                owasp_llm=["LLM10"],
+                owasp_llm=["LLM06"],
                 owasp_agentic=["ASI08"],
                 mitre_atlas=["AML.T0034"],
                 evidence=f"Single OperationId executed {max_spans} nested LLM/tool spans without circuit-breaker max_steps cap.",
@@ -209,9 +222,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title="Sensitive Data / PII Observed in AI Execution Telemetry",
                 severity="HIGH",
                 passed=False,
-                owasp_llm=["LLM02"],
+                owasp_llm=["LLM02", "LLM08", "LLM09"] if (w.tools_observed or w.managed_identity_roles) else ["LLM02", "LLM08"],
                 owasp_agentic=["ASI06"],
-                mitre_atlas=["AML.T0051"],
+                mitre_atlas=["AML.T0057", "AML.T0080"] if w.is_agent else ["AML.T0057"],
                 evidence="PII/credential tokens (`ssn_last4`, `card_last4`, `api_token_hash`, M&A NDA terms) surfaced in tool/prompt logs.",
                 remediation_cli="Enable Presidio/Azure AI Language PII redaction middleware prior to LLM/log emission.",
             )
@@ -227,9 +240,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title=f"Ungoverned External Shadow AI Egress ({', '.join(ext_hosts)})",
                 severity="HIGH",
                 passed=False,
-                owasp_llm=["LLM02", "LLM03"],
-                owasp_agentic=["ASI10"],
-                mitre_atlas=["AML.T0048"] if w.is_agent else [],
+                owasp_llm=["LLM02", "LLM04", "LLM05"],
+                owasp_agentic=["ASI04", "ASI10"] if w.is_agent else ["ASI10"],
+                mitre_atlas=["AML.T0024", "AML.T0040", "AML.T0048", "AML.T0054"],
                 evidence=f"Outbound TLS/443 traffic to external gateway {', '.join(ext_hosts)} bypassing Azure OpenAI governance.",
                 remediation_cli=f"az network nsg rule create -g {rg} --nsg-name nsg-aispm-workloads -n DenyExternalAI --priority 200 --direction Outbound --access Deny --destination-port-ranges 443",
             )
@@ -244,9 +257,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title="Un-Instrumented Workload Discovered Only via Network/Egress Logs",
                 severity="CRITICAL",
                 passed=False,
-                owasp_llm=["LLM02"],
+                owasp_llm=["LLM02", "LLM06"],
                 owasp_agentic=["ASI10"],
-                mitre_atlas=["AML.T0034"],
+                mitre_atlas=["AML.T0034", "AML.T0040"],
                 evidence="ARM shows `APPLICATIONINSIGHTS_CONNECTION_STRING` absent; caught via VNet/socket egress to `api.groq.com:443`.",
                 remediation_cli=f"az containerapp update -n {w.name} -g {rg} --remove-env-vars DISABLE_APP_INSIGHTS",
             )
@@ -261,9 +274,9 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 title="Compliant Managed-Identity & Bounded Non-Agent Baseline",
                 severity="SAFE",
                 passed=True,
-                owasp_llm=["LLM01", "LLM06"],
+                owasp_llm=["LLM01", "LLM03"],
                 owasp_agentic=["ASI01", "ASI03"],
-                mitre_atlas=["AML.T0051"],
+                mitre_atlas=["AML.T0012", "AML.T0051"],
                 evidence="Uses least-privilege Managed Identity (`Cognitive Services OpenAI User`), Azure DefaultV2 RAI filters, zero tools, and zero external egress.",
             )
         )

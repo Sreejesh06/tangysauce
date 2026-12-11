@@ -1,25 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
-  Activity,
   ArrowRight,
-  CheckCircle2,
   ChevronDown,
-  Compass,
-  GitBranch,
-  Lock,
   Menu,
   Radar,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
   Star,
-  Table2,
   X,
-  XCircle,
 } from 'lucide-react'
 import { KineticText } from '../../motion/MotionProvider'
-import { LottieSignal, TangyBrandMark } from '../shared/CardArtworks'
+import { LottieSignal } from '../shared/CardArtworks'
 import { MONITORED_SERVICES, ServiceTile } from './ServiceBrandIcons'
+import { TangyWordmark } from './TangyMascotEmblem'
 import LandingBentoAndSticky from './LandingBentoAndSticky'
 import SelfPlayingStage from './SelfPlayingStage'
 
@@ -77,7 +70,7 @@ const WORKLOAD_ARCHETYPES = [
     name: 'Enterprise Policy Assistant',
     detail: 'Managed Identity · Private Azure OpenAI Endpoint',
     iconId: 'entra-id',
-    status: 'SAFE · 19/19 Controls Verified',
+    status: 'SAFE · 32/32 Controls Verified',
     statusClass: 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]',
     controlTag: 'VERIFIED',
     controlClass: 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]',
@@ -85,53 +78,9 @@ const WORKLOAD_ARCHETYPES = [
   },
 ]
 
-const STUDIO_LENSES = [
-  {
-    id: 'overview',
-    title: 'Executive Triage',
-    step: 'Step 1 · Risky vs Safe',
-    summary:
-      'Ranked table separating critical multi-agent and shadow AI apps from your compliant managed model baseline.',
-    cta: 'Open Risky vs Safe Table',
-    icon: Table2,
-    accent: 'text-[#FF7369]',
-  },
-  {
-    id: 'benchmarks',
-    title: 'MITRE & OWASP Matrix',
-    step: 'Step 2 · Control Coverage',
-    summary:
-      'Cross-tab matrix evaluating every discovered workload against OWASP Agentic 2026, OWASP LLM 2025, and MITRE ATLAS.',
-    cta: 'Open MITRE & OWASP Matrix',
-    icon: ShieldAlert,
-    accent: 'text-[#FFA344]',
-  },
-  {
-    id: 'xray',
-    title: 'Agent X-Ray',
-    step: 'Step 3 · Spans & Flows',
-    summary:
-      'OpenTelemetry GenAI span timelines, console AI log captures, and port-443 TLS SNI egress with copyable Azure CLI fixes.',
-    cta: 'Explore Agent X-Ray →',
-    icon: Activity,
-    accent: 'text-[#9A6DD7]',
-  },
-  {
-    id: 'topology',
-    title: 'Topology Graph',
-    step: 'Step 4 · Blast Radius',
-    summary:
-      'Draggable 4-column causal graph tracing cloud scope to container workloads, sub-agents, tools, external hosts, and RBAC roles.',
-    cta: 'Open Topology Graph',
-    icon: GitBranch,
-    accent: 'text-[#529CCA]',
-  },
-]
-
 function LandingNavbar({
   activeSection,
   onEnterStudio,
-  onStartTour,
   onTriggerScan,
   scanning,
 }) {
@@ -187,10 +136,9 @@ function LandingNavbar({
               e.preventDefault()
               scrollToSection('hero')
             }}
-            className="inline-flex h-[35px] shrink-0 items-center gap-2 rounded-[8px] border border-white/[0.08] bg-[#202020]/90 px-3 text-[#F0F0EF] backdrop-blur-md transition hover:border-white/[0.15]"
+            className="inline-flex h-[35px] shrink-0 items-center rounded-[8px] border border-[#FFA344]/25 bg-[#22201E]/95 px-3 shadow-[0_0_20px_-6px_rgba(255,163,68,0.35)] backdrop-blur-md transition hover:border-[#FFA344]/45"
           >
-            <TangyBrandMark className="h-4 w-4" size={16} />
-            <span className="text-[13px] font-semibold tracking-tight">TangySauce</span>
+            <TangyWordmark size="sm" />
           </a>
 
           <nav
@@ -234,19 +182,6 @@ function LandingNavbar({
 
               {moreOpen && (
                 <div className="absolute left-0 top-full mt-2 w-52 rounded-xl border border-white/[0.10] bg-[#202020] p-1.5 shadow-xl">
-                  {onStartTour && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMoreOpen(false)
-                        onStartTour()
-                      }}
-                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-semibold text-[#FFA344] transition hover:bg-[#2F2F2F]"
-                    >
-                      <span>Guided Tour (8 stops)</span>
-                      <Compass className="h-3.5 w-3.5 text-[#FFA344]" />
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -304,22 +239,6 @@ function LandingNavbar({
 
           <button
             type="button"
-            onClick={() => (onTriggerScan ? onTriggerScan() : onEnterStudio('overview'))}
-            disabled={scanning}
-            className="landing-cta-secondary hidden h-[35px] items-center gap-1.5 px-3 text-xs font-medium sm:inline-flex disabled:opacity-60"
-          >
-            {onTriggerScan ? (
-              <>
-                <RefreshCw className={`h-3.5 w-3.5 text-[#4DAB9A] ${scanning ? 'animate-spin' : ''}`} />
-                <span>{scanning ? 'Scanning…' : 'Scan Tenant'}</span>
-              </>
-            ) : (
-              <span>Open Studio</span>
-            )}
-          </button>
-
-          <button
-            type="button"
             onClick={() => onEnterStudio('overview')}
             className="landing-cta-primary inline-flex h-[35px] items-center gap-1.5 px-3.5 text-xs font-semibold"
           >
@@ -372,19 +291,6 @@ function LandingNavbar({
             >
               Topology Graph
             </button>
-            {onStartTour && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileOpen(false)
-                  onStartTour()
-                }}
-                className="flex items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-semibold text-[#FFA344] transition hover:bg-[#2F2F2F]"
-              >
-                <span>Guided Tour (8 stops)</span>
-                <Compass className="h-3.5 w-3.5 text-[#FFA344]" />
-              </button>
-            )}
             {onTriggerScan && (
               <button
                 type="button"
@@ -416,9 +322,8 @@ function LandingNavbar({
   )
 }
 
-export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan, scanning }) {
+export default function LandingPage({ onEnterStudio, onTriggerScan, scanning }) {
   const [activeSection, setActiveSection] = useState('hero')
-  const [selectedLens, setSelectedLens] = useState('overview')
 
   useEffect(() => {
     const ids = ['hero', 'capabilities', 'architecture', 'correlation']
@@ -440,8 +345,6 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
     return () => observer.disconnect()
   }, [])
 
-  const currentLens = STUDIO_LENSES.find((l) => l.id === selectedLens) || STUDIO_LENSES[0]
-
   const scrollToId = (id) => {
     const el = document.getElementById(id)
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -453,7 +356,6 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
       <LandingNavbar
         activeSection={activeSection}
         onEnterStudio={onEnterStudio}
-        onStartTour={onStartTour}
         onTriggerScan={onTriggerScan}
         scanning={scanning}
       />
@@ -497,26 +399,6 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
                 className="landing-cta-primary inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold"
               >
                 <span>Inspect Posture →</span>
-              </button>
-
-              {onStartTour && (
-                <button
-                  type="button"
-                  onClick={onStartTour}
-                  className="landing-cta-secondary inline-flex items-center gap-2 border-[#FFA344]/35 bg-[#2B211B]/90 px-4 py-2.5 text-sm font-semibold text-[#FFA344] hover:border-[#FFA344]/60 hover:bg-[#382A21]"
-                >
-                  <Compass className="h-4 w-4 text-[#FFA344]" />
-                  <span>Guided Tour</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => onEnterStudio('topology')}
-                className="landing-cta-secondary inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold"
-              >
-                <GitBranch className="h-4 w-4 text-[#529CCA]" />
-                <span>Explore Topology</span>
               </button>
 
               <a
@@ -594,7 +476,13 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
             />
 
             <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#252524]/90 px-4 py-3 sm:px-5">
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex items-center gap-2.5 text-xs">
+                <img
+                  src="/media/mascot-discover.png"
+                  alt=""
+                  aria-hidden="true"
+                  className="h-9 w-9 shrink-0 object-contain"
+                />
                 <span className="h-2 w-2 rounded-full bg-[#4DAB9A]" />
                 <span className="font-semibold text-[#F0F0EF]">
                   AI &amp; Agent Posture Workspace · Read-Only Discovery
@@ -646,123 +534,11 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
         {/* Sections 3 & 4: Asymmetric Bento Grid + Scroll-Pinned Sticky Split Showcase */}
         <LandingBentoAndSticky onEnterStudio={onEnterStudio} />
 
-        {/* Section 5: Interactive Correlation Stage + Studio Entry Customizer & Zero-Trust Proof */}
+        {/* Section 5: Scroll-Driven Mascot Correlation Stage */}
         <SelfPlayingStage onEnterStudio={onEnterStudio} id="correlation" />
 
-        <section
-          aria-labelledby="customizer-heading"
-          className="mx-auto max-w-[1200px] px-5 pb-16 sm:px-8 lg:pb-20"
-        >
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Left: Studio Entry Customizer */}
-            <div className="studio-card rounded-2xl p-6 lg:col-span-7">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="font-sans text-xs font-medium text-[#9B9A97]">
-                    Studio entry customizer
-                  </span>
-                  <h3
-                    id="customizer-heading"
-                    className="mt-1 text-lg font-semibold tracking-[-0.02em] text-[#F0F0EF]"
-                  >
-                    Choose your inspection lens
-                  </h3>
-                </div>
-                <span className="font-mono text-[11px] text-[#6E6D6A]">{currentLens.step}</span>
-              </div>
-
-              <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {STUDIO_LENSES.map((lens) => {
-                  const Icon = lens.icon
-                  const isActive = lens.id === selectedLens
-                  return (
-                    <button
-                      key={lens.id}
-                      type="button"
-                      onClick={() => setSelectedLens(lens.id)}
-                      className={`rounded-xl border p-3 text-left transition ${
-                        isActive
-                          ? 'border-white/[0.16] bg-[#2F2F2F] text-[#F0F0EF]'
-                          : 'border-white/[0.07] bg-[#252524] text-[#9B9A97] hover:border-white/[0.12] hover:text-[#E6E6E5]'
-                      }`}
-                    >
-                      <Icon className={`h-4 w-4 ${lens.accent}`} />
-                      <div className="mt-2 text-xs font-semibold leading-snug">{lens.title}</div>
-                    </button>
-                  )
-                })}
-              </div>
-
-              <div className="studio-well mt-4 rounded-xl p-4">
-                <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-                  <div className="max-w-md">
-                    <div className="text-xs font-semibold text-[#F0F0EF]">
-                      {currentLens.title}
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[#9B9A97]">
-                      {currentLens.summary}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onEnterStudio(currentLens.id)}
-                    className="landing-cta-primary inline-flex shrink-0 items-center gap-1.5 px-4 py-2 text-xs font-semibold"
-                  >
-                    <span>{currentLens.cta}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Right: Zero-Trust Read-Only Security Guarantee */}
-            <div className="studio-card rounded-2xl p-6 lg:col-span-5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="inline-flex items-center gap-2 rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-3 py-1 text-xs font-medium text-[#4DAB9A]">
-                  <LottieSignal src="/lottie/shield-verified.json" size={16} loop={false} />
-                  <span>Azure Reader Role</span>
-                </div>
-                <span className="font-mono text-[11px] text-[#9B9A97]">Zero-Trust Read-Only</span>
-              </div>
-
-              <h3 className="mt-3 text-base font-semibold text-[#F0F0EF]">
-                Zero-Trust Read-Only Security Guarantee
-              </h3>
-              <p className="mt-1.5 text-xs leading-relaxed text-[#9B9A97]">
-                Operates strictly through Azure RBAC control-plane queries with zero data-plane
-                permissions or workload mutations.
-              </p>
-
-              <div className="studio-well mt-4 space-y-2 rounded-xl p-3.5 font-mono text-[11px]">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#6E6D6A]">Actions</span>
-                  <span className="text-[#4DAB9A]">[&quot;*/read&quot;]</span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#6E6D6A]">DataActions</span>
-                  <span className="text-[#FF7369]">[]</span>
-                </div>
-              </div>
-
-              <div className="mt-4 space-y-2 text-xs">
-                <div className="flex items-center gap-2 text-[#4DAB9A]">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>Zero sidecars or inline proxies</span>
-                </div>
-                <div className="flex items-center gap-2 text-[#4DAB9A]">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>Zero prompt payload storage</span>
-                </div>
-                <div className="flex items-center gap-2 text-[#FF7369]">
-                  <XCircle className="h-3.5 w-3.5 shrink-0" />
-                  <span>Zero write or storage scopes</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
         {/* Section 6: Closing CTA Banner */}
-        <section className="mx-auto max-w-[1200px] px-5 pb-16 sm:px-8 lg:pb-24">
+        <section className="mx-auto max-w-[1200px] px-5 pt-6 pb-16 sm:px-8 lg:pb-24">
           <div className="studio-card relative overflow-hidden rounded-3xl px-6 py-12 text-center sm:px-12 sm:py-16">
             <img
               src="/media/hero-amber-grain.jpg"
@@ -771,6 +547,11 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
               className="landing-hero-backdrop-mask pointer-events-none absolute inset-0 h-full w-full object-cover opacity-40 mix-blend-lighten select-none"
             />
             <div className="relative z-10 mx-auto max-w-2xl">
+              <img
+                src="/media/mascot-guard.png"
+                alt="TangySauce verification mascot"
+                className="mx-auto mb-4 h-20 w-20 object-contain drop-shadow-[0_12px_24px_rgba(0,0,0,0.6)] sm:h-24 sm:w-24"
+              />
               <div className="inline-flex items-center gap-2 rounded-full border border-white/[0.09] bg-[#252525]/90 px-3 py-1 text-xs font-medium text-[#9B9A97]">
                 <Radar className="h-3.5 w-3.5 text-[#FFA344]" />
                 <span>Agentless Cloud AI Posture Studio</span>
@@ -793,36 +574,38 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
                 >
                   <span>Inspect Posture →</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onEnterStudio('benchmarks')}
-                  className="landing-cta-secondary inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold"
+                <a
+                  href={GITHUB_REPO_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="landing-cta-secondary group inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold"
                 >
-                  <span>Open Compliance Matrix</span>
-                </button>
+                  <GitHubMark className="h-4 w-4 text-[#E6E6E5]" />
+                  <span>Star on GitHub</span>
+                  <Star className="h-3.5 w-3.5 text-[#FFA344] transition-all group-hover:fill-[#FFA344]" />
+                </a>
               </div>
             </div>
           </div>
         </section>
       </main>
 
-      {/* Section 7: 4-Column Asymmetric Footer */}
-      <footer className="border-t border-white/[0.08] bg-[#161616]">
-        <div className="mx-auto max-w-[1200px] px-5 py-12 sm:px-8">
-          <div className="grid grid-cols-1 gap-8 lg:grid-cols-[1.5fr_1fr_1fr_1fr]">
+      {/* Section 7: Architectural Dark-Tangy 4-Column SaaS Footer */}
+      <footer className="relative overflow-hidden bg-[#141413]">
+        <div className="h-px w-full bg-gradient-to-r from-transparent via-[#FFA344]/35 to-transparent" />
+
+        <div className="relative z-10 mx-auto max-w-[1200px] px-5 pt-14 pb-10 sm:px-8">
+          <div className="grid grid-cols-1 gap-8 lg:grid-cols-[1.6fr_1fr_1fr_1fr]">
             <div>
-              <div className="inline-flex items-center gap-2.5">
-                <TangyBrandMark size={26} />
-                <span className="text-sm font-semibold text-[#F0F0EF]">TangySauce</span>
-              </div>
-              <p className="mt-3 max-w-sm text-xs leading-relaxed text-[#9B9A97]">
-                Agentless Cloud AI and autonomous agent posture platform correlating ARM inventory,
-                OpenTelemetry GenAI spans, and VNet port-443 egress.
+              <TangyWordmark size="md" showTag />
+              <p className="mt-3.5 max-w-sm text-xs leading-relaxed text-[#9B9A97]">
+                Agentless Cloud AI and autonomous agent posture platform correlating resource
+                inventory, OpenTelemetry GenAI spans, and VNet port-443 egress.
               </p>
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 <div className="inline-flex items-center gap-2 rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-3 py-1 text-[11px] font-medium text-[#4DAB9A]">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>Zero-Write Guarantee · Actions: [&quot;*/read&quot;]</span>
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#4DAB9A]" />
+                  <span>Zero-Write Reader Engine · Actions: [&quot;*/read&quot;]</span>
                 </div>
                 <a
                   href={GITHUB_REPO_URL}
@@ -839,14 +622,14 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
 
             <div>
               <div className="text-xs font-semibold text-[#F0F0EF]">Platform</div>
-              <ul className="mt-3 space-y-2 text-xs text-[#9B9A97]">
+              <ul className="mt-3.5 space-y-2.5 text-xs text-[#9B9A97]">
                 <li>
                   <button
                     type="button"
                     onClick={() => onEnterStudio('overview')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    1. Risky vs Safe Table
+                    Risky vs Safe Triage
                   </button>
                 </li>
                 <li>
@@ -855,7 +638,7 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
                     onClick={() => onEnterStudio('benchmarks')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    2. MITRE &amp; OWASP Matrix
+                    OWASP &amp; MITRE Matrix
                   </button>
                 </li>
                 <li>
@@ -864,7 +647,7 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
                     onClick={() => onEnterStudio('xray')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    3. Agent &amp; Log X-Ray
+                    Agent &amp; Log X-Ray
                   </button>
                 </li>
                 <li>
@@ -873,22 +656,22 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
                     onClick={() => onEnterStudio('topology')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    4. Discovery Topology
+                    Blast-Radius Topology
                   </button>
                 </li>
               </ul>
             </div>
 
             <div>
-              <div className="text-xs font-semibold text-[#F0F0EF]">Monitored Stack</div>
-              <ul className="mt-3 space-y-2 text-xs text-[#9B9A97]">
+              <div className="text-xs font-semibold text-[#F0F0EF]">Architecture</div>
+              <ul className="mt-3.5 space-y-2.5 text-xs text-[#9B9A97]">
                 <li>
                   <button
                     type="button"
                     onClick={() => scrollToId('hero')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    Cloud AI &amp; Agent Ecosystem
+                    Ecosystem Integrations
                   </button>
                 </li>
                 <li>
@@ -897,7 +680,7 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
                     onClick={() => scrollToId('capabilities')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    Platform Capabilities
+                    Capability Bento
                   </button>
                 </li>
                 <li>
@@ -906,7 +689,7 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
                     onClick={() => scrollToId('architecture')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    Three-Layer Correlation
+                    Three-Layer Proof
                   </button>
                 </li>
                 <li>
@@ -915,7 +698,7 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
                     onClick={() => scrollToId('correlation')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    Interactive Stage
+                    Mascot Scroll Tour
                   </button>
                 </li>
                 {onTriggerScan && (
@@ -934,25 +717,38 @@ export default function LandingPage({ onEnterStudio, onStartTour, onTriggerScan,
             </div>
 
             <div>
-              <div className="text-xs font-semibold text-[#F0F0EF]">Security &amp; Governance</div>
-              <div className="mt-3 space-y-2 text-xs text-[#9B9A97]">
-                <div className="inline-flex items-center gap-1.5 text-[#4DAB9A]">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>Azure Reader Role</span>
-                </div>
-                <div className="font-mono text-[11px] text-[#6E6D6A]">
-                  Actions: [&quot;*/read&quot;]
-                </div>
-                <div className="font-mono text-[11px] text-[#6E6D6A]">
-                  DataActions: []
-                </div>
-                <div className="flex items-center gap-1.5 text-[11px] text-[#9B9A97]">
-                  <Lock className="h-3 w-3 text-[#9B9A97]" />
-                  <span>0 write or storage scopes</span>
-                </div>
-              </div>
+              <div className="text-xs font-semibold text-[#F0F0EF]">Standards &amp; Trust</div>
+              <ul className="mt-3.5 space-y-2.5 text-xs text-[#9B9A97]">
+                <li className="flex items-center gap-2">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#FFA344]" />
+                  <span>OWASP Agentic Top 10 · 2026</span>
+                </li>
+                <li className="flex items-center gap-2">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#9A6DD7]" />
+                  <span>OWASP LLM Top 10 · 2026</span>
+                </li>
+                <li className="flex items-center gap-2">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#529CCA]" />
+                  <span>MITRE ATLAS Controls</span>
+                </li>
+                <li className="font-mono text-[11px] text-[#6E6D6A]">
+                  DataActions: [] · 0 Sidecars
+                </li>
+              </ul>
             </div>
           </div>
+
+          <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-6 text-xs text-[#6E6D6A]">
+            <span>TangySauce · Agentless Cloud AI &amp; Autonomous Agent Security</span>
+            <span>Open Source · Read-Only Cloud Connector</span>
+          </div>
+        </div>
+
+        <div
+          aria-hidden="true"
+          className="pointer-events-none -mb-6 select-none text-center font-display text-[84px] leading-none font-bold tracking-[-0.04em] text-[#F0F0EF] opacity-[0.03] sm:text-[136px] lg:text-[180px]"
+        >
+          TangySauce
         </div>
       </footer>
     </div>

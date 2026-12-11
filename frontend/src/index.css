@@ -14,6 +14,12 @@
   initial-value: oklch(0.265 0.032 55);
 }
 
+@property --tour-grad-angle {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+
 :root {
   color-scheme: dark;
   --bg-canvas: #191919;
@@ -386,6 +392,115 @@
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.55);
 }
 
+/* Moving OKLCH conic-gradient spotlight ring and mascot companion float */
+@keyframes tourGradientOrbit {
+  from {
+    --tour-grad-angle: 0deg;
+  }
+  to {
+    --tour-grad-angle: 360deg;
+  }
+}
+
+@keyframes tourMascotFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -3.5px, 0);
+  }
+}
+
+.tour-spotlight-ring {
+  position: fixed;
+  top: 0;
+  left: 0;
+  border-radius: 18px;
+  pointer-events: none;
+  will-change: transform, width, height;
+}
+
+.tour-spotlight-ring::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 2.5px;
+  background: conic-gradient(
+    from var(--tour-grad-angle) in oklch,
+    #FFA344 0%,
+    #FF7369 22%,
+    #9A6DD7 46%,
+    #529CCA 68%,
+    #4DAB9A 84%,
+    #FFA344 100%
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  animation: tourGradientOrbit 4s linear infinite;
+}
+
+.tour-spotlight-ring::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: 22px;
+  padding: 4px;
+  background: conic-gradient(
+    from var(--tour-grad-angle) in oklch,
+    #FFA344 0%,
+    #FF7369 22%,
+    #9A6DD7 46%,
+    #529CCA 68%,
+    #4DAB9A 84%,
+    #FFA344 100%
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  filter: blur(10px);
+  opacity: 0.72;
+  animation: tourGradientOrbit 4s linear infinite;
+}
+
+.tour-card-border-glow {
+  position: relative;
+}
+
+.tour-card-border-glow::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.5px;
+  pointer-events: none;
+  z-index: 1;
+  background: conic-gradient(
+    from var(--tour-grad-angle) in oklch,
+    #FFA344 0%,
+    #FF7369 22%,
+    #9A6DD7 46%,
+    #529CCA 68%,
+    #4DAB9A 84%,
+    #FFA344 100%
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  opacity: 0.65;
+  animation: tourGradientOrbit 6s linear infinite;
+}
+
+.tour-mascot-float {
+  animation: tourMascotFloat 3.4s ease-in-out infinite;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto !important;
@@ -400,7 +515,11 @@
   }
 
   .edge-flow-animated,
-  .landing-marquee-track {
+  .landing-marquee-track,
+  .tour-spotlight-ring::before,
+  .tour-spotlight-ring::after,
+  .tour-card-border-glow::before,
+  .tour-mascot-float {
     animation: none !important;
   }
 

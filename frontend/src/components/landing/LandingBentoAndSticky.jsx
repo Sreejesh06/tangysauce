@@ -586,7 +586,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                     desc: 'Evaluates autonomous handoffs, unapproved mutating tools, and privileged identities.',
                   },
                   {
-                    framework: 'OWASP LLM Top 10 (2025)',
+                    framework: 'OWASP LLM Top 10 (2026)',
                     focus: 'Prompt Injection & PII Leaks',
                     accent: 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]',
                     desc: 'Detects sensitive data in telemetry, static key auth, and unbounded consumption.',

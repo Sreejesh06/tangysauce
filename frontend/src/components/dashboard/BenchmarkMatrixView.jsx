@@ -27,8 +27,8 @@ const FRAMEWORK_CARDS = [
   {
     key: 'OWASP_LLM',
     shortLabel: 'LLM',
-    title: 'OWASP LLM Top 10 · 2025',
-    subtitle: 'Prompt injection, PII & shadow egress',
+    title: 'OWASP LLM Top 10 · 2026',
+    subtitle: 'Excessive agency, hidden context & shadow supply',
     pillTone: 'border-[#529CCA]/25 bg-[#1E3244] text-[#529CCA]',
     kpiAccent: 'studio-kpi-sky',
   },
@@ -50,8 +50,8 @@ const FRAMEWORK_ORDER = {
 
 const FRAMEWORK_GROUP_LABELS = {
   OWASP_ASI: 'OWASP Agentic Top 10 · 2026 (ASI01–ASI10)',
-  OWASP_LLM: 'OWASP LLM Top 10 · 2025 (LLM01–LLM10)',
-  MITRE_ATLAS: 'MITRE ATLAS (AML.T0034–AML.T0061)',
+  OWASP_LLM: 'OWASP LLM Top 10 · 2026 (LLM01–LLM10)',
+  MITRE_ATLAS: 'MITRE ATLAS · AI & Agent Matrix (AML.T0012–AML.T0080)',
 }
 
 const CELL_STYLES = {
@@ -376,7 +376,7 @@ export default function BenchmarkMatrixView({
       {/* Above-the-Fold Side-by-Side Split: Matrix Left + Sticky Cell Inspector Right */}
       <div data-tour="benchmark-matrix-split" className="flex flex-col gap-4 lg:flex-row lg:items-start">
         {/* Left: Controls × Risky vs. Safe Workloads Matrix */}
-        <div className="studio-card min-w-0 flex-1 overflow-hidden rounded-2xl">
+        <div data-tour="benchmark-matrix-card" className="studio-card min-w-0 flex-1 overflow-hidden rounded-2xl">
           {/* Matrix Header + Always-Visible 5-Badge Status Legend */}
           <div className="space-y-2.5 border-b border-white/[0.08] px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -615,7 +615,7 @@ export default function BenchmarkMatrixView({
 
         {/* Right: Always-Visible Sticky Selected Cell Proof Inspector */}
         {focusedControl && focusedWorkload && (
-          <aside className="studio-card w-full shrink-0 rounded-2xl p-4 lg:sticky lg:top-[90px] lg:w-[316px] xl:w-[324px]">
+          <aside data-tour="benchmark-proof-card" className="studio-card w-full shrink-0 rounded-2xl p-4 lg:sticky lg:top-[90px] lg:w-[316px] xl:w-[324px]">
             <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] pb-3">
               <span className="text-[11px] font-semibold uppercase tracking-wide text-[#9B9A97]">
                 Selected Cell Proof

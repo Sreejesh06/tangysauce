@@ -710,6 +710,7 @@ export default function InteractiveFlowchart({
     <div data-tour="topology-canvas" className="flex flex-col gap-4 lg:h-[calc(100vh-128px)] lg:min-h-[640px] lg:flex-row lg:items-stretch">
       {/* Left / Main Interactive Dotted Canvas */}
       <section
+        data-tour="topology-graph-stage"
         aria-label="Interactive AI topology canvas"
         className="studio-card relative flex min-h-[600px] flex-1 flex-col overflow-hidden rounded-2xl lg:h-full lg:min-h-0"
       >

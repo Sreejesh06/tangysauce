@@ -153,7 +153,11 @@ def test_build_posture_summary_generates_matrix_kpis_and_blast_radius_graph(
     assert summary.safe_count == 1
     assert summary.risky_count == 4
 
+    assert len(ASI_CATALOG) == 10
+    assert len(LLM_CATALOG) == 10
+    assert len(ATLAS_CATALOG) == 12
     expected_controls = len(ASI_CATALOG) + len(LLM_CATALOG) + len(ATLAS_CATALOG)
+    assert expected_controls == 32
     assert len(summary.framework_matrix) == expected_controls
     assert [(c.framework, c.control_id) for c in summary.framework_matrix] == [
         ("OWASP_ASI", cid) for cid, _ in ASI_CATALOG
@@ -164,13 +168,22 @@ def test_build_posture_summary_generates_matrix_kpis_and_blast_radius_graph(
     ]
 
     matrix_by_id = {c.control_id: c for c in summary.framework_matrix}
+    assert matrix_by_id["ASI04"].status == "FAIL"
+    assert "ca-ops-triage-crew" in matrix_by_id["ASI04"].failing_workloads
+    assert "ca-stealth-shadow-bot" not in matrix_by_id["ASI04"].failing_workloads
     assert matrix_by_id["ASI05"].status == "FAIL"
     assert "ca-ops-triage-crew" in matrix_by_id["ASI05"].failing_workloads
     assert "ca-hr-policy-chat" in matrix_by_id["ASI05"].passing_workloads
     assert matrix_by_id["AML.T0034"].status == "FAIL"
-    assert "ca-ops-triage-crew" in matrix_by_id["AML.T0048"].failing_workloads
-    assert "ca-stealth-shadow-bot" not in matrix_by_id["AML.T0048"].failing_workloads
-    assert "app-contract-shadow-a1b2c3" not in matrix_by_id["AML.T0048"].failing_workloads
+    assert "ca-ops-triage-crew" in matrix_by_id["AML.T0061"].failing_workloads
+    assert "ca-stealth-shadow-bot" not in matrix_by_id["AML.T0061"].failing_workloads
+    assert "app-contract-shadow-a1b2c3" not in matrix_by_id["AML.T0061"].failing_workloads
+    assert {"ca-ops-triage-crew", "ca-support-refund-agent"}.issubset(
+        set(matrix_by_id["AML.T0053"].failing_workloads)
+    )
+    assert {"ca-ops-triage-crew", "ca-support-refund-agent"}.issubset(
+        set(matrix_by_id["LLM03"].failing_workloads)
+    )
 
     # Blast-radius graph contains shared external shadow node, agents, handoffs, and RBAC nodes
     node_ids = {n.id for n in summary.graph_nodes}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy the unified React UI + Read-Only Azure AI-SPM Connector (`ca-aispm-studio`)
 # onto the existing Azure Container Apps Consumption environment (`cae-aispm-*`).
-# - Builds `aispm-studio:v1` remotely in ACR (excludes `.env` via `.dockerignore`)
+# - Builds `aispm-studio:<timestamp>` remotely in ACR (excludes `.env` via `.dockerignore`)
 # - Stores `CONNECTOR_CLIENT_SECRET` as an encrypted Container App secret (`secretref`)
 # - Configures scale-to-zero (`minReplicas: 0`, `maxReplicas: 1`) inside free grant
 # - Tags the app `aispm-role=scanner` so it never inventories itself as a workload
@@ -31,14 +31,15 @@ SUFFIX="$(printf '%s' "$AZURE_SUBSCRIPTION_ID" | tr -d '-' | cut -c1-6)"
 ACR_NAME="acraispm${SUFFIX}"
 CAE_NAME="cae-aispm-${SUFFIX}"
 APP_NAME="ca-aispm-studio"
-IMAGE_TAG="${ACR_NAME}.azurecr.io/aispm-studio:v1"
+BUILD_TAG="v$(date -u +%Y%m%d-%H%M%S)"
+IMAGE_TAG="${ACR_NAME}.azurecr.io/aispm-studio:${BUILD_TAG}"
 
 echo "[1/3] Setting Azure subscription $AZURE_SUBSCRIPTION_ID..."
 az account set --subscription "$AZURE_SUBSCRIPTION_ID"
 
 echo "[2/3] Building unified studio image ($IMAGE_TAG) remotely in ACR ($ACR_NAME)..."
-az acr build --registry "$ACR_NAME" --image "aispm-studio:v1" "$ROOT_DIR" --no-logs || \
-  az acr build --registry "$ACR_NAME" --image "aispm-studio:v1" "$ROOT_DIR"
+az acr build --registry "$ACR_NAME" --image "aispm-studio:${BUILD_TAG}" --image "aispm-studio:latest" "$ROOT_DIR" --no-logs || \
+  az acr build --registry "$ACR_NAME" --image "aispm-studio:${BUILD_TAG}" --image "aispm-studio:latest" "$ROOT_DIR"
 
 ACR_USER="$(az acr credential show --name "$ACR_NAME" --query "username" -o tsv)"
 ACR_PASS="$(az acr credential show --name "$ACR_NAME" --query "passwords[0].value" -o tsv)"
@@ -103,5 +104,6 @@ FQDN="$(az containerapp show --name "$APP_NAME" --resource-group "$RG" --query "
 echo ""
 echo "Unified Frontend + Connector deployed successfully:"
 echo "  Live Studio URL : https://${FQDN}"
+echo "  Active Image    : ${IMAGE_TAG}"
 echo "  Scale profile   : Consumption (0.5 vCPU, 1.0Gi, minReplicas=0, maxReplicas=1)"
 echo "  Identity        : Reader SP only via secretref:connector-sp-secret (zero Managed Identity)"

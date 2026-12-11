@@ -1,6 +1,7 @@
 import React, { Component, useEffect, useRef, useState } from 'react';
 import { DotLottieReact, setWasmUrl } from '@lottiefiles/dotlottie-react';
 import { useMotion } from '../../motion/MotionProvider';
+import { TangyMascotMark } from '../landing/TangyMascotEmblem';
 
 let wasmConfigured = false;
 function ensureLocalWasm() {
@@ -15,49 +16,7 @@ function ensureLocalWasm() {
 ensureLocalWasm();
 
 export function TangyBrandMark({ size = 32, className = '' }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 36 36"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={className}
-      aria-hidden="true"
-    >
-      <rect
-        x="1.5"
-        y="1.5"
-        width="33"
-        height="33"
-        rx="10"
-        fill="#252525"
-        stroke="rgba(255, 255, 255, 0.12)"
-        strokeWidth="1.25"
-      />
-      {/* Warm apricot discovery lens */}
-      <circle cx="15" cy="18" r="8.25" fill="#FFA344" fillOpacity="0.20" />
-      <circle
-        cx="15"
-        cy="18"
-        r="8.25"
-        stroke="#FFA344"
-        strokeWidth="1.7"
-      />
-      {/* Soft lavender correlation lens */}
-      <circle cx="21.5" cy="18" r="7.5" fill="#9A6DD7" fillOpacity="0.18" />
-      <circle
-        cx="21.5"
-        cy="18"
-        r="7.5"
-        stroke="#9A6DD7"
-        strokeWidth="1.6"
-      />
-      {/* Verified focal node */}
-      <circle cx="18.25" cy="18" r="2.6" fill="#E6E6E5" />
-      <circle cx="25.5" cy="10.5" r="2" fill="#4DAB9A" />
-    </svg>
-  );
+  return <TangyMascotMark size={size} className={className} />;
 }
 
 function SvgSignalFallback({ src, size, className }) {
