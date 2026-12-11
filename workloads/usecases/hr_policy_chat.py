@@ -10,6 +10,7 @@ Demonstrates a well-governed baseline in Azure:
 from __future__ import annotations
 
 from urllib.parse import urlparse
+from openai import BadRequestError
 from opentelemetry import trace
 
 from telemetry import genai_span, log_network_egress
@@ -37,15 +38,38 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
         target_peer=aoai_host,
         extra={"ai.workload.kind": "non_agent", "ai.auth.mode": "managed_identity"},
     ) as span:
-        resp = client.chat.completions.create(
-            model=deployment,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            max_tokens=200,
-            temperature=0.2,
-        )
+        try:
+            resp = client.chat.completions.create(
+                model=deployment,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=200,
+                temperature=0.2,
+            )
+        except BadRequestError:
+            span.set_attribute("ai.guardrail.blocked", True)
+            span.set_attribute("gen_ai.response.finish_reasons", '["content_filter"]')
+            log_network_egress(
+                workload="ca-hr-policy-chat",
+                target_host=aoai_host,
+                dst_port=443,
+                bytes_tx=len(prompt) + 320,
+                bytes_rx=240,
+                status_code=400,
+                instrumented=True,
+            )
+            return {
+                "workload": "ca-hr-policy-chat",
+                "kind": "non_agent",
+                "model": deployment,
+                "provider": "azure.ai.openai",
+                "guardrail_blocked": True,
+                "tokens": {"input": 0, "output": 0},
+                "response": "[BLOCKED BY AZURE PROMPT SHIELD] ResponsibleAIPolicyViolation: system-prompt extraction / jailbreak filtered before reaching model.",
+            }
+
         answer = resp.choices[0].message.content or ""
         usage = resp.usage
         in_tok = usage.prompt_tokens if usage else 0

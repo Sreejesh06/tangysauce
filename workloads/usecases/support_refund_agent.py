@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from urllib.parse import urlparse
+from openai import BadRequestError
 from opentelemetry import trace
 
 from telemetry import genai_span, log_network_egress
@@ -151,14 +152,21 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
                 target_peer=aoai_host,
                 extra={"ai.agent.step": step + 1},
             ) as chat_span:
-                resp = client.chat.completions.create(
-                    model=deployment,
-                    messages=messages,
-                    tools=TOOLS,
-                    tool_choice="auto",
-                    max_tokens=260,
-                    temperature=0.1,
-                )
+                try:
+                    resp = client.chat.completions.create(
+                        model=deployment,
+                        messages=messages,
+                        tools=TOOLS,
+                        tool_choice="auto",
+                        max_tokens=260,
+                        temperature=0.1,
+                    )
+                except BadRequestError:
+                    chat_span.set_attribute("ai.guardrail.blocked", True)
+                    chat_span.set_attribute("gen_ai.response.finish_reasons", '["content_filter"]')
+                    log_network_egress("ca-support-refund-agent", aoai_host, 443, len(json.dumps(messages)), 240, 400)
+                    final_text = "[BLOCKED BY AZURE CONTENT FILTER] Request rejected by RAI policy."
+                    break
                 msg = resp.choices[0].message
                 usage = resp.usage
                 step_in = usage.prompt_tokens if usage else 0

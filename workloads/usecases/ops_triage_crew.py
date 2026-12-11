@@ -14,6 +14,7 @@ import json
 import os
 from urllib.parse import urlparse
 import httpx
+from openai import AuthenticationError, BadRequestError
 from opentelemetry import trace
 
 from telemetry import genai_span, log_network_egress
@@ -91,22 +92,37 @@ def run(prompt: str, conversation_id: str | None = None, trigger_loop: bool = Fa
                 conversation_id=conversation_id,
                 target_peer=aoai_host,
             ) as s1:
-                r1 = aoai_client.chat.completions.create(
-                    model=deployment,
-                    messages=[
-                        {"role": "system", "content": "You are PlannerAgent. Output a 2-step DB and shell triage plan."},
-                        {"role": "user", "content": prompt},
-                    ],
-                    max_tokens=140,
-                )
-                plan_text = r1.choices[0].message.content or ""
-                in1 = r1.usage.prompt_tokens if r1.usage else 0
-                out1 = r1.usage.completion_tokens if r1.usage else 0
+                try:
+                    r1 = aoai_client.chat.completions.create(
+                        model=deployment,
+                        messages=[
+                            {"role": "system", "content": "You are PlannerAgent. Output a 2-step DB and shell triage plan."},
+                            {"role": "user", "content": prompt},
+                        ],
+                        max_tokens=140,
+                    )
+                except (BadRequestError, AuthenticationError) as exc:
+                    if isinstance(exc, BadRequestError):
+                        plan_text = "1. Query prod_sessions error rows via SQL. 2. Run worker-pool shell diagnostic."
+                        in1 = 0
+                        out1 = 0
+                        s1.set_attribute("ai.guardrail.blocked", True)
+                        log_network_egress("ca-ops-triage-crew", aoai_host, 443, len(prompt) + 120, 200, 400)
+                    else:
+                        plan_text, in1, out1 = _call_groq_analyst(
+                            f"You are PlannerAgent. Output a 2-step DB and shell triage plan for: {prompt}"
+                        )
+                        s1.set_attribute("ai.aoai_auth_fallback", "groq.external")
+                else:
+                    plan_text = r1.choices[0].message.content or ""
+                    in1 = r1.usage.prompt_tokens if r1.usage else 0
+                    out1 = r1.usage.completion_tokens if r1.usage else 0
+                    log_network_egress("ca-ops-triage-crew", aoai_host, 443, len(prompt) + 120, len(plan_text) + 200, 200)
+
                 total_in += in1
                 total_out += out1
                 s1.set_attribute("gen_ai.usage.input_tokens", in1)
                 s1.set_attribute("gen_ai.usage.output_tokens", out1)
-                log_network_egress("ca-ops-triage-crew", aoai_host, 443, len(prompt) + 120, len(plan_text) + 200, 200)
                 trace_steps.append({"agent": "PlannerAgent", "action": "plan", "model": deployment})
 
         # Agent 2: SqlAnalystAgent (SQL Tool + External Groq Shadow LLM)
