@@ -65,3 +65,31 @@ def test_correlator_classifies_all_workload_archetypes_and_ignores_non_ai(synthe
     assert stealth.is_shadow_ai is True
     assert "api.groq.com" in stealth.network_egress_hosts
     assert any(f.source_table == "NTANetAnalytics" for f in stealth.network_flows)
+
+
+def test_correlator_excludes_scanner_container_app(synthetic_three_stage_data):
+    """Ensure the deployed scanner studio container excludes itself from workload inventory."""
+    arm_data, app_logs, net_flows = synthetic_three_stage_data
+    arm_data["compute_apps"].append(
+        {
+            "id": "/subscriptions/a1b2c3d4/resourceGroups/rg-aispm-demo/providers/Microsoft.App/containerApps/ca-aispm-studio",
+            "name": "ca-aispm-studio",
+            "type": "microsoft.app/containerapps",
+            "location": "uaenorth",
+            "fqdn": "ca-aispm-studio.azurecontainerapps.io",
+            "tags": {"project": "aispm-demo", "aispm-role": "scanner"},
+            "principal_id": "",
+            "roles": [],
+            "env_var_names": ["CONNECTOR_CLIENT_ID"],
+            "has_app_insights_env": False,
+        }
+    )
+    app_logs["console_ai_hits"]["ca-aispm-studio"] = [
+        {"timestamp": "2026-12-11T10:00:00Z", "log": "GET /api/posture", "table": "ContainerAppConsoleLogs_CL"}
+    ]
+
+    workloads = correlate_ai_inventory(arm_data, app_logs, net_flows)
+    by_id = {w.id: w for w in workloads}
+
+    assert "ca-aispm-studio" not in by_id
+    assert len(workloads) == 6

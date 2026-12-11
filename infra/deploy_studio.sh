@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Deploy the unified React UI + Read-Only Azure AI-SPM Connector (`ca-aispm-studio`)
+# onto the existing Azure Container Apps Consumption environment (`cae-aispm-*`).
+# - Builds `aispm-studio:v1` remotely in ACR (excludes `.env` via `.dockerignore`)
+# - Stores `CONNECTOR_CLIENT_SECRET` as an encrypted Container App secret (`secretref`)
+# - Configures scale-to-zero (`minReplicas: 0`, `maxReplicas: 1`) inside free grant
+# - Tags the app `aispm-role=scanner` so it never inventories itself as a workload
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENV_FILE="$ROOT_DIR/.env"
+
+if [[ ! -f "$ENV_FILE" ]]; then
+  echo "ERROR: $ENV_FILE not found. Run ./infra/deploy_lab.sh or configure .env first." >&2
+  exit 1
+fi
+
+set -a
+source "$ENV_FILE"
+set +a
+
+: "${AZURE_SUBSCRIPTION_ID:?ERROR: Set AZURE_SUBSCRIPTION_ID in .env}"
+: "${CONNECTOR_TENANT_ID:?ERROR: Set CONNECTOR_TENANT_ID in .env}"
+: "${CONNECTOR_CLIENT_ID:?ERROR: Set CONNECTOR_CLIENT_ID in .env}"
+: "${CONNECTOR_CLIENT_SECRET:?ERROR: Set CONNECTOR_CLIENT_SECRET in .env}"
+: "${CONNECTOR_SUBSCRIPTION_ID:?ERROR: Set CONNECTOR_SUBSCRIPTION_ID in .env}"
+
+RG="${AZURE_RESOURCE_GROUP:-rg-aispm-demo}"
+LOC="${AZURE_LOCATION:-uaenorth}"
+SUFFIX="$(printf '%s' "$AZURE_SUBSCRIPTION_ID" | tr -d '-' | cut -c1-6)"
+ACR_NAME="acraispm${SUFFIX}"
+CAE_NAME="cae-aispm-${SUFFIX}"
+APP_NAME="ca-aispm-studio"
+IMAGE_TAG="${ACR_NAME}.azurecr.io/aispm-studio:v1"
+
+echo "[1/3] Setting Azure subscription $AZURE_SUBSCRIPTION_ID..."
+az account set --subscription "$AZURE_SUBSCRIPTION_ID"
+
+echo "[2/3] Building unified studio image ($IMAGE_TAG) remotely in ACR ($ACR_NAME)..."
+az acr build --registry "$ACR_NAME" --image "aispm-studio:v1" "$ROOT_DIR" --no-logs || \
+  az acr build --registry "$ACR_NAME" --image "aispm-studio:v1" "$ROOT_DIR"
+
+ACR_USER="$(az acr credential show --name "$ACR_NAME" --query "username" -o tsv)"
+ACR_PASS="$(az acr credential show --name "$ACR_NAME" --query "passwords[0].value" -o tsv)"
+
+ENV_ARGS=(
+  "CONNECTOR_TENANT_ID=${CONNECTOR_TENANT_ID}"
+  "CONNECTOR_CLIENT_ID=${CONNECTOR_CLIENT_ID}"
+  "CONNECTOR_CLIENT_SECRET=secretref:connector-sp-secret"
+  "CONNECTOR_SUBSCRIPTION_ID=${CONNECTOR_SUBSCRIPTION_ID}"
+  "AZURE_RESOURCE_GROUP=${RG}"
+  "AZURE_LOCATION=${LOC}"
+  "AISPM_DATA_DIR=/tmp/aispm-data"
+  "AISPM_SELF_APP_NAME=${APP_NAME}"
+  "UC1_HR_CHAT_URL=${UC1_HR_CHAT_URL:-}"
+  "UC2_REFUND_AGENT_URL=${UC2_REFUND_AGENT_URL:-}"
+  "UC3_CONTRACT_SHADOW_URL=${UC3_CONTRACT_SHADOW_URL:-}"
+  "UC4_OPS_CREW_URL=${UC4_OPS_CREW_URL:-}"
+  "UC5_STEALTH_BOT_URL=${UC5_STEALTH_BOT_URL:-}"
+)
+
+echo "[3/3] Deploying Container App ($APP_NAME) into $CAE_NAME (scale-to-zero Consumption)..."
+if az containerapp show --name "$APP_NAME" --resource-group "$RG" -o none 2>/dev/null; then
+  az containerapp secret set \
+    --name "$APP_NAME" \
+    --resource-group "$RG" \
+    --secrets "connector-sp-secret=${CONNECTOR_CLIENT_SECRET}" \
+    -o none
+  az containerapp update \
+    --name "$APP_NAME" \
+    --resource-group "$RG" \
+    --image "$IMAGE_TAG" \
+    --cpu 0.5 \
+    --memory 1.0Gi \
+    --min-replicas 0 \
+    --max-replicas 1 \
+    --tags project=aispm-demo aispm-role=scanner \
+    --set-env-vars "${ENV_ARGS[@]}" \
+    -o none
+else
+  az containerapp create \
+    --name "$APP_NAME" \
+    --resource-group "$RG" \
+    --environment "$CAE_NAME" \
+    --workload-profile-name "Consumption" \
+    --image "$IMAGE_TAG" \
+    --registry-server "${ACR_NAME}.azurecr.io" \
+    --registry-username "$ACR_USER" \
+    --registry-password "$ACR_PASS" \
+    --ingress external \
+    --target-port 8000 \
+    --cpu 0.5 \
+    --memory 1.0Gi \
+    --min-replicas 0 \
+    --max-replicas 1 \
+    --tags project=aispm-demo aispm-role=scanner \
+    --secrets "connector-sp-secret=${CONNECTOR_CLIENT_SECRET}" \
+    --env-vars "${ENV_ARGS[@]}" \
+    -o none
+fi
+
+FQDN="$(az containerapp show --name "$APP_NAME" --resource-group "$RG" --query "properties.configuration.ingress.fqdn" -o tsv)"
+echo ""
+echo "Unified Frontend + Connector deployed successfully:"
+echo "  Live Studio URL : https://${FQDN}"
+echo "  Scale profile   : Consumption (0.5 vCPU, 1.0Gi, minReplicas=0, maxReplicas=1)"
+echo "  Identity        : Reader SP only via secretref:connector-sp-secret (zero Managed Identity)"

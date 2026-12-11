@@ -8,6 +8,7 @@ into unified `DiscoveredWorkload` objects with reconstructed agent span trees.
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from collectors.app_log_miner import EXTERNAL_AI_DOMAINS
@@ -80,8 +81,12 @@ def correlate_ai_inventory(
         )
 
     # 2. Compute Workloads (Container Apps, App Services, VMs) correlated with logs & flows
+    self_app_name = os.getenv("AISPM_SELF_APP_NAME", "ca-aispm-studio").strip().lower()
     for app in arm_data.get("compute_apps", []):
         name = app["name"]
+        app_tags = {str(k).lower(): str(v).lower() for k, v in (app.get("tags") or {}).items()}
+        if app_tags.get("aispm-role") == "scanner" or name.lower() == self_app_name:
+            continue
         traces = sorted(
             _match_key(name, traces_map),
             key=lambda t: (t.span_count, t.spans[0].timestamp if t.spans else ""),
