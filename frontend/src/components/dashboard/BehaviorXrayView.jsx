@@ -15,7 +15,6 @@ import {
   Network,
   ShieldAlert,
   Terminal,
-  Wrench,
 } from 'lucide-react'
 import { useMotion } from '../../motion/MotionProvider'
 import {
@@ -24,6 +23,7 @@ import {
   formatResourceKind,
   splitRiskyAndSafe,
 } from '../../utils/postureAdapter'
+import AgentExecutionChain from './AgentExecutionChain'
 
 gsap.registerPlugin(Flip)
 
@@ -55,12 +55,14 @@ export default function BehaviorXrayView({
   selectedId,
   onSelect,
   initialSubTab = 'proof',
+  onSubTabChange,
   onOpenBenchmarks,
   onOpenTopology,
 }) {
   const { prefersReducedMotion } = useMotion()
   const [filter, setFilter] = useState('ALL')
   const [detailTab, setDetailTab] = useState(initialSubTab || 'proof')
+  const [activeAgentFilter, setActiveAgentFilter] = useState(null)
   const [copiedRule, setCopiedRule] = useState('')
 
   const queueRef = useRef(null)
@@ -119,6 +121,10 @@ export default function BehaviorXrayView({
   }, [filter, prefersReducedMotion])
 
   const selected = workloads.find((w) => w.id === selectedId) || filtered[0] || workloads[0]
+
+  useEffect(() => {
+    setActiveAgentFilter(null)
+  }, [selected?.id])
   const plain = selected ? describeWorkloadPlainly(selected) : null
   const blindspotCaught =
     selected && !selected.app_insights_enabled && selected.workload_kind !== 'NATIVE_MODEL_SERVICE'
@@ -186,7 +192,7 @@ export default function BehaviorXrayView({
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
       {/* Left Selector: Risky workloads vs Safe & native baseline */}
-      <aside className="studio-card rounded-2xl p-3.5 lg:col-span-4">
+      <aside className="studio-card min-w-0 rounded-2xl p-3.5 lg:col-span-4">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold text-[#F0F0EF]">Workloads</h2>
           <span className="font-sans text-xs font-medium text-[#9B9A97] tabular-nums">
@@ -238,7 +244,7 @@ export default function BehaviorXrayView({
       </aside>
 
       {/* Right Pane */}
-      <section className="space-y-4 lg:col-span-8">
+      <section data-tour="xray-right-pane" className="min-w-0 space-y-4 lg:col-span-8">
         {!selected ? (
           <div className="studio-card rounded-2xl p-12 text-center text-sm text-[#9B9A97]">
             Select a workload to inspect its behavior proof, logs, and benchmark rules.
@@ -246,7 +252,7 @@ export default function BehaviorXrayView({
         ) : (
           <>
             {/* Block 1: Verdict & Telemetry Strip */}
-            <div className="studio-card rounded-2xl p-5">
+            <div data-tour="xray-verdict" className="studio-card rounded-2xl p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -369,11 +375,14 @@ export default function BehaviorXrayView({
             </div>
 
             {/* Clean 3-Way Top Detail Switcher */}
-            <div className="studio-card flex flex-wrap items-center rounded-2xl px-4 py-2.5">
+            <div data-tour="xray-subtabs" className="studio-card flex flex-wrap items-center rounded-2xl px-4 py-2.5">
               <div className="studio-well inline-flex flex-wrap gap-1 rounded-xl p-1">
                 <button
                   type="button"
-                  onClick={() => setDetailTab('proof')}
+                  onClick={() => {
+                    setDetailTab('proof')
+                    onSubTabChange?.('proof')
+                  }}
                   className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                     detailTab === 'proof'
                       ? 'bg-[#343433] text-[#F0F0EF] shadow-sm'
@@ -384,7 +393,10 @@ export default function BehaviorXrayView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDetailTab('findings')}
+                  onClick={() => {
+                    setDetailTab('findings')
+                    onSubTabChange?.('findings')
+                  }}
                   className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                     detailTab === 'findings'
                       ? 'bg-[#343433] text-[#F0F0EF] shadow-sm'
@@ -395,7 +407,10 @@ export default function BehaviorXrayView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDetailTab('raw')}
+                  onClick={() => {
+                    setDetailTab('raw')
+                    onSubTabChange?.('raw')
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                     detailTab === 'raw'
                       ? 'bg-[#343433] text-[#F0F0EF] shadow-sm'
@@ -410,89 +425,36 @@ export default function BehaviorXrayView({
 
             {/* Detail Tab Content */}
             {detailTab === 'proof' && (
-              <div className="studio-card space-y-4 rounded-2xl p-5">
-                {/* 1. Agent Handoff & Tool Chain OR Direct LLM Request & Egress Path */}
-                {isAgentWorkload ? (
-                  <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
-                    <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#9B9A97]">
-                      Agent handoff & tool chain
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="rounded-lg border border-white/[0.10] bg-[#2F2F2F] px-2.5 py-1 font-sans font-semibold tracking-[-0.015em] text-[#F0F0EF]">
-                        {selected.name}
-                      </span>
-
-                      {(selected.sub_agents || []).map((ag) => (
-                        <React.Fragment key={ag}>
-                          <ArrowRight className="h-3.5 w-3.5 text-[#FFA344]" />
-                          <span className="inline-flex items-center gap-1 rounded-lg border border-[#FFA344]/25 bg-[#3F2A1D] px-2.5 py-1 font-medium text-[#FFA344]">
-                            <Bot className="h-3.5 w-3.5" /> {ag}
-                          </span>
-                        </React.Fragment>
-                      ))}
-
-                      {(selected.tools_observed || []).map((tool) => (
-                        <React.Fragment key={tool}>
-                          <ArrowRight className="h-3.5 w-3.5 text-[#FF7369]" />
-                          <span className="inline-flex items-center gap-1 rounded-lg border border-[#FF7369]/25 bg-[#3D2222] px-2.5 py-1 font-mono text-[11px] text-[#FF7369]">
-                            <Wrench className="h-3 w-3" /> {tool}
-                          </span>
-                        </React.Fragment>
-                      ))}
-
-                      {(selected.network_egress_hosts || []).map((host) => (
-                        <React.Fragment key={host}>
-                          <ArrowRight className="h-3.5 w-3.5 text-[#9A6DD7]" />
-                          <span className="inline-flex items-center gap-1 rounded-lg border border-[#9A6DD7]/25 bg-[#312442] px-2.5 py-1 font-mono text-[11px] text-[#9A6DD7]">
-                            <Network className="h-3 w-3" /> {host}:443
-                          </span>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  </div>
-                ) : hasDirectLlmPath ? (
-                  <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
-                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold uppercase tracking-wide text-[#9B9A97]">
-                        Direct LLM request & egress path
-                      </span>
-                      <span className="rounded-md border border-white/[0.08] bg-[#202020] px-2 py-0.5 text-[10.5px] font-medium text-[#9B9A97]">
-                        Non-agent HTTP inference · 0 tools
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="rounded-lg border border-white/[0.10] bg-[#2F2F2F] px-2.5 py-1 font-sans font-semibold tracking-[-0.015em] text-[#F0F0EF]">
-                        {selected.name}
-                      </span>
-
-                      {(selected.models || []).map((m) => (
-                        <React.Fragment key={m}>
-                          <ArrowRight className="h-3.5 w-3.5 text-[#529CCA]" />
-                          <span className="inline-flex items-center gap-1 rounded-lg border border-[#529CCA]/25 bg-[#1E3244] px-2.5 py-1 font-mono text-[11px] text-[#529CCA]">
-                            <Cpu className="h-3.5 w-3.5" /> {m}
-                          </span>
-                        </React.Fragment>
-                      ))}
-
-                      {(selected.network_egress_hosts || []).map((host) => (
-                        <React.Fragment key={host}>
-                          <ArrowRight className="h-3.5 w-3.5 text-[#9A6DD7]" />
-                          <span className="inline-flex items-center gap-1 rounded-lg border border-[#9A6DD7]/25 bg-[#312442] px-2.5 py-1 font-mono text-[11px] text-[#9A6DD7]">
-                            <Network className="h-3 w-3" /> {host}:443
-                          </span>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
+              <div className="studio-card min-w-0 space-y-4 rounded-2xl p-5">
+                {/* 1. Causal Execution Swimlane OR Direct LLM Request & Egress Path */}
+                <div data-tour="xray-chain">
+                  <AgentExecutionChain
+                    workload={selected}
+                    graphEdges={posture?.graph_edges || []}
+                    activeAgentFilter={activeAgentFilter}
+                    onSelectAgentFilter={setActiveAgentFilter}
+                    onOpenTopology={onOpenTopology}
+                  />
+                </div>
 
                 {/* 2. OpenTelemetry GenAI Span Timeline */}
                 {(selected.traces || []).length > 0 && (
-                  <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
-                    <div className="mb-2.5 flex items-center justify-between text-xs">
-                      <span className="font-semibold text-[#F0F0EF]">
-                        OpenTelemetry GenAI span timeline
-                      </span>
+                  <div data-tour="xray-otel-spans" className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-[#F0F0EF]">
+                          OpenTelemetry GenAI span timeline
+                        </span>
+                        {activeAgentFilter && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveAgentFilter(null)}
+                            className="rounded-md border border-[#FFA344]/30 bg-[#3F2A1D] px-2 py-0.5 text-[10.5px] font-semibold text-[#FFA344] transition hover:brightness-110"
+                          >
+                            Filtered: {activeAgentFilter} · Show all
+                          </button>
+                        )}
+                      </div>
                       <span className="font-sans text-[11px] font-medium text-[#9B9A97] tabular-nums">
                         Showing {Math.min(selected.traces.length, 3)} of {selected.traces.length} runs
                       </span>
@@ -500,9 +462,16 @@ export default function BehaviorXrayView({
 
                     <div className="max-h-[340px] space-y-2.5 overflow-y-auto pr-1">
                       {selected.traces.slice(0, 3).map((tr) => {
+                        const visibleSpans = activeAgentFilter
+                          ? (tr.spans || []).filter(
+                              (sp) =>
+                                sp.agent_name === activeAgentFilter ||
+                                sp.handoff_to === activeAgentFilter
+                            )
+                          : tr.spans || []
                         const maxDur = Math.max(
                           1,
-                          ...tr.spans.map((s) => Number(s.duration_ms) || 0)
+                          ...visibleSpans.map((s) => Number(s.duration_ms) || 0)
                         )
                         return (
                           <div
@@ -515,7 +484,8 @@ export default function BehaviorXrayView({
                               </span>
                               <div className="flex items-center gap-2">
                                 <span className="font-sans text-[#9B9A97] tabular-nums">
-                                  {tr.span_count} spans
+                                  {visibleSpans.length}
+                                  {activeAgentFilter ? `/${tr.span_count}` : ''} spans
                                 </span>
                                 {tr.is_runaway_loop && (
                                   <span className="rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2 py-0.5 text-[10px] font-semibold text-[#FF7369]">
@@ -526,7 +496,7 @@ export default function BehaviorXrayView({
                             </div>
 
                             <div className="space-y-1.5 border-l-2 border-white/[0.10] pl-3">
-                              {tr.spans.map((sp, idx) => {
+                              {visibleSpans.map((sp, idx) => {
                                 const dur = Number(sp.duration_ms) || 0
                                 const barPct =
                                   dur > 0 ? Math.max(8, Math.round((dur / maxDur) * 100)) : 4
@@ -598,7 +568,7 @@ export default function BehaviorXrayView({
 
                 {/* 3. Application & Console Log Captures */}
                 {hasAppLogHits && (
-                  <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+                  <div data-tour="xray-app-logs" className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
                     <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <FileText className="h-4 w-4 text-[#FFA344]" />
@@ -698,7 +668,7 @@ export default function BehaviorXrayView({
 
                 {/* 4. VNet Port-443 TLS SNI Network Flow Table */}
                 {(selected.network_flows || []).length > 0 && (
-                  <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+                  <div data-tour="xray-vnet-flows" className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
                     <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Network className="h-4 w-4 text-[#9A6DD7]" />
@@ -764,7 +734,7 @@ export default function BehaviorXrayView({
             )}
 
             {detailTab === 'findings' && (
-              <div className="studio-card space-y-4 rounded-2xl p-5">
+              <div data-tour="xray-findings" className="studio-card space-y-4 rounded-2xl p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-[#F0F0EF]">
@@ -864,7 +834,7 @@ export default function BehaviorXrayView({
             )}
 
             {detailTab === 'raw' && (
-              <div className="studio-card rounded-2xl p-5">
+              <div data-tour="xray-raw-json" className="studio-card rounded-2xl p-5">
                 <div className="mb-3 flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-[#F0F0EF]">
                     Raw Azure Evidence JSON — {selected.name}

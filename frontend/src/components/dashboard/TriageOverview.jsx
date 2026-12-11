@@ -325,7 +325,7 @@ export default function TriageOverview({
   return (
     <div className="space-y-5">
       {/* Top 4 Sculpted Executive KPI Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div data-tour="kpi-row" className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <div className="studio-kpi studio-kpi-rose flex min-h-[138px] flex-col justify-between rounded-2xl p-5">
           <div>
             <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
@@ -431,7 +431,7 @@ export default function TriageOverview({
       </div>
 
       {/* Main Centerpiece: Categorized AI Use Cases — Risky vs. Non-Risky (Safe) Executive Table */}
-      <section className="studio-card overflow-hidden rounded-2xl">
+      <section data-tour="triage-table" className="studio-card overflow-hidden rounded-2xl">
         <div className="space-y-3 px-4 py-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>

@@ -1,9 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
-  ChevronLeft,
-  ChevronRight,
   EyeOff,
   GitBranch,
   Lock,
@@ -13,171 +11,163 @@ import {
   ShieldCheck,
   Terminal,
 } from 'lucide-react'
-import {
-  describeWorkloadPlainly,
-  formatKindLabel,
-  formatResourceKind,
-  splitRiskyAndSafe,
-  summarizeLogScopes,
-  summarizeWorkloadControls,
-} from '../../utils/postureAdapter'
+import { ServiceTile } from './ServiceBrandIcons'
 
-function ShimmerBlock({ className = 'h-4 w-32' }) {
-  return <div className={`shimmer-skeleton animate-pulse rounded-md bg-[#2A2A29] ${className}`} />
-}
+const ARCHETYPES = [
+  {
+    id: 'crew',
+    tab: 'Multi-Agent Crew',
+    title: 'Orchestrated Multi-Agent Crew',
+    subtitle: 'Container Apps · Autonomous Handoffs & Host Tools',
+    iconId: 'langgraph',
+    badge: 'CRITICAL · Loop & RBAC Guard',
+    badgeClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
+    flow: ['Orchestrator', 'Planner Agent', 'SQL / Shell Tools', 'External Egress'],
+    indicators: [
+      { label: 'Privilege scope', value: 'Contributor RBAC flagged', tone: 'text-[#FF7369]' },
+      { label: 'Execution loop', value: 'Retry cascade guard', tone: 'text-[#FFA344]' },
+    ],
+  },
+  {
+    id: 'copilot',
+    tab: 'Tool-Calling Copilot',
+    title: 'Customer Operations Copilot',
+    subtitle: 'Container Apps · Transactional & PII Tooling',
+    iconId: 'azure-openai',
+    badge: 'HIGH · Missing HITL Gate',
+    badgeClass: 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]',
+    flow: ['Copilot Agent', 'Customer PII Lookup', 'Refund Action', 'Outbound Mail'],
+    indicators: [
+      { label: 'Human approval', value: 'Approval gate missing', tone: 'text-[#FFA344]' },
+      { label: 'Telemetry', value: 'OTel GenAI spans active', tone: 'text-[#4DAB9A]' },
+    ],
+  },
+  {
+    id: 'shadow',
+    tab: 'Shadow API App',
+    title: 'Unmonitored Shadow LLM App',
+    subtitle: 'App Service / Containers · External Inference',
+    iconId: 'groq',
+    badge: 'CRITICAL · App Logging Off',
+    badgeClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
+    flow: ['Container Workload', 'TLS Handshake', 'Port 443 SNI', 'External LLM API'],
+    indicators: [
+      { label: 'APM status', value: 'App Insights disabled', tone: 'text-[#F2C94C]' },
+      { label: 'Detection path', value: 'VNet port-443 SNI match', tone: 'text-[#9A6DD7]' },
+    ],
+  },
+]
 
-function riskPillClasses(riskLevel) {
-  const level = String(riskLevel || '').toUpperCase()
-  if (level === 'CRITICAL') {
-    return 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]'
-  }
-  if (level === 'HIGH') {
-    return 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]'
-  }
-  if (level === 'GUARDED' || level === 'MEDIUM') {
-    return 'border-[#F2C94C]/25 bg-[#3B2E1D] text-[#F2C94C]'
-  }
-  return 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]'
-}
+const PORT_443_PROVIDERS = [
+  {
+    id: 'groq',
+    host: 'api.groq.com:443',
+    label: 'Fast External Inference',
+    detail: 'Caught via VNet Flow TLS SNI even with APM disabled',
+    status: 'Shadow Egress',
+    statusClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
+  },
+  {
+    id: 'openai',
+    host: 'api.openai.com:443',
+    label: 'External OpenAI Endpoint',
+    detail: 'Bypassing managed Azure OpenAI content filters',
+    status: 'Unapproved API',
+    statusClass: 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]',
+  },
+  {
+    id: 'anthropic',
+    host: 'api.anthropic.com:443',
+    label: 'External Claude Inference',
+    detail: 'Outbound port-443 session correlated to container IP',
+    status: 'Shadow Egress',
+    statusClass: 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]',
+  },
+  {
+    id: 'azure-openai',
+    host: '*.openai.azure.com:443',
+    label: 'Governed Azure OpenAI',
+    detail: 'Private Entra Managed Identity authenticated endpoint',
+    status: 'Governed',
+    statusClass: 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]',
+  },
+]
 
-function formatCompactNumber(value) {
-  const num = Number(value || 0)
-  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`
-  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`
-  return String(num)
-}
+const OTEL_SPAN_TYPES = [
+  {
+    id: 'langgraph',
+    op: 'invoke_agent',
+    label: 'Agent Handoff & Routing',
+    detail: 'Captures orchestrator-to-subagent delegation depth',
+    tag: 'GenAI Span',
+    tagClass: 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]',
+  },
+  {
+    id: 'otel',
+    op: 'execute_tool',
+    label: 'Tool Invocation & Arguments',
+    detail: 'Audits SQL, shell, PII lookup, and refund payloads',
+    tag: 'Tool Trace',
+    tagClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
+  },
+  {
+    id: 'azure-openai',
+    op: 'chat',
+    label: 'Model Tokens & Target Host',
+    detail: 'Tracks prompt/completion token volume and provider routing',
+    tag: 'Token Audit',
+    tagClass: 'border-[#529CCA]/25 bg-[#1E3244] text-[#529CCA]',
+  },
+  {
+    id: 'autogen',
+    op: 'loop_guard',
+    label: 'Retry Cascade Detection',
+    detail: 'Flags runaway multi-turn tool retries before cost spikes',
+    tag: 'Loop Alert',
+    tagClass: 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]',
+  },
+]
 
-function formatBytes(bytes) {
-  const num = Number(bytes || 0)
-  if (num >= 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`
-  if (num >= 1024) return `${(num / 1024).toFixed(1)} KB`
-  return `${num} B`
-}
+const COVERAGE_COLUMNS = [
+  {
+    title: 'Cloud Runtimes',
+    items: [
+      { id: 'container-apps', name: 'Container Apps', role: 'Agent & API Compute' },
+      { id: 'app-service', name: 'Azure App Service', role: 'Web & Copilot Apps' },
+      { id: 'aks', name: 'AKS Clusters', role: 'Kubernetes Inference' },
+    ],
+  },
+  {
+    title: 'Managed AI',
+    items: [
+      { id: 'azure-openai', name: 'Azure OpenAI', role: 'Entra Auth & Filters' },
+      { id: 'ai-foundry', name: 'Azure AI Foundry', role: 'Model Catalog & Hubs' },
+      { id: 'entra-id', name: 'Entra Managed ID', role: 'RBAC Blast Radius' },
+    ],
+  },
+  {
+    title: 'Agent Frameworks',
+    items: [
+      { id: 'langgraph', name: 'LangGraph & CrewAI', role: 'Multi-Agent Graphs' },
+      { id: 'autogen', name: 'AutoGen & SK', role: 'Planner & Tool Loops' },
+      { id: 'otel', name: 'OpenTelemetry', role: 'GenAI Semantic Spans' },
+    ],
+  },
+  {
+    title: 'External Model APIs',
+    items: [
+      { id: 'openai', name: 'OpenAI API', role: 'Direct Public Egress' },
+      { id: 'anthropic', name: 'Anthropic Claude', role: 'Shadow API Detection' },
+      { id: 'groq', name: 'Groq Cloud', role: 'Port-443 TLS SNI' },
+    ],
+  },
+]
 
-export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
-  const [carouselIdx, setCarouselIdx] = useState(0)
-  const [telemetryMode, setTelemetryMode] = useState('otel')
+export default function LandingBentoAndSticky({ onEnterStudio }) {
+  const [archetypeId, setArchetypeId] = useState('crew')
+  const [telemetryMode, setTelemetryMode] = useState('vnet')
   const [activeBeat, setActiveBeat] = useState(0)
   const beatRefs = useRef([])
-
-  const derived = useMemo(() => {
-    const workloads = posture?.workloads ?? []
-    const { risky, safeAndNative, agents, shadowApps } = splitRiskyAndSafe(workloads)
-    const orderedWorkloads = [...risky, ...safeAndNative]
-
-    // Live OTel span events across workloads
-    const otelEvents = []
-    for (const w of orderedWorkloads) {
-      for (const tr of w.traces || []) {
-        for (const sp of tr.spans || []) {
-          if (sp.operation === 'execute_tool' || sp.operation === 'invoke_agent') {
-            otelEvents.push({
-              workloadId: w.id,
-              workloadName: w.name,
-              operation: sp.operation,
-              label: sp.tool_name
-                ? `${sp.tool_name}()`
-                : sp.agent_name || sp.target_host || sp.operation,
-              agent: sp.agent_name,
-              model: sp.model || w.models?.[0] || '',
-              durationMs: sp.duration_ms,
-            })
-          }
-          if (otelEvents.length >= 6) break
-        }
-        if (otelEvents.length >= 6) break
-      }
-      if (otelEvents.length >= 6) break
-    }
-
-    // Live Port-443 VNet flow entries across workloads
-    const port443Flows = []
-    for (const w of orderedWorkloads) {
-      for (const fl of w.network_flows || []) {
-        port443Flows.push({
-          workloadId: w.id,
-          workloadName: w.name,
-          tlsSni: fl.tls_sni || w.network_egress_hosts?.[0] || 'External host',
-          dstPort: fl.dst_port ?? 443,
-          bytesTx: fl.bytes_tx ?? 0,
-          bytesRx: fl.bytes_rx ?? 0,
-          appInsightsEnabled: Boolean(w.app_insights_enabled),
-          sourceTable: fl.source_table || 'NTANetAnalytics',
-        })
-        if (port443Flows.length >= 5) break
-      }
-      if (port443Flows.length >= 5) break
-    }
-
-    // Framework Matrix grouped summary
-    const matrix = posture?.framework_matrix ?? []
-    const groupDefs = [
-      { key: 'MITRE_ATLAS', label: 'MITRE ATLAS', accent: 'text-[#529CCA]' },
-      { key: 'OWASP_ASI', label: 'OWASP Agentic 2026', accent: 'text-[#FFA344]' },
-      { key: 'OWASP_LLM', label: 'OWASP LLM 2025', accent: 'text-[#9A6DD7]' },
-    ]
-    const frameworkStats = groupDefs.map((def) => {
-      const items = matrix.filter((m) => m.framework === def.key)
-      const failing = items.filter(
-        (m) => m.status === 'FAIL' || (m.failing_workloads || []).length > 0
-      ).length
-      const passing = Math.max(0, items.length - failing)
-      return {
-        ...def,
-        total: items.length,
-        failing,
-        passing,
-      }
-    })
-
-    // Scope counts for 5-node crawler roadmap
-    const otelWorkloadCount = workloads.filter(
-      (w) => summarizeLogScopes(w).badges.includes('OTel Spans')
-    ).length
-    const flowWorkloadCount = workloads.filter(
-      (w) => summarizeLogScopes(w).badges.includes('VNet :443 Flow')
-    ).length
-
-    // Sticky Showcase Beats
-    const rbacWorkloads = workloads.filter((w) =>
-      (w.managed_identity_roles || []).some((r) => r.is_privileged)
-    )
-    const keyAuthWorkloads = workloads.filter((w) => w.local_auth_enabled === true)
-    const topAgent = agents.find((w) => (w.traces || []).length > 0) || agents[0] || risky[0] || null
-    const blindspotWorkload =
-      workloads.find((w) => summarizeLogScopes(w).telemetryBlindspot) ||
-      shadowApps[0] ||
-      risky[0] ||
-      null
-
-    return {
-      workloads,
-      orderedWorkloads,
-      risky,
-      safeAndNative,
-      agents,
-      shadowApps,
-      otelEvents,
-      port443Flows,
-      frameworkStats,
-      matrixTotal: matrix.length,
-      otelWorkloadCount,
-      flowWorkloadCount,
-      rbacWorkloads,
-      keyAuthWorkloads,
-      topAgent,
-      blindspotWorkload,
-    }
-  }, [posture])
-
-  const safeCarouselIdx =
-    derived.orderedWorkloads.length > 0
-      ? carouselIdx % derived.orderedWorkloads.length
-      : 0
-  const activeCardWorkload = derived.orderedWorkloads[safeCarouselIdx] || null
-  const activeCardControls = activeCardWorkload
-    ? summarizeWorkloadControls(activeCardWorkload)
-    : null
 
   useEffect(() => {
     const nodes = beatRefs.current.filter(Boolean)
@@ -202,43 +192,43 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
 
     nodes.forEach((el) => observer.observe(el))
     return () => observer.disconnect()
-  }, [derived.orderedWorkloads.length])
+  }, [])
 
   const scrollToBeat = (index) => {
     setActiveBeat(index)
     beatRefs.current[index]?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
 
+  const activeArchetype =
+    ARCHETYPES.find((a) => a.id === archetypeId) || ARCHETYPES[0]
+
   const beats = [
     {
       num: '01',
-      title: 'ARM & RBAC Auto-Discovery',
-      eyebrow: 'Control plane · Reader role',
+      eyebrow: 'Control Plane · Identity',
+      title: 'Control-Plane & Identity Blast Radius',
       description:
-        'Resource Graph inventories every Container App, App Service, and Azure OpenAI deployment, then inspects Managed Identity role assignments and local key auth flags.',
+        'Enumerate cloud AI workloads, Azure OpenAI accounts, and App Services via Resource Graph while mapping Entra Managed Identity privilege boundaries and local API key exposure.',
       targetTab: 'overview',
-      workloadId: derived.rbacWorkloads[0]?.id || null,
       ctaLabel: 'Open Risky vs Safe Table',
     },
     {
       num: '02',
-      title: 'Agent Trace & Tool X-Ray',
-      eyebrow: 'Runtime · OpenTelemetry GenAI',
+      eyebrow: 'Runtime · GenAI Traces',
+      title: 'Multi-Agent Handoff & Tool Execution Graph',
       description:
-        'Reconstructs multi-agent handoffs, tool calls, token volumes, and retry cascades from Application Insights dependencies without deploying sidecars.',
+        'Reconstruct chronological orchestrator-to-subagent chains, inspect exact tool arguments, and catch runaway retry cascades directly from OpenTelemetry GenAI spans.',
       targetTab: 'xray',
-      workloadId: derived.topAgent?.id || null,
-      ctaLabel: 'Inspect Agent Spans',
+      ctaLabel: 'Explore Agent X-Ray →',
     },
     {
       num: '03',
-      title: 'Unmonitored Shadow & :443 Egress',
-      eyebrow: 'Network · VNet flow & TLS SNI',
+      eyebrow: 'Network · Encrypted Egress',
+      title: 'Encrypted Port-443 Shadow AI Detection',
       description:
-        'Correlates outbound TCP port-443 TLS SNI handshakes against container source IPs to expose external AI endpoints even when application logging is off.',
-      targetTab: 'xray',
-      workloadId: derived.blindspotWorkload?.id || null,
-      ctaLabel: 'Inspect Port-443 Flows',
+        'Correlate VNet flow logs and TLS SNI headers back to source compute workloads to uncover unmonitored external LLM API traffic even when Application Insights is disabled.',
+      targetTab: 'topology',
+      ctaLabel: 'View Topology Graph',
     },
   ]
 
@@ -246,7 +236,7 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
 
   return (
     <>
-      {/* Section 3: Asymmetric 2x2 + Full-Width Bento Grid */}
+      {/* Section 3: Asymmetric 2x2 + Full-Width SaaS Bento Grid */}
       <section
         id="capabilities"
         aria-labelledby="bento-heading"
@@ -255,178 +245,122 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
         <div className="mb-8 flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
           <div className="max-w-2xl">
             <p className="font-sans text-xs font-medium tracking-[-0.01em] text-[#9B9A97]">
-              Discovery engine · Live Azure telemetry
+              Platform capabilities
             </p>
             <h2
               id="bento-heading"
               className="font-display mt-1.5 text-3xl font-semibold tracking-[-0.03em] text-[#F0F0EF] sm:text-4xl"
             >
-              Five surfaces built from{' '}
-              <span className="text-[#FFA344]">one read-only scan</span>
+              Complete visibility across{' '}
+              <span className="text-[#FFA344]">agents, models, and network flows</span>
             </h2>
           </div>
           <p className="max-w-sm text-sm leading-relaxed text-[#9B9A97]">
-            Every card below reads live posture data from your tenant and links straight into the
-            studio view.
+            Built for cloud security teams auditing autonomous AI agents and shadow model traffic
+            without deploying sidecars.
           </p>
         </div>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          {/* Card 1: Interactive Live Agent & App Carousel */}
-          <div className="flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-[#202020] p-6">
+          {/* Card 01: Autonomous Agent & Tool X-Ray */}
+          <div className="studio-card flex flex-col justify-between rounded-2xl p-6">
             <div>
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-sans text-xs font-medium text-[#9B9A97]">
-                  01 · Workload inspector carousel
+                  01 · Autonomous Agent &amp; Tool X-Ray
                 </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    aria-label="Previous workload"
-                    disabled={!derived.orderedWorkloads.length}
-                    onClick={() =>
-                      setCarouselIdx((prev) =>
-                        derived.orderedWorkloads.length
-                          ? (prev - 1 + derived.orderedWorkloads.length) %
-                            derived.orderedWorkloads.length
-                          : 0
-                      )
-                    }
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.09] bg-[#252525] text-[#E6E6E5] transition hover:bg-[#2F2F2F] disabled:opacity-40"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Next workload"
-                    disabled={!derived.orderedWorkloads.length}
-                    onClick={() =>
-                      setCarouselIdx((prev) =>
-                        derived.orderedWorkloads.length
-                          ? (prev + 1) % derived.orderedWorkloads.length
-                          : 0
-                      )
-                    }
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.09] bg-[#252525] text-[#E6E6E5] transition hover:bg-[#2F2F2F] disabled:opacity-40"
-                  >
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold ${activeArchetype.badgeClass}`}
+                >
+                  {activeArchetype.badge}
+                </span>
               </div>
 
-              {activeCardWorkload ? (
-                <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#252525] p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="truncate font-sans text-base font-semibold tracking-[-0.015em] text-[#F0F0EF]">
-                        {activeCardWorkload.name}
-                      </div>
-                      <div className="mt-0.5 text-xs text-[#9B9A97]">
-                        {formatKindLabel(activeCardWorkload)} ·{' '}
-                        {formatResourceKind(activeCardWorkload.resource_type)}
-                      </div>
-                    </div>
-                    <span
-                      className={`shrink-0 rounded-full border px-2.5 py-0.5 font-sans text-[11px] font-semibold tabular-nums ${riskPillClasses(
-                        activeCardWorkload.risk_level
-                      )}`}
-                    >
-                      {activeCardWorkload.risk_level} · {activeCardWorkload.risk_score}
-                    </span>
-                  </div>
-
-                  <p className="mt-3 text-xs leading-relaxed text-[#9B9A97]">
-                    {describeWorkloadPlainly(activeCardWorkload).headline}
-                  </p>
-
-                  <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div className="rounded-lg border border-white/[0.07] bg-[#1C1C1C] p-2.5">
-                      <div className="text-[11px] font-medium text-[#9B9A97]">Sub-agents</div>
-                      <div className="mt-1 flex flex-wrap gap-1">
-                        {(activeCardWorkload.sub_agents || []).length > 0 ? (
-                          activeCardWorkload.sub_agents.slice(0, 3).map((ag) => (
-                            <span
-                              key={ag}
-                              className="rounded border border-[#9A6DD7]/25 bg-[#312442] px-1.5 py-0.5 font-mono text-[10px] text-[#9A6DD7]"
-                            >
-                              {ag}
-                            </span>
-                          ))
-                        ) : (
-                          <span className="text-[11px] text-[#6E6D6A]">0 sub-agents</span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="rounded-lg border border-white/[0.07] bg-[#1C1C1C] p-2.5">
-                      <div className="text-[11px] font-medium text-[#9B9A97]">Observed tools</div>
-                      <div className="mt-1 flex flex-wrap gap-1">
-                        {(activeCardWorkload.tools_observed || []).length > 0 ? (
-                          activeCardWorkload.tools_observed.slice(0, 3).map((tool) => (
-                            <span
-                              key={tool}
-                              className="rounded border border-[#FF7369]/25 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[10px] text-[#FF7369]"
-                            >
-                              {tool}
-                            </span>
-                          ))
-                        ) : (
-                          <span className="text-[11px] text-[#6E6D6A]">0 autonomous tools</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] pt-3 text-xs">
-                    <span
-                      className={`inline-flex items-center gap-1.5 font-medium ${
-                        activeCardWorkload.app_insights_enabled
-                          ? 'text-[#4DAB9A]'
-                          : 'text-[#F2C94C]'
+              <div
+                role="tablist"
+                aria-label="Workload archetypes"
+                className="mt-4 grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.08] bg-[#161616] p-1"
+              >
+                {ARCHETYPES.map((arch) => {
+                  const isActive = arch.id === activeArchetype.id
+                  return (
+                    <button
+                      key={arch.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => setArchetypeId(arch.id)}
+                      className={`rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                        isActive
+                          ? 'bg-[#2F2F2F] text-[#F0F0EF]'
+                          : 'text-[#9B9A97] hover:text-[#E6E6E5]'
                       }`}
                     >
-                      {activeCardWorkload.app_insights_enabled ? (
-                        <Activity className="h-3.5 w-3.5" />
-                      ) : (
-                        <EyeOff className="h-3.5 w-3.5" />
-                      )}
-                      {activeCardWorkload.app_insights_enabled
-                        ? 'App Insights OTel active'
-                        : 'App Insights disabled'}
-                    </span>
+                      {arch.tab}
+                    </button>
+                  )
+                })}
+              </div>
 
-                    <span className="font-sans text-[11px] text-[#9B9A97] tabular-nums">
-                      {safeCarouselIdx + 1} / {derived.orderedWorkloads.length} ·{' '}
-                      {activeCardControls?.failRulesCount ?? 0} failed rules
-                    </span>
+              <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#252524] p-4">
+                <div className="flex items-center gap-3">
+                  <ServiceTile id={activeArchetype.iconId} size={38} iconSize={20} />
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold text-[#F0F0EF]">
+                      {activeArchetype.title}
+                    </div>
+                    <div className="truncate text-xs text-[#9B9A97]">
+                      {activeArchetype.subtitle}
+                    </div>
                   </div>
                 </div>
-              ) : (
-                <div className="mt-4 space-y-3 rounded-xl border border-white/[0.08] bg-[#252525] p-4">
-                  <ShimmerBlock className="h-5 w-44" />
-                  <ShimmerBlock className="h-3 w-full" />
-                  <ShimmerBlock className="h-16 w-full" />
+
+                {/* Mini causal flow preview */}
+                <div className="mt-4 flex flex-wrap items-center gap-1.5">
+                  {activeArchetype.flow.map((step, i) => (
+                    <React.Fragment key={step}>
+                      <span className="rounded-lg border border-white/[0.08] bg-[#191919] px-2.5 py-1 text-[11px] font-medium text-[#E6E6E5]">
+                        {step}
+                      </span>
+                      {i < activeArchetype.flow.length - 1 && (
+                        <ArrowRight className="h-3 w-3 shrink-0 text-[#6E6D6A]" />
+                      )}
+                    </React.Fragment>
+                  ))}
                 </div>
-              )}
+
+                <div className="mt-4 grid grid-cols-1 gap-2 border-t border-white/[0.07] pt-3 sm:grid-cols-2">
+                  {activeArchetype.indicators.map((ind) => (
+                    <div
+                      key={ind.label}
+                      className="rounded-lg border border-white/[0.06] bg-[#1C1C1B] px-3 py-2"
+                    >
+                      <div className="text-[10.5px] text-[#6E6D6A]">{ind.label}</div>
+                      <div className={`mt-0.5 text-xs font-semibold ${ind.tone}`}>
+                        {ind.value}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
 
             <div className="mt-4 flex items-center justify-between gap-3">
               <span className="text-xs text-[#6E6D6A]">
-                Cycle through every discovered workload
+                Span-level handoffs, tools, and RBAC context
               </span>
               <button
                 type="button"
-                disabled={!activeCardWorkload}
-                onClick={() => onEnterStudio('xray', activeCardWorkload?.id || null)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.10] bg-[#2F2F2F] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:bg-[#3A3A39] disabled:opacity-40"
+                onClick={() => onEnterStudio('xray')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.10] bg-[#2F2F2F] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:bg-[#3A3A39]"
               >
-                <span>Inspect Behavior →</span>
+                <span>Explore Agent X-Ray →</span>
               </button>
             </div>
           </div>
 
-          {/* Card 2: Dual Telemetry Switcher (App Insights OTel | VNet :443 Flows) */}
-          <div className="relative flex flex-col justify-between overflow-hidden rounded-2xl border border-white/[0.08] bg-[#202020] p-6">
+          {/* Card 02: Runtime Spans + Port-443 TLS Correlation */}
+          <div className="studio-card relative flex flex-col justify-between overflow-hidden rounded-2xl p-6">
             <img
               src="/media/bento-horizon-aura.jpg"
               alt=""
@@ -436,27 +370,14 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
             <div className="relative z-10">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-sans text-xs font-medium text-[#9B9A97]">
-                  02 · Dual telemetry correlation
+                  02 · Runtime Spans + Port-443 TLS Correlation
                 </span>
 
                 <div
                   role="tablist"
-                  aria-label="Telemetry signal switcher"
+                  aria-label="Telemetry correlation mode"
                   className="inline-flex rounded-lg border border-white/[0.08] bg-[#161616] p-0.5 text-xs"
                 >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={telemetryMode === 'otel'}
-                    onClick={() => setTelemetryMode('otel')}
-                    className={`rounded-md px-2.5 py-1 font-medium transition ${
-                      telemetryMode === 'otel'
-                        ? 'bg-[#2F2F2F] text-[#F0F0EF]'
-                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                    }`}
-                  >
-                    App Insights OTel
-                  </button>
                   <button
                     type="button"
                     role="tab"
@@ -468,308 +389,237 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
                         : 'text-[#9B9A97] hover:text-[#E6E6E5]'
                     }`}
                   >
-                    VNet :443 Flows
+                    VNet Port-443 TLS Catch
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={telemetryMode === 'otel'}
+                    onClick={() => setTelemetryMode('otel')}
+                    className={`rounded-md px-2.5 py-1 font-medium transition ${
+                      telemetryMode === 'otel'
+                        ? 'bg-[#2F2F2F] text-[#F0F0EF]'
+                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                    }`}
+                  >
+                    OpenTelemetry GenAI Spans
                   </button>
                 </div>
               </div>
 
               <h3 className="mt-3 text-base font-semibold text-[#F0F0EF]">
-                {telemetryMode === 'otel'
-                  ? 'Live OpenTelemetry GenAI spans'
-                  : 'Encrypted port-443 TLS SNI egress'}
+                {telemetryMode === 'vnet'
+                  ? 'Encrypted outbound LLM traffic caught without APM'
+                  : 'Semantic GenAI span capture across agent loops'}
               </h3>
 
-              {!posture ? (
-                <div className="mt-4 space-y-2.5">
-                  <ShimmerBlock className="h-10 w-full" />
-                  <ShimmerBlock className="h-10 w-full" />
-                  <ShimmerBlock className="h-10 w-full" />
-                </div>
-              ) : telemetryMode === 'otel' ? (
-                <div className="mt-3 space-y-2">
-                  {derived.otelEvents.length > 0 ? (
-                    derived.otelEvents.slice(0, 4).map((ev, idx) => (
+              <div className="mt-3 space-y-2">
+                {telemetryMode === 'vnet'
+                  ? PORT_443_PROVIDERS.map((row) => (
                       <button
-                        key={`${ev.workloadId}-${ev.label}-${idx}`}
+                        key={row.id}
                         type="button"
-                        onClick={() => onEnterStudio('xray', ev.workloadId)}
-                        className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#252525]/90 px-3 py-2 text-left transition hover:border-white/[0.15] hover:bg-[#2A2A29]"
+                        onClick={() => onEnterStudio('xray')}
+                        className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#252524]/90 px-3 py-2 text-left transition hover:border-white/[0.15]"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                                ev.operation === 'execute_tool'
-                                  ? 'bg-[#3D2222] text-[#FF7369]'
-                                  : 'bg-[#312442] text-[#9A6DD7]'
-                              }`}
-                            >
-                              {ev.operation}
-                            </span>
-                            <span className="truncate font-mono text-xs font-medium text-[#F0F0EF]">
-                              {ev.label}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 truncate text-[11px] text-[#9B9A97]">
-                            {ev.workloadName}
-                            {ev.agent ? ` · ${ev.agent}` : ''}
+                        <div className="flex min-w-0 items-center gap-3">
+                          <ServiceTile id={row.id} size={32} iconSize={17} />
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-xs font-semibold text-[#F0F0EF]">
+                              {row.host}
+                            </div>
+                            <div className="truncate text-[11px] text-[#9B9A97]">
+                              {row.detail}
+                            </div>
                           </div>
                         </div>
-                        <span className="shrink-0 font-mono text-[11px] text-[#6E6D6A] tabular-nums">
-                          {ev.durationMs != null ? `${Math.round(ev.durationMs)}ms` : ev.model}
+                        <span
+                          className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${row.statusClass}`}
+                        >
+                          {row.status}
                         </span>
                       </button>
                     ))
-                  ) : (
-                    <p className="rounded-xl border border-white/[0.08] bg-[#252525] p-3 text-xs text-[#9B9A97]">
-                      No OpenTelemetry agent spans recorded in this scan.
-                    </p>
-                  )}
-                </div>
-              ) : (
-                <div className="mt-3 space-y-2">
-                  {derived.port443Flows.length > 0 ? (
-                    derived.port443Flows.slice(0, 4).map((fl, idx) => (
+                  : OTEL_SPAN_TYPES.map((span) => (
                       <button
-                        key={`${fl.workloadId}-${fl.tlsSni}-${idx}`}
+                        key={span.op}
                         type="button"
-                        onClick={() => onEnterStudio('xray', fl.workloadId)}
-                        className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#252525]/90 px-3 py-2 text-left transition hover:border-white/[0.15] hover:bg-[#2A2A29]"
+                        onClick={() => onEnterStudio('xray')}
+                        className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#252524]/90 px-3 py-2 text-left transition hover:border-white/[0.15]"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono text-xs font-semibold text-[#FF7369]">
-                              {fl.tlsSni}:{fl.dstPort}
-                            </span>
-                            {!fl.appInsightsEnabled && (
-                              <span className="rounded border border-[#F2C94C]/30 bg-[#3B2E1D] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[#F2C94C]">
-                                App Insights off
+                        <div className="flex min-w-0 items-center gap-3">
+                          <ServiceTile id={span.id} size={32} iconSize={17} />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-[10.5px] font-semibold text-[#FFA344]">
+                                {span.op}
                               </span>
-                            )}
-                          </div>
-                          <div className="mt-0.5 truncate text-[11px] text-[#9B9A97]">
-                            {fl.workloadName} · {fl.sourceTable}
+                              <span className="truncate text-xs font-semibold text-[#F0F0EF]">
+                                {span.label}
+                              </span>
+                            </div>
+                            <div className="truncate text-[11px] text-[#9B9A97]">
+                              {span.detail}
+                            </div>
                           </div>
                         </div>
-                        <span className="shrink-0 font-mono text-[11px] text-[#E6E6E5] tabular-nums">
-                          {formatBytes(fl.bytesTx + fl.bytesRx)}
+                        <span
+                          className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${span.tagClass}`}
+                        >
+                          {span.tag}
                         </span>
                       </button>
-                    ))
-                  ) : (
-                    <p className="rounded-xl border border-white/[0.08] bg-[#252525] p-3 text-xs text-[#9B9A97]">
-                      Zero external port-443 AI flows detected.
-                    </p>
-                  )}
-                </div>
-              )}
+                    ))}
+              </div>
             </div>
 
             <div className="relative z-10 mt-4 flex items-center justify-between text-xs text-[#9B9A97]">
-              <span>Click any event to open workload X-Ray</span>
-              <span className="font-mono text-[11px] text-[#E6E6E5] tabular-nums">
-                {telemetryMode === 'otel'
-                  ? `${derived.otelEvents.length} spans`
-                  : `${derived.port443Flows.length} flows`}
-              </span>
+              <span>Correlates app logging gaps with network SNI headers</span>
+              <button
+                type="button"
+                onClick={() => onEnterStudio('xray')}
+                className="font-semibold text-[#E6E6E5] transition hover:text-[#FFA344]"
+              >
+                Inspect X-Ray →
+              </button>
             </div>
           </div>
 
-          {/* Card 3: Zero-Config Crawler 5-Node SVG Roadmap */}
-          <div className="flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-[#202020] p-6">
+          {/* Card 03: Agentless 60-Second Cloud Onboarding */}
+          <div className="studio-card flex flex-col justify-between rounded-2xl p-6">
             <div>
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-sans text-xs font-medium text-[#9B9A97]">
-                  03 · Zero-config crawler pipeline
+                  03 · Agentless 60-Second Cloud Onboarding
                 </span>
                 <span className="rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#4DAB9A]">
-                  */read · 0 sidecars
+                  */read · 0 writes
                 </span>
               </div>
+
               <h3 className="mt-3 text-base font-semibold text-[#F0F0EF]">
-                Five read-only correlation hops per scan
+                Five read-only hops from Entra Reader to posture graph
               </h3>
 
-              <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#161616] p-3">
-                <svg
-                  viewBox="0 0 320 200"
-                  className="h-auto w-full"
-                  role="img"
-                  aria-label="Five-node discovery pipeline from RBAC Reader to Compliance Matrix"
-                >
-                  <line
-                    x1="40"
-                    y1="96"
-                    x2="280"
-                    y2="96"
-                    stroke="rgba(255,255,255,0.14)"
-                    strokeWidth="2"
-                  />
-                  <line
-                    x1="40"
-                    y1="96"
-                    x2="160"
-                    y2="96"
-                    stroke="#FFA344"
-                    strokeWidth="2.4"
-                    strokeLinecap="round"
-                  />
-                  <line
-                    x1="160"
-                    y1="96"
-                    x2="280"
-                    y2="96"
-                    stroke="#4DAB9A"
-                    strokeWidth="2.4"
-                    strokeLinecap="round"
-                  />
-
+              <div className="studio-well mt-4 rounded-xl p-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
                   {[
-                    {
-                      x: 40,
-                      top: 'RBAC',
-                      bottom: 'Reader',
-                      metric: posture ? '*/read' : '—',
-                      ring: '#4DAB9A',
-                    },
-                    {
-                      x: 100,
-                      top: 'ARM',
-                      bottom: 'Graph',
-                      metric: posture ? `${posture.total_workloads} apps` : '—',
-                      ring: '#FFA344',
-                    },
-                    {
-                      x: 160,
-                      top: 'OTel',
-                      bottom: 'Spans',
-                      metric: posture ? `${derived.otelWorkloadCount} traced` : '—',
-                      ring: '#9A6DD7',
-                    },
-                    {
-                      x: 220,
-                      top: ':443',
-                      bottom: 'Flows',
-                      metric: posture ? `${derived.flowWorkloadCount} VNet` : '—',
-                      ring: '#FF7369',
-                    },
-                    {
-                      x: 280,
-                      top: 'Matrix',
-                      bottom: 'Rules',
-                      metric: posture ? `${derived.matrixTotal} ctrls` : '—',
-                      ring: '#4DAB9A',
-                    },
-                  ].map((node, idx) => (
-                    <g key={node.top}>
-                      <circle
-                        cx={node.x}
-                        cy="96"
-                        r={idx === 2 ? '16' : '12'}
-                        fill="#202020"
-                        stroke={node.ring}
-                        strokeWidth="2"
-                      />
-                      <circle cx={node.x} cy="96" r="4" fill="#F0F0EF" />
-                      <text
-                        x={node.x}
-                        y="56"
-                        textAnchor="middle"
-                        fill="#E6E6E5"
-                        fontSize="10.5"
-                        fontWeight="600"
-                      >
-                        {node.top}
-                      </text>
-                      <text
-                        x={node.x}
-                        y="70"
-                        textAnchor="middle"
-                        fill="#9B9A97"
-                        fontSize="9.5"
-                      >
-                        {node.bottom}
-                      </text>
-                      <text
-                        x={node.x}
-                        y="136"
-                        textAnchor="middle"
-                        fill="#9B9A97"
-                        fontSize="9.5"
-                        fontFamily="monospace"
-                      >
-                        {node.metric}
-                      </text>
-                    </g>
+                    { id: 'entra-id', label: 'Entra Reader', sub: 'RBAC Scope' },
+                    { id: 'container-apps', label: 'Resource Graph', sub: 'Compute & AI' },
+                    { id: 'otel', label: 'OTel & Logs', sub: 'Agent Spans' },
+                    { id: 'vnet-tls', label: 'VNet :443', sub: 'TLS SNI Flow' },
+                    { id: 'owasp-mitre', label: 'Posture Graph', sub: 'Risk & CLI' },
+                  ].map((hop, idx) => (
+                    <div
+                      key={hop.id}
+                      className="relative flex flex-col items-center rounded-xl border border-white/[0.08] bg-[#202020] p-3 text-center"
+                    >
+                      <ServiceTile id={hop.id} size={36} iconSize={19} />
+                      <div className="mt-2 text-[11px] font-semibold text-[#F0F0EF]">
+                        {hop.label}
+                      </div>
+                      <div className="text-[10px] text-[#9B9A97]">{hop.sub}</div>
+                      {idx < 4 && (
+                        <ArrowRight className="mt-1 hidden h-3 w-3 text-[#FFA344] sm:block" />
+                      )}
+                    </div>
                   ))}
-                </svg>
+                </div>
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                {['Zero Sidecars', '0 Write Scopes', 'Read-Only API'].map((pill) => (
+                  <span
+                    key={pill}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-3 py-1 text-[11px] font-medium text-[#4DAB9A]"
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    {pill}
+                  </span>
+                ))}
               </div>
             </div>
 
             <div className="mt-4 flex items-center justify-between text-xs text-[#9B9A97]">
-              <span>RBAC Reader → ARM Graph → OTel → :443 Flows → Matrix</span>
+              <span>Connects with a single read-only service principal</span>
               <button
                 type="button"
                 onClick={() => onEnterStudio('topology')}
                 className="font-semibold text-[#E6E6E5] transition hover:text-[#FFA344]"
               >
-                Topology →
+                View Topology →
               </button>
             </div>
           </div>
 
-          {/* Card 4: Live MITRE & OWASP Control Matrix Summary */}
-          <div className="flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-[#202020] p-6">
+          {/* Card 04: Continuous OWASP & MITRE ATLAS Governance */}
+          <div className="studio-card flex flex-col justify-between rounded-2xl p-6">
             <div>
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-sans text-xs font-medium text-[#9B9A97]">
-                  04 · Framework compliance summary
+                  04 · Continuous OWASP &amp; MITRE ATLAS Governance
                 </span>
-                <span className="font-mono text-[11px] text-[#9B9A97] tabular-nums">
-                  {posture ? `${derived.matrixTotal} controls` : 'Loading…'}
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#4DAB9A]">
+                  <Terminal className="h-3 w-3" />
+                  Scoped Azure CLI Fix Ready
                 </span>
               </div>
-              <h3 className="mt-3 text-base font-semibold text-[#F0F0EF]">
-                MITRE ATLAS &amp; OWASP pass vs fail breakdown
-              </h3>
+
+              <div className="mt-4 flex items-center gap-3">
+                <ServiceTile id="owasp-mitre" size={40} iconSize={21} />
+                <div>
+                  <h3 className="text-base font-semibold text-[#F0F0EF]">
+                    Live control evaluation across AI security benchmarks
+                  </h3>
+                  <p className="text-xs text-[#9B9A97]">
+                    Maps every finding to concrete controls and copyable remediation commands
+                  </p>
+                </div>
+              </div>
 
               <div className="mt-4 space-y-2.5">
-                {!posture ? (
-                  <>
-                    <ShimmerBlock className="h-14 w-full" />
-                    <ShimmerBlock className="h-14 w-full" />
-                    <ShimmerBlock className="h-14 w-full" />
-                  </>
-                ) : (
-                  derived.frameworkStats.map((fw) => (
-                    <button
-                      key={fw.key}
-                      type="button"
-                      onClick={() => onEnterStudio('benchmarks')}
-                      className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#252525] px-4 py-3 text-left transition hover:border-white/[0.15] hover:bg-[#2A2A29]"
-                    >
-                      <div>
-                        <div className={`text-xs font-semibold ${fw.accent}`}>{fw.label}</div>
-                        <div className="mt-0.5 text-[11px] text-[#9B9A97] tabular-nums">
-                          {fw.total} mapped controls
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 text-xs font-semibold tabular-nums">
-                        <span className="rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2.5 py-0.5 text-[#FF7369]">
-                          {fw.failing} failing
-                        </span>
-                        <span className="rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-2.5 py-0.5 text-[#4DAB9A]">
-                          {fw.passing} passing
-                        </span>
-                      </div>
-                    </button>
-                  ))
-                )}
+                {[
+                  {
+                    framework: 'OWASP Agentic Top 10 (2026)',
+                    focus: 'Goal Hijack & Tool Misuse',
+                    accent: 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]',
+                    desc: 'Evaluates autonomous handoffs, unapproved mutating tools, and privileged identities.',
+                  },
+                  {
+                    framework: 'OWASP LLM Top 10 (2025)',
+                    focus: 'Prompt Injection & PII Leaks',
+                    accent: 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]',
+                    desc: 'Detects sensitive data in telemetry, static key auth, and unbounded consumption.',
+                  },
+                  {
+                    framework: 'MITRE ATLAS',
+                    focus: 'Adversarial Agents & Cost Loops',
+                    accent: 'border-[#529CCA]/25 bg-[#1E3244] text-[#529CCA]',
+                    desc: 'Traces shadow external inference APIs, credential exposure, and retry cascades.',
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.framework}
+                    className="rounded-xl border border-white/[0.08] bg-[#252524] p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#F0F0EF]">
+                        {item.framework}
+                      </span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${item.accent}`}
+                      >
+                        {item.focus}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11.5px] text-[#9B9A97]">{item.desc}</p>
+                  </div>
+                ))}
               </div>
             </div>
 
             <div className="mt-4 flex items-center justify-between text-xs text-[#9B9A97]">
-              <span>Inspect every control x workload cell</span>
+              <span>Cross-tab matrix with cell-level Azure proof</span>
               <button
                 type="button"
                 onClick={() => onEnterStudio('benchmarks')}
@@ -781,78 +631,61 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
             </div>
           </div>
 
-          {/* Card 5 (Full Width): Live Risk vs Safe Split & Shadow AI Spotlight */}
-          <div className="rounded-2xl border border-white/[0.08] bg-[#202020] p-6 lg:col-span-2">
-            <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
-              <div className="max-w-xl">
+          {/* Card 05 (Full-Width): Ecosystem Coverage Matrix */}
+          <div className="studio-card rounded-2xl p-6 lg:col-span-2">
+            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+              <div>
                 <span className="font-sans text-xs font-medium text-[#9B9A97]">
-                  05 · Tenant risk split &amp; 24h telemetry volume
+                  05 · Ecosystem Coverage Matrix
                 </span>
-                <h3 className="mt-2 text-xl font-semibold tracking-[-0.02em] text-[#F0F0EF]">
-                  Risky AI workloads separated from your verified baseline
+                <h3 className="mt-1 text-xl font-semibold tracking-[-0.02em] text-[#F0F0EF]">
+                  Unified posture across cloud runtimes, agent frameworks, and model providers
                 </h3>
-                <p className="mt-1.5 text-sm leading-relaxed text-[#9B9A97]">
-                  Jump straight to the prioritized Risky vs Safe table or inspect causal edges
-                  across identities, tools, and external hosts in the draggable topology canvas.
-                </p>
               </div>
 
-              {posture ? (
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  <div className="rounded-xl border border-[#FF7369]/20 bg-[#251C1D] px-4 py-3">
-                    <div className="text-[11px] font-medium text-[#9B9A97]">Risky</div>
-                    <div className="mt-1 font-display text-2xl font-semibold text-[#FF7369] tabular-nums">
-                      {posture.risky_count ?? derived.risky.length}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-[#4DAB9A]/20 bg-[#1B2522] px-4 py-3">
-                    <div className="text-[11px] font-medium text-[#9B9A97]">Safe</div>
-                    <div className="mt-1 font-display text-2xl font-semibold text-[#4DAB9A] tabular-nums">
-                      {posture.safe_count ??
-                        derived.workloads.filter((w) => w.risk_level === 'SAFE').length}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-[#9A6DD7]/20 bg-[#251E2E] px-4 py-3">
-                    <div className="text-[11px] font-medium text-[#9B9A97]">Shadow AI</div>
-                    <div className="mt-1 font-display text-2xl font-semibold text-[#9A6DD7] tabular-nums">
-                      {posture.shadow_count ?? derived.shadowApps.length}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-white/[0.08] bg-[#252525] px-4 py-3">
-                    <div className="text-[11px] font-medium text-[#9B9A97]">24h tokens / egress</div>
-                    <div className="mt-1 font-mono text-sm font-semibold text-[#F0F0EF] tabular-nums">
-                      {formatCompactNumber(posture.total_tokens_24h)} tok ·{' '}
-                      {formatBytes(posture.external_egress_bytes_24h)}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  <ShimmerBlock className="h-16 w-28" />
-                  <ShimmerBlock className="h-16 w-28" />
-                  <ShimmerBlock className="h-16 w-28" />
-                  <ShimmerBlock className="h-16 w-36" />
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => onEnterStudio('overview')}
+                  className="landing-cta-primary inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold"
+                >
+                  <span>Launch Live Posture Studio →</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEnterStudio('topology')}
+                  className="landing-cta-secondary inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold"
+                >
+                  <GitBranch className="h-3.5 w-3.5 text-[#529CCA]" />
+                  <span>View Topology Graph</span>
+                </button>
+              </div>
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-white/[0.08] pt-4">
-              <button
-                type="button"
-                onClick={() => onEnterStudio('overview')}
-                className="landing-cta-primary inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold"
-              >
-                <span>Open Risky vs Safe Table</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onEnterStudio('topology')}
-                className="landing-cta-secondary inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold"
-              >
-                <GitBranch className="h-3.5 w-3.5 text-[#529CCA]" />
-                <span>Explore Topology Graph</span>
-              </button>
+            <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {COVERAGE_COLUMNS.map((col) => (
+                <div
+                  key={col.title}
+                  className="rounded-xl border border-white/[0.08] bg-[#191919] p-3.5"
+                >
+                  <div className="text-xs font-semibold text-[#E6E6E5]">{col.title}</div>
+                  <div className="mt-3 space-y-2.5">
+                    {col.items.map((item) => (
+                      <div key={item.id} className="flex items-center gap-2.5">
+                        <ServiceTile id={item.id} size={32} iconSize={17} />
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-[#F0F0EF]">
+                            {item.name}
+                          </div>
+                          <div className="truncate text-[10.5px] text-[#9B9A97]">
+                            {item.role}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         </div>
@@ -922,7 +755,7 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
             })}
           </div>
 
-          {/* Right column: sticky live evidence preview */}
+          {/* Right column: sticky visual architecture preview */}
           <div className="lg:sticky lg:top-24 lg:col-span-7">
             <div className="relative overflow-hidden rounded-3xl border border-white/[0.09] bg-[#202020] p-6 sm:p-8">
               <img
@@ -935,7 +768,7 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-4">
                   <div>
                     <span className="font-mono text-[11px] text-[#9B9A97]">
-                      Beat {currentBeat.num} · Live tenant evidence
+                      Beat {currentBeat.num} · Architecture Blueprint
                     </span>
                     <h3 className="mt-1 text-lg font-semibold text-[#F0F0EF]">
                       {currentBeat.title}
@@ -961,211 +794,174 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
                 </div>
 
                 <div className="mt-5 min-h-[260px]">
-                  {!posture ? (
-                    <div className="space-y-3">
-                      <ShimmerBlock className="h-16 w-full" />
-                      <ShimmerBlock className="h-24 w-full" />
-                      <ShimmerBlock className="h-12 w-2/3" />
-                    </div>
-                  ) : activeBeat === 0 ? (
+                  {activeBeat === 0 && (
                     <div className="space-y-3">
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div className="rounded-xl border border-white/[0.09] bg-[#191919]/85 p-4">
-                          <div className="flex items-center gap-2 text-xs font-semibold text-[#4DAB9A]">
-                            <Radar className="h-4 w-4" />
-                            <span>Control plane inventory</span>
+                          <div className="flex items-center gap-2.5">
+                            <ServiceTile id="container-apps" size={34} iconSize={18} />
+                            <div>
+                              <div className="text-xs font-semibold text-[#F0F0EF]">
+                                Resource Graph Inventory
+                              </div>
+                              <div className="text-[11px] text-[#4DAB9A]">
+                                Agentless ARM Query (*/read)
+                              </div>
+                            </div>
                           </div>
-                          <div className="mt-2 font-display text-2xl font-semibold text-[#F0F0EF] tabular-nums">
-                            {posture.total_workloads} resources
-                          </div>
-                          <div className="mt-1 text-xs text-[#9B9A97]">
-                            {posture.resource_group} ({posture.location})
-                          </div>
+                          <p className="mt-2.5 text-xs text-[#9B9A97]">
+                            Discovers Container Apps, App Services, AKS nodes, and Cognitive
+                            Services across subscriptions.
+                          </p>
                         </div>
 
                         <div className="rounded-xl border border-white/[0.09] bg-[#191919]/85 p-4">
-                          <div className="flex items-center gap-2 text-xs font-semibold text-[#FFA344]">
-                            <Lock className="h-4 w-4" />
-                            <span>RBAC &amp; local key findings</span>
+                          <div className="flex items-center gap-2.5">
+                            <ServiceTile id="entra-id" size={34} iconSize={18} />
+                            <div>
+                              <div className="text-xs font-semibold text-[#F0F0EF]">
+                                Entra Privilege Boundaries
+                              </div>
+                              <div className="text-[11px] text-[#FFA344]">
+                                Managed Identity RBAC Audit
+                              </div>
+                            </div>
                           </div>
-                          <div className="mt-2 font-display text-2xl font-semibold text-[#F0F0EF] tabular-nums">
-                            {derived.rbacWorkloads.length} privileged ·{' '}
-                            {derived.keyAuthWorkloads.length} key-auth
-                          </div>
-                          <div className="mt-1 text-xs text-[#9B9A97]">
-                            Reader principal holds Actions: [&quot;*/read&quot;]
-                          </div>
+                          <p className="mt-2.5 text-xs text-[#9B9A97]">
+                            Flags over-privileged Contributor bindings and static subscription API
+                            keys (disableLocalAuth=false).
+                          </p>
                         </div>
                       </div>
 
-                      {derived.rbacWorkloads.slice(0, 2).map((w) => (
-                        <div
-                          key={w.id}
-                          className="rounded-xl border border-white/[0.08] bg-[#191919]/85 p-4"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-sans text-sm font-semibold text-[#F0F0EF]">
-                              {w.name}
-                            </span>
-                            <span
-                              className={`rounded-full border px-2 py-0.5 text-[10.5px] font-semibold tabular-nums ${riskPillClasses(
-                                w.risk_level
-                              )}`}
-                            >
-                              {w.risk_level} · {w.risk_score}
-                            </span>
-                          </div>
-                          <div className="mt-2 flex flex-wrap gap-1.5">
-                            {(w.managed_identity_roles || []).map((r, i) => (
-                              <span
-                                key={`${r.role_name}-${i}`}
-                                className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
-                                  r.is_privileged
-                                    ? 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]'
-                                    : 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]'
-                                }`}
-                              >
-                                {r.role_name}
-                              </span>
-                            ))}
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#191919]/85 p-4">
+                        <div className="flex items-center gap-3">
+                          <ServiceTile id="azure-openai" size={32} iconSize={17} />
+                          <div>
+                            <div className="text-xs font-semibold text-[#F0F0EF]">
+                              Managed AI Endpoint Baseline
+                            </div>
+                            <div className="text-[11px] text-[#9B9A97]">
+                              Verifies Entra-only auth and content filter policy bindings
+                            </div>
                           </div>
                         </div>
-                      ))}
+                        <span className="inline-flex items-center gap-1 rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#4DAB9A]">
+                          <Radar className="h-3 w-3" />
+                          Zero writes
+                        </span>
+                      </div>
                     </div>
-                  ) : activeBeat === 1 ? (
+                  )}
+
+                  {activeBeat === 1 && (
                     <div className="space-y-3">
-                      {derived.topAgent ? (
-                        <>
-                          <div className="rounded-xl border border-white/[0.09] bg-[#191919]/85 p-4">
-                            <div className="flex items-center justify-between gap-2">
-                              <div>
-                                <div className="text-sm font-semibold text-[#F0F0EF]">
-                                  {derived.topAgent.name}
+                      <div className="rounded-xl border border-white/[0.09] bg-[#191919]/85 p-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <ServiceTile id="langgraph" size={34} iconSize={18} />
+                            <div>
+                              <div className="text-xs font-semibold text-[#F0F0EF]">
+                                Chronological Agent Handoff Chain
+                              </div>
+                              <div className="text-[11px] text-[#9A6DD7]">
+                                Orchestrator → Planner → Tool Executors
+                              </div>
+                            </div>
+                          </div>
+                          <span className="rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#FF7369]">
+                            Loop Guard
+                          </span>
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          {[
+                            { op: 'invoke_agent', label: 'Planner Routing', icon: 'autogen' },
+                            { op: 'execute_tool', label: 'SQL & Shell Args', icon: 'otel' },
+                            { op: 'chat', label: 'Model & Token Cost', icon: 'azure-openai' },
+                          ].map((step) => (
+                            <div
+                              key={step.op}
+                              className="flex items-center gap-2 rounded-lg border border-white/[0.07] bg-[#252524] p-2.5"
+                            >
+                              <ServiceTile id={step.icon} size={28} iconSize={15} />
+                              <div className="min-w-0">
+                                <div className="font-mono text-[10px] text-[#FFA344]">
+                                  {step.op}
                                 </div>
-                                <div className="mt-0.5 text-xs text-[#9B9A97]">
-                                  {formatKindLabel(derived.topAgent)} ·{' '}
-                                  {derived.topAgent.call_count_24h} calls / 24h
+                                <div className="truncate text-[11px] font-semibold text-[#F0F0EF]">
+                                  {step.label}
                                 </div>
                               </div>
-                              <span
-                                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tabular-nums ${riskPillClasses(
-                                  derived.topAgent.risk_level
-                                )}`}
-                              >
-                                {derived.topAgent.risk_level} · {derived.topAgent.risk_score}
-                              </span>
                             </div>
-
-                            <div className="mt-3 flex flex-wrap gap-1.5">
-                              {(derived.topAgent.sub_agents || []).map((ag) => (
-                                <span
-                                  key={ag}
-                                  className="rounded-lg border border-[#9A6DD7]/25 bg-[#312442] px-2 py-0.5 font-mono text-[11px] text-[#9A6DD7]"
-                                >
-                                  {ag}
-                                </span>
-                              ))}
-                              {(derived.topAgent.tools_observed || []).map((tool) => (
-                                <span
-                                  key={tool}
-                                  className="rounded-lg border border-[#FF7369]/25 bg-[#3D2222] px-2 py-0.5 font-mono text-[11px] text-[#FF7369]"
-                                >
-                                  {tool}()
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="rounded-xl border border-white/[0.08] bg-[#161616]/90 p-4">
-                            <div className="flex items-center justify-between text-xs text-[#9B9A97]">
-                              <span className="font-mono">
-                                {derived.topAgent.traces?.[0]?.conversation_id || 'Latest trace'}
-                              </span>
-                              <span className="tabular-nums">
-                                {derived.topAgent.traces?.[0]?.span_count ?? 0} spans
-                              </span>
-                            </div>
-                            <div className="mt-2.5 space-y-1.5">
-                              {(derived.topAgent.traces?.[0]?.spans || [])
-                                .slice(0, 4)
-                                .map((sp, i) => (
-                                  <div
-                                    key={`${sp.operation}-${i}`}
-                                    className="flex items-center justify-between gap-2 rounded-lg bg-[#202020] px-2.5 py-1.5 font-mono text-[11px]"
-                                  >
-                                    <span className="truncate text-[#E6E6E5]">
-                                      <span className="text-[#9A6DD7]">{sp.operation}</span>{' '}
-                                      {sp.tool_name || sp.agent_name || sp.target_host}
-                                    </span>
-                                    <span className="shrink-0 text-[#6E6D6A] tabular-nums">
-                                      {sp.duration_ms != null ? `${Math.round(sp.duration_ms)}ms` : ''}
-                                    </span>
-                                  </div>
-                                ))}
-                            </div>
-                          </div>
-                        </>
-                      ) : (
-                        <p className="text-sm text-[#9B9A97]">
-                          No agent traces observed in this tenant.
-                        </p>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {derived.blindspotWorkload && (
-                        <div className="rounded-xl border border-[#FF7369]/25 bg-[#191919]/85 p-4">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <ShieldAlert className="h-4 w-4 text-[#FF7369]" />
-                              <span className="text-sm font-semibold text-[#F0F0EF]">
-                                {derived.blindspotWorkload.name}
-                              </span>
-                            </div>
-                            <span
-                              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tabular-nums ${riskPillClasses(
-                                derived.blindspotWorkload.risk_level
-                              )}`}
-                            >
-                              {derived.blindspotWorkload.risk_level} ·{' '}
-                              {derived.blindspotWorkload.risk_score}
-                            </span>
-                          </div>
-                          <p className="mt-2 text-xs leading-relaxed text-[#9B9A97]">
-                            {describeWorkloadPlainly(derived.blindspotWorkload).howCaught}
-                          </p>
+                          ))}
                         </div>
-                      )}
+                      </div>
 
-                      <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#161616]/90">
-                        <table className="w-full text-left text-xs">
-                          <thead className="border-b border-white/[0.08] text-[#9B9A97]">
-                            <tr>
-                              <th className="px-3 py-2 font-medium">Workload</th>
-                              <th className="px-3 py-2 font-medium">TLS SNI</th>
-                              <th className="px-3 py-2 font-medium">Port</th>
-                              <th className="px-3 py-2 font-medium">Bytes</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-white/[0.06] text-[#E6E6E5]">
-                            {derived.port443Flows.slice(0, 3).map((fl, i) => (
-                              <tr key={`${fl.workloadId}-${i}`}>
-                                <td className="px-3 py-2 font-medium text-[#F0F0EF]">
-                                  {fl.workloadName}
-                                </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-[#FF7369]">
-                                  {fl.tlsSni}
-                                </td>
-                                <td className="px-3 py-2 font-mono text-[11px] tabular-nums">
-                                  {fl.dstPort}
-                                </td>
-                                <td className="px-3 py-2 font-mono text-[11px] tabular-nums">
-                                  {formatBytes(fl.bytesTx + fl.bytesRx)}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                      <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#161616]/90 px-4 py-3 text-xs">
+                        <span className="inline-flex items-center gap-2 text-[#9B9A97]">
+                          <Activity className="h-4 w-4 text-[#9A6DD7]" />
+                          Click any sub-agent in X-Ray to filter its span timeline
+                        </span>
+                        <span className="font-mono text-[11px] text-[#4DAB9A]">OTel GenAI</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeBeat === 2 && (
+                    <div className="space-y-3">
+                      <div className="rounded-xl border border-[#FF7369]/25 bg-[#191919]/85 p-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <ServiceTile id="vnet-tls" size={34} iconSize={18} />
+                            <div>
+                              <div className="text-xs font-semibold text-[#F0F0EF]">
+                                Unmonitored Port-443 TLS SNI Correlation
+                              </div>
+                              <div className="text-[11px] text-[#FF7369]">
+                                Catches external LLM APIs when App Insights is disabled
+                              </div>
+                            </div>
+                          </div>
+                          <span className="inline-flex items-center gap-1 rounded-full border border-[#F2C94C]/25 bg-[#3B2E1D] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#F2C94C]">
+                            <EyeOff className="h-3 w-3" />
+                            APM Off
+                          </span>
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          {[
+                            { id: 'groq', host: 'api.groq.com:443', tag: 'Fast Inference' },
+                            { id: 'openai', host: 'api.openai.com:443', tag: 'External LLM' },
+                            { id: 'anthropic', host: 'api.anthropic.com:443', tag: 'External LLM' },
+                          ].map((target) => (
+                            <div
+                              key={target.id}
+                              className="flex items-center gap-2.5 rounded-lg border border-white/[0.07] bg-[#252524] p-2.5"
+                            >
+                              <ServiceTile id={target.id} size={28} iconSize={15} />
+                              <div className="min-w-0">
+                                <div className="truncate font-mono text-[10.5px] font-semibold text-[#FF7369]">
+                                  {target.host}
+                                </div>
+                                <div className="truncate text-[10.5px] text-[#9B9A97]">
+                                  {target.tag}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#161616]/90 px-4 py-3 text-xs">
+                        <span className="inline-flex items-center gap-2 text-[#9B9A97]">
+                          <Network className="h-4 w-4 text-[#FF7369]" />
+                          Correlates VNet flow bytes &amp; SNI hosts to source workloads
+                        </span>
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[#4DAB9A]">
+                          <Lock className="h-3 w-3" />
+                          No proxy
+                        </span>
                       </div>
                     </div>
                   )}
@@ -1173,12 +969,12 @@ export default function LandingBentoAndSticky({ posture, onEnterStudio }) {
 
                 <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
                   <span className="inline-flex items-center gap-1.5 text-xs text-[#9B9A97]">
-                    <ShieldCheck className="h-3.5 w-3.5 text-[#4DAB9A]" />
-                    <span>Derived strictly from live Azure posture</span>
+                    <ShieldAlert className="h-3.5 w-3.5 text-[#FFA344]" />
+                    <span>Zero agents or inline proxies deployed</span>
                   </span>
                   <button
                     type="button"
-                    onClick={() => onEnterStudio(currentBeat.targetTab, currentBeat.workloadId)}
+                    onClick={() => onEnterStudio(currentBeat.targetTab)}
                     className="landing-cta-primary inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold"
                   >
                     <span>{currentBeat.ctaLabel}</span>

@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  Compass,
   Loader2,
   Lock,
   RefreshCw,
   Search,
+  X,
   Zap,
 } from 'lucide-react'
 import { MotionProvider, CustomCursor, AmbientBackground } from './motion/MotionProvider'
@@ -16,6 +18,7 @@ import BenchmarkMatrixView from './components/dashboard/BenchmarkMatrixView'
 import BehaviorXrayView from './components/dashboard/BehaviorXrayView'
 import LiveTrafficDrawer from './components/dashboard/LiveTrafficDrawer'
 import { CommandPalette, RbacProofModal } from './components/dashboard/CommandPaletteAndModals'
+import GuidedWalkthrough from './components/dashboard/GuidedWalkthrough'
 
 const VALID_TABS = ['overview', 'benchmarks', 'xray', 'topology']
 
@@ -29,6 +32,7 @@ const EXEC_TABS = [
 function readInitialMode() {
   if (typeof window === 'undefined') return 'dashboard'
   const params = new URLSearchParams(window.location.search)
+  if (params.get('tour') === '1') return 'dashboard'
   if (params.get('view') === 'landing') return 'landing'
   return 'dashboard'
 }
@@ -38,6 +42,20 @@ function readInitialTab() {
   const params = new URLSearchParams(window.location.search)
   const tab = params.get('tab')
   return VALID_TABS.includes(tab) ? tab : 'overview'
+}
+
+function readInitialTourOpen() {
+  if (typeof window === 'undefined') return false
+  return new URLSearchParams(window.location.search).get('tour') === '1'
+}
+
+function readInitialTourDismissed() {
+  if (typeof window === 'undefined') return false
+  try {
+    return window.localStorage.getItem('tangysauce_walkthrough_dismissed_v1') === '1'
+  } catch {
+    return false
+  }
 }
 
 export default function App() {
@@ -55,6 +73,13 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [rbacOpen, setRbacOpen] = useState(false)
   const [simulateOpen, setSimulateOpen] = useState(false)
+  const [tourOpen, setTourOpen] = useState(readInitialTourOpen)
+  const [tourStep, setTourStep] = useState(0)
+  const [tourInviteDismissed, setTourInviteDismissed] = useState(readInitialTourDismissed)
+  const [benchmarkCellRequest, setBenchmarkCellRequest] = useState(null)
+
+  const isFrozen =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('t')
 
   // Sync URL cleanly via history.replaceState
   useEffect(() => {
@@ -67,12 +92,17 @@ export default function App() {
       url.searchParams.delete('view')
       url.searchParams.set('tab', activeTab)
     }
+    if (tourOpen && mode === 'dashboard') {
+      url.searchParams.set('tour', '1')
+    } else {
+      url.searchParams.delete('tour')
+    }
     const nextUrl = `${url.pathname}${url.search}${url.hash}`
     const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`
     if (nextUrl !== currentUrl) {
       window.history.replaceState(null, '', nextUrl)
     }
-  }, [mode, activeTab])
+  }, [mode, activeTab, tourOpen])
 
   const fetchDrift = useCallback(async () => {
     try {
@@ -177,6 +207,44 @@ export default function App() {
     [posture]
   )
 
+  const handleDismissTourInvite = useCallback(() => {
+    setTourInviteDismissed(true)
+    try {
+      window.localStorage.setItem('tangysauce_walkthrough_dismissed_v1', '1')
+    } catch {
+      // Ignore storage failures
+    }
+  }, [])
+
+  const handleStartTour = useCallback(
+    (stepIndex = 0) => {
+      handleDismissTourInvite()
+      setMode('dashboard')
+      setTourStep(stepIndex)
+      setTourOpen(true)
+    },
+    [handleDismissTourInvite]
+  )
+
+  const handleCloseTour = useCallback(() => {
+    setTourOpen(false)
+    handleDismissTourInvite()
+  }, [handleDismissTourInvite])
+
+  const handleCloseOverlays = useCallback(() => {
+    setRbacOpen(false)
+    setSimulateOpen(false)
+    setPaletteOpen(false)
+  }, [])
+
+  const handleFocusBenchmarkCell = useCallback((workloadId, controlId) => {
+    if (workloadId) setSelectedId(workloadId)
+    setBenchmarkFocusFramework('ALL')
+    setActiveTab('benchmarks')
+    setMode('dashboard')
+    setBenchmarkCellRequest({ workloadId, controlId, nonce: Date.now() })
+  }, [])
+
   const selectedWorkload = useMemo(
     () =>
       (posture?.workloads || []).find((w) => w.id === selectedId) ||
@@ -217,11 +285,16 @@ export default function App() {
         <LandingPage
           posture={posture}
           onEnterStudio={handleEnterStudio}
+          onStartTour={() => handleStartTour(0)}
           onTriggerScan={handleScan}
           scanning={scanning}
         />
       ) : (
-        <div className="relative z-10 min-h-screen pb-14 text-[#E6E6E5]">
+        <div
+          className={`relative z-10 min-h-screen ${
+            tourOpen ? 'pb-80' : 'pb-14'
+          } text-[#E6E6E5]`}
+        >
           {/* Floating Studio Dock Header */}
           <header className="sticky top-0 z-30 px-5 pt-3.5 sm:px-8">
             <div className="landing-edge-fade-top pointer-events-none absolute inset-x-0 top-0 h-20" />
@@ -253,6 +326,23 @@ export default function App() {
                 >
                   <Search className="h-3 w-3" />
                   <kbd className="font-mono text-[10px]">⌘K</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => (tourOpen ? handleCloseTour() : handleStartTour(0))}
+                  data-cursor-label="Interactive walkthrough"
+                  data-cursor-tone="apricot"
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    tourOpen
+                      ? 'border-[#FFA344]/50 bg-[#3F2A1D] text-[#FFA344]'
+                      : 'border-[#FFA344]/35 bg-[#2B211B] text-[#FFA344] hover:bg-[#36281F]'
+                  }`}
+                >
+                  <Compass className="h-3 w-3" />
+                  <span>
+                    {tourOpen ? `Tour active · ${tourStep + 1}/8` : 'Guided tour'}
+                  </span>
                 </button>
               </div>
 
@@ -293,7 +383,7 @@ export default function App() {
               </nav>
 
               {/* Right: Run test cases + Crawl Azure live */}
-              <div className="flex flex-wrap items-center gap-2">
+              <div data-tour="live-actions" className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setSimulateOpen(true)}
@@ -322,7 +412,10 @@ export default function App() {
               className={`mx-auto ${shellMaxW} px-5 pt-3.5 sm:px-8 transition-[max-width] duration-300`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="studio-well inline-flex flex-wrap items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px]">
+                <div
+                  data-tour="scopes-strip"
+                  className="studio-well inline-flex flex-wrap items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px]"
+                >
                   {/* Azure Scope */}
                   <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-medium text-[#E6E6E5]">
                     <span className="h-1.5 w-1.5 rounded-full bg-[#4DAB9A]" />
@@ -373,6 +466,47 @@ export default function App() {
                     <span>Crawled {scannedTime}</span>
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {posture && !tourOpen && !tourInviteDismissed && !isFrozen && (
+            <div
+              className={`mx-auto ${shellMaxW} px-5 pt-3 sm:px-8 transition-[max-width] duration-300`}
+            >
+              <div className="studio-card flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#FFA344]/25 bg-gradient-to-r from-[#2B211B]/80 via-[#202020] to-[#202020] px-4 py-2.5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-[#FFA344]/35 bg-[#3F2A1D] text-[#FFA344]">
+                    <Compass className="h-3.5 w-3.5" />
+                  </span>
+                  <div className="min-w-0 text-xs">
+                    <span className="font-semibold text-[#F0F0EF]">
+                      Interactive Architecture &amp; Evidence Tour
+                    </span>
+                    <span className="mx-1.5 text-[#6E6D6A]">·</span>
+                    <span className="text-[#9B9A97]">
+                      Self-guided 8-stop walkthrough of live Reader RBAC proof, OpenTelemetry agent spans, stealth VNet port-443 flows, and OWASP/MITRE CLI fixes.
+                    </span>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleStartTour(0)}
+                    className="rounded-lg bg-[#FFA344] px-3 py-1.5 text-xs font-semibold text-[#191919] transition hover:brightness-110"
+                  >
+                    Start guided tour →
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDismissTourInvite}
+                    aria-label="Dismiss tour invitation"
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#252525] px-2.5 py-1.5 text-xs font-medium text-[#9B9A97] transition hover:text-[#E6E6E5]"
+                  >
+                    <X className="h-3 w-3" />
+                    <span>Dismiss</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -440,6 +574,7 @@ export default function App() {
                 posture={posture}
                 selectedId={selectedWorkload?.id}
                 initialFramework={benchmarkFocusFramework}
+                focusCellRequest={benchmarkCellRequest}
                 onSelectWorkload={setSelectedId}
                 onOpenXray={(id) => handleOpenXray(id, 'proof')}
               />
@@ -449,6 +584,7 @@ export default function App() {
                 selectedId={selectedWorkload?.id}
                 onSelect={setSelectedId}
                 initialSubTab={xraySubTab}
+                onSubTabChange={setXraySubTab}
                 onOpenBenchmarks={(id) => handleOpenBenchmarks(id)}
                 onOpenTopology={() => handleEnterStudio('topology')}
               />
@@ -497,6 +633,7 @@ export default function App() {
         onOpenBenchmarks={handleOpenBenchmarks}
         onOpenRbacProof={() => setRbacOpen(true)}
         onOpenSimulate={() => setSimulateOpen(true)}
+        onStartTour={() => handleStartTour(0)}
         onScan={handleScan}
       />
 
@@ -504,6 +641,29 @@ export default function App() {
         open={rbacOpen}
         onClose={() => setRbacOpen(false)}
         identity={posture?.identity}
+      />
+
+      <GuidedWalkthrough
+        open={tourOpen && mode === 'dashboard'}
+        stepIndex={tourStep}
+        onStepChange={setTourStep}
+        onClose={handleCloseTour}
+        posture={posture}
+        selectedId={selectedWorkload?.id}
+        xraySubTab={xraySubTab}
+        rbacOpen={rbacOpen}
+        simulateOpen={simulateOpen}
+        overlaySuppressed={rbacOpen || simulateOpen || paletteOpen}
+        scanning={scanning}
+        onNavigateTab={(tab) => handleEnterStudio(tab)}
+        onOpenXray={handleOpenXray}
+        onOpenBenchmarks={handleOpenBenchmarks}
+        onFocusBenchmarkCell={handleFocusBenchmarkCell}
+        onOpenTopology={(id) => handleEnterStudio('topology', id)}
+        onToggleRbacModal={() => setRbacOpen((v) => !v)}
+        onOpenSimulate={() => setSimulateOpen(true)}
+        onCloseOverlays={handleCloseOverlays}
+        onTriggerScan={handleScan}
       />
     </MotionProvider>
   )

@@ -4,7 +4,9 @@ import {
   Cloud,
   Cpu,
   Globe,
+  Maximize2,
   Minus,
+  Move,
   Plus,
   RotateCcw,
   ShieldAlert,
@@ -13,12 +15,14 @@ import {
 } from 'lucide-react'
 import FlowNodeInspector from './FlowNodeInspector'
 
-const NODE_W = 210
-const NODE_H = 78
-const COL_X = [14, 244, 474, 704]
-const TOP_OFFSET = 64
-const ROW_PITCH = 92
-const BOTTOM_CLEARANCE = 90
+const NODE_W = 196
+const NODE_H = 66
+const COL_X = [24, 296, 568, 840]
+const HEADER_Y = 8
+const TOP_OFFSET = 46
+const ROW_PITCH = 80
+const AGENT_ROW_PITCH = 94
+const BOTTOM_CLEARANCE = 72
 
 const COLUMNS = [
   { index: 0, title: '01 · Azure scope' },
@@ -125,17 +129,17 @@ function computeCanonicalLayout(nodes) {
     NODE_H,
     ...buckets.map((list, colIdx) => {
       if (list.length === 0) return 0
-      const colPitch = colIdx === 2 ? 112 : ROW_PITCH
+      const colPitch = colIdx === 2 ? AGENT_ROW_PITCH : ROW_PITCH
       return list.length * colPitch - (colPitch - NODE_H)
     })
   )
-  const canvasHeight = Math.max(580, TOP_OFFSET + bandHeight + BOTTOM_CLEARANCE)
-  const canvasWidth = COL_X[3] + NODE_W + 16
+  const canvasHeight = Math.max(540, TOP_OFFSET + bandHeight + BOTTOM_CLEARANCE)
+  const canvasWidth = COL_X[3] + NODE_W + 24
 
   const positions = {}
   buckets.forEach((list, colIdx) => {
     if (list.length === 0) return
-    const colPitch = colIdx === 2 ? 112 : ROW_PITCH
+    const colPitch = colIdx === 2 ? AGENT_ROW_PITCH : ROW_PITCH
     const colHeight = list.length * colPitch - (colPitch - NODE_H)
     const startY = TOP_OFFSET + Math.max(0, (bandHeight - colHeight) / 2)
     list.forEach((node, rowIdx) => {
@@ -252,7 +256,9 @@ export default function InteractiveFlowchart({
   onOpenBenchmarks,
 }) {
   const [filterMode, setFilterMode] = useState('all')
-  const [zoom, setZoom] = useState(1)
+  const [zoom, setZoom] = useState(0.9)
+  const [pan, setPan] = useState({ x: 24, y: 44 })
+  const [isPanning, setIsPanning] = useState(false)
   const [hoveredNodeId, setHoveredNodeId] = useState(null)
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState(null)
   const [selectedNodeId, setSelectedNodeId] = useState(() => {
@@ -273,7 +279,13 @@ export default function InteractiveFlowchart({
   const [draggingNodeId, setDraggingNodeId] = useState(null)
   const [isResettingLayout, setIsResettingLayout] = useState(false)
 
+  const viewportRef = useRef(null)
   const dragRef = useRef(null)
+  const panRef = useRef(null)
+  const userMovedViewportRef = useRef(false)
+  const initialFittedRef = useRef(false)
+  const stateRef = useRef({ pan: { x: 24, y: 44 }, zoom: 0.9 })
+  stateRef.current = { pan, zoom }
   const resetTimerRef = useRef(null)
 
   const canonical = useMemo(() => computeCanonicalLayout(nodes), [nodes])
@@ -452,8 +464,8 @@ export default function InteractiveFlowchart({
       }
 
       if (drag.moved) {
-        const nextX = Math.max(12, Math.round(drag.startNodeX + dxClient / zoom))
-        const nextY = Math.max(48, Math.round(drag.startNodeY + dyClient / zoom))
+        const nextX = Math.round(drag.startNodeX + dxClient / zoom)
+        const nextY = Math.round(drag.startNodeY + dyClient / zoom)
         setPositions((prev) => ({
           ...prev,
           [node.id]: { x: nextX, y: nextY },
@@ -491,44 +503,226 @@ export default function InteractiveFlowchart({
     [onSelectWorkload]
   )
 
+  const fitToView = useCallback(
+    (targetNodes = visibleNodes, posMap = positions) => {
+      const rect = viewportRef.current?.getBoundingClientRect()
+      if (!rect || rect.width < 80 || rect.height < 80) return
+
+      let minX = Infinity
+      let minY = HEADER_Y
+      let maxX = -Infinity
+      let maxY = -Infinity
+
+      const activeList = targetNodes && targetNodes.length > 0 ? targetNodes : nodes
+      activeList.forEach((n) => {
+        const p = posMap[n.id] || canonical.positions[n.id]
+        if (!p) return
+        const colIdx = CATEGORY_TO_COLUMN[n.category] ?? 1
+        minX = Math.min(minX, p.x, COL_X[colIdx])
+        minY = Math.min(minY, p.y)
+        maxX = Math.max(maxX, p.x + NODE_W, COL_X[colIdx] + NODE_W)
+        maxY = Math.max(maxY, p.y + NODE_H)
+      })
+
+      if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+        minX = 0
+        minY = 0
+        maxX = canonical.canvasWidth
+        maxY = canonical.canvasHeight
+      }
+
+      const padX = 24
+      const padTop = 50
+      const padBottom = 72
+      const availW = Math.max(240, rect.width - padX * 2)
+      const availH = Math.max(220, rect.height - padTop - padBottom)
+      const graphW = Math.max(200, maxX - minX)
+      const graphH = Math.max(160, maxY - minY)
+
+      const nextZoom = Number(
+        Math.min(1.05, Math.max(0.42, Math.min(availW / graphW, availH / graphH))).toFixed(3)
+      )
+      const nextPanX = Math.round(padX + (availW - graphW * nextZoom) / 2 - minX * nextZoom)
+      const nextPanY = Math.round(padTop + (availH - graphH * nextZoom) / 2 - minY * nextZoom)
+
+      setZoom(nextZoom)
+      setPan({ x: nextPanX, y: nextPanY })
+      userMovedViewportRef.current = false
+    },
+    [canonical.canvasHeight, canonical.canvasWidth, canonical.positions, nodes, positions, visibleNodes]
+  )
+
+  // Fit graph automatically on first viewport measurement and resizes (until user pans/zooms manually)
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el) return undefined
+
+    const runFit = () => {
+      if (!initialFittedRef.current || !userMovedViewportRef.current) {
+        fitToView()
+        initialFittedRef.current = true
+      }
+    }
+
+    runFit()
+    if (typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(() => runFit())
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [fitToView])
+
+  // Re-fit smoothly whenever path filter or node count changes
+  useEffect(() => {
+    if (nodes.length === 0) return
+    fitToView(visibleNodes, positions)
+  }, [filterMode, nodes.length]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Trackpad/wheel pan + Ctrl/Cmd/pinch cursor-centered zoom
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el) return undefined
+
+    const onWheel = (e) => {
+      e.preventDefault()
+      userMovedViewportRef.current = true
+
+      if (e.ctrlKey || e.metaKey) {
+        const rect = el.getBoundingClientRect()
+        const mouseX = e.clientX - rect.left
+        const mouseY = e.clientY - rect.top
+        const { pan: curPan, zoom: curZoom } = stateRef.current
+        const factor = Math.exp(-e.deltaY * 0.0045)
+        const nextZoom = Number(Math.min(1.75, Math.max(0.4, curZoom * factor)).toFixed(3))
+        const worldX = (mouseX - curPan.x) / curZoom
+        const worldY = (mouseY - curPan.y) / curZoom
+        setZoom(nextZoom)
+        setPan({
+          x: Math.round(mouseX - worldX * nextZoom),
+          y: Math.round(mouseY - worldY * nextZoom),
+        })
+        return
+      }
+
+      setPan((prev) => ({
+        x: Math.round(prev.x - e.deltaX),
+        y: Math.round(prev.y - e.deltaY),
+      }))
+    }
+
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [])
+
+  const handleCanvasPointerDown = useCallback((e) => {
+    if (e.button !== 0) return
+    if (e.target.closest?.('[data-no-pan="true"]')) return
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      // Ignore synthetic events
+    }
+    const { pan: curPan } = stateRef.current
+    panRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startPanX: curPan.x,
+      startPanY: curPan.y,
+      moved: false,
+    }
+  }, [])
+
+  const handleCanvasPointerMove = useCallback((e) => {
+    const active = panRef.current
+    if (!active) return
+    const dx = e.clientX - active.startClientX
+    const dy = e.clientY - active.startClientY
+    if (!active.moved && Math.hypot(dx, dy) >= 3) {
+      active.moved = true
+      setIsPanning(true)
+      userMovedViewportRef.current = true
+    }
+    if (active.moved) {
+      setPan({
+        x: Math.round(active.startPanX + dx),
+        y: Math.round(active.startPanY + dy),
+      })
+    }
+  }, [])
+
+  const finishCanvasPan = useCallback((e, allowClear) => {
+    const active = panRef.current
+    if (!active) return
+    try {
+      if (e.currentTarget.hasPointerCapture?.(active.pointerId)) {
+        e.currentTarget.releasePointerCapture(active.pointerId)
+      }
+    } catch {
+      // Ignore release errors
+    }
+    const wasPan = active.moved
+    panRef.current = null
+    setIsPanning(false)
+    if (!wasPan && allowClear) {
+      setActiveChainNodeId(null)
+    }
+  }, [])
+
   const handleResetLayout = useCallback(() => {
     setIsResettingLayout(true)
     setPositions(canonical.positions)
-    setZoom(1)
     setActiveChainNodeId(null)
+    fitToView(visibleNodes, canonical.positions)
     if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
     resetTimerRef.current = setTimeout(() => {
       setIsResettingLayout(false)
     }, 340)
-  }, [canonical.positions])
+  }, [canonical.positions, fitToView, visibleNodes])
 
-  // Compute dynamic canvas bounds so dragged nodes never get clipped
-  const stageBounds = useMemo(() => {
-    let maxX = canonical.canvasWidth
-    let maxY = canonical.canvasHeight
-    visibleNodes.forEach((n) => {
-      const p = positions[n.id]
-      if (!p) return
-      maxX = Math.max(maxX, p.x + NODE_W + 16)
-      maxY = Math.max(maxY, p.y + NODE_H + 90)
+  const zoomAroundViewportCenter = useCallback((targetZoom) => {
+    const rect = viewportRef.current?.getBoundingClientRect()
+    const { pan: curPan, zoom: curZoom } = stateRef.current
+    const nextZoom = Number(Math.min(1.75, Math.max(0.4, targetZoom)).toFixed(3))
+    userMovedViewportRef.current = true
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      setZoom(nextZoom)
+      return
+    }
+    const cx = rect.width / 2
+    const cy = rect.height / 2
+    const worldX = (cx - curPan.x) / curZoom
+    const worldY = (cy - curPan.y) / curZoom
+    setZoom(nextZoom)
+    setPan({
+      x: Math.round(cx - worldX * nextZoom),
+      y: Math.round(cy - worldY * nextZoom),
     })
-    return { width: maxX, height: maxY }
-  }, [canonical.canvasHeight, canonical.canvasWidth, positions, visibleNodes])
+  }, [])
 
-  const adjustZoom = (delta) => {
-    setZoom((prev) => Math.min(1.5, Math.max(0.6, Number((prev + delta).toFixed(2)))))
-  }
+  const adjustZoom = useCallback(
+    (delta) => {
+      zoomAroundViewportCenter(stateRef.current.zoom + delta)
+    },
+    [zoomAroundViewportCenter]
+  )
 
   return (
-    <div className="flex flex-col gap-4 lg:h-[calc(100vh-152px)] lg:min-h-[600px] lg:max-h-[820px] lg:flex-row lg:items-stretch">
+    <div data-tour="topology-canvas" className="flex flex-col gap-4 lg:h-[calc(100vh-128px)] lg:min-h-[640px] lg:flex-row lg:items-stretch">
       {/* Left / Main Interactive Dotted Canvas */}
       <section
         aria-label="Interactive AI topology canvas"
-        className="studio-card relative flex min-h-[560px] flex-1 flex-col overflow-hidden rounded-2xl lg:h-full lg:min-h-0"
+        className="studio-card relative flex min-h-[600px] flex-1 flex-col overflow-hidden rounded-2xl lg:h-full lg:min-h-0"
       >
-        {/* Top-Right Severity Legend Pill */}
-        <div className="pointer-events-none absolute top-3.5 right-4 left-4 z-20 flex items-center justify-end">
-          <div className="pointer-events-auto hidden items-center gap-3 rounded-full border border-white/[0.09] bg-[#252525]/92 px-3.5 py-1.5 text-[11px] font-medium text-[#9B9A97] shadow-sm backdrop-blur-md sm:flex">
+        {/* Top Interaction Hint + Severity Legend Pills */}
+        <div
+          data-no-pan="true"
+          className="pointer-events-none absolute top-3.5 right-4 left-4 z-20 flex items-center justify-between gap-2"
+        >
+          <div className="pointer-events-auto hidden items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#252525]/88 px-3 py-1 text-[10.5px] font-medium text-[#9B9A97] shadow-sm backdrop-blur-md md:inline-flex">
+            <Move className="h-3 w-3 text-[#6E6D6A]" />
+            <span>Drag canvas to pan · Scroll or pinch to zoom · Drag nodes</span>
+          </div>
+          <div className="pointer-events-auto ml-auto hidden items-center gap-3 rounded-full border border-white/[0.09] bg-[#252525]/92 px-3.5 py-1.5 text-[11px] font-medium text-[#9B9A97] shadow-sm backdrop-blur-md sm:flex">
             <span className="flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-[#4DAB9A]" />
               Safe
@@ -548,46 +742,54 @@ export default function InteractiveFlowchart({
           </div>
         </div>
 
-        {/* Scrollable Dotted Canvas Stage */}
+        {/* Pan & Zoom Dotted Canvas Stage */}
         <div
-          className="canvas-dots relative flex-1 overflow-auto pt-12 pb-16"
-          onClick={() => setActiveChainNodeId(null)}
+          ref={viewportRef}
+          data-lenis-prevent="true"
+          onPointerDown={handleCanvasPointerDown}
+          onPointerMove={handleCanvasPointerMove}
+          onPointerUp={(e) => finishCanvasPan(e, true)}
+          onPointerCancel={(e) => finishCanvasPan(e, false)}
+          style={{
+            backgroundPosition: `${Math.round(pan.x)}px ${Math.round(pan.y)}px`,
+            backgroundSize: `${Math.max(10, Math.round(20 * zoom))}px ${Math.max(10, Math.round(20 * zoom))}px`,
+            touchAction: 'none',
+          }}
+          className={`canvas-dots relative flex-1 overflow-hidden select-none ${
+            isPanning ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
         >
           <div
             style={{
-              width: stageBounds.width * zoom,
-              height: stageBounds.height * zoom,
+              width: canonical.canvasWidth,
+              height: canonical.canvasHeight,
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+              transformOrigin: '0 0',
+              transition: isResettingLayout
+                ? 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)'
+                : undefined,
               position: 'relative',
             }}
           >
-            <div
-              style={{
-                width: stageBounds.width,
-                height: stageBounds.height,
-                transform: `scale(${zoom})`,
-                transformOrigin: 'top left',
-                position: 'relative',
-              }}
-            >
-              {/* Canonical 4-Column Headers */}
-              <div className="pointer-events-none absolute top-4 right-0 left-0 select-none">
-                {COLUMNS.map((col) => (
-                  <div
-                    key={col.index}
-                    style={{ left: COL_X[col.index], width: NODE_W }}
-                    className="absolute top-0 flex items-center rounded-lg border border-white/[0.08] bg-[#252525]/90 px-2 py-1 text-[10px] font-semibold leading-tight text-[#9B9A97] backdrop-blur-xs"
-                  >
-                    {col.title}
-                  </div>
-                ))}
-              </div>
+            {/* Canonical 4-Column Headers */}
+            <div className="pointer-events-none absolute right-0 left-0 select-none" style={{ top: HEADER_Y }}>
+              {COLUMNS.map((col) => (
+                <div
+                  key={col.index}
+                  style={{ left: COL_X[col.index], width: NODE_W }}
+                  className="absolute top-0 flex items-center rounded-lg border border-white/[0.08] bg-[#252525]/92 px-2.5 py-1 text-[10px] font-semibold leading-tight text-[#9B9A97] backdrop-blur-xs"
+                >
+                  {col.title}
+                </div>
+              ))}
+            </div>
 
-              {/* SVG Cubic-Bezier Edges Layer */}
-              <svg
-                width={stageBounds.width}
-                height={stageBounds.height}
-                className="pointer-events-none absolute inset-0 overflow-visible"
-              >
+            {/* SVG Cubic-Bezier Edges Layer */}
+            <svg
+              width={canonical.canvasWidth}
+              height={canonical.canvasHeight}
+              className="pointer-events-none absolute inset-0 overflow-visible"
+            >
                 {visibleEdges.map((edge) => {
                   const p1 = positions[edge.source]
                   const p2 = positions[edge.target]
@@ -764,12 +966,14 @@ export default function InteractiveFlowchart({
                   </div>
                 )
               })}
-            </div>
           </div>
         </div>
 
         {/* Floating Bottom Pill Toolbar */}
-        <div className="pointer-events-none absolute right-4 bottom-4 left-4 z-20 flex justify-center">
+        <div
+          data-no-pan="true"
+          className="pointer-events-none absolute right-4 bottom-4 left-4 z-20 flex justify-center"
+        >
           <div
             onClick={(e) => e.stopPropagation()}
             className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-white/[0.09] bg-[#252525]/92 px-2 py-1.5 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.55)] backdrop-blur-md"
@@ -809,8 +1013,10 @@ export default function InteractiveFlowchart({
               </button>
               <button
                 type="button"
-                aria-label="Reset zoom to 100%"
-                onClick={() => setZoom(1)}
+                aria-label="Toggle 100% zoom or fit to view"
+                onClick={() =>
+                  Math.abs(zoom - 1) < 0.05 ? fitToView() : zoomAroundViewportCenter(1)
+                }
                 className="min-w-[46px] rounded-full px-2 py-1 text-center text-xs font-semibold text-[#E6E6E5] tabular-nums transition-colors hover:bg-[#2F2F2F]"
               >
                 {Math.round(zoom * 100)}%
@@ -827,7 +1033,16 @@ export default function InteractiveFlowchart({
 
             <div className="h-4 w-px bg-white/[0.09]" />
 
-            {/* Reset Layout */}
+            {/* Fit to View & Reset Layout */}
+            <button
+              type="button"
+              onClick={() => fitToView()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#2A2A29] px-3 py-1 text-xs font-medium text-[#E6E6E5] transition-colors hover:bg-[#353534]"
+            >
+              <Maximize2 className="h-3 w-3" />
+              <span>Fit view</span>
+            </button>
+
             <button
               type="button"
               onClick={handleResetLayout}

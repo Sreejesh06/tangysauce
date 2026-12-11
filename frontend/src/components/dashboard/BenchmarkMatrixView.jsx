@@ -107,6 +107,7 @@ export default function BenchmarkMatrixView({
   posture,
   selectedId,
   initialFramework = 'ALL',
+  focusCellRequest = null,
   onSelectWorkload,
   onOpenXray,
 }) {
@@ -216,6 +217,14 @@ export default function BenchmarkMatrixView({
     const preferredWorkload =
       orderedWorkloads.find((w) => w.id === selectedId) || risky[0] || orderedWorkloads[0]
 
+    if (
+      focusCellRequest?.workloadId === preferredWorkload.id &&
+      focusCellRequest?.controlId &&
+      matrix.some((c) => c.control_id === focusCellRequest.controlId)
+    ) {
+      return
+    }
+
     const currentValid =
       focusedCell &&
       visibleMatrix.some(
@@ -240,7 +249,22 @@ export default function BenchmarkMatrixView({
       controlId: firstFailCtrl.control_id,
       workloadId: preferredWorkload.id,
     })
-  }, [selectedId, visibleMatrix, orderedWorkloads, risky]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedId, visibleMatrix, orderedWorkloads, risky, focusCellRequest, matrix]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!focusCellRequest?.workloadId || !focusCellRequest?.controlId || matrix.length === 0) {
+      return
+    }
+    const match = matrix.find((c) => c.control_id === focusCellRequest.controlId)
+    if (!match) return
+    setFrameworkFilter('ALL')
+    setFocusedCell({
+      framework: match.framework,
+      controlId: match.control_id,
+      workloadId: focusCellRequest.workloadId,
+    })
+    onSelectWorkload?.(focusCellRequest.workloadId)
+  }, [focusCellRequest, matrix, onSelectWorkload])
 
   const workloadFailTotals = useMemo(() => {
     const map = {}
@@ -350,7 +374,7 @@ export default function BenchmarkMatrixView({
       </div>
 
       {/* Above-the-Fold Side-by-Side Split: Matrix Left + Sticky Cell Inspector Right */}
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+      <div data-tour="benchmark-matrix-split" className="flex flex-col gap-4 lg:flex-row lg:items-start">
         {/* Left: Controls × Risky vs. Safe Workloads Matrix */}
         <div className="studio-card min-w-0 flex-1 overflow-hidden rounded-2xl">
           {/* Matrix Header + Always-Visible 5-Badge Status Legend */}

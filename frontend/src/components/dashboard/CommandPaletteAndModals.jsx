@@ -13,6 +13,7 @@ export function CommandPalette({
   onOpenBenchmarks,
   onOpenRbacProof,
   onOpenSimulate,
+  onStartTour,
   onScan,
 }) {
   const [query, setQuery] = useState('')
@@ -68,6 +69,18 @@ export function CommandPalette({
     ]
 
     const actions = [
+      ...(onStartTour
+        ? [
+            {
+              id: 'act-guided-tour',
+              group: 'Actions',
+              title: 'Start interactive guided tour',
+              subtitle:
+                'Self-guided 8-stop walkthrough of RBAC scope, OTel spans, stealth VNet flows & OWASP/MITRE fixes',
+              run: () => onStartTour(),
+            },
+          ]
+        : []),
       {
         id: 'act-simulate',
         group: 'Actions',
@@ -137,6 +150,7 @@ export function CommandPalette({
     onOpenBenchmarks,
     onOpenRbacProof,
     onOpenSimulate,
+    onStartTour,
     onScan,
   ])
 
