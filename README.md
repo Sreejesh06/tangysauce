@@ -1,13 +1,22 @@
-# TangySauce: Read-Only Azure AI Posture and Agent Governance
+<div align="center">
+  <img src="./docs/assets/banner.svg" alt="TangySauce: Read-Only Azure AI Posture and Agent Governance" width="100%" />
 
-[![CI](https://github.com/Sreejesh06/tangysauce/actions/workflows/ci.yml/badge.svg)](https://github.com/Sreejesh06/tangysauce/actions/workflows/ci.yml)
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
-![React + Vite](https://img.shields.io/badge/studio-React%2019%20%2B%20Vite-529CCA?logo=react&logoColor=white)
-![Azure RBAC](https://img.shields.io/badge/Azure%20RBAC-Reader%20Only%20(DataActions%3A%20%5B%5D)-4DAB9A)
-![Frameworks](https://img.shields.io/badge/benchmarks-OWASP%20ASI%20%C2%B7%20LLM%20%C2%B7%20MITRE%20ATLAS-FFA344)
-[![License: MIT](https://img.shields.io/badge/license-MIT-9B9A97)](./LICENSE)
+  <br />
+  <br />
 
-[Live Studio](https://ca-aispm-studio.salmonsmoke-e1c3779d.uaenorth.azurecontainerapps.io) · [Architecture Guide](./ARCHITECTURE_GUIDE.md) · [Discovery Pipeline](#three-stage-discovery-and-correlation-pipeline) · [Lab Workloads](#simulated-azure-lab-workloads) · [Quick Start](#running-the-project) · [REST API](#rest-api-endpoints)
+  [![CI](https://github.com/Sreejesh06/tangysauce/actions/workflows/ci.yml/badge.svg)](https://github.com/Sreejesh06/tangysauce/actions/workflows/ci.yml)
+  ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+  ![React + Vite](https://img.shields.io/badge/studio-React%2019%20%2B%20Vite-529CCA?logo=react&logoColor=white)
+  ![Azure RBAC](https://img.shields.io/badge/Azure%20RBAC-Reader%20Only%20(DataActions%3A%20%5B%5D)-4DAB9A)
+  ![Frameworks](https://img.shields.io/badge/benchmarks-OWASP%20ASI%20%C2%B7%20LLM%20%C2%B7%20MITRE%20ATLAS-FFA344)
+  [![License: MIT](https://img.shields.io/badge/license-MIT-9B9A97)](./LICENSE)
+
+  **[Live Studio](https://ca-aispm-studio.salmonsmoke-e1c3779d.uaenorth.azurecontainerapps.io)** · **[Architecture Guide](./ARCHITECTURE_GUIDE.md)** · **[Discovery Pipeline](#three-stage-discovery-and-correlation-pipeline)** · **[Lab Workloads](#simulated-azure-lab-workloads)** · **[Quick Start](#running-the-project)** · **[REST API](#rest-api-endpoints)**
+</div>
+
+---
+
+## Overview
 
 Checking Azure OpenAI accounts in the portal only shows managed model deployments. It misses standard web apps calling external APIs like `api.groq.com` or `api.openai.com` over HTTPS, cannot tell a single-turn chat wrapper apart from a tool-calling agent or multi-agent crew, and loses visibility when a container disables Application Insights.
 
