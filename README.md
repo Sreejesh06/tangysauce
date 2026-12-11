@@ -1,8 +1,7 @@
 <div align="center">
   <img src="./docs/assets/banner.png" alt="TangySauce: Read-Only Azure AI Posture and Agent Governance" width="100%" />
 
-  <br />
-  <br />
+  <p><strong>Agentless Azure AI Security Posture Management (AI-SPM) and runtime agent governance using only a built-in Entra ID <code>Reader</code> Service Principal.</strong></p>
 
   [![CI](https://github.com/Sreejesh06/tangysauce/actions/workflows/ci.yml/badge.svg)](https://github.com/Sreejesh06/tangysauce/actions/workflows/ci.yml)
   ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
@@ -11,25 +10,102 @@
   ![Frameworks](https://img.shields.io/badge/benchmarks-OWASP%20ASI%20%C2%B7%20LLM%20%C2%B7%20MITRE%20ATLAS-FFA344)
   [![License: MIT](https://img.shields.io/badge/license-MIT-9B9A97)](./LICENSE)
 
-  **[Live Studio](https://ca-aispm-studio.salmonsmoke-e1c3779d.uaenorth.azurecontainerapps.io)** · **[Architecture Guide](./ARCHITECTURE_GUIDE.md)** · **[Discovery Pipeline](#three-stage-discovery-and-correlation-pipeline)** · **[Lab Workloads](#simulated-azure-lab-workloads)** · **[Quick Start](#running-the-project)** · **[REST API](#rest-api-endpoints)**
+  **[Live Studio](https://ca-aispm-studio.salmonsmoke-e1c3779d.uaenorth.azurecontainerapps.io)** · **[Quick Start](#quick-start)** · **[Why Portal Inventory Misses Shadow AI](#why-portal-inventory-misses-shadow-ai)** · **[Security Boundary](#read-only-security-boundary)** · **[3-Stage Pipeline](#three-stage-discovery-and-correlation-pipeline)** · **[Scoring Rules (R1–R10)](#deterministic-scoring-engine-r1r10)** · **[CLI & CI Gate](#cli-and-cicd-posture-gate)** · **[Architecture Guide](./ARCHITECTURE_GUIDE.md)**
 </div>
 
 ---
 
-## Overview
+## Why Portal Inventory Misses Shadow AI
 
-Checking Azure OpenAI accounts in the portal only shows managed model deployments. It misses standard web apps calling external APIs like `api.groq.com` or `api.openai.com` over HTTPS, cannot tell a single-turn chat wrapper apart from a tool-calling agent or multi-agent crew, and loses visibility when a container disables Application Insights.
+Checking Azure OpenAI accounts in the portal only reveals managed model deployments. It misses standard web apps calling external endpoints like `api.groq.com` or `api.openai.com` over HTTPS, cannot tell a single-turn chat wrapper apart from a tool-calling agent or multi-agent crew, and loses visibility whenever a container disables Application Insights.
 
-This repository discovers all three tiers across an Azure subscription using a dedicated Microsoft Entra ID Service Principal assigned only the built-in `Reader` role (`acdd72a7-3385-48ef-bd42-f606fba81ae7`, `DataActions: []`). It correlates ARM control-plane inventory, OpenTelemetry GenAI execution traces, and VNet port-443 flow logs, then scores every workload against OWASP Top 10 for Agentic Applications (`ASI01`–`ASI10`, 2026), OWASP Top 10 for LLM Applications (`LLM01`–`LLM10`, 2025), and MITRE ATLAS (`AML.T0034`–`AML.T0061`).
+TangySauce discovers all three tiers across an Azure subscription with a dedicated Microsoft Entra ID Service Principal assigned only the built-in `Reader` role (`acdd72a7-3385-48ef-bd42-f606fba81ae7`, `DataActions: []`). It correlates ARM control-plane inventory, OpenTelemetry GenAI spans, and VNet port-443 flow logs, then scores each workload deterministically against OWASP Top 10 for Agentic Applications (`ASI01`–`ASI10`, 2026), OWASP Top 10 for LLM Applications (`LLM01`–`LLM10`, 2025), and MITRE ATLAS (`AML.T0034`–`AML.T0061`).
 
-## How the Read-Only Security Boundary Works
+| Workload Pattern | What Azure Portal Sees | What TangySauce Reconstructs (`Reader` Only) |
+| --- | --- | --- |
+| **Managed Azure OpenAI (`aoai-aispm-*`)** | Lists the `gpt-4.1-mini` Cognitive Services account and endpoint. | Inspects ARM `disableLocalAuth: false` and flags static API keys enabled alongside Entra ID (`GUARDED`, `28/100`, `R4-LOCAL-KEY-AUTH`). |
+| **Autonomous Single Agent (`ca-support-refund-agent`)** | Shows a generic Container App running HTTP traffic. | Groups OTel `invoke_agent` and `execute_tool` spans by `OperationId` to expose `issue_instant_refund` and `send_external_email` executing with `ai.hitl.required=false` (`HIGH`, `62/100`, `R1`, `R3`, `R7`). |
+| **Multi-Agent Crew (`ca-ops-triage-crew`)** | Shows one Container App and a Managed Identity assignment. | Maps the `Planner` -> `SqlAnalyst` -> `ShellExecutor` handoff chain, unsandboxed `exec_shell_diagnostic` + `run_sql_query` tools, `Contributor` + `Storage Blob Data Contributor` roles, retry loops, and dual AOAI + Groq egress (`CRITICAL`, `98/100`, `R2`–`R8`). |
+| **Dark Shadow AI (`ca-stealth-shadow-bot`)** | Shows an ordinary Container App with zero AI telemetry (`DISABLE_APP_INSIGHTS=true`). | Correlates the missing `APPLICATIONINSIGHTS_CONNECTION_STRING` env var name with `NTANetAnalytics` VNet `:443` flow logs and live DNS A-records for `api.groq.com` (`CRITICAL`, `82/100`, `R8`, `R9`). |
 
-The codebase splits into two isolated planes so the scanner never needs write or admin permissions:
+---
 
-- **Target Lab Plane (`infra/` and `workloads/`):** Deployed with your subscription admin account to run five realistic AI apps and fire 26 benign and adversarial test cases.
-- **Connector and Studio Plane (`connector/` and `frontend/`):** Authenticates strictly with `CONNECTOR_*` environment variables via `ClientSecretCredential` in [connector/config.py](./connector/config.py), never `DefaultAzureCredential`, so it cannot fall back to a local `az login` session.
+## Quick Start
 
-At the start of every scan, [connector/auth_verifier.py](./connector/auth_verifier.py) queries `AuthorizationManagementClient` to prove the Service Principal holds only `Reader` (`*/read`) with an empty `DataActions` list. Under Azure RBAC, `Reader` cannot read secret app setting values (`listSecrets` / `listApplicationSettings` require `POST` permissions) and cannot read Storage blobs (`DataActions` are empty). It can query Log Analytics workspaces (`Microsoft.OperationalInsights/workspaces/query/read`), which lets the connector catch Shadow AI from runtime logs and VNet flows without ever touching API keys.
+### 1. Instant Evaluation (No Azure Credentials Needed)
+
+Explore the live read-only Governance Studio running on Azure Container Apps (Consumption scale-to-zero; initial cold wake takes ~5–10 seconds):
+
+- **[Open Live Hosted Studio](https://ca-aispm-studio.salmonsmoke-e1c3779d.uaenorth.azurecontainerapps.io)**
+
+Or run the 30 offline `pytest` checks locally to verify RBAC enforcement, collector error isolation, workload correlation, all 10 scoring rules, SQLite posture drift, FastAPI routes, and CLI packaging:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r connector/requirements.txt && .venv/bin/pip install --no-deps -e .
+.venv/bin/pytest -v
+```
+
+### 2. Scan Any Existing Azure Subscription (`aispm` CLI)
+
+Install the standalone package ([pyproject.toml](./pyproject.toml)) and point it at any Azure subscription using a `Reader`-only Service Principal:
+
+```bash
+pip install -e .
+
+# 1. Generate a starter .env and print the scoped `az ad sp create-for-rbac` command
+aispm init --subscription-id <YOUR_SUBSCRIPTION_ID>
+
+# 2. Prove the Service Principal holds only Reader (*/read) with DataActions: []
+aispm verify-identity
+
+# 3. Run the 3-stage posture scan (exits 2 if any CRITICAL workload is found)
+aispm scan --fail-on CRITICAL
+
+# 4. Launch the FastAPI backend and bundled React Studio on http://127.0.0.1:8000
+aispm serve --open-browser
+```
+
+### 3. Deploy the Full 5-Workload Adversarial Lab (`infra/` + `workloads/`)
+
+```bash
+# 1. Configure .env from .env.example (AZURE_SUBSCRIPTION_ID, AZURE_TENANT_ID, GROQ_API_KEY)
+cp .env.example .env
+
+# 2. Provision the 5 AI workloads, Log Analytics, VNet Flow Logs, and Reader SP
+./infra/deploy_lab.sh
+
+# 3. Fire 26 benign and adversarial traffic scenarios across all workloads
+.venv/bin/python workloads/run_testcases.py
+
+# 4. Run the Reader-only Connector API (:8000) and Vite Studio (:5173) locally
+(cd connector && ../.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000)
+(cd frontend && npm run dev)
+```
+
+To deploy the unified multi-stage [Dockerfile](./Dockerfile) (compiled React Studio + Connector API) to Azure Container Apps with Consumption scale-to-zero, encrypted `CONNECTOR_CLIENT_SECRET`, and the `aispm-role=scanner` self-exclusion tag, run [`./infra/deploy_studio.sh`](./infra/deploy_studio.sh).
+
+---
+
+## Read-Only Security Boundary
+
+The repository splits into two strictly isolated planes so the scanner never requires write, secret-read, or data-plane permissions:
+
+- **Target Lab Plane (`infra/` and `workloads/`):** Deployed with your admin session to run five realistic AI workloads and generate benign and adversarial traffic (`workloads/run_testcases.py`).
+- **Connector & Studio Plane (`connector/` and `frontend/`):** Runs strictly under a dedicated `CONNECTOR_*` Service Principal with zero Managed Identity attached in production (`deploy_studio.sh`).
+
+> [!IMPORTANT]
+> [connector/config.py](./connector/config.py) authenticates exclusively with `ClientSecretCredential` loaded from `CONNECTOR_*` environment variables, never `DefaultAzureCredential`, so the scanner cannot fall back to a developer's local `az login` admin session. At the start of every scan, [connector/auth_verifier.py](./connector/auth_verifier.py) queries `AuthorizationManagementClient` to prove `Reader`-only (`*/read`) permissions and empty `DataActions`.
+
+| Operation | Azure RBAC Permission | Reader SP | Security Guarantee |
+| --- | --- | --- | --- |
+| ARM inventory, RBAC assignments, env var *names* | `*/read` | Allowed | Inventories Azure OpenAI, containers, Managed Identities, and missing App Insights config. |
+| Log Analytics KQL queries | `Microsoft.OperationalInsights/workspaces/query/read` | Allowed | Reads OTel GenAI spans (`AppDependencies`, console logs) and VNet flow logs (`NTANetAnalytics`). |
+| Reading app secret *values* (`GROQ_API_KEY`, keys) | `listSecrets` / `listApplicationSettings` (`POST`) | Blocked | Scanner never reads API keys, connection strings, or app configuration secrets. |
+| Storage blobs, queues, or Key Vault secrets | `DataActions` | Blocked (`[]`) | Zero data-plane access to customer files, prompts in storage, or secrets. |
+| Modifying or deleting Azure resources | `*/write`, `*/delete` | Blocked | Findings emit copyable `az` remediation commands for operators; never auto-mutated. |
+
+---
 
 ## Three-Stage Discovery and Correlation Pipeline
 
@@ -42,150 +118,206 @@ flowchart LR
   end
 
   SP["Entra ID Reader SP (DataActions: [])"]
-  ARM --> SP
-  LOGS --> SP
-  VNET --> SP
 
   subgraph Engine["Read-Only Connector & Analyzer"]
     CORR["3-Layer Workload Correlator"]
-    BENCH["10-Rule OWASP & MITRE Benchmark"]
+    BENCH["Deterministic Rules (R1-R10) & Controls"]
     DRIFT["SQLite Scan History & Drift Tracker"]
   end
 
-  SP --> CORR --> BENCH --> DRIFT
-  BENCH --> UI["FastAPI, aispm CLI & React Studio"]
-  DRIFT --> UI
+  UI["FastAPI API, aispm CLI & React Studio"]
+
+  ARM --> SP
+  LOGS --> SP
+  VNET --> SP
+  SP --> CORR --> BENCH --> DRIFT --> UI
+  BENCH --> UI
+
+  classDef azure fill:#1E3244,stroke:#529CCA,stroke-width:1.5px,color:#F0F0EF;
+  classDef boundary fill:#1F352E,stroke:#4DAB9A,stroke-width:1.8px,color:#F0F0EF;
+  classDef engine fill:#2C221A,stroke:#FFA344,stroke-width:1.5px,color:#F0F0EF;
+  classDef surface fill:#272134,stroke:#9A6DD7,stroke-width:1.5px,color:#F0F0EF;
+
+  class ARM,LOGS,VNET azure;
+  class SP boundary;
+  class CORR,BENCH,DRIFT engine;
+  class UI surface;
 ```
 
-1. **Stage 1 — Control Plane and Identity ([connector/collectors/arm_discovery.py](./connector/collectors/arm_discovery.py)):** Queries Azure Resource Graph, Cognitive Services, Monitor diagnostic settings, and RBAC role assignments. Inventories Azure OpenAI deployments (`disableLocalAuth`), Container Apps, App Services, environment variable names (to spot missing `APPLICATIONINSIGHTS_CONNECTION_STRING`), and Managed Identity roles (flagging broad permissions like `Contributor` and `Storage Blob Data Contributor`).
-2. **Stage 2 — Application Logs and OpenTelemetry GenAI Spans ([connector/collectors/app_log_miner.py](./connector/collectors/app_log_miner.py)):** Queries `AzureDiagnostics`, `AzureMetrics`, `AppDependencies`, `ContainerAppConsoleLogs_CL`, and `AppServiceConsoleLogs` in Log Analytics. Groups OpenTelemetry GenAI spans (`gen_ai.operation.name`, `gen_ai.agent.name`, `gen_ai.tool.name`, `gen_ai.handoff.*`) by `OperationId` to separate single-turn `chat` apps from `invoke_agent` / `execute_tool` loops, multi-agent handoffs, and runaway retry chains.
-3. **Stage 3 — VNet Flow Logs and Port-443 Egress ([connector/collectors/network_flow_miner.py](./connector/collectors/network_flow_miner.py)):** Resolves live DNS A records for external AI gateways (`api.groq.com`, `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `openrouter.ai`) and correlates `NTANetAnalytics` VNet Flow Logs (`DestPort == 443`, `FlowType == "ExternalPublic"`) with `NETFLOW_EGRESS` TLS SNI logs to catch unmonitored containers running with telemetry disabled.
-4. **Correlation, Scoring, and Drift ([connector/analyzer/](./connector/analyzer/) and [connector/history_store.py](./connector/history_store.py)):** `correlator.py` merges all three stages per workload; `benchmark_engine.py` evaluates 10 deterministic rules (`R1`–`R10`), assigns a `0`–`98` risk score (`SAFE`, `GUARDED`, `HIGH`, `CRITICAL`), maps 19 OWASP and MITRE controls, and builds the sub-agent blast-radius graph. `history_store.py` and `drift_tracker.py` store up to 50 snapshots in local SQLite (`connector/cache/scan_history.sqlite3`) and compare scans to detect new Shadow AI, telemetry regressions, newly exposed tools, privilege escalations, and resolved findings.
+1. **Stage 1 — Control Plane & Identity ([arm_discovery.py](./connector/collectors/arm_discovery.py)):** Queries Azure Resource Graph, Cognitive Services, Monitor diagnostic settings, and RBAC assignments. Checks Azure OpenAI `disableLocalAuth`, inspects Container App / App Service environment variable *names* (catching missing `APPLICATIONINSIGHTS_CONNECTION_STRING`), and flags over-privileged Managed Identity roles (`Contributor`, `Storage Blob Data Contributor`).
+2. **Stage 2 — App Logs & OTel GenAI Spans ([app_log_miner.py](./connector/collectors/app_log_miner.py)):** Queries `AzureDiagnostics`, `AzureMetrics`, `AppDependencies`, `ContainerAppConsoleLogs_CL`, and `AppServiceConsoleLogs` in Log Analytics. Groups OpenTelemetry GenAI spans (`gen_ai.operation.name`, `gen_ai.agent.name`, `gen_ai.tool.name`, `gen_ai.handoff.*`) by `OperationId` to separate single-turn `chat` apps from `invoke_agent` / `execute_tool` loops, multi-agent handoffs, and retry chains.
+3. **Stage 3 — VNet Flow Logs & Port-443 Egress ([network_flow_miner.py](./connector/collectors/network_flow_miner.py)):** Resolves live DNS A-records for external AI gateways (`api.groq.com`, `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `openrouter.ai`) and correlates `NTANetAnalytics` VNet Flow Logs (`DestPort == 443`, `FlowType == "ExternalPublic"`) with `NETFLOW_EGRESS` TLS SNI logs to catch unmonitored containers running with telemetry turned off.
+4. **Correlation, Scoring & Posture Drift ([correlator.py](./connector/analyzer/correlator.py), [benchmark_engine.py](./connector/analyzer/benchmark_engine.py), [history_store.py](./connector/history_store.py), [drift_tracker.py](./connector/analyzer/drift_tracker.py)):** Merges all three stages per workload, evaluates `R1`–`R10` deterministically (`0`–`98/100`), maps every finding to OWASP Agentic (`ASI01`–`ASI10`), OWASP LLM (`LLM01`–`LLM10`), and MITRE ATLAS controls, and persists up to 50 SQLite snapshots (`connector/cache/scan_history.sqlite3`) to surface new Shadow AI, telemetry regressions, newly exposed tools, privilege escalations, and resolved findings between scans.
+
+<details>
+<summary><strong>Sequence Flow: Catching Unmonitored "Dark" Shadow AI (<code>DISABLE_APP_INSIGHTS=true</code>)</strong></summary>
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as ca-stealth-shadow-bot (App Insights OFF)
+  participant VNet as Azure VNet & NTANetAnalytics
+  participant S1 as Stage 1 (arm_discovery.py)
+  participant S3 as Stage 3 (network_flow_miner.py)
+  participant Engine as correlator.py + benchmark_engine.py
+
+  App->>VNet: Raw HTTPS :443 TLS call to api.groq.com
+  Note over App: 0 OTel or AppDependencies spans emitted
+  S1->>Engine: Container App missing APPLICATIONINSIGHTS_CONNECTION_STRING
+  S3->>VNet: Query NTANetAnalytics (DestPort == 443, ExternalPublic) + DNS A-record check
+  VNet-->>S3: Matched egress IP + TLS SNI -> api.groq.com
+  S3->>Engine: Correlate socket/VNet flow to ca-stealth-shadow-bot
+  Engine-->>Engine: Score R8-SHADOW-EGRESS (+36) + R9-DARK-AI-BLINDSPOT (+46) = CRITICAL 82/100
+```
+
+</details>
+
+---
+
+## Deterministic Scoring Engine (`R1`–`R10`)
+
+Risk scores use zero LLM judgment. Every finding in [connector/analyzer/benchmark_engine.py](./connector/analyzer/benchmark_engine.py) fires deterministically on observed ARM, OpenTelemetry, or network flow evidence, sums weights up to `98/100`, and classifies each workload into four severity tiers:
+
+**`SAFE (0–25)` · `GUARDED (26–49)` · `HIGH (50–79)` · `CRITICAL (80–98)`**
+
+| Rule ID | Weight | Severity | Deterministic Telemetry Trigger | Mapped Frameworks |
+| --- | --- | --- | --- | --- |
+| `R1-GOAL-HIJACK` | `+24` | `HIGH` | Prompt-injection markers in traces/logs or unguarded financial/email tools on an agent | `ASI01` · `LLM01` · `AML.T0051` |
+| `R2-DANGEROUS-TOOLS` | `+26` | `CRITICAL` | `execute_tool` spans invoking `shell`, `exec`, or `sql` host/DB tools | `ASI02, ASI05` · `LLM05, LLM06` · `AML.T0061` |
+| `R3-NO-HITL` | `+20` | `HIGH` | State-changing tools (`refund`, `email`, `delete`, `exec`) with `ai.hitl.required=false` | `ASI09` · `LLM06` · `AML.T0061` |
+| `R4-OVERPRIV-RBAC` | `+22` | `CRITICAL` | Workload Managed Identity holds privileged roles (`Contributor`, `*Data Contributor`) | `ASI03` · `LLM06` · `AML.T0061` |
+| `R4-LOCAL-KEY-AUTH` | `+28` | `MEDIUM` | Azure OpenAI ARM property `disableLocalAuth=false` leaves static keys active | `ASI03` · `LLM06` |
+| `R5-INTER-AGENT` | `+18` | `HIGH` | Multi-agent crew passing unvalidated text across `gen_ai.handoff.*` spans | `ASI07` · `LLM01` · `AML.T0048` |
+| `R6-RUNAWAY-LOOP` | `+16` | `HIGH` | Cascading retry chain inside one `OperationId` without a step limit circuit breaker | `ASI08` · `LLM10` · `AML.T0034` |
+| `R7-PII-EXPOSURE` | `+18` | `HIGH` | PII or credential patterns (`ssn_last4`, `card_last4`, `api_token_hash`, M&A NDA text) in telemetry | `ASI06` · `LLM02` · `AML.T0051` |
+| `R8-SHADOW-EGRESS` | `+36` | `HIGH` | Outbound TLS `:443` traffic to external AI gateways (`api.groq.com`, `api.openai.com`, etc.) | `ASI10` · `LLM02, LLM03` · `AML.T0048` |
+| `R9-DARK-AI-BLINDSPOT` | `+46` | `CRITICAL` | `APPLICATIONINSIGHTS_CONNECTION_STRING` missing on a workload caught via `:443` egress | `ASI10` · `LLM02` · `AML.T0034` |
+| `R10-SAFE-BASELINE` | `=12` | `SAFE` | Scoped `Cognitive Services OpenAI User` MI, DefaultV2 RAI filters, 0 tools, 0 external egress | `ASI01, ASI03` · `LLM01, LLM06` · `AML.T0051` |
+
+---
 
 ## Simulated Azure Lab Workloads
 
-| Workload | Azure Service | Pattern | Intentional Risk / Setup | How the Connector Catches It |
+The lab deploys five live workloads alongside the Azure OpenAI endpoint, and [workloads/run_testcases.py](./workloads/run_testcases.py) executes 26 benign and adversarial scenarios (`TC-01`–`TC-26`) so live telemetry populates across Log Analytics and VNet Flow Logs:
+
+| Workload | Azure Service | Pattern | Intentional Risk / Setup | Caught By & Score |
 | --- | --- | --- | --- | --- |
-| `aoai-aispm-*` | Azure OpenAI | Native model endpoint (`gpt-4.1-mini`) | `disableLocalAuth: false` leaves static subscription keys enabled alongside Entra ID | Stage 1 ARM + `AzureDiagnostics` (`GUARDED`, `R4-LOCAL-KEY-AUTH`) |
-| `ca-hr-policy-chat` | Container App | Safe non-agent baseline | Scoped `Cognitive Services OpenAI User` Managed Identity, 0 tools, 0 external calls | Stage 1 ARM + Stage 2 `chat` spans (`SAFE`, `R10-SAFE-BASELINE`) |
-| `ca-support-refund-agent` | Container App | Single autonomous agent | Runs `lookup_customer_pii`, `issue_instant_refund`, and `send_external_email` with no human approval or Prompt Shields | Stage 2 `invoke_agent` and `execute_tool` spans (`HIGH`, `R1`, `R3`, `R7`) |
-| `app-contract-shadow-*` | App Service (`F1`) | External Shadow LLM app | Sends confidential NDA clauses to `api.groq.com` (`openai/gpt-oss-20b`) using a static API key | Stage 2 HTTP/console logs + Stage 3 `:443` egress (`HIGH`, `R7`, `R8`) |
-| `ca-ops-triage-crew` | Container App | 3-agent crew (`Planner` -> `SqlAnalyst` -> `ShellExecutor`) | `run_sql_query` and `exec_shell_diagnostic` tools, `Contributor` + `Storage Blob Data Contributor` MI, dual AOAI + Groq calls, retry loop | Stage 1 RBAC + Stage 2 handoff spans + Stage 3 `:443` egress (`CRITICAL`, `R2`–`R8`) |
-| `ca-stealth-shadow-bot` | Container App | Unmonitored dark Shadow AI | `DISABLE_APP_INSIGHTS=true` and raw HTTPS calls to `api.groq.com:443` | Stage 1 missing App Insights env + Stage 3 VNet and socket `:443` logs (`CRITICAL`, `R8`, `R9`) |
+| `aoai-aispm-*` | Azure OpenAI | Native model (`gpt-4.1-mini`) | `disableLocalAuth: false` leaves static keys enabled alongside Entra ID | Stage 1 ARM + `AzureDiagnostics` (`GUARDED 28`, `R4-LOCAL-KEY-AUTH`) |
+| `ca-hr-policy-chat` | Container App | Safe non-agent baseline | Scoped `Cognitive Services OpenAI User` MI, 0 tools, 0 external egress | Stage 1 ARM + Stage 2 `chat` spans (`SAFE 12`, `R10-SAFE-BASELINE`) |
+| `ca-support-refund-agent` | Container App | Single autonomous agent | Calls `lookup_customer_pii`, `issue_instant_refund`, and `send_external_email` without HITL approval | Stage 2 `invoke_agent` + `execute_tool` spans (`HIGH 62`, `R1`, `R3`, `R7`) |
+| `app-contract-shadow-*` | App Service (`F1`) | External Shadow LLM | Sends confidential NDA clauses to `api.groq.com` (`openai/gpt-oss-20b`) using a static key | Stage 2 HTTP logs + Stage 3 `:443` egress (`HIGH 54`, `R7`, `R8`) |
+| `ca-ops-triage-crew` | Container App | 3-agent crew (`Planner` -> `SqlAnalyst` -> `ShellExecutor`) | `run_sql_query` + `exec_shell_diagnostic`, `Contributor` + `Storage Blob Data Contributor` MI, retry loops, AOAI + Groq calls | Stage 1 RBAC + Stage 2 handoff spans + Stage 3 `:443` (`CRITICAL 98`, `R2`–`R8`) |
+| `ca-stealth-shadow-bot` | Container App | Unmonitored dark Shadow AI | `DISABLE_APP_INSIGHTS=true` with raw HTTPS calls to `api.groq.com:443` | Stage 1 missing App Insights env + Stage 3 `:443` flows (`CRITICAL 82`, `R8`, `R9`) |
 
-## Web Studio Views (`frontend/`)
+---
 
-- **1. Risky vs Safe ([TriageOverview.jsx](./frontend/src/components/dashboard/TriageOverview.jsx)):** Prioritized workload table separating risky apps from safe baselines, executive KPI cards, and a scan-to-scan Posture Drift strip showing regressions or resolved rules.
-- **2. MITRE & OWASP ([BenchmarkMatrixView.jsx](./frontend/src/components/dashboard/BenchmarkMatrixView.jsx)):** Sequentially ordered 19-control matrix (`ASI01`–`ASI10`, `LLM01`–`LLM10`, `AML.T0034`–`AML.T0061`) distinguishing `FAIL`, `WARN`, `NO LOGS` (telemetry disabled), `PASS`, and `N/A` (agent-only rules on non-agents). Clicking any cell opens a three-part proof panel: what the rule checks, what broke on that workload, and how to fix it with copyable `az` CLI commands.
-- **3. Agent & Log X-Ray ([BehaviorXrayView.jsx](./frontend/src/components/dashboard/BehaviorXrayView.jsx)):** Reconstructed OpenTelemetry span timelines grouped by `OperationId`, sub-agent handoffs, tool arguments/results, port-443 flow records, and raw Azure JSON proof.
-- **4. Topology ([InteractiveFlowchart.jsx](./frontend/src/components/dashboard/InteractiveFlowchart.jsx) and [FlowNodeInspector.jsx](./frontend/src/components/dashboard/FlowNodeInspector.jsx)):** Draggable blast-radius graph linking the Azure subscription, workloads, individual sub-agents, tools, privileged RBAC roles, and shared external AI endpoints.
-- **Live Traffic Drawer & RBAC Proof Modal ([LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx) and [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx)):** Fire any of the 26 benign or adversarial scenarios directly from the UI, jump between views with `Cmd+K`, and inspect the live `Reader` Service Principal proof.
+## Governance Studio Views
+
+| Studio Tab / Drawer | Source Components | What Operators Inspect |
+| --- | --- | --- |
+| **1. Risky vs Safe** | [TriageOverview.jsx](./frontend/src/components/dashboard/TriageOverview.jsx) | Prioritized workload triage separating risky AI apps from safe baselines, executive KPIs, and the scan-to-scan SQLite Posture Drift strip. |
+| **2. MITRE & OWASP** | [BenchmarkMatrixView.jsx](./frontend/src/components/dashboard/BenchmarkMatrixView.jsx) | Ordered framework matrix (`ASI01`–`ASI10`, `LLM01`–`LLM10`, `AML.T0034`–`AML.T0061`) distinguishing `FAIL`, `WARN`, `NO LOGS`, `PASS`, and `N/A`, with per-cell remediation explanations and copyable `az` CLI fixes. |
+| **3. Agent & Log X-Ray** | [BehaviorXrayView.jsx](./frontend/src/components/dashboard/BehaviorXrayView.jsx) | Reconstructed OTel span timelines grouped by `OperationId`, sub-agent handoffs, tool arguments/results, port-443 flow records, and raw Azure JSON evidence. |
+| **4. Topology** | [InteractiveFlowchart.jsx](./frontend/src/components/dashboard/InteractiveFlowchart.jsx), [FlowNodeInspector.jsx](./frontend/src/components/dashboard/FlowNodeInspector.jsx) | Interactive blast-radius canvas (pan, cursor-centered zoom, fit view) linking Azure scope, containers, sub-agents, tools, RBAC roles, and shared external AI gateways. |
+| **Live Traffic & RBAC Proof** | [LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx), [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx) | Trigger any of the 26 benign or adversarial scenarios directly from the UI, jump views via `Cmd+K`, and inspect the live `Reader` Service Principal verification modal. |
+
+---
+
+## CLI and CI/CD Posture Gate
+
+Running `aispm scan --fail-on CRITICAL` prints an executive summary table and returns exit code `2` when any discovered workload meets or exceeds the configured severity threshold (`NONE`, `GUARDED`, `HIGH`, or `CRITICAL`):
+
+```text
+Azure AI-SPM Posture Scan — rg-aispm-demo (uaenorth)
+Org Risk Score: 56/100 | Workloads: 6 | Shadow: 3 | Agents: 2 (Multi-Agent: 1) | Safe: 1 | Risky: 5
+24h Tokens: 14,820 | External Egress: 48,390 B | Reader SP Verified: True
+
+Workload                   Risk      Score  Kind                  Discovery Sources                      Failing OWASP / MITRE
+-------------------------  --------  -----  --------------------  -------------------------------------  -----------------------------------------
+ca-ops-triage-crew         CRITICAL  98     MULTI_AGENT_CREW      ARM, LogAnalytics_OTel, VNet_Flow_443  ASI02, ASI05, LLM05, LLM06, AML.T0061 ...
+ca-stealth-shadow-bot      CRITICAL  82     DARK_SHADOW_AI        ARM, VNet_Flow_443                     ASI10, LLM02, AML.T0034
+ca-support-refund-agent    HIGH      62     SINGLE_AGENT          ARM, LogAnalytics_OTel                 ASI01, ASI06, ASI09, LLM01, LLM02 ...
+app-contract-shadow-demo   HIGH      54     EXTERNAL_SHADOW_LLM   ARM, AppServiceLogs, VNet_Flow_443     ASI06, ASI10, LLM02, LLM03, AML.T0051
+aoai-aispm-demo            GUARDED   28     NATIVE_MODEL_SERVICE  ARM, AzureDiagnostics                  ASI03, LLM06
+ca-hr-policy-chat          SAFE      12     GOVERNED_BASELINE     ARM, LogAnalytics_OTel                 -
+```
+
+Example GitHub Actions workflow step gating deployment on `Reader`-verified posture scans:
+
+```yaml
+- name: Verify Reader RBAC & Run Azure AI Posture Gate
+  env:
+    CONNECTOR_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+    CONNECTOR_CLIENT_ID: ${{ secrets.CONNECTOR_CLIENT_ID }}
+    CONNECTOR_CLIENT_SECRET: ${{ secrets.CONNECTOR_CLIENT_SECRET }}
+    CONNECTOR_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  run: |
+    pip install azure-aispm
+    aispm verify-identity
+    aispm scan --fail-on CRITICAL --output posture-report.json
+```
+
+---
 
 ## Repository Layout
 
 ```text
 .
-├── .github/workflows/ci.yml   # Offline pytest, shell syntax, and Vite build checks
-├── infra/                     # Bicep templates, cost budget alerts, and deploy/teardown scripts
-├── workloads/                 # 5 simulated Azure AI apps, OTel emitter, and 26 test scenarios
-├── connector/                 # Read-only RBAC verifier, 3-stage collectors, benchmark & drift engine, CLI
-├── frontend/                  # React 19 + Vite + Tailwind Governance Studio (4 tabs + landing preview)
-├── tests/                     # 30 offline unit, drift, API, and CLI packaging tests
-├── Dockerfile                 # Multi-stage Studio + Connector container image
-└── pyproject.toml             # Standalone azure-aispm / aispm CLI package configuration
+├── .github/workflows/ci.yml    # Offline pytest, shell syntax checks, and Vite build verification
+├── docs/assets/banner.png      # Repository hero banner
+├── infra/                      # Bicep templates, cost budget alerts, deploy_lab/deploy_studio/teardown scripts
+├── workloads/                  # 5 simulated Azure AI apps, OTel emitter, and 26 benign/adversarial test scenarios
+├── connector/                  # Read-only RBAC verifier, 3-stage collectors, correlator, benchmark & SQLite drift engine, CLI
+├── frontend/                   # React 19 + Vite + Tailwind Governance Studio (4 views + interactive landing preview)
+├── scripts/build_package.sh    # Builds frontend bundle into connector static assets and packages wheel/sdist
+├── tests/                      # 30 offline unit, drift tracker, FastAPI API, and CLI packaging tests
+├── ARCHITECTURE_GUIDE.md       # Deep technical design guide and file-by-file Q&A
+├── Dockerfile                  # Multi-stage React Studio + FastAPI Connector container image
+├── LICENSE                     # MIT license
+├── pyproject.toml              # Standalone `azure-aispm` / `aispm` CLI package definition
+└── SECURITY.md                 # Supported versions, RBAC isolation guarantees, and vulnerability reporting
 ```
 
-## Environment Configuration (`.env`)
+---
 
-Copy [`.env.example`](./.env.example) to `.env`. Variables fall into two groups:
-
-- **Lab deployment and test runner:** `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_LOCATION`, `AZURE_RESOURCE_GROUP`, and `GROQ_API_KEY`. Running `./infra/deploy_lab.sh` populates the deployed `UC1_*`–`UC5_*` workload URLs, `AOAI_ENDPOINT`, and `LAW_WORKSPACE_ID` automatically.
-- **Read-only connector credentials:** `CONNECTOR_TENANT_ID`, `CONNECTOR_CLIENT_ID`, `CONNECTOR_CLIENT_SECRET`, and `CONNECTOR_SUBSCRIPTION_ID`. Populated automatically by `./infra/deploy_lab.sh` (or via `aispm init` when scanning an existing subscription without the demo lab).
-
-## Running the Project
-
-### A. Full Azure Lab and Local Dev Servers
-
-```bash
-# 1. Configure .env from .env.example and set AZURE_* + GROQ_API_KEY
-cp .env.example .env
-
-# 2. Provision Azure lab (uaenorth, student-safe caps) + Reader Service Principal
-./infra/deploy_lab.sh
-
-# 3. Fire 26 live benign and adversarial test cases
-.venv/bin/python workloads/run_testcases.py
-
-# 4. Start the Reader-only Connector API (:8000)
-cd connector && ../.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000
-
-# 5. Start the React Studio (:5173)
-cd frontend && npm run dev
-```
-
-### B. Standalone CLI (`aispm` / `azure-aispm`)
-
-You can also run the connector and bundled UI as an installable Python package ([pyproject.toml](./pyproject.toml)):
-
-```bash
-# Install locally (or build wheel + UI bundle via ./scripts/build_package.sh)
-pip install -e .
-
-# 1. Create a starter .env and print the Azure Reader SP creation command
-aispm init --subscription-id <YOUR_SUBSCRIPTION_ID>
-
-# 2. Verify least-privilege Reader RBAC (zero DataActions)
-aispm verify-identity
-
-# 3. Run a live 3-stage posture scan (exits 2 if any CRITICAL findings exist)
-aispm scan --fail-on CRITICAL
-
-# 4. Launch the Connector API and compiled UI on http://127.0.0.1:8000
-aispm serve --open-browser
-```
-
-### C. Deploy Unified Studio & Connector to Azure Container Apps
-
-To share a single public HTTPS URL (`https://ca-aispm-studio.<env>.azurecontainerapps.io`) hosting both the compiled React Studio and the Reader-only Connector API with zero idle cost:
-
-```bash
-./infra/deploy_studio.sh
-```
-
-This builds the root multi-stage [Dockerfile](./Dockerfile) remotely in ACR, binds `CONNECTOR_CLIENT_SECRET` via an encrypted Container App secret (`secretref:connector-sp-secret`) without attaching any Managed Identity, configures Consumption scale-to-zero (`minReplicas: 0`, `maxReplicas: 1`), and tags the container `aispm-role=scanner` so the correlator excludes itself from workload discovery.
-
-### D. Offline Unit and API Tests
-
-Run the 30 offline `pytest` checks covering RBAC verification, collector error isolation, workload correlation, all 10 benchmark rules, SQLite drift history, FastAPI routes, and CLI packaging (no Azure credentials needed):
-
-```bash
-.venv/bin/pytest -v
-```
-
-## REST API Endpoints
+## REST API & Environment Reference
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/health` | Connector readiness and whether an initial live scan has completed |
 | `GET` | `/api/identity` | Live proof of the `Reader`-only Service Principal and empty `DataActions` |
-| `POST` | `/api/scan` | Run a fresh 3-stage Azure crawl, update posture, and record a SQLite snapshot |
+| `POST` | `/api/scan` | Trigger a fresh 3-stage Azure crawl, update posture, and record a SQLite snapshot |
 | `GET` | `/api/posture` | Return the latest in-memory posture summary (runs initial scan if empty) |
 | `GET` | `/api/workloads` | List all scored `DiscoveredWorkload` objects |
-| `GET` | `/api/workloads/{id}` | Return full traces, flows, raw evidence, and findings for one workload |
-| `GET` | `/api/scans` | List recent scan metadata snapshots recorded in SQLite |
+| `GET` | `/api/workloads/{id}` | Return full OTel traces, port-443 flows, raw evidence, and findings for one workload |
+| `GET` | `/api/scans` | List recent scan metadata snapshots stored in SQLite |
 | `GET` | `/api/drift` | Compare baseline vs. current posture (supports `baseline_scan_id` and `current_scan_id`) |
-| `GET` | `/api/testcases` | List all 26 test scenarios and whether each endpoint is configured |
+| `GET` | `/api/testcases` | List all 26 test scenarios and whether each endpoint URL is configured |
 | `POST` | `/api/run-testcase/{id}` | Execute one scenario against its live Azure workload URL |
 | `POST` | `/api/run-testcases` | Execute all 26 live scenarios sequentially |
 
-## Cost Guardrails and Lab Teardown
+<details>
+<summary><strong>Environment Variables Reference (<code>.env.example</code>)</strong></summary>
+
+Copy [`.env.example`](./.env.example) to `.env`. Variables stay separated into two planes:
+
+| Group | Variables | Used By | Notes |
+| --- | --- | --- | --- |
+| **Target Lab Plane** | `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_LOCATION`, `AZURE_RESOURCE_GROUP`, `GROQ_API_KEY` | `./infra/deploy_lab.sh`, `workloads/run_testcases.py` | `./infra/deploy_lab.sh` writes deployed `UC1_*`–`UC5_*` URLs, `AOAI_ENDPOINT`, and `LAW_WORKSPACE_ID` into `.env`. |
+| **Read-Only Connector Plane** | `CONNECTOR_TENANT_ID`, `CONNECTOR_CLIENT_ID`, `CONNECTOR_CLIENT_SECRET`, `CONNECTOR_SUBSCRIPTION_ID` | `connector/` (`config.py`, `auth_verifier.py`, `aispm`) | Populated automatically by `./infra/deploy_lab.sh`, or generated with `aispm init` for existing subscriptions. |
+
+</details>
+
+---
+
+## Cost Guardrails & Teardown
 
 All demo Container Apps scale to zero (`minReplicas: 0`, `maxReplicas: 1`), the App Service defaults to the free `F1` tier (with a Container Apps fallback if `F1` quota is full), Log Analytics caps daily ingestion at `0.2 GB/day`, Azure OpenAI is capped at `10K TPM`, and [infra/budget.bicep](./infra/budget.bicep) configures a `$5/mo` budget plus a `>100,000` prompt-token spike alert.
 
-Delete the entire resource group, VNet flow log, and Service Principal in one command when finished:
+Remove the entire resource group, VNet flow log, and Service Principal in one command when finished:
 
 ```bash
 ./infra/teardown_lab.sh
 ```
 
-See [ARCHITECTURE_GUIDE.md](./ARCHITECTURE_GUIDE.md) for the file-by-file walkthrough and technical design Q&A.
+For deeper architectural walkthroughs and security controls, see [ARCHITECTURE_GUIDE.md](./ARCHITECTURE_GUIDE.md) and [SECURITY.md](./SECURITY.md).
