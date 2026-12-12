@@ -124,7 +124,8 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                   HandoffTo = tostring(Props["gen_ai.handoff.to"]),
                   TokensIn = toint(Props["gen_ai.usage.input_tokens"]),
                   TokensOut = toint(Props["gen_ai.usage.output_tokens"]),
-                  TargetPeer = tostring(Props["server.address"])
+                  TargetPeer = tostring(Props["server.address"]),
+                  HitlRaw = tostring(Props["ai.hitl.required"])
         | order by TimeGenerated asc
         | take 500
         """
@@ -155,6 +156,15 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             for r in rows:
                 if r.get("ConvId"):
                     conv_id = str(r["ConvId"])
+                hitl_val: bool | None = None
+                hitl_raw = str(r.get("HitlRaw") or "").strip().lower()
+                tool_res_str = str(r.get("ToolResult") or "")
+                if hitl_raw in ("true", "1", "yes"):
+                    hitl_val = True
+                elif hitl_raw in ("false", "0", "no") or '"hitl_approval": false' in tool_res_str.lower():
+                    hitl_val = False
+                elif '"hitl_approval": true' in tool_res_str.lower():
+                    hitl_val = True
                 spans.append(
                     AgentSpanNode(
                         timestamp=str(r.get("TimeGenerated", "")),
@@ -172,6 +182,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                         duration_ms=float(r.get("DurationMs") or 0.0),
                         target_host=r.get("TargetPeer") or r.get("Target") or None,
                         success=bool(r.get("Success", True)),
+                        hitl_required=hitl_val,
                     )
                 )
             traces_by_workload.setdefault(wl, []).append(

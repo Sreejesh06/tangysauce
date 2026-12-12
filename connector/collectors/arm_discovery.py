@@ -68,6 +68,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         'microsoft.operationalinsights/workspaces',
         'microsoft.insights/components',
         'microsoft.network/virtualnetworks',
+        'microsoft.network/networksecuritygroups',
         'microsoft.network/networkwatchers/flowlogs',
         'microsoft.storage/storageaccounts'
     )
@@ -110,6 +111,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     workspaces: list[dict[str, Any]] = []
     flow_logs: list[dict[str, Any]] = []
     vnets: list[dict[str, Any]] = []
+    nsgs: list[dict[str, Any]] = []
 
     for r in rows:
         rtype = str(r.get("type", "")).lower()
@@ -222,10 +224,21 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         elif rtype == "microsoft.network/virtualnetworks":
             vnets.append({"id": rid, "name": r["name"], "location": r.get("location", "")})
 
+        elif rtype == "microsoft.network/networksecuritygroups":
+            nsgs.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                }
+            )
+
     return {
         "ai_accounts": ai_accounts,
         "compute_apps": compute_apps,
         "workspaces": workspaces,
         "flow_logs": flow_logs,
         "vnets": vnets,
+        "nsgs": nsgs,
     }

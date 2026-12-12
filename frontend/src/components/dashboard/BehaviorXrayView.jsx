@@ -4,17 +4,14 @@ import { Flip } from 'gsap/Flip'
 import {
   ArrowRight,
   Bot,
-  Check,
   CheckCircle2,
   Code2,
-  Copy,
   Cpu,
   EyeOff,
   FileText,
   Lock,
   Network,
   ShieldAlert,
-  Terminal,
 } from 'lucide-react'
 import { useMotion } from '../../motion/MotionProvider'
 import {
@@ -24,6 +21,7 @@ import {
   splitRiskyAndSafe,
 } from '../../utils/postureAdapter'
 import AgentExecutionChain from './AgentExecutionChain'
+import AssistedRemediationPanel, { FindingTypeBadge } from './AssistedRemediationPanel'
 
 gsap.registerPlugin(Flip)
 
@@ -63,7 +61,6 @@ export default function BehaviorXrayView({
   const [filter, setFilter] = useState('ALL')
   const [detailTab, setDetailTab] = useState(initialSubTab || 'proof')
   const [activeAgentFilter, setActiveAgentFilter] = useState(null)
-  const [copiedRule, setCopiedRule] = useState('')
 
   const queueRef = useRef(null)
   const flipStateRef = useRef(null)
@@ -128,12 +125,6 @@ export default function BehaviorXrayView({
   const plain = selected ? describeWorkloadPlainly(selected) : null
   const blindspotCaught =
     selected && !selected.app_insights_enabled && selected.workload_kind !== 'NATIVE_MODEL_SERVICE'
-
-  const copyCli = (ruleId, cmd) => {
-    navigator.clipboard?.writeText(cmd)
-    setCopiedRule(ruleId)
-    setTimeout(() => setCopiedRule(''), 1500)
-  }
 
   const renderQueueButton = (w) => {
     const active = selected?.id === w.id
@@ -741,7 +732,7 @@ export default function BehaviorXrayView({
                       Workload MITRE ATLAS & OWASP Rules
                     </h3>
                     <p className="text-xs text-[#9B9A97]">
-                      Live findings mapped to Azure CLI remediation commands.
+                      Advisory findings separated into verified configs, observed telemetry events, and risk indicators — never auto-executed.
                     </p>
                   </div>
                   <button
@@ -768,13 +759,16 @@ export default function BehaviorXrayView({
                           <h4 className="text-xs font-semibold text-[#F0F0EF]">{f.title}</h4>
                           <p className="mt-1 text-xs leading-relaxed text-[#9B9A97]">{f.evidence}</p>
                         </div>
-                        <span
-                          className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                            RISK_PILL[f.passed ? 'SAFE' : f.severity] || RISK_PILL.HIGH
-                          }`}
-                        >
-                          {f.passed ? 'PASS' : f.severity}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {!f.passed && <FindingTypeBadge findingType={f.finding_type} />}
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                              RISK_PILL[f.passed ? 'SAFE' : f.severity] || RISK_PILL.HIGH
+                            }`}
+                          >
+                            {f.passed ? 'PASS' : f.severity}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="mt-2.5 flex flex-wrap gap-1.5">
@@ -804,27 +798,16 @@ export default function BehaviorXrayView({
                         ))}
                       </div>
 
-                      {f.remediation_cli && (
-                        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#161616] px-2.5 py-1.5">
-                          <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-[#E6E6E5]">
-                            <Terminal className="h-3.5 w-3.5 shrink-0 text-[#529CCA]" />
-                            <span className="truncate">{f.remediation_cli}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => copyCli(f.rule_id, f.remediation_cli)}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-[#2F2F2F] px-2 py-0.5 text-[10.5px] font-medium text-[#E6E6E5] hover:bg-[#3A3A39]"
-                          >
-                            {copiedRule === f.rule_id ? (
-                              <>
-                                <Check className="h-3 w-3 text-[#4DAB9A]" /> Copied
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" /> Copy
-                              </>
-                            )}
-                          </button>
+                      {(f.remediation_cli || !f.passed) && (
+                        <div className="mt-2.5">
+                          <AssistedRemediationPanel
+                            workloadId={selected.id}
+                            ruleId={f.rule_id}
+                            remediationCli={f.remediation_cli}
+                            remediationKind={f.remediation_kind || 'AZURE_CLI'}
+                            passed={Boolean(f.passed)}
+                            compact
+                          />
                         </div>
                       )}
                     </article>

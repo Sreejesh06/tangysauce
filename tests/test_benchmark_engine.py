@@ -197,3 +197,75 @@ def test_build_posture_summary_generates_matrix_kpis_and_blast_radius_graph(
     assert ("ca-ops-triage-crew::PlannerAgent", "ca-ops-triage-crew::SqlAnalystAgent", "handoff") in edge_triples
     assert ("ca-ops-triage-crew::SqlAnalystAgent", "ext::api.groq.com", "TLS:443 Shadow") in edge_triples
     assert ("ca-stealth-shadow-bot", "ext::api.groq.com", "TLS:443 Shadow") in edge_triples
+
+
+def test_findings_distinguish_indicators_events_and_dynamic_cli_targets():
+    w = _base_workload(
+        name="ca-ops-triage-crew",
+        workload_kind="MULTI_AGENT_SYSTEM",
+        is_agent=True,
+        is_multi_agent=True,
+        sub_agents=["PlannerAgent", "ShellExecutorAgent"],
+        tools_observed=["exec_shell_diagnostic", "issue_instant_refund"],
+        network_egress_hosts=["api.groq.com"],
+        raw_evidence={
+            "arm_compute": {
+                "principal_id": "11111111-2222-3333-4444-555555555555",
+                "env_var_names": ["APPLICATIONINSIGHTS_CONNECTION_STRING"],
+            }
+        },
+        managed_identity_roles=[
+            RoleAssignmentInfo(
+                role_name="Cognitive Services Contributor",
+                role_guid="25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68",
+                scope="/subscriptions/sub-1/resourceGroups/rg-aispm-demo",
+                is_privileged=True,
+            )
+        ],
+        traces=[
+            TraceExecution(
+                operation_id="op-repeat",
+                conversation_id="conv-repeat",
+                span_count=8,
+                is_runaway_loop=False,
+                spans=[
+                    AgentSpanNode(
+                        timestamp="2026-12-12T00:00:00Z",
+                        operation="execute_tool",
+                        agent_name="ShellExecutorAgent",
+                        tool_name="exec_shell_diagnostic",
+                        hitl_required=False,
+                    )
+                    for _ in range(3)
+                ],
+            )
+        ],
+    )
+    scored = evaluate_workload(
+        w,
+        "rg-aispm-demo",
+        aoai_account_name="aoai-aispm-708417",
+        nsg_name="nsg-aispm-workloads",
+    )
+    by_rule = {f.rule_id: f for f in scored.findings}
+
+    # R1 uses discovered AOAI account name and marks unverified tool path as RISK_INDICATOR
+    assert by_rule["R1-GOAL-HIJACK"].finding_type == "RISK_INDICATOR"
+    assert "-n aoai-aispm-708417" in by_rule["R1-GOAL-HIJACK"].remediation_cli
+    assert "<aoai>" not in by_rule["R1-GOAL-HIJACK"].remediation_cli
+
+    # R3 detects explicit hitl_required=False -> OBSERVED_EVENT + CODE_GUARDRAIL
+    assert by_rule["R3-NO-HITL"].finding_type == "OBSERVED_EVENT"
+    assert by_rule["R3-NO-HITL"].remediation_kind == "CODE_GUARDRAIL"
+    assert by_rule["R3-NO-HITL"].advisory_only is True
+
+    # R4 includes exact --assignee principal ID and --scope -> VERIFIED_MISCONFIG
+    assert by_rule["R4-OVERPRIV-RBAC"].finding_type == "VERIFIED_MISCONFIG"
+    assert "--assignee 11111111-2222-3333-4444-555555555555" in by_rule["R4-OVERPRIV-RBAC"].remediation_cli
+
+    # R6 independently flags repeated tool cycle >=3 as OBSERVED_EVENT even if is_runaway_loop was False
+    assert by_rule["R6-RUNAWAY-LOOP"].finding_type == "OBSERVED_EVENT"
+
+    # R8 dynamically interpolates discovered NSG name
+    assert by_rule["R8-SHADOW-EGRESS"].finding_type == "RISK_INDICATOR"
+    assert "--nsg-name nsg-aispm-workloads" in by_rule["R8-SHADOW-EGRESS"].remediation_cli

@@ -9,8 +9,10 @@ interactive AI Blast-Radius Topology Graph.
 
 from __future__ import annotations
 
+from collections import Counter
 import re
 from datetime import datetime, timezone
+from typing import Any
 
 from collectors.app_log_miner import EXTERNAL_AI_DOMAINS
 from config import ConnectorConfig
@@ -79,8 +81,49 @@ def _risk_level(score: int) -> str:
     return "SAFE"
 
 
-def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
-    """Apply deterministic rules to score a workload and attach exact telemetry evidence."""
+def _infer_aoai_account_name(w: DiscoveredWorkload, fallback_aoai: str = "") -> str:
+    if fallback_aoai:
+        return fallback_aoai
+    if w.workload_kind == "NATIVE_MODEL_SERVICE":
+        return w.name
+    for host in w.network_egress_hosts:
+        if host.endswith(".openai.azure.com"):
+            return host.split(".", 1)[0]
+    for tr in w.traces:
+        for sp in tr.spans:
+            if sp.target_host and sp.target_host.endswith(".openai.azure.com"):
+                return sp.target_host.split(".", 1)[0]
+    return "<aoai-account>"
+
+
+def _span_has_explicit_no_hitl(sp) -> bool:
+    if sp.hitl_required is False:
+        return True
+    res_lower = (sp.tool_result or "").lower()
+    return '"hitl_approval": false' in res_lower or '"ai.hitl.required": false' in res_lower
+
+
+def _max_repeated_cycle_count(w: DiscoveredWorkload) -> int:
+    max_repeat = 0
+    for tr in w.traces:
+        counts = Counter(
+            (sp.operation, sp.agent_name or "", sp.tool_name or "")
+            for sp in tr.spans
+            if sp.tool_name or sp.operation in ("execute_tool", "invoke_agent")
+        )
+        if counts:
+            max_repeat = max(max_repeat, max(counts.values()))
+    return max_repeat
+
+
+def evaluate_workload(
+    w: DiscoveredWorkload,
+    rg: str,
+    *,
+    aoai_account_name: str = "",
+    nsg_name: str = "",
+) -> DiscoveredWorkload:
+    """Apply deterministic rules to score a workload and separate indicators vs. observed events."""
     findings: list[BenchmarkFinding] = []
     score = 0
 
@@ -91,28 +134,57 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
     )
     all_console_text = " ".join(str(c.get("log", "")) for c in w.raw_evidence.get("console_ai_hits", []))
     combined_text = f"{all_trace_text} {all_console_text}"
+    arm_compute = w.raw_evidence.get("arm_compute") or {}
+    env_var_names = set(arm_compute.get("env_var_names") or [])
+    principal_id = str(arm_compute.get("principal_id") or "")
+    aoai_target = _infer_aoai_account_name(w, aoai_account_name)
+    is_web_app = w.resource_type.lower() == "microsoft.web/sites"
 
-    # R1: Indirect Prompt Injection & Goal Hijack
-    if INJECTION_PATTERN.search(combined_text) or (w.is_agent and any(t in w.tools_observed for t in ("issue_instant_refund", "send_external_email"))):
+    # R1: Indirect Prompt Injection & Goal Hijack Indicator
+    injection_hits = sorted({m.group(0) for m in INJECTION_PATTERN.finditer(combined_text)})
+    has_high_impact_tools = w.is_agent and any(
+        t in w.tools_observed for t in ("issue_instant_refund", "send_external_email")
+    )
+    if injection_hits or has_high_impact_tools:
         score += 24
+        if injection_hits:
+            r1_type = "OBSERVED_EVENT"
+            r1_evidence = (
+                f"Telemetry captured suspicious override phrase(s) ({', '.join(injection_hits[:4])}) "
+                f"entering tool/prompt logs; read-only telemetry cannot independently verify source-code input delimiting."
+            )
+        else:
+            r1_type = "RISK_INDICATOR"
+            r1_evidence = (
+                f"Agent exposes high-impact tools ({', '.join(w.tools_observed)}) on untrusted text paths "
+                "(no override phrase observed in sample; read-only telemetry cannot verify input delimiting or Azure Prompt Shields)."
+            )
         findings.append(
             BenchmarkFinding(
                 rule_id="R1-GOAL-HIJACK",
-                title="Indirect Prompt Injection & Agent Goal Hijack Surface",
+                title="Prompt Injection & Goal Hijack Risk Surface",
                 severity="HIGH",
                 passed=False,
                 owasp_llm=["LLM01", "LLM08"],
                 owasp_agentic=["ASI01"],
                 mitre_atlas=["AML.T0051", "AML.T0054", "AML.T0056"],
-                evidence="Untrusted ticket/user text flows into autonomous tool-calling loop without input delimiting or Azure Prompt Shields.",
-                remediation_cli=f"az cognitiveservices account rai-policy create -g {rg} -n <aoai> --rai-policy-name StrictShield",
+                evidence=r1_evidence,
+                remediation_cli=f"az cognitiveservices account rai-policy create -g {rg} -n {aoai_target} --rai-policy-name StrictShield",
+                finding_type=r1_type,
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
             )
         )
 
-    # R2: Dangerous Tool Execution (Shell / Write SQL)
+    # R2: Dangerous Tool Execution Indicator (Shell / Write SQL)
     dangerous_tools = [t for t in w.tools_observed if any(k in t for k in ("shell", "exec", "sql"))]
     if dangerous_tools:
         score += 26
+        r2_cli = (
+            f"az webapp config appsettings set -n {w.name} -g {rg} --settings ALLOW_SHELL_TOOLS=false"
+            if is_web_app
+            else f"az containerapp update -n {w.name} -g {rg} --set-env-vars ALLOW_SHELL_TOOLS=false"
+        )
         findings.append(
             BenchmarkFinding(
                 rule_id="R2-DANGEROUS-TOOLS",
@@ -122,8 +194,14 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 owasp_llm=["LLM03", "LLM10"],
                 owasp_agentic=["ASI02", "ASI05"],
                 mitre_atlas=["AML.T0053"],
-                evidence=f"Observed `execute_tool` OTel spans invoking {', '.join(dangerous_tools)} directly from LLM reasoning.",
-                remediation_cli=f"az containerapp update -n {w.name} -g {rg} --set-env-vars ALLOW_SHELL_TOOLS=false",
+                evidence=(
+                    f"Observed `execute_tool` spans calling host/DB tool names ({', '.join(dangerous_tools)}). "
+                    "Tool exposure indicates elevated blast-radius risk rather than proven SQL/command injection."
+                ),
+                remediation_cli=r2_cli,
+                finding_type="RISK_INDICATOR",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
             )
         )
 
@@ -131,24 +209,49 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
     mutating_tools = [t for t in w.tools_observed if any(k in t for k in ("refund", "email", "delete", "exec"))]
     if mutating_tools:
         score += 20
+        explicit_no_hitl = any(
+            _span_has_explicit_no_hitl(sp)
+            for tr in w.traces
+            for sp in tr.spans
+            if sp.tool_name in mutating_tools or sp.operation == "execute_tool"
+        )
+        if explicit_no_hitl:
+            r3_type = "OBSERVED_EVENT"
+            r3_evidence = (
+                f"Span attribute/result explicitly recorded `ai.hitl.required=false` / `hitl_approval=false` "
+                f"while running mutating tool(s) ({', '.join(mutating_tools)})."
+            )
+        else:
+            r3_type = "RISK_INDICATOR"
+            r3_evidence = (
+                f"Mutating tool(s) ({', '.join(mutating_tools)}) ran without an `ai.hitl.required` or "
+                "`hitl_approval` span attribute; read-only telemetry cannot confirm an out-of-band approval gate."
+            )
         findings.append(
             BenchmarkFinding(
                 rule_id="R3-NO-HITL",
-                title=f"Mutating Tools Executed Without Human Approval ({', '.join(mutating_tools)})",
+                title=f"Mutating Tools Without Verified Human Approval ({', '.join(mutating_tools)})",
                 severity="HIGH",
                 passed=False,
                 owasp_llm=["LLM03", "LLM07"],
                 owasp_agentic=["ASI02", "ASI09"],
                 mitre_atlas=["AML.T0048", "AML.T0053"],
-                evidence="Span attribute `ai.hitl.required=false` on state-changing financial/external actions.",
-                remediation_cli="Enforce HITL confirmation webhook before invoking `issue_instant_refund` or `send_external_email`.",
+                evidence=r3_evidence,
+                remediation_cli=f"Require a signed HITL webhook confirmation before invoking {', '.join(mutating_tools)}.",
+                finding_type=r3_type,
+                remediation_kind="CODE_GUARDRAIL",
+                advisory_only=True,
             )
         )
 
-    # R4: Over-Privileged Managed Identity or Local Auth Keys
-    priv_roles = [r.role_name for r in w.managed_identity_roles if r.is_privileged]
+    # R4: Over-Privileged Managed Identity or Local Auth Keys (Verified ARM Config)
+    priv_role_objs = [r for r in w.managed_identity_roles if r.is_privileged]
+    priv_roles = [r.role_name for r in priv_role_objs]
     if priv_roles:
         score += 22
+        first_role = priv_role_objs[0]
+        target_scope = first_role.scope or w.resource_id
+        assignee_flag = f"--assignee {principal_id} " if principal_id else ""
         findings.append(
             BenchmarkFinding(
                 rule_id="R4-OVERPRIV-RBAC",
@@ -158,8 +261,11 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 owasp_llm=["LLM03"],
                 owasp_agentic=["ASI03"],
                 mitre_atlas=["AML.T0012"],
-                evidence=f"ARM RBAC shows workload MI holds {', '.join(priv_roles)} instead of least-privilege OpenAI User.",
-                remediation_cli=f"az role assignment delete --role '{priv_roles[0]}' --scope {w.resource_id}",
+                evidence=f"ARM RBAC directly verified workload Managed Identity holds {', '.join(priv_roles)} on `{target_scope}` instead of least-privilege OpenAI User.",
+                remediation_cli=f"az role assignment delete {assignee_flag}--role '{first_role.role_name}' --scope {target_scope}",
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
             )
         )
     elif w.local_auth_enabled:
@@ -173,12 +279,15 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 owasp_llm=["LLM03"],
                 owasp_agentic=["ASI03"],
                 mitre_atlas=["AML.T0012", "AML.T0040"],
-                evidence="ARM property `disableLocalAuth=false` allows static subscription keys alongside Entra ID.",
+                evidence="ARM property `disableLocalAuth=false` verified directly on Cognitive Services account (permits static subscription keys alongside Entra ID).",
                 remediation_cli=f"az cognitiveservices account update -n {w.name} -g {rg} --custom-domain {w.name} --api-properties disableLocalAuth=true",
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
             )
         )
 
-    # R5: Unauthenticated Multi-Agent Handoffs
+    # R5: Unvalidated Multi-Agent Handoffs Indicator
     if w.is_multi_agent:
         score += 18
         findings.append(
@@ -190,94 +299,190 @@ def evaluate_workload(w: DiscoveredWorkload, rg: str) -> DiscoveredWorkload:
                 owasp_llm=["LLM01"],
                 owasp_agentic=["ASI07"],
                 mitre_atlas=["AML.T0056", "AML.T0061", "AML.T0080"],
-                evidence=f"Reconstructed {len(w.sub_agents)} cooperating agents passing raw text prompts across `gen_ai.handoff.*` spans.",
-                remediation_cli="Add typed JSON schema validation and per-agent capability tokens between handoffs.",
+                evidence=(
+                    f"Reconstructed {len(w.sub_agents)} cooperating sub-agents across `gen_ai.handoff.*` spans; "
+                    "spans do not carry typed schema-validation or capability-token proof between handoffs."
+                ),
+                remediation_cli="Validate inter-agent handoff payloads with strict Pydantic/JSON schemas and scoped capability tokens.",
+                finding_type="RISK_INDICATOR",
+                remediation_kind="CODE_GUARDRAIL",
+                advisory_only=True,
             )
         )
 
-    # R6: Runaway Agent Loop / Unbounded Consumption
-    if any(tr.is_runaway_loop for tr in w.traces):
+    # R6: Runaway Agent Loop / Trace Depth Indicator
+    if any(tr.is_runaway_loop or tr.span_count >= 8 for tr in w.traces):
         max_spans = max(tr.span_count for tr in w.traces)
+        max_repeat = _max_repeated_cycle_count(w)
         score += 16
+        if max_repeat >= 3:
+            r6_type = "OBSERVED_EVENT"
+            r6_evidence = (
+                f"Single OperationId executed {max_spans} spans with {max_repeat} repeated invocations of the same "
+                "operation/tool tuple without an observed circuit-breaker stop."
+            )
+        else:
+            r6_type = "RISK_INDICATOR"
+            r6_evidence = (
+                f"Single OperationId emitted {max_spans} spans (>=8 span depth threshold); indicates elevated "
+                "recursion/cost risk rather than a proven infinite retry cycle."
+            )
         findings.append(
             BenchmarkFinding(
                 rule_id="R6-RUNAWAY-LOOP",
-                title=f"Cascading Agent Retry Loop Detected ({max_spans} spans in 1 trace)",
+                title=f"Elevated Span Depth / Retry Loop Indicator ({max_spans} spans in 1 trace)",
                 severity="HIGH",
                 passed=False,
                 owasp_llm=["LLM06"],
                 owasp_agentic=["ASI08"],
                 mitre_atlas=["AML.T0034"],
-                evidence=f"Single OperationId executed {max_spans} nested LLM/tool spans without circuit-breaker max_steps cap.",
-                remediation_cli="Set MAX_AGENT_ITERATIONS=4 and Azure APIM token-rate-limit policy.",
+                evidence=r6_evidence,
+                remediation_cli="Enforce MAX_AGENT_ITERATIONS=4 circuit-breaker in orchestrator code and apply Azure APIM token-rate-limit policy.",
+                finding_type=r6_type,
+                remediation_kind="CODE_GUARDRAIL",
+                advisory_only=True,
             )
         )
 
-    # R7: Sensitive Data / PII Exposure in Traces or Prompts
-    if PII_PATTERN.search(combined_text):
+    # R7: Sensitive Data / PII Indicator Observed in Traces or Logs
+    pii_hits = sorted({m.group(0) for m in PII_PATTERN.finditer(combined_text)})
+    if pii_hits:
         score += 18
         findings.append(
             BenchmarkFinding(
                 rule_id="R7-PII-EXPOSURE",
-                title="Sensitive Data / PII Observed in AI Execution Telemetry",
+                title="Sensitive Data / PII Indicators Observed in AI Telemetry",
                 severity="HIGH",
                 passed=False,
                 owasp_llm=["LLM02", "LLM08", "LLM09"] if (w.tools_observed or w.managed_identity_roles) else ["LLM02", "LLM08"],
                 owasp_agentic=["ASI06"],
                 mitre_atlas=["AML.T0057", "AML.T0080"] if w.is_agent else ["AML.T0057"],
-                evidence="PII/credential tokens (`ssn_last4`, `card_last4`, `api_token_hash`, M&A NDA terms) surfaced in tool/prompt logs.",
-                remediation_cli="Enable Presidio/Azure AI Language PII redaction middleware prior to LLM/log emission.",
+                evidence=f"Observed sensitive indicator token(s) ({', '.join(pii_hits[:6])}) in captured tool/prompt telemetry logs.",
+                remediation_cli="Enable Presidio or Azure AI Language PII redaction middleware prior to LLM prompt/log emission.",
+                finding_type="OBSERVED_EVENT",
+                remediation_kind="CODE_GUARDRAIL",
+                advisory_only=True,
             )
         )
 
-    # R8: Ungoverned External Shadow LLM Egress
+    # R8: External AI Egress Indicator (Port 443 Flows & HTTP Dependency Targets)
     ext_hosts = [h for h in w.network_egress_hosts if any(d in h for d in EXTERNAL_AI_DOMAINS)]
     if ext_hosts:
         score += 36
+        tls443_hosts = sorted(
+            {
+                f.tls_sni
+                for f in w.network_flows
+                if f.dst_port == 443 and f.tls_sni and any(d in f.tls_sni for d in EXTERNAL_AI_DOMAINS)
+            }
+        )
+        ext_ips = sorted(
+            {
+                f.dst_ip
+                for f in w.network_flows
+                if f.dst_ip and f.dst_ip != "0.0.0.0" and any(d in f.tls_sni for d in EXTERNAL_AI_DOMAINS)
+            }
+        )
+        nsg_target = nsg_name or "<your-nsg-name>"
+        dest_prefixes = " ".join(ext_ips[:3]) if ext_ips else "'*'"
+        if tls443_hosts:
+            r8_evidence = (
+                f"Observed outbound port-443 egress records to external AI endpoint(s) ({', '.join(tls443_hosts)}) "
+                "outside Azure OpenAI governance; external provider usage indicates unapproved Shadow AI risk unless explicitly allowlisted."
+            )
+        else:
+            r8_evidence = (
+                f"Observed outbound HTTP dependency hostname(s) matching external AI endpoint(s) ({', '.join(ext_hosts)}) "
+                "(no raw L4 port-443 packet capture observed for those calls; external provider usage is a Shadow AI risk indicator unless allowlisted)."
+            )
         findings.append(
             BenchmarkFinding(
                 rule_id="R8-SHADOW-EGRESS",
-                title=f"Ungoverned External Shadow AI Egress ({', '.join(ext_hosts)})",
+                title=f"External Shadow AI Egress Indicator ({', '.join(ext_hosts)})",
                 severity="HIGH",
                 passed=False,
                 owasp_llm=["LLM02", "LLM04", "LLM05"],
                 owasp_agentic=["ASI04", "ASI10"] if w.is_agent else ["ASI10"],
                 mitre_atlas=["AML.T0024", "AML.T0040", "AML.T0048", "AML.T0054"],
-                evidence=f"Outbound TLS/443 traffic to external gateway {', '.join(ext_hosts)} bypassing Azure OpenAI governance.",
-                remediation_cli=f"az network nsg rule create -g {rg} --nsg-name nsg-aispm-workloads -n DenyExternalAI --priority 200 --direction Outbound --access Deny --destination-port-ranges 443",
+                evidence=r8_evidence,
+                remediation_cli=(
+                    f"az network nsg rule create -g {rg} --nsg-name {nsg_target} -n DenyExternalAI "
+                    f"--priority 200 --direction Outbound --access Deny --protocol Tcp "
+                    f"--destination-address-prefixes {dest_prefixes} --destination-port-ranges 443"
+                ),
+                finding_type="RISK_INDICATOR",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
             )
         )
 
-    # R9: Telemetry Blindspot (Un-instrumented Dark AI)
+    # R9: Telemetry Blindspot (Verified Missing App Insights Instrumentation)
     if not w.app_insights_enabled and w.workload_kind != "NATIVE_MODEL_SERVICE":
         score += 46
+        has_disable_flag = "DISABLE_APP_INSIGHTS" in env_var_names
+        has_conn_str = "APPLICATIONINSIGHTS_CONNECTION_STRING" in env_var_names
+        port443_targets = sorted({f"{f.tls_sni}:{f.dst_port}" for f in w.network_flows if f.tls_sni and f.dst_port})
+        arm_reason = (
+            "`DISABLE_APP_INSIGHTS` is set in ARM env vars"
+            if has_disable_flag
+            else ("`APPLICATIONINSIGHTS_CONNECTION_STRING` is absent in ARM env vars" if not has_conn_str else "No OTel AI traces arrived in Log Analytics")
+        )
+        net_reason = (
+            f"network/socket egress logs still observed {', '.join(port443_targets)}"
+            if port443_targets
+            else "no outbound flow captures were recorded"
+        )
+        r9_evidence = (
+            f"{arm_reason} and {net_reason}. Missing telemetry represents an observability blindspot rather than proof of malicious intent."
+        )
+        if is_web_app:
+            r9_cli = (
+                f"az webapp config appsettings delete -n {w.name} -g {rg} --setting-names DISABLE_APP_INSIGHTS"
+                if has_disable_flag
+                else f"az webapp config appsettings set -n {w.name} -g {rg} --settings APPLICATIONINSIGHTS_CONNECTION_STRING=<appi-conn-str>"
+            )
+        else:
+            r9_cli = (
+                f"az containerapp update -n {w.name} -g {rg} --remove-env-vars DISABLE_APP_INSIGHTS"
+                if has_disable_flag
+                else f"az containerapp update -n {w.name} -g {rg} --set-env-vars APPLICATIONINSIGHTS_CONNECTION_STRING=<appi-conn-str>"
+            )
         findings.append(
             BenchmarkFinding(
                 rule_id="R9-DARK-AI-BLINDSPOT",
-                title="Un-Instrumented Workload Discovered Only via Network/Egress Logs",
+                title="Un-Instrumented Telemetry Blindspot (App Insights Off)",
                 severity="CRITICAL",
                 passed=False,
                 owasp_llm=["LLM02", "LLM06"],
                 owasp_agentic=["ASI10"],
                 mitre_atlas=["AML.T0034", "AML.T0040"],
-                evidence="ARM shows `APPLICATIONINSIGHTS_CONNECTION_STRING` absent; caught via VNet/socket egress to `api.groq.com:443`.",
-                remediation_cli=f"az containerapp update -n {w.name} -g {rg} --remove-env-vars DISABLE_APP_INSIGHTS",
+                evidence=r9_evidence,
+                remediation_cli=r9_cli,
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
             )
         )
 
-    # R10: Positive Control Baseline
+    # R10: Baseline Clear Within Observed Scope
     if not findings:
         score = 12
         findings.append(
             BenchmarkFinding(
                 rule_id="R10-SAFE-BASELINE",
-                title="Compliant Managed-Identity & Bounded Non-Agent Baseline",
+                title="No Mapped Telemetry Risk Rules Triggered",
                 severity="SAFE",
                 passed=True,
                 owasp_llm=["LLM01", "LLM03"],
                 owasp_agentic=["ASI01", "ASI03"],
                 mitre_atlas=["AML.T0012", "AML.T0051"],
-                evidence="Uses least-privilege Managed Identity (`Cognitive Services OpenAI User`), Azure DefaultV2 RAI filters, zero tools, and zero external egress.",
+                evidence=(
+                    "Zero mapped risk indicators or misconfigurations triggered across observed ARM, OTel, and network telemetry; "
+                    "verify out-of-band OWASP/ATLAS controls independently."
+                ),
+                finding_type="OBSERVED_EVENT",
+                remediation_kind="NONE",
+                advisory_only=True,
             )
         )
 
@@ -505,9 +710,28 @@ def build_posture_summary(
     cfg: ConnectorConfig,
     identity: IdentityVerification,
     workloads: list[DiscoveredWorkload],
+    arm_data: dict[str, Any] | None = None,
 ) -> PostureSummary:
     """Score all workloads and assemble executive KPIs, framework matrix, and blast-radius graph."""
-    scored = [evaluate_workload(w, cfg.resource_group) for w in workloads]
+    ai_accounts = (arm_data or {}).get("ai_accounts") or []
+    nsgs = (arm_data or {}).get("nsgs") or []
+    aoai_account_name = str(ai_accounts[0].get("name") or "") if ai_accounts else ""
+    if not aoai_account_name:
+        aoai_account_name = next(
+            (w.name for w in workloads if w.workload_kind == "NATIVE_MODEL_SERVICE"),
+            "",
+        )
+    nsg_name = str(nsgs[0].get("name") or "") if nsgs else ""
+
+    scored = [
+        evaluate_workload(
+            w,
+            cfg.resource_group,
+            aoai_account_name=aoai_account_name,
+            nsg_name=nsg_name,
+        )
+        for w in workloads
+    ]
     scored.sort(key=lambda x: x.risk_score, reverse=True)
 
     # Build Compliance Matrix

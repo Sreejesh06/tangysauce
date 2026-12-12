@@ -44,6 +44,9 @@ az acr build --registry "$ACR_NAME" --image "aispm-studio:${BUILD_TAG}" --image 
 ACR_USER="$(az acr credential show --name "$ACR_NAME" --query "username" -o tsv)"
 ACR_PASS="$(az acr credential show --name "$ACR_NAME" --query "passwords[0].value" -o tsv)"
 
+COPILOT_KEY="${REMEDIATION_LLM_API_KEY:-${GROQ_API_KEY:-}}"
+
+SECRET_ARGS=("connector-sp-secret=${CONNECTOR_CLIENT_SECRET}")
 ENV_ARGS=(
   "CONNECTOR_TENANT_ID=${CONNECTOR_TENANT_ID}"
   "CONNECTOR_CLIENT_ID=${CONNECTOR_CLIENT_ID}"
@@ -59,13 +62,17 @@ ENV_ARGS=(
   "UC4_OPS_CREW_URL=${UC4_OPS_CREW_URL:-}"
   "UC5_STEALTH_BOT_URL=${UC5_STEALTH_BOT_URL:-}"
 )
+if [[ -n "$COPILOT_KEY" ]]; then
+  SECRET_ARGS+=("remediation-llm-key=${COPILOT_KEY}")
+  ENV_ARGS+=("REMEDIATION_LLM_API_KEY=secretref:remediation-llm-key")
+fi
 
 echo "[3/3] Deploying Container App ($APP_NAME) into $CAE_NAME (scale-to-zero Consumption)..."
 if az containerapp show --name "$APP_NAME" --resource-group "$RG" -o none 2>/dev/null; then
   az containerapp secret set \
     --name "$APP_NAME" \
     --resource-group "$RG" \
-    --secrets "connector-sp-secret=${CONNECTOR_CLIENT_SECRET}" \
+    --secrets "${SECRET_ARGS[@]}" \
     -o none
   az containerapp update \
     --name "$APP_NAME" \
@@ -95,7 +102,7 @@ else
     --min-replicas 0 \
     --max-replicas 1 \
     --tags project=aispm-demo aispm-role=scanner \
-    --secrets "connector-sp-secret=${CONNECTOR_CLIENT_SECRET}" \
+    --secrets "${SECRET_ARGS[@]}" \
     --env-vars "${ENV_ARGS[@]}" \
     -o none
 fi

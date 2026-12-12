@@ -42,6 +42,7 @@ class AgentSpanNode(BaseModel):
     duration_ms: float = 0.0
     target_host: str | None = None
     success: bool = True
+    hitl_required: bool | None = None
 
 
 class TraceExecution(BaseModel):
@@ -77,6 +78,9 @@ class BenchmarkFinding(BaseModel):
     mitre_atlas: list[str] = Field(default_factory=list)
     evidence: str
     remediation_cli: str = ""
+    finding_type: str = "RISK_INDICATOR"  # VERIFIED_MISCONFIG | OBSERVED_EVENT | RISK_INDICATOR
+    remediation_kind: str = "AZURE_CLI"  # AZURE_CLI | CODE_GUARDRAIL | NONE
+    advisory_only: bool = True
 
 
 class DiscoveredWorkload(BaseModel):
@@ -200,3 +204,26 @@ class PostureDriftReport(BaseModel):
     status: str = "BASELINE_ESTABLISHED"  # BASELINE_ESTABLISHED | REGRESSION_DETECTED | IMPROVED | UNCHANGED
     summary_headline: str = ""
     events: list[DriftEvent] = Field(default_factory=list)
+
+
+class AssistedRemediationRequest(BaseModel):
+    workload_id: str
+    rule_id: str = ""
+    control_id: str = ""
+
+
+class AssistedRemediationResponse(BaseModel):
+    workload_id: str
+    workload_name: str
+    rule_id: str = ""
+    control_id: str = ""
+    tier: str = "TIER_2_ASSISTED_COPILOT"  # TIER_2_ASSISTED_COPILOT | TIER_1_STRUCTURED_FALLBACK
+    model: str = ""
+    advisory_only: bool = True
+    requires_human_review: bool = True
+    rationale: str
+    azure_cli: str = ""
+    bicep_patch: str = ""
+    code_guardrail: str = ""
+    verification_step: str = ""
+    context_keys_used: list[str] = Field(default_factory=list)

@@ -103,7 +103,7 @@ The repository splits into two strictly isolated planes so the scanner never req
 | Log Analytics KQL queries | `Microsoft.OperationalInsights/workspaces/query/read` | Allowed | Reads OTel GenAI spans (`AppDependencies`, console logs) and VNet flow logs (`NTANetAnalytics`). |
 | Reading app secret *values* (`GROQ_API_KEY`, keys) | `listSecrets` / `listApplicationSettings` (`POST`) | Blocked | Scanner never reads API keys, connection strings, or app configuration secrets. |
 | Storage blobs, queues, or Key Vault secrets | `DataActions` | Blocked (`[]`) | Zero data-plane access to customer files, prompts in storage, or secrets. |
-| Modifying or deleting Azure resources | `*/write`, `*/delete` | Blocked | Findings emit copyable `az` remediation commands for operators; never auto-mutated. |
+| Modifying or deleting Azure resources | `*/write`, `*/delete` | Blocked | Tier 1 templates and on-demand Tier 2 copilot snippets are advisory only; never auto-executed. |
 
 ---
 
@@ -216,7 +216,7 @@ The lab deploys five live workloads alongside the Azure OpenAI endpoint, and [wo
 | Studio Tab / Drawer | Source Components | What Operators Inspect |
 | --- | --- | --- |
 | **1. Risky vs Safe** | [TriageOverview.jsx](./frontend/src/components/dashboard/TriageOverview.jsx) | Prioritized workload triage separating risky AI apps from safe baselines, executive KPIs, and the scan-to-scan SQLite Posture Drift strip. |
-| **2. MITRE & OWASP** | [BenchmarkMatrixView.jsx](./frontend/src/components/dashboard/BenchmarkMatrixView.jsx) | Ordered framework matrix (`ASI01`–`ASI10`, `LLM01`–`LLM10`, `AML.T0034`–`AML.T0061`) distinguishing `FAIL`, `WARN`, `NO LOGS`, `PASS`, and `N/A`, with per-cell remediation explanations and copyable `az` CLI fixes. |
+| **2. MITRE & OWASP** | [BenchmarkMatrixView.jsx](./frontend/src/components/dashboard/BenchmarkMatrixView.jsx) | Ordered 32-control matrix (`ASI01`–`ASI10`, `LLM01`–`LLM10`, `AML.T0012`–`AML.T0080`) distinguishing `FAIL`, `WARN`, `NO LOGS`, `PASS` (no mapped telemetry rule triggered), and `N/A`, with Tier 1 + on-demand Tier 2 advisory fixes (`CLI + Bicep + Python`). |
 | **3. Agent & Log X-Ray** | [BehaviorXrayView.jsx](./frontend/src/components/dashboard/BehaviorXrayView.jsx) | Reconstructed OTel span timelines grouped by `OperationId`, sub-agent handoffs, tool arguments/results, port-443 flow records, and raw Azure JSON evidence. |
 | **4. Topology** | [InteractiveFlowchart.jsx](./frontend/src/components/dashboard/InteractiveFlowchart.jsx), [FlowNodeInspector.jsx](./frontend/src/components/dashboard/FlowNodeInspector.jsx) | Interactive blast-radius canvas (pan, cursor-centered zoom, fit view) linking Azure scope, containers, sub-agents, tools, RBAC roles, and shared external AI gateways. |
 | **Live Traffic & RBAC Proof** | [LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx), [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx) | Trigger any of the 26 benign or adversarial scenarios directly from the UI, jump views via `Cmd+K`, and inspect the live `Reader` Service Principal verification modal. |
@@ -290,6 +290,7 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 | `GET` | `/api/posture` | Return the latest in-memory posture summary (runs initial scan if empty) |
 | `GET` | `/api/workloads` | List all scored `DiscoveredWorkload` objects |
 | `GET` | `/api/workloads/{id}` | Return full OTel traces, port-443 flows, raw evidence, and findings for one workload |
+| `POST` | `/api/remediate` | Synthesize Tier 2 advisory Azure CLI, Bicep IaC, and Python guardrail suggestions for human review |
 | `GET` | `/api/scans` | List recent scan metadata snapshots stored in SQLite |
 | `GET` | `/api/drift` | Compare baseline vs. current posture (supports `baseline_scan_id` and `current_scan_id`) |
 | `GET` | `/api/testcases` | List all 26 test scenarios and whether each endpoint URL is configured |

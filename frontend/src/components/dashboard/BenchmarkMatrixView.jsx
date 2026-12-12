@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
-  Check,
-  Copy,
   EyeOff,
   Info,
   ShieldAlert,
@@ -14,6 +12,7 @@ import {
   isRiskyWorkload,
   splitRiskyAndSafe,
 } from '../../utils/postureAdapter'
+import AssistedRemediationPanel, { FindingTypeBadge } from './AssistedRemediationPanel'
 
 const FRAMEWORK_CARDS = [
   {
@@ -63,10 +62,10 @@ const CELL_STYLES = {
 }
 
 const LEGEND_ITEMS = [
-  { status: 'FAIL', desc: 'Breach confirmed' },
+  { status: 'FAIL', desc: 'Indicator / breach flagged' },
   { status: 'WARN', desc: 'Config warning' },
   { status: 'NO LOGS', desc: 'App logs off (blindspot)' },
-  { status: 'PASS', desc: 'Verified compliant' },
+  { status: 'PASS', desc: 'No mapped rule triggered' },
   { status: 'N/A', desc: 'Agent-only rule (non-agent / infra)' },
 ]
 
@@ -114,7 +113,6 @@ export default function BenchmarkMatrixView({
   const [frameworkFilter, setFrameworkFilter] = useState(initialFramework || 'ALL')
   const [focusedCell, setFocusedCell] = useState(null)
   const [hoveredCell, setHoveredCell] = useState(null)
-  const [copiedCli, setCopiedCli] = useState(false)
 
   useEffect(() => {
     setFrameworkFilter(initialFramework || 'ALL')
@@ -195,7 +193,7 @@ export default function BenchmarkMatrixView({
         )
 
       const safeLabel = safeAllPass
-        ? 'Safe baseline: 100% Pass'
+        ? 'Baseline: 0 mapped breaches'
         : safeBaselines.length === 0
           ? 'No safe baseline scanned'
           : 'Baseline checks active'
@@ -296,12 +294,6 @@ export default function BenchmarkMatrixView({
     focusedControl && focusedWorkload
       ? evaluateWorkloadControlCell(focusedWorkload, focusedControl)
       : { status: 'PASS', shortWhy: '', reason: '', finding: null }
-
-  const copyCommand = (cmd) => {
-    navigator.clipboard?.writeText(cmd)
-    setCopiedCli(true)
-    setTimeout(() => setCopiedCli(false), 1500)
-  }
 
   const handleCellHover = (event, ctrl, workload, cell) => {
     const rect = event.currentTarget.getBoundingClientRect()
@@ -413,6 +405,9 @@ export default function BenchmarkMatrixView({
                 </span>
               ))}
             </div>
+            <p className="text-[10.5px] text-[#6E6D6A]">
+              PASS indicates zero mapped rule triggers in observed telemetry (not formal out-of-band certification); suggested fixes are advisory only and never auto-executed.
+            </p>
           </div>
 
           <div className="overflow-x-auto">
@@ -620,13 +615,18 @@ export default function BenchmarkMatrixView({
               <span className="text-[11px] font-semibold uppercase tracking-wide text-[#9B9A97]">
                 Selected Cell Proof
               </span>
-              <span
-                className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
-                  CELL_STYLES[focusedEvaluation.status] || CELL_STYLES.PASS
-                }`}
-              >
-                {focusedEvaluation.status}
-              </span>
+              <div className="flex items-center gap-1.5">
+                {focusedEvaluation.status !== 'N/A' && focusedEvaluation.status !== 'PASS' && (
+                  <FindingTypeBadge findingType={focusedEvaluation.findingType} />
+                )}
+                <span
+                  className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
+                    CELL_STYLES[focusedEvaluation.status] || CELL_STYLES.PASS
+                  }`}
+                >
+                  {focusedEvaluation.status}
+                </span>
+              </div>
             </div>
 
             <div className="mt-3 space-y-1.5">
@@ -717,7 +717,7 @@ export default function BenchmarkMatrixView({
                   )}
               </div>
 
-              {/* 3. How to fix it + Azure CLI Remediation */}
+              {/* 3. How to fix it + Two-Tier Advisory Remediation */}
               {(focusedEvaluation.remedyExplain || focusedEvaluation.remediationCli) && (
                 <div className="space-y-2.5 rounded-xl border border-white/[0.08] bg-[#161616] p-3">
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#529CCA]">
@@ -731,33 +731,14 @@ export default function BenchmarkMatrixView({
                     </p>
                   )}
 
-                  {focusedEvaluation.remediationCli && (
-                    <div className="space-y-1.5 rounded-lg border border-white/[0.08] bg-[#202020] p-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[10px] font-semibold uppercase tracking-wide text-[#9B9A97]">
-                          Azure CLI command
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => copyCommand(focusedEvaluation.remediationCli)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-[#2F2F2F] px-2 py-0.5 text-[10.5px] font-medium text-[#E6E6E5] hover:bg-[#3A3A39]"
-                        >
-                          {copiedCli ? (
-                            <>
-                              <Check className="h-3 w-3 text-[#4DAB9A]" /> Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3 w-3" /> Copy CLI fix
-                            </>
-                          )}
-                        </button>
-                      </div>
-                      <div className="break-all font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
-                        {focusedEvaluation.remediationCli}
-                      </div>
-                    </div>
-                  )}
+                  <AssistedRemediationPanel
+                    workloadId={focusedWorkload.id}
+                    ruleId={focusedEvaluation.finding?.rule_id || ''}
+                    controlId={focusedControl.control_id || ''}
+                    remediationCli={focusedEvaluation.remediationCli}
+                    remediationKind={focusedEvaluation.remediationKind}
+                    passed={focusedEvaluation.status === 'PASS' || focusedEvaluation.status === 'N/A'}
+                  />
                 </div>
               )}
 

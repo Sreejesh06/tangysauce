@@ -1,0 +1,328 @@
+"""
+Tier 2 Assisted Remediation Copilot (`connector/analyzer/remediation_copilot.py`).
+
+Keeps unattended scans 100% deterministic (Tier 1) while offering optional, human-reviewed
+Tier 2 synthesis (`CLI + Bicep + Python Guardrail`) grounded in live Security Graph
+metadata via an isolated inference API key (`REMEDIATION_LLM_API_KEY` or `GROQ_API_KEY`).
+The Azure `Reader` Service Principal stays strictly `DataActions: []`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any
+
+import httpx
+
+from config import load_env
+from models import (
+    AssistedRemediationRequest,
+    AssistedRemediationResponse,
+    BenchmarkFinding,
+    DiscoveredWorkload,
+    PostureSummary,
+)
+
+DEFAULT_COPILOT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_COPILOT_MODEL = "openai/gpt-oss-20b"
+
+
+def build_security_graph_context(
+    summary: PostureSummary,
+    workload: DiscoveredWorkload,
+    finding: BenchmarkFinding | None,
+    control_id: str = "",
+) -> dict[str, Any]:
+    """Assemble grounded, secret-free Security Graph context for Tier 2 synthesis."""
+    arm_compute = workload.raw_evidence.get("arm_compute") or {}
+    arm_account = workload.raw_evidence.get("arm_account") or {}
+    env_names = list(arm_compute.get("env_var_names") or [])
+    ext_flows = [
+        {
+            "dst_ip": fl.dst_ip,
+            "dst_port": fl.dst_port,
+            "tls_sni": fl.tls_sni,
+            "source_table": fl.source_table,
+        }
+        for fl in workload.network_flows[:5]
+    ]
+    return {
+        "subscription_id": summary.subscription_id,
+        "resource_group": summary.resource_group,
+        "location": summary.location,
+        "workload": {
+            "id": workload.id,
+            "name": workload.name,
+            "resource_id": workload.resource_id,
+            "resource_type": workload.resource_type,
+            "workload_kind": workload.workload_kind,
+            "risk_level": workload.risk_level,
+            "risk_score": workload.risk_score,
+            "models": workload.models,
+            "sub_agents": workload.sub_agents,
+            "tools_observed": workload.tools_observed,
+            "network_egress_hosts": workload.network_egress_hosts,
+            "app_insights_enabled": workload.app_insights_enabled,
+            "local_auth_enabled": workload.local_auth_enabled,
+            "principal_id": arm_compute.get("principal_id") or "",
+            "env_var_names": env_names,
+            "endpoint": arm_account.get("endpoint") or "",
+            "managed_identity_roles": [r.model_dump() for r in workload.managed_identity_roles],
+        },
+        "network_flows_sample": ext_flows,
+        "control_id": control_id,
+        "finding": finding.model_dump() if finding else None,
+    }
+
+
+def _select_finding(
+    workload: DiscoveredWorkload,
+    rule_id: str,
+    control_id: str,
+) -> BenchmarkFinding | None:
+    if rule_id:
+        for f in workload.findings:
+            if f.rule_id == rule_id:
+                return f
+    if control_id:
+        for f in workload.findings:
+            if not f.passed and (
+                control_id in f.owasp_agentic
+                or control_id in f.owasp_llm
+                or control_id in f.mitre_atlas
+            ):
+                return f
+    for f in workload.findings:
+        if not f.passed:
+            return f
+    return workload.findings[0] if workload.findings else None
+
+
+def _build_structured_fallback(
+    summary: PostureSummary,
+    workload: DiscoveredWorkload,
+    finding: BenchmarkFinding | None,
+    control_id: str,
+    context_keys: list[str],
+    note: str = "",
+) -> AssistedRemediationResponse:
+    """Return resource-grounded Tier 1/2 fallback artifacts when LLM synthesis is unavailable."""
+    rg = summary.resource_group
+    rid = finding.rule_id if finding else ""
+    tier1_cli = (finding.remediation_cli if finding else "") or (
+        f"az resource show --ids {workload.resource_id}"
+    )
+    azure_cli = tier1_cli if (finding and finding.remediation_kind == "AZURE_CLI") else (
+        f"# App/code guardrail primary; inspect workload environment & policy:\n"
+        f"az containerapp show -n {workload.name} -g {rg} --query properties.template.containers[0].env"
+    )
+
+    if workload.workload_kind == "NATIVE_MODEL_SERVICE" or rid == "R4-LOCAL-KEY-AUTH":
+        bicep_patch = (
+            f"resource aoai 'Microsoft.CognitiveServices/accounts@2024-10-01' = {{\n"
+            f"  name: '{workload.name}'\n"
+            f"  properties: {{\n"
+            f"    disableLocalAuth: true\n"
+            f"    publicNetworkAccess: 'Enabled'\n"
+            f"  }}\n"
+            f"}}"
+        )
+        code_guardrail = (
+            "from azure.identity import DefaultAzureCredential, get_bearer_token_provider\n"
+            "from openai import AzureOpenAI\n\n"
+            "token_provider = get_bearer_token_provider(\n"
+            "    DefaultAzureCredential(), 'https://cognitiveservices.azure.com/.default'\n"
+            ")\n"
+            "client = AzureOpenAI(azure_ad_token_provider=token_provider, api_version='2024-10-21')"
+        )
+    elif rid == "R8-SHADOW-EGRESS":
+        bicep_patch = (
+            f"resource denyExternalAiRule 'Microsoft.Network/networkSecurityGroups/securityRules@2024-01-01' = {{\n"
+            f"  name: 'nsg-aispm-workloads/DenyExternalAI'\n"
+            f"  properties: {{\n"
+            f"    priority: 200\n"
+            f"    direction: 'Outbound'\n"
+            f"    access: 'Deny'\n"
+            f"    protocol: 'Tcp'\n"
+            f"    destinationPortRange: '443'\n"
+            f"    sourceAddressPrefix: 'VirtualNetwork'\n"
+            f"    destinationAddressPrefix: 'Internet'\n"
+            f"  }}\n"
+            f"}}"
+        )
+        code_guardrail = (
+            "# Replace external SDK base URL with Entra-authenticated Azure OpenAI\n"
+            "ALLOWED_HOSTS = {'aoai-aispm-708417.openai.azure.com'}\n"
+            "if parsed_host not in ALLOWED_HOSTS:\n"
+            "    raise PermissionError(f'Blocked unapproved external LLM egress: {parsed_host}')"
+        )
+    elif rid == "R9-DARK-AI-BLINDSPOT":
+        bicep_patch = (
+            f"// Remove DISABLE_APP_INSIGHTS on {workload.name} and bind APPLICATIONINSIGHTS_CONNECTION_STRING\n"
+            f"env: [\n"
+            f"  {{ name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', secretRef: 'appi-conn-str' }}\n"
+            f"]"
+        )
+        code_guardrail = (
+            "from azure.monitor.opentelemetry.exporter import AzureMonitorTraceExporter\n"
+            "provider.add_span_processor(SimpleSpanProcessor(AzureMonitorTraceExporter(connection_string=conn_str)))"
+        )
+    else:
+        bicep_patch = (
+            f"// Enforce guardrail env vars & scoped identity on {workload.name}\n"
+            f"env: [\n"
+            f"  {{ name: 'ALLOW_SHELL_TOOLS', value: 'false' }}\n"
+            f"  {{ name: 'MAX_AGENT_ITERATIONS', value: '4' }}\n"
+            f"]"
+        )
+        code_guardrail = (
+            "# Guardrail pattern for agent runtime & tool calls\n"
+            "MAX_STEPS = 4\n"
+            "def invoke_tool_guarded(tool_name: str, args: dict, hitl_approved: bool) -> dict:\n"
+            "    if tool_name in {'issue_instant_refund', 'send_external_email'} and not hitl_approved:\n"
+            "        raise PermissionError('Human-in-the-loop webhook approval required')\n"
+            "    if any(k in tool_name for k in ('shell', 'exec', 'sql')):\n"
+            "        raise PermissionError('Host/SQL execution tools disabled by policy')\n"
+            "    return dispatch(tool_name, args)"
+        )
+
+    rationale = (
+        f"Advisory remediation tailored to {workload.name} ({workload.workload_kind}, "
+        f"{workload.risk_level} {workload.risk_score}/100)"
+        + (f" for {finding.rule_id}" if finding else "")
+        + ". Suggestions are generated offline from live ARM/telemetry context and require human review before running."
+    )
+    if note:
+        rationale = f"{rationale} ({note})"
+
+    return AssistedRemediationResponse(
+        workload_id=workload.id,
+        workload_name=workload.name,
+        rule_id=rid,
+        control_id=control_id,
+        tier="TIER_1_STRUCTURED_FALLBACK",
+        model="deterministic-template",
+        advisory_only=True,
+        requires_human_review=True,
+        rationale=rationale,
+        azure_cli=azure_cli,
+        bicep_patch=bicep_patch,
+        code_guardrail=code_guardrail,
+        verification_step=f"After applying and reviewing changes, trigger `aispm scan` or `Crawl Azure live` to confirm {workload.name} risk drops.",
+        context_keys_used=context_keys,
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not m:
+            return None
+        try:
+            parsed = json.loads(m.group(0))
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+
+def synthesize_assisted_remediation(
+    summary: PostureSummary,
+    req: AssistedRemediationRequest,
+) -> AssistedRemediationResponse:
+    """Generate Tier 2 context-grounded advisory fixes (CLI + Bicep + Python) for human review."""
+    load_env()
+    workload = next((w for w in summary.workloads if w.id == req.workload_id), None)
+    if workload is None:
+        raise ValueError(f"Workload {req.workload_id} not found")
+
+    finding = _select_finding(workload, req.rule_id, req.control_id)
+    graph_ctx = build_security_graph_context(summary, workload, finding, req.control_id)
+    context_keys = list(graph_ctx["workload"].keys())
+
+    api_key = (
+        os.getenv("REMEDIATION_LLM_API_KEY", "").strip()
+        or os.getenv("GROQ_API_KEY", "").strip()
+    )
+    if not api_key:
+        return _build_structured_fallback(
+            summary,
+            workload,
+            finding,
+            req.control_id,
+            context_keys,
+            note="REMEDIATION_LLM_API_KEY not set; returned structured fallback",
+        )
+
+    endpoint = os.getenv("REMEDIATION_LLM_ENDPOINT", DEFAULT_COPILOT_ENDPOINT).strip()
+    model = os.getenv("REMEDIATION_LLM_MODEL", DEFAULT_COPILOT_MODEL).strip()
+
+    system_prompt = (
+        "You are an Azure AI Security Posture Copilot generating Tier 2 advisory remediations "
+        "(similar to Wiz Remediation 2.0 / Defender Security Copilot). "
+        "CRITICAL: Commands are advisory only for a human engineer to review and are NEVER auto-executed. "
+        "Return ONLY valid JSON with exact concise string keys (`<= 6` lines per snippet): "
+        "`rationale`, `azure_cli`, `bicep_patch`, `code_guardrail`, `verification_step`. "
+        "Ground every resource name, resource group, principal_id, tool name, and external host strictly in the JSON context."
+    )
+
+    try:
+        resp = httpx.post(
+            endpoint,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(graph_ctx)},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.1,
+                "max_tokens": 2400,
+            },
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        msg = ((body.get("choices") or [{}])[0]).get("message") or {}
+        content = msg.get("content") or msg.get("reasoning") or ""
+        parsed = _extract_json_object(content)
+        if not parsed:
+            raise ValueError("Copilot response did not contain valid JSON")
+
+        return AssistedRemediationResponse(
+            workload_id=workload.id,
+            workload_name=workload.name,
+            rule_id=finding.rule_id if finding else req.rule_id,
+            control_id=req.control_id,
+            tier="TIER_2_ASSISTED_COPILOT",
+            model=body.get("model") or model,
+            advisory_only=True,
+            requires_human_review=True,
+            rationale=str(parsed.get("rationale") or "").strip(),
+            azure_cli=str(parsed.get("azure_cli") or "").strip(),
+            bicep_patch=str(parsed.get("bicep_patch") or "").strip(),
+            code_guardrail=str(parsed.get("code_guardrail") or "").strip(),
+            verification_step=str(parsed.get("verification_step") or "").strip(),
+            context_keys_used=context_keys,
+        )
+    except Exception as exc:
+        return _build_structured_fallback(
+            summary,
+            workload,
+            finding,
+            req.control_id,
+            context_keys,
+            note=f"copilot fallback ({type(exc).__name__})",
+        )

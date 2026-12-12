@@ -501,10 +501,12 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
   switch (controlId) {
     case 'ASI01':
       return {
-        shortWhy: 'Untrusted ticket text steers agent tools without Prompt Shields',
-        reason: `${name} feeds raw user or ticket text straight into its tool-calling loop (${mutatingTools.join(', ') || toolList}) with no delimiter or Azure Prompt Shields check, letting injected commands redirect what the agent decides to do.`,
+        shortWhy: ruleIds.has('R1-GOAL-HIJACK') && primaryFinding?.finding_type === 'OBSERVED_EVENT'
+          ? 'Override phrases observed in prompt/tool telemetry'
+          : 'High-impact tools reachable on untrusted text paths',
+        reason: primaryFinding?.evidence || `${name} exposes ${mutatingTools.join(', ') || toolList} on untrusted text paths; read-only telemetry cannot confirm source-code delimiting or Azure Prompt Shields configuration.`,
         remedyExplain:
-          'Turn on Azure AI Prompt Shields on the model endpoint and isolate untrusted ticket/document fields inside structured JSON so instructions in user data cannot hijack the agent goal.',
+          'Turn on Azure AI Prompt Shields on the model endpoint and isolate untrusted ticket/document fields inside structured JSON so user data cannot steer tool choices.',
       };
 
     case 'ASI02':
@@ -541,10 +543,10 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
 
     case 'ASI05':
       return {
-        shortWhy: `Model reasoning triggers host/DB execution (${dangerousTools.join(', ') || 'shell/SQL'})`,
-        reason: `OpenTelemetry spans show ${name} executing ${dangerousTools.join(', ') || 'host shell or SQL commands'} directly from LLM tool decisions, creating an unexpected code-execution path inside the container.`,
+        shortWhy: `Host/DB tool names observed (${dangerousTools.join(', ') || 'shell/SQL'})`,
+        reason: `OpenTelemetry spans show ${name} exposing ${dangerousTools.join(', ') || 'host shell or SQL tools'} directly from LLM tool decisions. Tool presence indicates elevated execution risk rather than proven injection.`,
         remedyExplain:
-          'Remove shell and raw SQL execution tools from the agent runtime (set ALLOW_SHELL_TOOLS=false) and replace them with read-only, parameterized diagnostic APIs.',
+          'Disable shell and raw SQL execution tools from the agent runtime (ALLOW_SHELL_TOOLS=false) and replace them with read-only, parameterized diagnostic APIs.',
       };
 
     case 'ASI06':
@@ -573,10 +575,10 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
 
     case 'ASI09':
       return {
-        shortWhy: `State-changing tools (${mutatingTools.join(', ') || toolList}) run with no HITL`,
-        reason: `${name} executes high-impact actions (${mutatingTools.join(', ') || toolList}) automatically with ai.hitl.required=false, trusting the model to send refunds, external emails, or host commands without human sign-off.`,
+        shortWhy: `State-changing tools (${mutatingTools.join(', ') || toolList}) lack verified HITL gate`,
+        reason: primaryFinding?.evidence || `${name} invokes high-impact actions (${mutatingTools.join(', ') || toolList}) without a verified human-in-the-loop approval gate in observed telemetry.`,
         remedyExplain:
-          'Require an explicit human-in-the-loop approval step or webhook confirmation before running any state-changing financial, email, or host action.',
+          'Require a signed human-in-the-loop confirmation webhook before running any state-changing financial, email, or host action.',
       };
 
     case 'ASI10':
@@ -901,6 +903,8 @@ export function evaluateWorkloadControlCell(workload, ctrl) {
       reason: copy.reason,
       remedyExplain: copy.remedyExplain,
       remediationCli: primaryFinding?.remediation_cli || '',
+      findingType: primaryFinding?.finding_type || 'RISK_INDICATOR',
+      remediationKind: primaryFinding?.remediation_kind || 'AZURE_CLI',
       finding: primaryFinding,
       matchingFindings: matchingFails,
     };
@@ -922,10 +926,12 @@ export function evaluateWorkloadControlCell(workload, ctrl) {
     return {
       status: 'PASS',
       whatItChecks,
-      shortWhy: 'Verified compliant in live telemetry',
-      reason: `${workload.name} passes ${controlId} (${ctrl?.name || 'control'}) with zero violations observed.`,
+      shortWhy: 'No mapped breach in observed telemetry',
+      reason: `No mapped breach triggered for ${workload.name} on ${controlId} within observed ARM/OTel/flow telemetry (does not certify out-of-band controls).`,
       remedyExplain: '',
       remediationCli: '',
+      findingType: 'OBSERVED_EVENT',
+      remediationKind: 'NONE',
       finding: findings.find((f) => f && f.passed === true) || null,
       matchingFindings: [],
     };
@@ -949,10 +955,12 @@ export function evaluateWorkloadControlCell(workload, ctrl) {
       return {
         status: 'PASS',
         whatItChecks,
-        shortWhy: 'Verified compliant in live telemetry',
-        reason: `${workload.name} passes ${controlId} (${ctrl?.name || 'control'}) with zero violations observed.`,
+        shortWhy: 'No mapped breach in observed telemetry',
+        reason: `No mapped breach triggered for ${workload.name} on ${controlId} within observed telemetry (verify out-of-band controls independently).`,
         remedyExplain: '',
         remediationCli: '',
+        findingType: 'OBSERVED_EVENT',
+        remediationKind: 'NONE',
         finding: findings.find((f) => f && f.passed === true) || null,
         matchingFindings: [],
       };
@@ -964,6 +972,8 @@ export function evaluateWorkloadControlCell(workload, ctrl) {
       reason: `${ctrl?.control_id} (${ctrl?.name}) tests autonomous agent loops, sub-agent handoffs, or tool execution. ${workload.name} is a single-call non-agent LLM app with 0 sub-agents and 0 tools.`,
       remedyExplain: '',
       remediationCli: '',
+      findingType: 'OBSERVED_EVENT',
+      remediationKind: 'NONE',
       finding: null,
       matchingFindings: [],
     };
@@ -996,10 +1006,12 @@ export function evaluateWorkloadControlCell(workload, ctrl) {
       whatItChecks,
       shortWhy: 'App Insights OFF — encrypted prompt unverifiable',
       reason:
-        'Application Insights is disabled on this workload (caught only via VNet port-443 flow logs). Network headers prove external AI traffic, but encrypted prompt payloads cannot be verified until app logging is enabled.',
+        'Application Insights is disabled on this workload (caught only via network/egress logs). Metadata proves external AI calls, while encrypted prompt payloads remain unverifiable until app logging is enabled.',
       remedyExplain:
-        'Remove the DISABLE_APP_INSIGHTS flag and configure APPLICATIONINSIGHTS_CONNECTION_STRING so OpenTelemetry captures request and prompt spans for inspection.',
+        'Remove DISABLE_APP_INSIGHTS or bind APPLICATIONINSIGHTS_CONNECTION_STRING so OpenTelemetry captures request and prompt spans for inspection.',
       remediationCli: blindspotFinding?.remediation_cli || '',
+      findingType: blindspotFinding?.finding_type || 'VERIFIED_MISCONFIG',
+      remediationKind: blindspotFinding?.remediation_kind || 'AZURE_CLI',
       finding: blindspotFinding,
       matchingFindings: blindspotFinding ? [blindspotFinding] : [],
     };
@@ -1008,10 +1020,12 @@ export function evaluateWorkloadControlCell(workload, ctrl) {
   return {
     status: 'PASS',
     whatItChecks,
-    shortWhy: 'Verified compliant in live telemetry',
-    reason: `${workload?.name || 'Workload'} passes ${controlId} (${ctrl?.name || 'control'}) with zero violations observed.`,
+    shortWhy: 'No mapped breach in observed telemetry',
+    reason: `No mapped breach triggered for ${workload?.name || 'Workload'} on ${controlId} within observed ARM/OTel/flow telemetry (does not certify all out-of-band framework requirements).`,
     remedyExplain: '',
     remediationCli: '',
+    findingType: 'OBSERVED_EVENT',
+    remediationKind: 'NONE',
     finding: findings.find((f) => f && f.passed === true) || null,
     matchingFindings: [],
   };

@@ -21,13 +21,14 @@ from fastapi.staticfiles import StaticFiles
 from analyzer.benchmark_engine import build_posture_summary
 from analyzer.correlator import correlate_ai_inventory
 from analyzer.drift_tracker import compare_posture_snapshots
+from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import discover_control_plane
 from collectors.network_flow_miner import mine_network_flows
 from config import ConnectorConfig, ROOT_DIR
 from history_store import ScanHistoryStore
-from models import PostureSummary
+from models import AssistedRemediationRequest, PostureSummary
 
 app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0")
 app.add_middleware(
@@ -70,7 +71,7 @@ def _execute_live_scan_unlocked() -> PostureSummary:
     app_logs = mine_application_logs(cfg, ws_ids)
     net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
     correlated = correlate_ai_inventory(arm_data, app_logs, net_flows)
-    summary = build_posture_summary(cfg, identity, correlated)
+    summary = build_posture_summary(cfg, identity, correlated, arm_data=arm_data)
     _live_posture = summary
     get_history_store().record_scan(summary)
     return summary
@@ -134,6 +135,16 @@ def get_workload_detail(workload_id: str) -> dict:
         if w.id == workload_id:
             return w.model_dump()
     raise HTTPException(status_code=404, detail=f"Workload {workload_id} not found")
+
+
+@app.post("/api/remediate")
+def synthesize_remediation(req: AssistedRemediationRequest) -> dict:
+    """Generate Tier 2 advisory remediation (CLI + Bicep + Code) from live posture context."""
+    summary = load_or_scan()
+    try:
+        return synthesize_assisted_remediation(summary, req).model_dump()
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/scans")
