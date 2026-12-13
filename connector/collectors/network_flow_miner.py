@@ -20,15 +20,17 @@ from typing import Any
 
 from azure.monitor.query import LogsQueryClient
 
-from collectors.app_log_miner import EXTERNAL_AI_DOMAINS, run_kql
+from collectors.app_log_miner import run_kql
 from config import ConnectorConfig
 from models import NetworkFlowRecord
+from registry import DEFAULT_WORKLOAD_SUBNET_CIDR, get_external_ai_domains
 
 
 def _resolve_ai_edge_ips(extra_hosts: list[str]) -> dict[str, list[str]]:
     """Resolve current DNS A records for known AI API gateways."""
+    domains = get_external_ai_domains()
     ip_to_hosts: dict[str, list[str]] = {}
-    for host in list(EXTERNAL_AI_DOMAINS) + [h for h in extra_hosts if h]:
+    for host in list(domains) + [h for h in extra_hosts if h]:
         try:
             infos = socket.getaddrinfo(host, 443, family=socket.AF_INET)
             for info in infos:
@@ -49,6 +51,7 @@ def mine_network_flows(
     """Query VNet Flow Logs (`NTANetAnalytics`) and correlate with L4/TLS egress records."""
     cred = cfg.build_credential()
     client = LogsQueryClient(cred)
+    ext_domains = get_external_ai_domains()
     edge_ip_map = _resolve_ai_edge_ips(aoai_hosts)
 
     nta_flows: list[NetworkFlowRecord] = []
@@ -75,7 +78,7 @@ def mine_network_flows(
         for row in run_kql(client, ws_id, nta_kql):
             dst_ip = str(row.get("DestIP") or "")
             matched_hosts = edge_ip_map.get(dst_ip, [])
-            is_ext = any(h in EXTERNAL_AI_DOMAINS for h in matched_hosts) or str(row.get("FlowType", "")) == "ExternalPublic"
+            is_ext = any(h in ext_domains for h in matched_hosts) or str(row.get("FlowType", "")) == "ExternalPublic"
             nta_flows.append(
                 NetworkFlowRecord(
                     timestamp=str(row.get("LastSeen", "")),
@@ -120,12 +123,12 @@ def mine_network_flows(
                     continue
                 wl = str(payload.get("workload") or row.get("AppRaw") or "").rsplit("/", 1)[-1]
                 sni = str(payload.get("tls_sni") or "")
-                is_ext_ai = any(dom in sni for dom in EXTERNAL_AI_DOMAINS)
+                is_ext_ai = any(dom in sni for dom in ext_domains)
                 instrumented = bool(payload.get("app_insights_instrumented", True))
                 table_name = str(row.get("SourceTable") or "ConsoleLogs")
                 rec = NetworkFlowRecord(
                     timestamp=str(row.get("TimeGenerated", "")),
-                    src_ip="10.40.0.0/23",
+                    src_ip=str(payload.get("src_ip") or DEFAULT_WORKLOAD_SUBNET_CIDR),
                     dst_ip=str(payload.get("dst_ip") or ""),
                     dst_port=int(payload.get("dst_port") or 443),
                     tls_sni=sni,

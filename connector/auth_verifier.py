@@ -16,8 +16,7 @@ from azure.mgmt.authorization import AuthorizationManagementClient
 
 from config import ConnectorConfig
 from models import IdentityVerification
-
-READER_ROLE_GUID = "acdd72a7-3385-48ef-bd42-f606fba81ae7"
+from registry import READER_ROLE_GUID
 
 
 def _extract_oid_from_arm_jwt(token: str) -> str:

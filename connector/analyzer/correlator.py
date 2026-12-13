@@ -11,8 +11,12 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from collectors.app_log_miner import EXTERNAL_AI_DOMAINS
 from models import DiscoveredWorkload, NetworkFlowRecord, TraceExecution
+from registry import (
+    DEFAULT_EXTERNAL_SHADOW_MODEL,
+    DEFAULT_SCANNER_APP_NAME,
+    get_external_ai_domains,
+)
 
 
 def _match_key(resource_name: str, mapping: dict[str, list[Any]]) -> list[Any]:
@@ -81,7 +85,8 @@ def correlate_ai_inventory(
         )
 
     # 2. Compute Workloads (Container Apps, App Services, VMs) correlated with logs & flows
-    self_app_name = os.getenv("AISPM_SELF_APP_NAME", "ca-aispm-studio").strip().lower()
+    self_app_name = os.getenv("AISPM_SELF_APP_NAME", DEFAULT_SCANNER_APP_NAME).strip().lower()
+    ext_domains = get_external_ai_domains()
     for app in arm_data.get("compute_apps", []):
         name = app["name"]
         app_tags = {str(k).lower(): str(v).lower() for k, v in (app.get("tags") or {}).items()}
@@ -138,11 +143,11 @@ def correlate_ai_inventory(
             is_multi_agent = True
 
         egress_hosts = sorted({f.tls_sni for f in flows if f.tls_sni} | {h["domain"] for h in shadow_hits})
-        has_external_ai = any(any(dom in host for dom in EXTERNAL_AI_DOMAINS) for host in egress_hosts)
+        has_external_ai = any(any(dom in host for dom in ext_domains) for host in egress_hosts)
         if has_external_ai:
             providers_set.add("groq.external")
             if not models_set:
-                models_set.add("openai/gpt-oss-20b")
+                models_set.add(DEFAULT_EXTERNAL_SHADOW_MODEL)
 
         app_insights_ok = bool(traces) or bool(app.get("has_app_insights_env", False))
         if any(f.is_uninstrumented_shadow for f in flows):

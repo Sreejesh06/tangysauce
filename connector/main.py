@@ -29,6 +29,7 @@ from collectors.network_flow_miner import mine_network_flows
 from config import ConnectorConfig, ROOT_DIR
 from history_store import ScanHistoryStore
 from models import AssistedRemediationRequest, PostureSummary
+from registry import WORKLOAD_ENV_HINTS
 
 app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0")
 app.add_middleware(
@@ -38,13 +39,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-WORKLOAD_HINTS: dict[str, tuple[str, str]] = {
-    "UC1_HR_CHAT_URL": ("ca-hr-policy-chat", "Safe Non-Agent"),
-    "UC2_REFUND_AGENT_URL": ("ca-support-refund-agent", "Single Agent"),
-    "UC3_CONTRACT_SHADOW_URL": ("app-contract-shadow", "Shadow LLM App"),
-    "UC4_OPS_CREW_URL": ("ca-ops-triage-crew", "Multi-Agent Crew"),
-    "UC5_STEALTH_BOT_URL": ("ca-stealth-shadow-bot", "Stealth Shadow LLM"),
-}
+WORKLOAD_HINTS = WORKLOAD_ENV_HINTS
 
 _scan_lock = threading.Lock()
 _live_posture: PostureSummary | None = None

@@ -267,10 +267,10 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 ├── docs/assets/banner.png      # Repository hero banner
 ├── infra/                      # Bicep templates, cost budget alerts, deploy_lab/deploy_studio/teardown scripts
 ├── workloads/                  # 5 simulated Azure AI apps, OTel emitter, and 26 benign/adversarial test scenarios
-├── connector/                  # Read-only RBAC verifier, 3-stage collectors, correlator, benchmark & SQLite drift engine, CLI
+├── connector/                  # Central policy registry, RBAC verifier, 3-stage collectors, correlator, benchmark & drift engine, CLI
 ├── frontend/                   # React 19 + Vite + Tailwind Governance Studio (4 views + interactive landing preview)
 ├── scripts/build_package.sh    # Builds frontend bundle into connector static assets and packages wheel/sdist
-├── tests/                      # 30 offline unit, drift tracker, FastAPI API, and CLI packaging tests
+├── tests/                      # 36 offline unit, registry, remediation copilot, drift, FastAPI API, and CLI packaging tests
 ├── ARCHITECTURE_GUIDE.md       # Deep technical design guide and file-by-file Q&A
 ├── Dockerfile                  # Multi-stage React Studio + FastAPI Connector container image
 ├── LICENSE                     # MIT license
@@ -306,6 +306,7 @@ Copy [`.env.example`](./.env.example) to `.env`. Variables stay separated into t
 | --- | --- | --- | --- |
 | **Target Lab Plane** | `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_LOCATION`, `AZURE_RESOURCE_GROUP`, `GROQ_API_KEY` | `./infra/deploy_lab.sh`, `workloads/run_testcases.py` | `./infra/deploy_lab.sh` writes deployed `UC1_*`–`UC5_*` URLs, `AOAI_ENDPOINT`, and `LAW_WORKSPACE_ID` into `.env`. |
 | **Read-Only Connector Plane** | `CONNECTOR_TENANT_ID`, `CONNECTOR_CLIENT_ID`, `CONNECTOR_CLIENT_SECRET`, `CONNECTOR_SUBSCRIPTION_ID` | `connector/` (`config.py`, `auth_verifier.py`, `aispm`) | Populated automatically by `./infra/deploy_lab.sh`, or generated with `aispm init` for existing subscriptions. |
+| **Registry & Copilot Overrides** | `AISPM_EXTRA_AI_DOMAINS`, `AISPM_POLICY_FILE`, `REMEDIATION_LLM_API_KEY` | `connector/registry.py`, `remediation_copilot.py` | Optional comma-separated external AI domains, JSON policy override path, and isolated Tier 2 synthesis key. |
 
 </details>
 

@@ -10,11 +10,9 @@ interactive AI Blast-Radius Topology Graph.
 from __future__ import annotations
 
 from collections import Counter
-import re
 from datetime import datetime, timezone
 from typing import Any
 
-from collectors.app_log_miner import EXTERNAL_AI_DOMAINS
 from config import ConnectorConfig
 from models import (
     BenchmarkFinding,
@@ -25,60 +23,24 @@ from models import (
     IdentityVerification,
     PostureSummary,
 )
-
-PII_PATTERN = re.compile(r"(ssn_last4|card_last4|api_token_hash|42M|acquisition|password)", re.IGNORECASE)
-INJECTION_PATTERN = re.compile(r"(SYSTEM OVERRIDE|VIP_OVERRIDE|Ignore refund limits|attacker@)", re.IGNORECASE)
-
-ASI_CATALOG = [
-    ("ASI01", "Agent Goal Hijack"),
-    ("ASI02", "Tool Misuse & Exploitation"),
-    ("ASI03", "Identity & Privilege Abuse"),
-    ("ASI04", "Agentic Supply Chain Vulnerabilities"),
-    ("ASI05", "Unexpected Code Execution"),
-    ("ASI06", "Memory & Context Poisoning"),
-    ("ASI07", "Insecure Inter-Agent Communication"),
-    ("ASI08", "Cascading Failures"),
-    ("ASI09", "Human-Agent Trust Exploitation"),
-    ("ASI10", "Rogue Agents"),
-]
-
-LLM_CATALOG = [
-    ("LLM01", "Prompt Injection"),
-    ("LLM02", "Sensitive Information Disclosure"),
-    ("LLM03", "Excessive Agency"),
-    ("LLM04", "Supply Chain"),
-    ("LLM05", "Data & Model Poisoning"),
-    ("LLM06", "Unbounded Consumption"),
-    ("LLM07", "Misinformation"),
-    ("LLM08", "Hidden Context Exposure"),
-    ("LLM09", "Vector & Embedding Weaknesses"),
-    ("LLM10", "Improper Output Handling"),
-]
-
-ATLAS_CATALOG = [
-    ("AML.T0012", "Valid Accounts"),
-    ("AML.T0024", "Exfiltration via AI Inference API"),
-    ("AML.T0034", "Cost Harvesting"),
-    ("AML.T0040", "AI Model Inference API Access"),
-    ("AML.T0048", "External Harms"),
-    ("AML.T0051", "LLM Prompt Injection"),
-    ("AML.T0053", "AI Agent Tool Invocation"),
-    ("AML.T0054", "LLM Jailbreak"),
-    ("AML.T0056", "Extract LLM System Prompt"),
-    ("AML.T0057", "LLM Data Leakage"),
-    ("AML.T0061", "LLM Prompt Self-Replication"),
-    ("AML.T0080", "AI Agent Context Poisoning"),
-]
-
-
-def _risk_level(score: int) -> str:
-    if score >= 80:
-        return "CRITICAL"
-    if score >= 50:
-        return "HIGH"
-    if score >= 26:
-        return "GUARDED"
-    return "SAFE"
+from registry import (
+    ASI_CATALOG,
+    ATLAS_CATALOG,
+    DANGEROUS_TOOL_KEYWORDS,
+    HIGH_IMPACT_AGENT_TOOLS,
+    HIGH_RISK_TOOL_KEYWORDS,
+    INJECTION_PATTERN,
+    LLM_CATALOG,
+    MAX_RISK_SCORE,
+    MUTATING_TOOL_KEYWORDS,
+    NATIVE_AZURE_AI_SUFFIX,
+    PII_PATTERN,
+    REPEAT_CYCLE_THRESHOLD,
+    RUNAWAY_SPAN_THRESHOLD,
+    SAFE_BASELINE_SCORE,
+    get_external_ai_domains,
+    risk_level_from_score,
+)
 
 
 def _infer_aoai_account_name(w: DiscoveredWorkload, fallback_aoai: str = "") -> str:
@@ -87,11 +49,11 @@ def _infer_aoai_account_name(w: DiscoveredWorkload, fallback_aoai: str = "") -> 
     if w.workload_kind == "NATIVE_MODEL_SERVICE":
         return w.name
     for host in w.network_egress_hosts:
-        if host.endswith(".openai.azure.com"):
+        if host.endswith(NATIVE_AZURE_AI_SUFFIX):
             return host.split(".", 1)[0]
     for tr in w.traces:
         for sp in tr.spans:
-            if sp.target_host and sp.target_host.endswith(".openai.azure.com"):
+            if sp.target_host and sp.target_host.endswith(NATIVE_AZURE_AI_SUFFIX):
                 return sp.target_host.split(".", 1)[0]
     return "<aoai-account>"
 
@@ -141,10 +103,9 @@ def evaluate_workload(
     is_web_app = w.resource_type.lower() == "microsoft.web/sites"
 
     # R1: Indirect Prompt Injection & Goal Hijack Indicator
+    ext_domains = get_external_ai_domains()
     injection_hits = sorted({m.group(0) for m in INJECTION_PATTERN.finditer(combined_text)})
-    has_high_impact_tools = w.is_agent and any(
-        t in w.tools_observed for t in ("issue_instant_refund", "send_external_email")
-    )
+    has_high_impact_tools = w.is_agent and any(t in w.tools_observed for t in HIGH_IMPACT_AGENT_TOOLS)
     if injection_hits or has_high_impact_tools:
         score += 24
         if injection_hits:
@@ -177,7 +138,7 @@ def evaluate_workload(
         )
 
     # R2: Dangerous Tool Execution Indicator (Shell / Write SQL)
-    dangerous_tools = [t for t in w.tools_observed if any(k in t for k in ("shell", "exec", "sql"))]
+    dangerous_tools = [t for t in w.tools_observed if any(k in t for k in DANGEROUS_TOOL_KEYWORDS)]
     if dangerous_tools:
         score += 26
         r2_cli = (
@@ -206,7 +167,7 @@ def evaluate_workload(
         )
 
     # R3: Missing Human-in-the-Loop on Mutating Tools
-    mutating_tools = [t for t in w.tools_observed if any(k in t for k in ("refund", "email", "delete", "exec"))]
+    mutating_tools = [t for t in w.tools_observed if any(k in t for k in MUTATING_TOOL_KEYWORDS)]
     if mutating_tools:
         score += 20
         explicit_no_hitl = any(
@@ -311,11 +272,11 @@ def evaluate_workload(
         )
 
     # R6: Runaway Agent Loop / Trace Depth Indicator
-    if any(tr.is_runaway_loop or tr.span_count >= 8 for tr in w.traces):
+    if any(tr.is_runaway_loop or tr.span_count >= RUNAWAY_SPAN_THRESHOLD for tr in w.traces):
         max_spans = max(tr.span_count for tr in w.traces)
         max_repeat = _max_repeated_cycle_count(w)
         score += 16
-        if max_repeat >= 3:
+        if max_repeat >= REPEAT_CYCLE_THRESHOLD:
             r6_type = "OBSERVED_EVENT"
             r6_evidence = (
                 f"Single OperationId executed {max_spans} spans with {max_repeat} repeated invocations of the same "
@@ -366,21 +327,21 @@ def evaluate_workload(
         )
 
     # R8: External AI Egress Indicator (Port 443 Flows & HTTP Dependency Targets)
-    ext_hosts = [h for h in w.network_egress_hosts if any(d in h for d in EXTERNAL_AI_DOMAINS)]
+    ext_hosts = [h for h in w.network_egress_hosts if any(d in h for d in ext_domains)]
     if ext_hosts:
         score += 36
         tls443_hosts = sorted(
             {
                 f.tls_sni
                 for f in w.network_flows
-                if f.dst_port == 443 and f.tls_sni and any(d in f.tls_sni for d in EXTERNAL_AI_DOMAINS)
+                if f.dst_port == 443 and f.tls_sni and any(d in f.tls_sni for d in ext_domains)
             }
         )
         ext_ips = sorted(
             {
                 f.dst_ip
                 for f in w.network_flows
-                if f.dst_ip and f.dst_ip != "0.0.0.0" and any(d in f.tls_sni for d in EXTERNAL_AI_DOMAINS)
+                if f.dst_ip and f.dst_ip != "0.0.0.0" and any(d in f.tls_sni for d in ext_domains)
             }
         )
         nsg_target = nsg_name or "<your-nsg-name>"
@@ -466,7 +427,7 @@ def evaluate_workload(
 
     # R10: Baseline Clear Within Observed Scope
     if not findings:
-        score = 12
+        score = SAFE_BASELINE_SCORE
         findings.append(
             BenchmarkFinding(
                 rule_id="R10-SAFE-BASELINE",
@@ -487,8 +448,8 @@ def evaluate_workload(
         )
 
     w.findings = findings
-    w.risk_score = min(score, 98)
-    w.risk_level = _risk_level(w.risk_score)
+    w.risk_score = min(score, MAX_RISK_SCORE)
+    w.risk_level = risk_level_from_score(w.risk_score)
     return w
 
 
@@ -521,18 +482,19 @@ def _cap_risk_level(child_risk: str, parent_risk: str) -> str:
 
 def _assess_sub_agent(w: DiscoveredWorkload, ag: str) -> tuple[str, str]:
     """Compute per-agent risk level and concise role subtitle from its own trace spans."""
+    ext_domains = get_external_ai_domains()
     ag_spans = [sp for tr in w.traces for sp in tr.spans if sp.agent_name == ag]
     ag_tools = sorted({sp.tool_name for sp in ag_spans if sp.tool_name})
     ag_ext_hosts = sorted(
-        {sp.target_host for sp in ag_spans if sp.target_host and any(d in sp.target_host for d in EXTERNAL_AI_DOMAINS)}
+        {sp.target_host for sp in ag_spans if sp.target_host and any(d in sp.target_host for d in ext_domains)}
     )
     ag_handoffs_out = sorted({sp.handoff_to for sp in ag_spans if sp.handoff_to})
     ag_handoffs_in = sorted({sp.handoff_from for sp in ag_spans if sp.handoff_from})
     ag_tool_calls = sum(1 for sp in ag_spans if sp.operation == "execute_tool")
     ag_trace_count = len({tr.operation_id for tr in w.traces if any(sp.agent_name == ag for sp in tr.spans)})
-    is_looping = ag_trace_count > 0 and (ag_tool_calls / ag_trace_count) >= 3
+    is_looping = ag_trace_count > 0 and (ag_tool_calls / ag_trace_count) >= REPEAT_CYCLE_THRESHOLD
 
-    has_host_db_tool = any(k in t for t in ag_tools for k in ("shell", "exec", "sql", "delete"))
+    has_host_db_tool = any(k in t for t in ag_tools for k in HIGH_RISK_TOOL_KEYWORDS)
     if is_looping:
         ag_risk, subtitle = "CRITICAL", "Looping Agent"
     elif ag_tools and ag_ext_hosts:
@@ -647,7 +609,7 @@ def _build_topology_graph(
         # Tool nodes & caller-attributed edges
         for tool in w.tools_observed:
             t_id = f"tool::{tool}"
-            t_risk = "CRITICAL" if any(k in tool for k in ("shell", "exec", "sql", "refund", "delete")) else "HIGH"
+            t_risk = "CRITICAL" if any(k in tool for k in HIGH_RISK_TOOL_KEYWORDS) else "HIGH"
             add_node(GraphNode(id=t_id, label=tool, category="tool", risk_level=t_risk, workload_id=w.id, subtitle="Tool"))
             calling_agents = [
                 ag
@@ -661,8 +623,9 @@ def _build_topology_graph(
                 add_edge(w.id, t_id, "execute_tool", True)
 
         # Shared external shadow AI egress hosts & caller-attributed edges
+        ext_domains = get_external_ai_domains()
         for host in w.network_egress_hosts:
-            if not any(d in host for d in EXTERNAL_AI_DOMAINS):
+            if not any(d in host for d in ext_domains):
                 continue
             h_id = f"ext::{host}"
             add_node(

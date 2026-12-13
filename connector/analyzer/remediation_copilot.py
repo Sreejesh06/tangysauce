@@ -24,9 +24,7 @@ from models import (
     DiscoveredWorkload,
     PostureSummary,
 )
-
-DEFAULT_COPILOT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_COPILOT_MODEL = "openai/gpt-oss-20b"
+from registry import DEFAULT_COPILOT_ENDPOINT, DEFAULT_COPILOT_MODEL
 
 
 def build_security_graph_context(

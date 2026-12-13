@@ -22,14 +22,14 @@ from azure.monitor.query import LogsQueryClient, LogsQueryStatus
 
 from config import ConnectorConfig
 from models import AgentSpanNode, TraceExecution
-
-EXTERNAL_AI_DOMAINS = (
-    "api.groq.com",
-    "api.openai.com",
-    "api.anthropic.com",
-    "generativelanguage.googleapis.com",
-    "openrouter.ai",
-    "api-inference.huggingface.co",
+from registry import (
+    CONSOLE_LOG_EXTRA_MARKERS,
+    EXTERNAL_AI_DOMAINS,
+    NATIVE_AZURE_AI_KQL_TOKEN,
+    RUNAWAY_SPAN_THRESHOLD,
+    WORKLOAD_ROLE_ALIASES,
+    format_kql_string_list,
+    get_external_ai_domains,
 )
 
 
@@ -55,20 +55,18 @@ def run_kql(client: LogsQueryClient, workspace_id: str, kql: str, hours: int = 2
 
 def _normalize_role_name(raw: str) -> str:
     val = (raw or "").strip().lower()
-    mapping = {
-        "hr_policy_chat": "ca-hr-policy-chat",
-        "support_refund_agent": "ca-support-refund-agent",
-        "ops_triage_crew": "ca-ops-triage-crew",
-        "contract_groq_shadow": "app-contract-shadow",
-        "stealth_shadow_bot": "ca-stealth-shadow-bot",
-    }
-    return mapping.get(val, raw.strip())
+    return WORKLOAD_ROLE_ALIASES.get(val, raw.strip())
 
 
 def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dict[str, Any]:
     """Query Log Analytics workspaces for Azure OpenAI diagnostics, OTel GenAI spans, and console AI hits."""
     cred = cfg.build_credential()
     client = LogsQueryClient(cred)
+    ext_domains = get_external_ai_domains()
+    otel_targets_kql = format_kql_string_list((*ext_domains, NATIVE_AZURE_AI_KQL_TOKEN))
+    log_markers_kql = format_kql_string_list(
+        (*ext_domains, NATIVE_AZURE_AI_KQL_TOKEN, *CONSOLE_LOG_EXTRA_MARKERS)
+    )
 
     aoai_diag_summary: list[dict[str, Any]] = []
     aoai_metrics: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
@@ -102,7 +100,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                 aoai_metrics["completion_tokens"] += int(m.get("Total") or 0)
 
         # 2. OTel GenAI spans from workspace-based App Insights (`AppDependencies` + `AppRequests`)
-        otel_kql = """
+        otel_kql = f"""
         union isfuzzy=true AppDependencies, AppRequests
         | where TimeGenerated > ago(24h)
         | extend Props = parse_json(Properties)
@@ -110,7 +108,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                  TargetCol = tostring(column_ifexists("Target", "")),
                  DataCol = tostring(column_ifexists("Data", "")),
                  AppRole = iff(isnotempty(tostring(column_ifexists("AppRoleName", ""))), tostring(column_ifexists("AppRoleName", "")), tostring(Props["workload.role"]))
-        | where isnotempty(OpName) or TargetCol has_any ("api.groq.com", "api.openai.com", "api.anthropic.com", "openai.azure.com")
+        | where isnotempty(OpName) or TargetCol has_any ({otel_targets_kql})
         | project TimeGenerated, AppRoleName = AppRole, OperationId, Name, Target = TargetCol, Data = DataCol, DurationMs, Success,
                   OpName,
                   AgentName = tostring(Props["gen_ai.agent.name"]),
@@ -138,7 +136,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             grouped.setdefault((wl, op_id), []).append(row)
 
             target_text = f"{row.get('Target', '')} {row.get('TargetPeer', '')} {row.get('Data', '')}"
-            for dom in EXTERNAL_AI_DOMAINS:
+            for dom in ext_domains:
                 if dom in target_text:
                     shadow_http_hits.setdefault(wl, []).append(
                         {
@@ -190,18 +188,18 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                     operation_id=op_id,
                     conversation_id=conv_id,
                     span_count=len(spans),
-                    is_runaway_loop=len(spans) >= 8,
+                    is_runaway_loop=len(spans) >= RUNAWAY_SPAN_THRESHOLD,
                     spans=spans,
                 )
             )
 
         # 3. Container Apps & App Service Console Logs (catches stdout LLM logs even without App Insights)
-        ca_logs_kql = """
+        ca_logs_kql = f"""
         union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
         | where TimeGenerated > ago(24h)
         | extend AppName = iff(isnotempty(tostring(column_ifexists("ContainerAppName_s", ""))), tostring(column_ifexists("ContainerAppName_s", "")), tostring(column_ifexists("ContainerAppName", ""))),
                  LogLine = iff(isnotempty(tostring(column_ifexists("Log_s", ""))), tostring(column_ifexists("Log_s", "")), tostring(column_ifexists("Log", "")))
-        | where LogLine has_any ("api.groq.com", "api.openai.com", "openai.azure.com", "shadow-contract-app", "NETFLOW_EGRESS")
+        | where LogLine has_any ({log_markers_kql})
         | project TimeGenerated, AppName, LogLine
         | order by TimeGenerated desc
         | take 200
@@ -218,11 +216,11 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                     {"timestamp": str(row.get("TimeGenerated", "")), "log": line[:400], "table": "ContainerAppConsoleLogs_CL"}
                 )
 
-        web_logs_kql = """
+        web_logs_kql = f"""
         AppServiceConsoleLogs
         | where TimeGenerated > ago(24h)
         | extend Line = tostring(column_ifexists("ResultDescription", ""))
-        | where Line has_any ("api.groq.com", "api.openai.com", "shadow-contract-app", "NETFLOW_EGRESS")
+        | where Line has_any ({log_markers_kql})
         | project TimeGenerated, ResourceId = tostring(_ResourceId), Line
         | order by TimeGenerated desc
         | take 100

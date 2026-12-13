@@ -23,25 +23,12 @@ from azure.mgmt.resourcegraph.models import QueryRequest
 
 from config import ConnectorConfig
 from models import RoleAssignmentInfo
-
-KNOWN_ROLE_NAMES = {
-    "acdd72a7-3385-48ef-bd42-f606fba81ae7": "Reader",
-    "b24988ac-6180-42a0-ab88-20f7382dd24c": "Contributor",
-    "8e3af657-a8ff-443c-a75c-2fe8c4bcb635": "Owner",
-    "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd": "Cognitive Services OpenAI User",
-    "25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68": "Cognitive Services Contributor",
-    "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1": "Storage Blob Data Reader",
-    "ba92f5b4-2d11-453d-a403-e96b0029c9fe": "Storage Blob Data Contributor",
-}
-
-PRIVILEGED_ROLES = {
-    "Owner",
-    "Contributor",
-    "Cognitive Services Contributor",
-    "Storage Blob Data Contributor",
-    "Key Vault Secrets User",
-    "Key Vault Administrator",
-}
+from registry import (
+    DISCOVERED_ARM_RESOURCE_TYPES,
+    KNOWN_ROLE_NAMES,
+    PRIVILEGED_ROLES,
+    format_kql_string_list,
+)
 
 
 def _parse_rg(resource_id: str) -> str:
@@ -57,21 +44,10 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     mon_client = MonitorManagementClient(cred, cfg.subscription_id)
     auth_client = AuthorizationManagementClient(cred, cfg.subscription_id)
 
-    kql = """
+    arm_type_list = format_kql_string_list(DISCOVERED_ARM_RESOURCE_TYPES)
+    kql = f"""
     Resources
-    | where type in~ (
-        'microsoft.cognitiveservices/accounts',
-        'microsoft.machinelearningservices/workspaces',
-        'microsoft.app/containerapps',
-        'microsoft.web/sites',
-        'microsoft.compute/virtualmachines',
-        'microsoft.operationalinsights/workspaces',
-        'microsoft.insights/components',
-        'microsoft.network/virtualnetworks',
-        'microsoft.network/networksecuritygroups',
-        'microsoft.network/networkwatchers/flowlogs',
-        'microsoft.storage/storageaccounts'
-    )
+    | where type in~ ({arm_type_list})
     | project id, name, type, location, resourceGroup, kind, sku, identity, tags, properties
     """
     resp = rg_client.resources(QueryRequest(subscriptions=[cfg.subscription_id], query=kql))

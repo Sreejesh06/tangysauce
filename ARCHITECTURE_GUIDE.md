@@ -40,8 +40,9 @@ To prove the connector finds all three without admin access, the project separat
 - [workloads/usecases/stealth_shadow_bot.py](./workloads/usecases/stealth_shadow_bot.py): Container running with `DISABLE_APP_INSIGHTS=true` and raw `urllib.request` calls to `api.groq.com:443`, invisible to APM and caught via network egress logs.
 - [workloads/run_testcases.py](./workloads/run_testcases.py): Fires 26 benign and adversarial HTTP scenarios across all five apps to populate live Azure telemetry.
 
-### C. Read-Only Connector, Drift Engine, and CLI (`connector/` and `tests/`)
+### C. Read-Only Connector, Registry, Drift Engine, and CLI (`connector/` and `tests/`)
 
+- [connector/registry.py](./connector/registry.py): Central source of truth for external AI gateway domains (`DEFAULT_EXTERNAL_AI_DOMAINS`), Azure ARM resource types, RBAC role GUIDs (`READER_ROLE_GUID`, `KNOWN_ROLE_NAMES`, `PRIVILEGED_ROLES`), regex/tool detection heuristics, risk thresholds, OWASP/MITRE catalogs, and runtime policy overrides (`AISPM_EXTRA_AI_DOMAINS`, `AISPM_POLICY_FILE`).
 - [connector/config.py](./connector/config.py) and [connector/auth_verifier.py](./connector/auth_verifier.py): Builds `ClientSecretCredential` strictly from `CONNECTOR_*` variables (never `DefaultAzureCredential`) and queries `AuthorizationManagementClient` at runtime to verify `assigned_roles = ["Reader"]` and `DataActions = []`.
 - [connector/collectors/arm_discovery.py](./connector/collectors/arm_discovery.py): Stage 1 collector querying Azure Resource Graph, Cognitive Services accounts, Monitor diagnostic settings, and RBAC assignments to inventory AI accounts, compute apps, env var names, and Managed Identity permissions.
 - [connector/collectors/app_log_miner.py](./connector/collectors/app_log_miner.py): Stage 2 collector running KQL queries across `AzureDiagnostics`, `AzureMetrics`, `AppDependencies`, `AppRequests`, `ContainerAppConsoleLogs_CL`, and `AppServiceConsoleLogs` to reconstruct agent span trees by `OperationId`.

@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import hashlib
 
-from collectors.app_log_miner import EXTERNAL_AI_DOMAINS
 from models import DiscoveredWorkload, DriftEvent, PostureDriftReport, PostureSummary
+from registry import HIGH_RISK_TOOL_KEYWORDS, get_external_ai_domains
 
 _SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "GUARDED": 2, "SAFE": 3, "INFO": 4}
-_HIGH_RISK_TOOL_TOKENS = ("shell", "exec", "sql", "refund", "delete")
 
 
 def _drift_id(drift_type: str, workload_id: str, extra: str = "") -> str:
@@ -96,10 +95,11 @@ def _diff_workload_pair(bw: DiscoveredWorkload, cw: DiscoveredWorkload) -> list[
             )
         )
 
+    ext_domains = get_external_ai_domains()
     new_ext_hosts = sorted(
         h
         for h in (set(cw.network_egress_hosts) - set(bw.network_egress_hosts))
-        if any(dom in h for dom in EXTERNAL_AI_DOMAINS)
+        if any(dom in h for dom in ext_domains)
     )
     if new_ext_hosts:
         events.append(
@@ -136,7 +136,7 @@ def _diff_workload_pair(bw: DiscoveredWorkload, cw: DiscoveredWorkload) -> list[
 
     new_tools = sorted(set(cw.tools_observed) - set(bw.tools_observed))
     if new_tools:
-        is_crit_tool = any(tok in t for t in new_tools for tok in _HIGH_RISK_TOOL_TOKENS)
+        is_crit_tool = any(tok in t for t in new_tools for tok in HIGH_RISK_TOOL_KEYWORDS)
         events.append(
             DriftEvent(
                 drift_id=_drift_id("NEW_TOOLS_EXPOSED", cw.id, ",".join(new_tools)),

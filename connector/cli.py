@@ -26,13 +26,7 @@ else:
 import auth_verifier  # noqa: E402
 import config  # noqa: E402
 import main as main_mod  # noqa: E402
-
-FAIL_ON_THRESHOLDS: dict[str, int | None] = {
-    "NONE": None,
-    "GUARDED": 26,
-    "HIGH": 50,
-    "CRITICAL": 80,
-}
+from registry import FAIL_ON_THRESHOLDS  # noqa: E402
 
 
 def _apply_env_file(env_file: str | None) -> None:
