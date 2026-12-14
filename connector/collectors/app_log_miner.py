@@ -42,6 +42,10 @@ _MONITORED_ACTIVITY_RPS = frozenset(
         "MICROSOFT.APP",
         "MICROSOFT.WEB",
         "MICROSOFT.AUTHORIZATION",
+        "MICROSOFT.APIMANAGEMENT",
+        "MICROSOFT.CONTAINERSERVICE",
+        "MICROSOFT.CONTAINERREGISTRY",
+        "MICROSOFT.SEARCH",
     }
 )
 
@@ -83,11 +87,16 @@ def _collect_monitor_activity_logs(
     activity_by_resource: dict[str, dict[str, Any]] = {}
     if not subscription_id:
         return activity_by_resource
-    start_dt = datetime.now(timezone.utc) - timedelta(hours=max(1, int(hours)))
+    end_dt = datetime.now(timezone.utc)
+    start_dt = end_dt - timedelta(hours=max(1, int(hours)))
     start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         mon_client = MonitorManagementClient(cred, subscription_id)
-        events = mon_client.activity_logs.list(filter=f"eventTimestamp ge '{start_iso}'")
+        events = mon_client.activity_logs.list(
+            filter=f"eventTimestamp ge '{start_iso}' and eventTimestamp le '{end_iso}'",
+            select="resourceId,resourceProviderName,eventTimestamp,caller,operationName",
+        )
         count = 0
         for ev in events:
             rid = str(getattr(ev, "resource_id", "") or "").strip()
@@ -186,10 +195,16 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
     shadow_http_hits: dict[str, list[dict[str, Any]]] = {}
     console_ai_hits: dict[str, list[dict[str, Any]]] = {}
     activity_by_resource: dict[str, dict[str, Any]] = {}
+    apim_llm_summary: list[dict[str, Any]] = []
     permission_warnings: list[str] = []
     ctx_token = _PERMISSION_WARNINGS_CTX.set(permission_warnings)
     try:
-        target_subs = list(getattr(cfg, "subscription_ids", ()) or ()) or [cfg.subscription_id]
+        scope_mode = (getattr(cfg, "scope_mode", "rg") or "rg").lower()
+        target_subs = (
+            [cfg.subscription_id]
+            if scope_mode in ("rg", "subscription")
+            else (list(getattr(cfg, "subscription_ids", ()) or ()) or [cfg.subscription_id])
+        )
         for sub_id in target_subs:
             for rid, entry in _collect_monitor_activity_logs(cred, sub_id, hours=168).items():
                 _merge_activity_entry(
@@ -281,12 +296,27 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                 spans: list[AgentSpanNode] = []
                 conv_id = op_id
                 agent_by_span_id: dict[str, str] = {}
+                parent_by_span_id: dict[str, str] = {}
                 for r in rows:
                     sid = str(r.get("SpanId") or "").strip()
+                    psid_row = str(r.get("ParentSpanId") or "").strip()
                     op_val = str(r.get("OpName") or "")
                     ag_val = str(r.get("AgentName") or "").strip()
+                    if sid and psid_row and sid != psid_row:
+                        parent_by_span_id[sid] = psid_row
                     if sid and ag_val and op_val in ("invoke_agent", "invoke_workflow"):
                         agent_by_span_id[sid] = ag_val
+
+                def _find_ancestor_agent(start_psid: str | None, child_agent: str) -> str | None:
+                    curr = start_psid
+                    visited: set[str] = set()
+                    while curr and curr not in visited:
+                        visited.add(curr)
+                        cand = agent_by_span_id.get(curr)
+                        if cand and cand != child_agent:
+                            return cand
+                        curr = parent_by_span_id.get(curr)
+                    return None
 
                 for r in rows:
                     if r.get("ConvId"):
@@ -311,10 +341,8 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                         and psid
                         and ag_val
                         and op_val in ("invoke_agent", "invoke_workflow")
-                        and psid in agent_by_span_id
-                        and agent_by_span_id[psid] != ag_val
                     ):
-                        handoff_from = agent_by_span_id[psid]
+                        handoff_from = _find_ancestor_agent(psid, ag_val)
 
                     spans.append(
                         AgentSpanNode(
@@ -390,6 +418,32 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                         {"timestamp": str(row.get("TimeGenerated", "")), "log": line[:400], "table": "AppServiceConsoleLogs"}
                     )
 
+            func_logs_kql = f"""
+            FunctionAppLogs
+            | where TimeGenerated > ago(24h)
+            | extend Line = tostring(column_ifexists("Message", ""))
+            | where Line has_any ({log_markers_kql})
+            | project TimeGenerated, FunctionName = tostring(column_ifexists("FunctionName", "")), AppName = tostring(column_ifexists("AppName", "")), ResourceId = tostring(_ResourceId), Line
+            | order by TimeGenerated desc
+            | take 100
+            """
+            for row in run_kql(client, ws_id, func_logs_kql):
+                rid = str(row.get("ResourceId") or "")
+                app = str(row.get("AppName") or "").strip() or (rid.rsplit("/", 1)[-1] if rid else str(row.get("FunctionName") or ""))
+                line = str(row.get("Line") or "")
+                if app and not line.startswith("NETFLOW_EGRESS"):
+                    console_ai_hits.setdefault(app, []).append(
+                        {"timestamp": str(row.get("TimeGenerated", "")), "log": line[:400], "table": "FunctionAppLogs"}
+                    )
+
+            apim_llm_kql = """
+            ApiManagementGatewayLlmLog
+            | where TimeGenerated > ago(24h)
+            | summarize Calls = count(), PromptTokens = sum(toint(column_ifexists("PromptTokens", 0))), CompletionTokens = sum(toint(column_ifexists("CompletionTokens", 0))) by DeploymentName = tostring(column_ifexists("DeploymentName", "")), ModelName = tostring(column_ifexists("ModelName", "")), ResourceId = tolower(tostring(_ResourceId))
+            | take 100
+            """
+            apim_llm_summary.extend(run_kql(client, ws_id, apim_llm_kql))
+
             # 4. Control-plane activity audit (`AzureActivity`, 7-day lookback)
             activity_kql = """
             AzureActivity
@@ -431,6 +485,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         "shadow_http_hits": shadow_http_hits,
         "console_ai_hits": console_ai_hits,
         "activity_by_resource": activity_by_resource,
+        "apim_llm_summary": apim_llm_summary,
     }
     if permission_warnings:
         result["permission_warnings"] = list(dict.fromkeys(permission_warnings))

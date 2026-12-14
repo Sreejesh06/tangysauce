@@ -185,3 +185,15 @@ def test_build_cyclonedx_aibom_schema_and_determinism(
         for adv in vuln["advisories"]:
             assert adv.get("title")
             assert str(adv.get("url", "")).startswith("https://")
+
+    # Verify comma-separated egress host splitting & Foundry native host trustZone
+    custom_asset = assets[0].model_copy(deep=True)
+    custom_asset.network_placement["egress_hosts"] = ["my-foundry.services.ai.azure.com, api.openai.com"]
+    bom_split = build_cyclonedx_aibom(summary, [custom_asset], [])
+    split_svcs = {s["name"]: s for s in bom_split["services"]}
+    assert "my-foundry.services.ai.azure.com" in split_svcs
+    assert "api.openai.com" in split_svcs
+    assert split_svcs["my-foundry.services.ai.azure.com"]["x-trust-boundary"] is False
+    assert split_svcs["my-foundry.services.ai.azure.com"]["trustZone"] == "azure-subscription"
+    assert split_svcs["api.openai.com"]["x-trust-boundary"] is True
+    assert split_svcs["api.openai.com"]["endpoints"] == ["https://api.openai.com"]

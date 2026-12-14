@@ -113,7 +113,10 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
 
     scope_mode = (getattr(cfg, "scope_mode", "rg") or "rg").lower()
     mg_id = (getattr(cfg, "management_group_id", "") or "").strip()
-    sub_ids = list(getattr(cfg, "subscription_ids", ()) or ()) or [cfg.subscription_id]
+    if scope_mode in ("rg", "subscription"):
+        sub_ids = [cfg.subscription_id]
+    else:
+        sub_ids = list(getattr(cfg, "subscription_ids", ()) or ()) or [cfg.subscription_id]
     arg_subs = None if (scope_mode == "management_group" and mg_id) else sub_ids
     arg_mgs = [mg_id] if (scope_mode == "management_group" and mg_id) else None
 
@@ -163,6 +166,12 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 continue
             rdef_id = str(aprops.get("roleDefinitionId") or "")
             rguid = rdef_id.rsplit("/", 1)[-1]
+            if rguid and rguid not in role_name_cache and rdef_id:
+                try:
+                    rd = auth_client.role_definitions.get_by_id(rdef_id)
+                    role_name_cache[rguid] = rd.role_name or rguid
+                except Exception:
+                    role_name_cache[rguid] = rguid
             rname = role_name_cache.get(rguid, rguid)
             rscope = str(aprops.get("scope") or "")
             edge = (pid, rguid, rscope)
@@ -224,6 +233,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     vnets: list[dict[str, Any]] = []
     nsgs: list[dict[str, Any]] = []
     ml_workspaces: list[dict[str, Any]] = []
+    ml_endpoints: list[dict[str, Any]] = []
     search_services: list[dict[str, Any]] = []
     apim_gateways: list[dict[str, Any]] = []
     aks_clusters: list[dict[str, Any]] = []
@@ -490,6 +500,31 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 }
             )
 
+        elif rtype == "microsoft.machinelearningservices/workspaces/onlineendpoints":
+            ws_match = re.search(r"/workspaces/([^/]+)/onlineendpoints/", rid, re.IGNORECASE)
+            parent_ws = ws_match.group(1) if ws_match else ""
+            ml_endpoints.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "parent_workspace": parent_ws,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "auth_mode": str(props.get("authMode") or ""),
+                    "scoring_uri": str(props.get("scoringUri") or ""),
+                    "public_network_access": props.get("publicNetworkAccess", "Enabled"),
+                    "traffic": props.get("traffic") or {},
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                    "tags": tags,
+                }
+            )
+
         elif rtype == "microsoft.search/searchservices":
             search_services.append(
                 {
@@ -610,6 +645,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "vnets": vnets,
         "nsgs": nsgs,
         "ml_workspaces": ml_workspaces,
+        "ml_endpoints": ml_endpoints,
         "search_services": search_services,
         "apim_gateways": apim_gateways,
         "aks_clusters": aks_clusters,

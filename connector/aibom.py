@@ -18,6 +18,19 @@ from normalizer import AIPassport, CONNECTOR_VERSION, CommonAssetRecord
 from redactor import redact_sensitive_text
 
 
+_NATIVE_AZURE_AI_HOST_SUFFIXES: tuple[str, ...] = (
+    ".openai.azure.com",
+    ".services.ai.azure.com",
+    ".cognitiveservices.azure.com",
+    ".inference.ml.azure.com",
+)
+
+
+def _is_native_azure_host(host: str) -> bool:
+    low = host.strip().lower()
+    return any(low.endswith(suffix) for suffix in _NATIVE_AZURE_AI_HOST_SUFFIXES)
+
+
 def _slug(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip()).strip("-").lower() or "item"
 
@@ -222,29 +235,30 @@ def build_cyclonedx_aibom(
                 }
             )
 
-        for host in (asset.network_placement or {}).get("egress_hosts") or []:
-            host_str = str(host).strip()
-            if not host_str:
-                continue
-            sref = f"service:ext:{_slug(host_str)}"
-            depends_on.append(sref)
-            is_native = host_str.endswith(".openai.azure.com")
-            _add_service(
-                {
-                    "bom-ref": sref,
-                    "name": host_str,
-                    "endpoints": [f"https://{host_str}"],
-                    "authenticated": True,
-                    "x-trust-boundary": not is_native,
-                    "trustZone": "azure-subscription" if is_native else "external-public",
-                    "properties": [
-                        {
-                            "name": "classification",
-                            "value": "native_azure_ai" if is_native else "external_shadow_ai",
-                        }
-                    ],
-                }
-            )
+        for raw_host in (asset.network_placement or {}).get("egress_hosts") or []:
+            for part in str(raw_host).split(","):
+                host_str = part.strip()
+                if not host_str:
+                    continue
+                sref = f"service:ext:{_slug(host_str)}"
+                depends_on.append(sref)
+                is_native = _is_native_azure_host(host_str)
+                _add_service(
+                    {
+                        "bom-ref": sref,
+                        "name": host_str,
+                        "endpoints": [f"https://{host_str}"],
+                        "authenticated": True,
+                        "x-trust-boundary": not is_native,
+                        "trustZone": "azure-subscription" if is_native else "external-public",
+                        "properties": [
+                            {
+                                "name": "classification",
+                                "value": "native_azure_ai" if is_native else "external_shadow_ai",
+                            }
+                        ],
+                    }
+                )
 
         dependencies.append(
             {

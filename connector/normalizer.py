@@ -38,22 +38,22 @@ _FALLBACK_SECRET_ENV_RE = re.compile(
 )
 
 _FALLBACK_METHOD_CATALOG: dict[str, dict[str, str]] = {
-    "R01": {"name": "ARM Resource Graph Inventory", "surface": "Control Plane"},
-    "R02": {"name": "Cognitive Services & Foundry Deployments", "surface": "Native AI Services"},
-    "R03": {"name": "Container & Web Compute Configuration", "surface": "Compute Workloads"},
-    "R04": {"name": "Managed Identity & RBAC Role Assignments", "surface": "Identity & Access"},
-    "R05": {"name": "RAI Content Filter & Guardrail Policies", "surface": "Safety Controls"},
-    "R08": {"name": "IaC Declaration Matching (Bicep / Manifest)", "surface": "IaC & Registry"},
-    "R09": {"name": "Azure Monitor Diagnostics & Token Metrics", "surface": "Platform Telemetry"},
-    "R10": {"name": "VNet Flow Logs & Port-443 SNI Egress", "surface": "Network Egress"},
-    "R14": {"name": "App Service & Container Console Log Mining", "surface": "Application Logs"},
-    "O02": {"name": "Application Insights OTel GenAI Spans", "surface": "Agent Runtime Tracing"},
-    "O07": {"name": "API Management AI Gateway Inspection", "surface": "AI Gateway"},
-    "O08": {"name": "External AI Endpoint Egress Correlation", "surface": "Shadow AI Detection"},
-    "C01": {"name": "Azure AI Search & Knowledge Store Discovery", "surface": "Data & RAG"},
-    "C03": {"name": "Private Endpoint & VNet Placement Check", "surface": "Network Isolation"},
-    "C04": {"name": "Azure Activity Audit Trail", "surface": "Control Plane Audit"},
-    "C06": {"name": "Defender for Cloud AI Coverage", "surface": "Cloud Security"},
+    "R01": {"name": "Cloud Control-Plane Resource Inventory", "surface": "Cloud Control Plane"},
+    "R02": {"name": "AI Service & Model Endpoint Enumeration", "surface": "AI Platforms & Models"},
+    "R03": {"name": "Managed Identity & RBAC Posture Inspection", "surface": "IAM & Identities"},
+    "R04": {"name": "Compute Runtime & Container Inspection", "surface": "Compute & Containers"},
+    "R05": {"name": "Diagnostic Settings & Telemetry Routing", "surface": "Logging & Diagnostics"},
+    "R08": {"name": "OpenTelemetry & Application Trace Mining", "surface": "Application Telemetry"},
+    "R09": {"name": "Container & App Console Log Mining", "surface": "Workload Logs"},
+    "R10": {"name": "Network Flow & AI Egress Inspection", "surface": "Network & Egress"},
+    "R14": {"name": "Control-Plane Activity Audit Mining", "surface": "Audit & Activity Logs"},
+    "O02": {"name": "Agent Execution & Tool Invocation Tracing", "surface": "Agent Runtime"},
+    "O07": {"name": "API Gateway & Inference Proxy Inspection", "surface": "AI & API Gateways"},
+    "O08": {"name": "External AI Gateway Egress Detection", "surface": "Egress & Shadow AI"},
+    "C01": {"name": "IaC & Repository Declaration Matching", "surface": "IaC & Source Control"},
+    "C03": {"name": "Private Endpoint & Network Isolation Check", "surface": "Network Security"},
+    "C04": {"name": "Secret Reference & Credential Hygiene Check", "surface": "Secrets & Credentials"},
+    "C06": {"name": "Cloud Security Posture & Defender Plan Check", "surface": "Cloud Security Posture"},
 }
 
 _FRAMEWORK_PIECES: list[dict[str, str]] = [
@@ -212,37 +212,53 @@ def _asset_type_from_workload(w: DiscoveredWorkload) -> str:
     }.get(w.workload_kind, "ai_workload")
 
 
-def _map_methods(w: DiscoveredWorkload, iac_matched: bool, arm_data: dict[str, Any] | None) -> list[str]:
+def _map_methods(
+    w: DiscoveredWorkload,
+    iac_matched: bool,
+    arm_data: dict[str, Any] | None,
+    *,
+    has_secret_checks: bool = False,
+) -> list[str]:
     methods: list[str] = ["R01"]
     if w.is_native_azure_ai:
-        methods.extend(["R02", "R05"])
+        methods.append("R02")
     else:
-        methods.append("R03")
-    if w.managed_identity_roles or w.local_auth_enabled is not None:
         methods.append("R04")
-    if iac_matched:
-        methods.append("R08")
+    if w.managed_identity_roles or w.local_auth_enabled is not None:
+        methods.append("R03")
+    if w.app_insights_enabled or any("diagnostics" in s.lower() for s in w.discovery_sources):
+        methods.append("R05")
     for src in w.discovery_sources:
         low = src.lower()
-        if "diagnostics" in low or "metrics" in low:
-            methods.append("R09")
-        elif "app insights" in low or "otel" in low:
-            methods.append("O02")
+        if "app insights" in low or "otel" in low:
+            methods.append("R08")
         elif "console" in low:
-            methods.append("R14")
+            methods.append("R09")
         elif "network" in low or "vnet" in low:
             methods.append("R10")
+        elif "activity" in low:
+            methods.append("R14")
+    if (w.raw_evidence or {}).get("activity_audit"):
+        methods.append("R14")
+    if w.is_agent or w.tools_observed:
+        methods.append("O02")
+    if arm_data and arm_data.get("apim_gateways"):
+        methods.append("O07")
     if w.is_shadow_ai or w.network_egress_hosts:
         methods.append("O08")
-    if arm_data:
-        if arm_data.get("search_services"):
-            methods.append("C01")
-        if arm_data.get("private_endpoints"):
-            methods.append("C03")
-        if arm_data.get("defender_pricings"):
-            methods.append("C06")
-    if (w.raw_evidence or {}).get("activity_audit"):
+    if iac_matched:
+        methods.append("C01")
+    arm_meta = (w.raw_evidence or {}).get("arm_account") or (w.raw_evidence or {}).get("arm_compute") or {}
+    if (arm_data and arm_data.get("private_endpoints")) or arm_meta.get("private_endpoint_connections"):
+        methods.append("C03")
+    if has_secret_checks or arm_meta.get("secret_ref_env_names") or arm_meta.get("inline_secret_env_names"):
         methods.append("C04")
+    if arm_data and any(
+        str(p.get("pricing_tier") or "").strip().lower() == "standard"
+        and str(p.get("name") or "").strip().lower() in {"ai", "cloudposture"}
+        for p in (arm_data.get("defender_pricings") or [])
+    ):
+        methods.append("C06")
     # Deduplicate preserving order
     return list(dict.fromkeys(methods))
 
@@ -297,9 +313,19 @@ def _extract_mcp_and_knowledge(
     for tr in w.traces:
         for sp in tr.spans:
             host = (sp.target_host or "").strip()
-            if host and "mcp" in host.lower() and host not in seen_mcp:
-                seen_mcp.add(host)
-                mcp_servers.append({"name": host, "transport": "remote_http", "verified": False})
+            args_text = (sp.tool_args or "").strip()
+            for candidate in (host, args_text):
+                low = candidate.lower()
+                if candidate and ("mcp" in low or "/sse" in low) and candidate not in seen_mcp:
+                    seen_mcp.add(candidate)
+                    transport = "sse" if "/sse" in low else "remote_http"
+                    mcp_servers.append({"name": candidate, "transport": transport, "verified": False})
+    if arm_data:
+        for gw in arm_data.get("apim_gateways") or []:
+            gw_url = str(gw.get("gateway_url") or "").strip()
+            if gw_url and ("mcp" in gw_url.lower() or "/sse" in gw_url.lower()) and gw_url not in seen_mcp:
+                seen_mcp.add(gw_url)
+                mcp_servers.append({"name": gw_url, "transport": "apim_gateway", "verified": True})
 
     knowledge: list[dict[str, Any]] = []
     seen_ks: set[str] = set()
@@ -357,7 +383,13 @@ def normalize_posture(
         asset_id = f"azure:{summary.subscription_id}:{w.id}"
 
         raw = w.raw_evidence or {}
-        arm_meta = raw.get("arm_account") or raw.get("arm_compute") or {}
+        arm_meta = (
+            raw.get("arm_account")
+            or raw.get("arm_compute")
+            or raw.get("arm_ml_workspace")
+            or raw.get("arm_ml_endpoint")
+            or {}
+        )
         tags = arm_meta.get("tags") if isinstance(arm_meta.get("tags"), dict) else {}
 
         # Sanitize all raw evidence and trace payloads via Central Redactor
@@ -507,23 +539,23 @@ def normalize_posture(
             "resource_type": w.resource_type,
         }
 
-        methods = _map_methods(w, iac_matched, arm_data)
+        methods = _map_methods(w, iac_matched, arm_data, has_secret_checks=embedded_secret_flag)
         confidence = _confidence_for_workload(w)
         ownership_sources = ["R01"]
         if iac_matched:
-            ownership_sources.append("R08")
-        if "C04" in methods:
-            ownership_sources.append("C04")
+            ownership_sources.append("C01")
+        if "R14" in methods:
+            ownership_sources.append("R14")
         field_evidence: dict[str, FieldProvenance] = {
             "identity": FieldProvenance(collected_by=["R01"], collected_at=summary.scanned_at, confidence="high"),
             "ownership": FieldProvenance(collected_by=ownership_sources, collected_at=summary.scanned_at, confidence="medium" if owner else "low"),
-            "lifecycle": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "O02", "R10", "C04"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
-            "models": FieldProvenance(collected_by=["R02"] if w.is_native_azure_ai else [m for m in methods if m in {"O02", "R14", "O08"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
+            "lifecycle": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R08", "R10", "R14", "C04"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
+            "models": FieldProvenance(collected_by=["R02"] if w.is_native_azure_ai else [m for m in methods if m in {"R08", "R09", "O08"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
             "tools": FieldProvenance(collected_by=["O02"] if w.tools_observed else ["R01"], collected_at=summary.scanned_at, confidence="high" if w.tools_observed else "medium"),
-            "access": FieldProvenance(collected_by=["R01", "R04"], collected_at=summary.scanned_at, confidence="high"),
+            "access": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R03", "C04"}] or ["R01"], collected_at=summary.scanned_at, confidence="high"),
             "network": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R10", "O08", "C03"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
-            "logging": FieldProvenance(collected_by=[m for m in methods if m in {"R09", "O02", "R14"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
-            "iac_source": FieldProvenance(collected_by=["R08"] if iac_matched else ["R01"], collected_at=summary.scanned_at, confidence="high" if iac_matched else "medium"),
+            "logging": FieldProvenance(collected_by=[m for m in methods if m in {"R05", "R08", "R09"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
+            "iac_source": FieldProvenance(collected_by=["C01"] if iac_matched else ["R01"], collected_at=summary.scanned_at, confidence="high" if iac_matched else "medium"),
         }
 
         drift_events = [
@@ -793,6 +825,11 @@ def build_capabilities_report(
             "surface": "Azure AI Foundry Projects",
             "resource_type": "microsoft.cognitiveservices/accounts/projects",
             "active_in_scan": bool((arm_data or {}).get("foundry_projects")),
+        },
+        {
+            "surface": "Azure ML Online Endpoints",
+            "resource_type": "microsoft.machinelearningservices/workspaces/onlineendpoints",
+            "active_in_scan": bool((arm_data or {}).get("ml_endpoints")),
         },
         {
             "surface": "Azure Container Apps",

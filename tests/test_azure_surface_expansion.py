@@ -15,9 +15,10 @@ if str(CONNECTOR_DIR) not in sys.path:
     sys.path.insert(0, str(CONNECTOR_DIR))
 
 from analyzer.correlator import correlate_ai_inventory  # noqa: E402
-from collectors import app_log_miner, arm_discovery  # noqa: E402
+from collectors import app_log_miner, arm_discovery, network_flow_miner  # noqa: E402
 from config import ConnectorConfig  # noqa: E402
-from normalizer import normalize_posture  # noqa: E402
+from models import NetworkFlowRecord  # noqa: E402
+from normalizer import _FALLBACK_METHOD_CATALOG, normalize_posture  # noqa: E402
 from analyzer.benchmark_engine import build_posture_summary  # noqa: E402
 from registry import (  # noqa: E402
     COGNITIVE_SERVICE_KIND_MAP,
@@ -28,6 +29,7 @@ from registry import (  # noqa: E402
     KNOWN_ROLE_NAMES,
     MODEL_TOKEN_PRICING_USD_PER_1M,
     OWNER_TAG_KEYS,
+    PRIVILEGED_ROLES,
     SECRET_ENV_NAME_PATTERN,
     TEAM_TAG_KEYS,
     estimate_token_cost_usd,
@@ -38,6 +40,7 @@ from registry import (  # noqa: E402
 def test_registry_expansion_constants_and_token_cost(tmp_path, monkeypatch):
     expected_types = {
         "microsoft.cognitiveservices/accounts/projects",
+        "microsoft.machinelearningservices/workspaces/onlineendpoints",
         "microsoft.search/searchservices",
         "microsoft.apimanagement/service",
         "microsoft.containerservice/managedclusters",
@@ -47,6 +50,8 @@ def test_registry_expansion_constants_and_token_cost(tmp_path, monkeypatch):
     assert expected_types.issubset(set(DISCOVERED_ARM_RESOURCE_TYPES))
     assert "microsoft.security/pricings" not in DISCOVERED_ARM_RESOURCE_TYPES
     assert "microsoft.security/pricings" in DISCOVERED_SECURITY_RESOURCE_TYPES
+    assert DISCOVERY_METHOD_CATALOG == _FALLBACK_METHOD_CATALOG
+    assert "Cognitive Services User" in PRIVILEGED_ROLES
 
     assert KNOWN_ROLE_NAMES["53ca6127-db72-4b80-b1b0-d745d6d5456d"] == "Foundry User"
     assert KNOWN_ROLE_NAMES["a97b65f3-24c7-4388-baec-2e87135dc908"] == "Cognitive Services User"
@@ -557,6 +562,7 @@ def test_app_log_miner_azure_activity(monkeypatch, sample_config):
         "shadow_http_hits",
         "console_ai_hits",
         "activity_by_resource",
+        "apim_llm_summary",
     }
     assert len(seen_activity_queries) == 2
     for kql, hours in seen_activity_queries:
@@ -593,23 +599,27 @@ def test_adr003_activity_logs_rest_api_primary_and_correlator_wiring(monkeypatch
     class FakeMonClient:
         def __init__(self, _cred, _sub):
             self.activity_logs = SimpleNamespace(
-                list=lambda **_kw: [
-                    SimpleNamespace(
-                        resource_id=aoai_rid,
-                        resource_provider_name=SimpleNamespace(value="Microsoft.CognitiveServices"),
-                        event_timestamp="2026-12-13T11:00:00Z",
-                        caller="rest-operator@example.com",
-                        operation_name=SimpleNamespace(value="Microsoft.CognitiveServices/accounts/write"),
-                    ),
-                    SimpleNamespace(
-                        resource_id=f"/subscriptions/{sub_id}/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/st1",
-                        resource_provider_name=SimpleNamespace(value="Microsoft.Storage"),
-                        event_timestamp="2026-12-13T11:05:00Z",
-                        caller="ignored@example.com",
-                        operation_name=SimpleNamespace(value="Microsoft.Storage/storageAccounts/write"),
-                    ),
-                ]
+                list=lambda **kw: (
+                    captured_mon_kwargs.append(kw) or [
+                        SimpleNamespace(
+                            resource_id=aoai_rid,
+                            resource_provider_name=SimpleNamespace(value="Microsoft.CognitiveServices"),
+                            event_timestamp="2026-12-13T11:00:00Z",
+                            caller="rest-operator@example.com",
+                            operation_name=SimpleNamespace(value="Microsoft.CognitiveServices/accounts/write"),
+                        ),
+                        SimpleNamespace(
+                            resource_id=f"/subscriptions/{sub_id}/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/st1",
+                            resource_provider_name=SimpleNamespace(value="Microsoft.Storage"),
+                            event_timestamp="2026-12-13T11:05:00Z",
+                            caller="ignored@example.com",
+                            operation_name=SimpleNamespace(value="Microsoft.Storage/storageAccounts/write"),
+                        ),
+                    ]
+                )
             )
+
+    captured_mon_kwargs: list[dict] = []
 
     monkeypatch.setattr(sample_config.__class__, "build_credential", lambda self: object())
     monkeypatch.setattr(app_log_miner, "LogsQueryClient", lambda _cred: object())
@@ -617,6 +627,10 @@ def test_adr003_activity_logs_rest_api_primary_and_correlator_wiring(monkeypatch
     monkeypatch.setattr(app_log_miner, "run_kql", lambda *_args, **_kw: [])
 
     out = app_log_miner.mine_application_logs(sample_config, [])
+    assert captured_mon_kwargs
+    assert "eventTimestamp ge " in captured_mon_kwargs[0]["filter"]
+    assert " and eventTimestamp le " in captured_mon_kwargs[0]["filter"]
+    assert "select" in captured_mon_kwargs[0]
     assert aoai_rid.lower() in out["activity_by_resource"]
     assert out["activity_by_resource"][aoai_rid.lower()]["caller"] == "rest-operator@example.com"
     assert len(out["activity_by_resource"]) == 1
@@ -652,7 +666,8 @@ def test_adr003_activity_logs_rest_api_primary_and_correlator_wiring(monkeypatch
     assets = normalize_posture(summary, arm_data=arm_data)
     assert assets[0].owner == "rest-operator@example.com"
     assert assets[0].last_activity == "2026-12-13T11:00:00Z"
-    assert "C04" in assets[0].collected_by
+    assert "R14" in assets[0].collected_by
+    assert workloads[0].providers == ["azure.ai.openai"]
 
 
 def test_adr007_otel_dual_read_parent_handoff_and_adr001_403_warning(monkeypatch, sample_config):
@@ -681,8 +696,13 @@ def test_adr007_otel_dual_read_parent_handoff_and_adr001_403_warning(monkeypatch
                         "", "", "", "", "", "", 50, 20, "", "",
                     ],
                     [
+                        "2026-12-13T10:00:00.5Z", "ca-crew", "op-1", "chat", "", "", 25.0, True,
+                        "span-mid", "span-root", "chat", "", "gpt-4o", "openai", "conv-1",
+                        "", "", "", "", "", "", 10, 5, "", "",
+                    ],
+                    [
                         "2026-12-13T10:00:01Z", "ca-crew", "op-1", "invoke_agent", "", "", 80.0, True,
-                        "span-child", "span-root", "invoke_agent", "SqlAgent", "gpt-4o", "openai", "conv-1",
+                        "span-child", "span-mid", "invoke_agent", "SqlAgent", "gpt-4o", "openai", "conv-1",
                         "", "", "", "", "", "", 30, 10, "", "",
                     ],
                 ]
@@ -703,9 +723,9 @@ def test_adr007_otel_dual_read_parent_handoff_and_adr001_403_warning(monkeypatch
     assert 'Props["gen_ai.tool.call.id"]' in captured_kql[0]
 
     spans = out["traces_by_workload"]["ca-crew"][0].spans
-    assert spans[1].span_id == "span-child"
-    assert spans[1].parent_span_id == "span-root"
-    assert spans[1].handoff_from == "SupervisorAgent"
+    assert spans[2].span_id == "span-child"
+    assert spans[2].parent_span_id == "span-mid"
+    assert spans[2].handoff_from == "SupervisorAgent"
     assert out.get("permission_warnings")
     assert "403" in out["permission_warnings"][0]
 
@@ -825,3 +845,200 @@ def test_adr008_config_scopes_and_arg_pagination(monkeypatch, sample_config):
     assert res["compute_apps"][0]["roles"][0].is_privileged is True
     assert "resourceGroup =~" not in seen_reqs[0].query
     assert seen_reqs[0].subscriptions == ["sub-a", "sub-b"]
+
+
+def test_load_env_preserves_explicit_empty_resource_group(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("AZURE_RESOURCE_GROUP=rg-from-file\n", encoding="utf-8")
+    monkeypatch.setenv("AISPM_ENV_FILE", str(env_file))
+    monkeypatch.setenv("CONNECTOR_TENANT_ID", "t1")
+    monkeypatch.setenv("CONNECTOR_CLIENT_ID", "c1")
+    monkeypatch.setenv("CONNECTOR_CLIENT_SECRET", "s1")
+    monkeypatch.setenv("CONNECTOR_SUBSCRIPTION_ID", "sub-primary")
+    monkeypatch.setenv("CONNECTOR_SUBSCRIPTION_IDS", "sub-primary,sub-extra")
+    monkeypatch.setenv("AZURE_RESOURCE_GROUP", "")
+    monkeypatch.delenv("AZURE_MANAGEMENT_GROUP_ID", raising=False)
+    monkeypatch.setenv("AISPM_SCOPE_MODE", "subscription")
+
+    cfg = ConnectorConfig.from_env()
+    assert cfg.resource_group == ""
+    assert cfg.scope_mode == "subscription"
+    assert cfg.subscription_ids == ("sub-primary",)
+
+
+def test_adr012_ml_endpoints_subnet_flows_func_azfw_and_infra_wiring(monkeypatch, sample_config, sample_identity):
+    sub_id = sample_config.subscription_id
+    rg = sample_config.resource_group
+    sub_prefix = f"/subscriptions/{sub_id}/resourceGroups/{rg}"
+
+    rows = [
+        {
+            "id": f"{sub_prefix}/providers/Microsoft.MachineLearningServices/workspaces/ws-ml-01",
+            "name": "ws-ml-01",
+            "type": "Microsoft.MachineLearningServices/workspaces",
+            "subscriptionId": sub_id,
+            "location": "eastus2",
+            "resourceGroup": rg,
+            "kind": "Default",
+            "identity": {"principalId": "mi-ws-1"},
+            "tags": {"team": "ml"},
+            "properties": {"discoveryUrl": "https://eastus2.api.azureml.ms/discovery"},
+            "systemData": {},
+        },
+        {
+            "id": f"{sub_prefix}/providers/Microsoft.MachineLearningServices/workspaces/ws-ml-01/onlineEndpoints/ep-fraud-01",
+            "name": "ws-ml-01/ep-fraud-01",
+            "type": "Microsoft.MachineLearningServices/workspaces/onlineEndpoints",
+            "subscriptionId": sub_id,
+            "location": "eastus2",
+            "resourceGroup": rg,
+            "identity": {"principalId": "mi-ep-1"},
+            "tags": {"owner": "mlops@example.com"},
+            "properties": {"authMode": "Key", "scoringUri": "https://ep-fraud-01.eastus2.inference.ml.azure.com/score"},
+            "systemData": {},
+        },
+        {
+            "id": f"{sub_prefix}/providers/Microsoft.App/containerApps/ca-subnet-a",
+            "name": "ca-subnet-a",
+            "type": "Microsoft.App/containerApps",
+            "subscriptionId": sub_id,
+            "location": "eastus2",
+            "resourceGroup": rg,
+            "identity": {},
+            "tags": {"workload": "subnet-a"},
+            "properties": {
+                "configuration": {
+                    "ingress": {"fqdn": "ca-subnet-a.azurecontainerapps.io", "external": True},
+                    "vnetConfiguration": {"infrastructureSubnetId": f"{sub_prefix}/providers/Microsoft.Network/virtualNetworks/vnet1/subnets/snet-a"},
+                },
+                "template": {"containers": [{"image": "img:1", "env": [{"name": "APPLICATIONINSIGHTS_CONNECTION_STRING", "value": "x"}]}]},
+            },
+            "systemData": {},
+        },
+        {
+            "id": f"{sub_prefix}/providers/Microsoft.App/containerApps/ca-subnet-b",
+            "name": "ca-subnet-b",
+            "type": "Microsoft.App/containerApps",
+            "subscriptionId": sub_id,
+            "location": "eastus2",
+            "resourceGroup": rg,
+            "identity": {},
+            "tags": {"workload": "subnet-b"},
+            "properties": {
+                "configuration": {
+                    "ingress": {"fqdn": "ca-subnet-b.azurecontainerapps.io", "external": True},
+                    "vnetConfiguration": {"infrastructureSubnetId": f"{sub_prefix}/providers/Microsoft.Network/virtualNetworks/vnet1/subnets/snet-b"},
+                },
+                "template": {"containers": [{"image": "img:1", "env": [{"name": "APPLICATIONINSIGHTS_CONNECTION_STRING", "value": "x"}]}]},
+            },
+            "systemData": {},
+        },
+        {
+            "id": f"{sub_prefix}/providers/Microsoft.ApiManagement/service/apim-mcp-gw",
+            "name": "apim-mcp-gw",
+            "type": "Microsoft.ApiManagement/service",
+            "subscriptionId": sub_id,
+            "location": "eastus2",
+            "resourceGroup": rg,
+            "properties": {"gatewayUrl": "https://apim-mcp-gw.azure-api.net/mcp"},
+            "systemData": {},
+        },
+        {
+            "id": f"{sub_prefix}/providers/Microsoft.Search/searchServices/srch-01",
+            "name": "srch-01",
+            "type": "Microsoft.Search/searchServices",
+            "subscriptionId": sub_id,
+            "location": "eastus2",
+            "resourceGroup": rg,
+            "properties": {"disableLocalAuth": True},
+            "systemData": {},
+        },
+    ]
+
+    class FakeRGClient:
+        def __init__(self, _cred):
+            pass
+
+        def resources(self, req):
+            if "SecurityResources" in req.query:
+                return SimpleNamespace(
+                    data=[{"id": "sec-ai", "name": "AI", "properties": {"pricingTier": "Standard", "subPlan": "AI"}}],
+                    skip_token=None,
+                )
+            if "AuthorizationResources" in req.query:
+                return SimpleNamespace(data=[], skip_token=None)
+            return SimpleNamespace(data=rows, skip_token=None)
+
+    monkeypatch.setattr(ConnectorConfig, "build_credential", lambda self: object())
+    monkeypatch.setattr(arm_discovery, "ResourceGraphClient", FakeRGClient)
+    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "MonitorManagementClient", lambda _c, _s: SimpleNamespace())
+    monkeypatch.setattr(
+        arm_discovery,
+        "AuthorizationManagementClient",
+        lambda _c, _s: SimpleNamespace(role_assignments=SimpleNamespace(list_for_scope=lambda _sc: [])),
+    )
+
+    arm_data = arm_discovery.discover_control_plane(sample_config)
+    assert len(arm_data["ml_endpoints"]) == 1
+    assert arm_data["ml_endpoints"][0]["parent_workspace"] == "ws-ml-01"
+
+    # FunctionAppLogs + ApiManagementGatewayLlmLog + AZFWApplicationRule + SrcSubnet
+    monkeypatch.setattr(app_log_miner, "LogsQueryClient", lambda _c: object())
+    monkeypatch.setattr(app_log_miner, "_collect_monitor_activity_logs", lambda _c, _s, hours=168: {})
+
+    def fake_app_kql(_client, _ws_id, kql, hours=24):
+        if "FunctionAppLogs" in kql:
+            return [{"TimeGenerated": "2026-12-14T00:00:00Z", "AppName": "func-ai-01", "FunctionName": "run", "ResourceId": "", "Line": "Calling api.groq.com"}]
+        if "ApiManagementGatewayLlmLog" in kql:
+            return [{"DeploymentName": "gpt-4o", "ModelName": "gpt-4o", "ResourceId": f"{sub_prefix}/providers/microsoft.apimanagement/service/apim-mcp-gw", "Calls": 5, "PromptTokens": 100, "CompletionTokens": 50}]
+        return []
+
+    monkeypatch.setattr(app_log_miner, "run_kql", fake_app_kql)
+    app_logs = app_log_miner.mine_application_logs(sample_config, ["ws-1"])
+    assert "func-ai-01" in app_logs["console_ai_hits"]
+    assert app_logs["apim_llm_summary"][0]["Calls"] == 5
+
+    monkeypatch.setattr(network_flow_miner, "LogsQueryClient", lambda _c: object())
+    monkeypatch.setattr(network_flow_miner, "_resolve_ai_edge_ips", lambda _h: {"104.18.10.20": ["api.groq.com"]})
+
+    def fake_net_kql(_client, _ws_id, kql):
+        if "NTANetAnalytics" in kql:
+            return [
+                {
+                    "LastSeen": "2026-12-14T00:00:00Z",
+                    "SrcIP": "10.40.1.5",
+                    "SrcSubnet": f"{rg}/vnet1/snet-a",
+                    "DestIP": "104.18.10.20",
+                    "DestPort": 443,
+                    "FlowType": "ExternalPublic",
+                    "BytesTx": 500,
+                    "BytesRx": 800,
+                    "FlowCount": 1,
+                }
+            ]
+        if "AZFWApplicationRule" in kql:
+            return [{"TimeGenerated": "2026-12-14T00:00:01Z", "SourceIp": "10.40.1.5", "Fqdn": "api.anthropic.com", "TargetUrl": "https://api.anthropic.com/v1/messages", "Action": "Allow"}]
+        return []
+
+    monkeypatch.setattr(network_flow_miner, "run_kql", fake_net_kql)
+    net_flows = network_flow_miner.mine_network_flows(sample_config, ["ws-1"], [])
+    assert net_flows["nta_flows"][0].src_subnet == f"{rg}/vnet1/snet-a"
+    assert net_flows["azfw_flows"][0].tls_sni == "api.anthropic.com"
+
+    workloads = correlate_ai_inventory(arm_data, app_logs, net_flows)
+    by_id = {w.id: w for w in workloads}
+    assert "ws-ml-01" in by_id
+    assert "ws-ml-01/ep-fraud-01" in by_id
+    assert by_id["ws-ml-01/ep-fraud-01"].local_auth_enabled is True
+    # Only ca-subnet-a gets snet-a NTANetAnalytics flow (not ca-subnet-b!)
+    assert len(by_id["ca-subnet-a"].network_flows) == 1
+    assert by_id["ca-subnet-b"].network_flows == []
+
+    summary = build_posture_summary(sample_config, sample_identity, workloads, arm_data=arm_data)
+    assets = normalize_posture(summary, arm_data=arm_data)
+    ca_a = next(a for a in assets if a.name == "ca-subnet-a")
+    assert "O07" in ca_a.collected_by
+    assert "C06" in ca_a.collected_by
+    assert any(m["transport"] == "apim_gateway" for m in ca_a.mcp_servers)
+    assert any(k["kind"] == "azure_ai_search" for k in ca_a.knowledge_sources)

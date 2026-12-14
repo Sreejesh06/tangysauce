@@ -52,7 +52,7 @@ def load_env(env_path: Path | None = None) -> None:
             continue
         k, v = line.split("=", 1)
         key = k.strip()
-        if not os.environ.get(key):
+        if key not in os.environ:
             os.environ[key] = v.strip()
 
 
@@ -95,6 +95,11 @@ class ConnectorConfig:
         else:
             scope_mode = "rg"
 
+        if scope_mode in ("rg", "subscription"):
+            effective_subs = (primary_sub,)
+        else:
+            effective_subs = tuple(sub_list)
+
         return cls(
             tenant_id=os.environ["CONNECTOR_TENANT_ID"],
             client_id=os.environ["CONNECTOR_CLIENT_ID"],
@@ -102,7 +107,7 @@ class ConnectorConfig:
             subscription_id=primary_sub,
             resource_group=resource_group,
             location=os.getenv("AZURE_LOCATION", "uaenorth"),
-            subscription_ids=tuple(sub_list),
+            subscription_ids=effective_subs,
             management_group_id=mg_id,
             scope_mode=scope_mode,
         )

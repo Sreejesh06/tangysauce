@@ -9,6 +9,7 @@ into unified `DiscoveredWorkload` objects with reconstructed agent span trees.
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 from models import DiscoveredWorkload, NetworkFlowRecord, TraceExecution
@@ -29,6 +30,51 @@ def _match_key(resource_name: str, mapping: dict[str, list[Any]]) -> list[Any]:
     return out
 
 
+def _match_foundry_projects(acct: dict[str, Any], foundry_projects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    acct_id = str(acct.get("id") or "").strip().lower()
+    acct_name = str(acct.get("name") or "").strip().lower()
+    matched: list[dict[str, Any]] = []
+    for proj in foundry_projects:
+        proj_id = str(proj.get("id") or "").strip().lower()
+        if acct_id and proj_id.startswith(f"{acct_id}/projects/"):
+            matched.append(proj)
+        elif not proj_id and acct_name and str(proj.get("parent_account") or "").strip().lower() == acct_name:
+            matched.append(proj)
+    return matched
+
+
+def _provider_for_ai_account(acct: dict[str, Any]) -> str:
+    cat = str(acct.get("service_category") or "").strip().lower()
+    return {
+        "azure_ai_foundry": "azure.ai.foundry",
+        "azure_openai": "azure.ai.openai",
+        "multi_service_ai": "azure.cognitiveservices",
+        "speech": "azure.ai.speech",
+        "vision": "azure.ai.vision",
+        "language": "azure.ai.language",
+        "document_intelligence": "azure.ai.documentintelligence",
+        "content_safety": "azure.ai.contentsafety",
+    }.get(cat, "azure.ai.openai")
+
+
+def _extract_subnet_key(subnet_id: str) -> tuple[str, str]:
+    """Return `(rg/vnet/subnet, subnet_name)` lowercased from an ARM subnet resource ID."""
+    raw = str(subnet_id or "").strip().lower()
+    if not raw:
+        return "", ""
+    m = re.search(
+        r"/resourcegroups/([^/]+)/providers/microsoft\.network/virtualnetworks/([^/]+)/subnets/([^/]+)",
+        raw,
+    )
+    if m:
+        rg, vnet, subnet = m.group(1), m.group(2), m.group(3)
+        return f"{rg}/{vnet}/{subnet}", subnet
+    if "/subnets/" in raw:
+        name = raw.rsplit("/subnets/", 1)[-1]
+        return name, name
+    return raw, raw
+
+
 def correlate_ai_inventory(
     arm_data: dict[str, Any],
     app_logs: dict[str, Any],
@@ -41,28 +87,50 @@ def correlate_ai_inventory(
     shadow_map: dict[str, list[dict[str, Any]]] = app_logs.get("shadow_http_hits", {})
     console_map: dict[str, list[dict[str, Any]]] = app_logs.get("console_ai_hits", {})
     activity_map: dict[str, dict[str, Any]] = app_logs.get("activity_by_resource", {})
+    apim_llm_summary: list[dict[str, Any]] = app_logs.get("apim_llm_summary", [])
     egress_map: dict[str, list[NetworkFlowRecord]] = net_flows.get("egress_by_workload", {})
     nta_flows: list[NetworkFlowRecord] = net_flows.get("nta_flows", [])
+    azfw_flows: list[NetworkFlowRecord] = net_flows.get("azfw_flows", [])
+    all_net_flows = [*nta_flows, *azfw_flows]
 
-    foundry_projects_by_acct: dict[str, list[dict[str, Any]]] = {}
-    for proj in arm_data.get("foundry_projects", []):
-        parent = str(proj.get("parent_account") or "").strip().lower()
-        if parent:
-            foundry_projects_by_acct.setdefault(parent, []).append(proj)
+    foundry_projects = arm_data.get("foundry_projects", [])
+    apim_gateways = arm_data.get("apim_gateways", [])
+    search_services = arm_data.get("search_services", [])
+    aks_clusters = arm_data.get("aks_clusters", [])
+    container_registries = arm_data.get("container_registries", [])
+    infra_posture = {
+        "apim_gateways": [{"id": g.get("id"), "name": g.get("name"), "gateway_url": g.get("gateway_url")} for g in apim_gateways],
+        "search_services": [{"id": s.get("id"), "name": s.get("name"), "disable_local_auth": s.get("disable_local_auth")} for s in search_services],
+        "aks_clusters": [{"id": a.get("id"), "name": a.get("name"), "private_cluster": a.get("private_cluster")} for a in aks_clusters],
+        "container_registries": [{"id": r.get("id"), "name": r.get("name"), "admin_user_enabled": r.get("admin_user_enabled")} for r in container_registries],
+    }
+    has_infra_posture = any(infra_posture.values())
 
     # 1. Native Azure OpenAI / Cognitive Services accounts
     aoai_metrics = app_logs.get("aoai_metrics", {})
     aoai_diag = app_logs.get("aoai_diag_summary", [])
-    aoai_calls = sum(int(d.get("Calls") or 0) for d in aoai_diag)
+    total_ai_accounts = len(arm_data.get("ai_accounts", []))
 
     for acct in arm_data.get("ai_accounts", []):
+        acct_id_low = str(acct["id"]).lower()
         models = [d["model_name"] for d in acct.get("deployments", [])]
-        matched_projects = foundry_projects_by_acct.get(str(acct["name"]).lower(), [])
-        activity_audit = activity_map.get(str(acct["id"]).lower())
+        matched_projects = _match_foundry_projects(acct, foundry_projects)
+        activity_audit = activity_map.get(acct_id_low)
+
+        acct_diag = [
+            d
+            for d in aoai_diag
+            if (not d.get("_ResourceId") and total_ai_accounts == 1)
+            or str(d.get("_ResourceId") or "").strip().lower() == acct_id_low
+        ]
+        acct_calls = sum(int(d.get("Calls") or 0) for d in acct_diag)
+        has_acct_diag_rows = any(str(d.get("_ResourceId") or "").strip().lower() == acct_id_low for d in aoai_diag)
+        apply_acct_metrics = total_ai_accounts == 1 or has_acct_diag_rows or bool(acct.get("diagnostic_settings_enabled"))
+
         sources = ["ARM Resource Graph"]
         if acct.get("diagnostic_settings_enabled"):
             sources.append("AzureDiagnostics")
-        if aoai_diag:
+        if acct_diag:
             sources.append("AzureMetrics")
         if matched_projects:
             sources.append("Foundry Projects")
@@ -71,13 +139,17 @@ def correlate_ai_inventory(
 
         raw_ev: dict[str, Any] = {
             "arm_account": acct,
-            "azure_diagnostics": aoai_diag[:10],
-            "azure_metrics": aoai_metrics,
+            "azure_diagnostics": acct_diag[:10],
+            "azure_metrics": aoai_metrics if apply_acct_metrics else {},
         }
         if matched_projects:
             raw_ev["foundry_projects"] = matched_projects
         if activity_audit:
             raw_ev["activity_audit"] = activity_audit
+        if apim_llm_summary:
+            raw_ev["apim_llm_summary"] = apim_llm_summary[:10]
+        if has_infra_posture:
+            raw_ev["infra_posture"] = infra_posture
 
         workloads.append(
             DiscoveredWorkload(
@@ -93,12 +165,12 @@ def correlate_ai_inventory(
                 is_shadow_ai=False,
                 discovery_sources=sources,
                 models=models or ["gpt-4.1-mini"],
-                providers=["azure.ai.openai"],
+                providers=[_provider_for_ai_account(acct)],
                 app_insights_enabled=bool(acct.get("diagnostic_settings_enabled")),
                 local_auth_enabled=not bool(acct.get("disable_local_auth", False)),
-                tokens_in_24h=int(aoai_metrics.get("prompt_tokens") or 0),
-                tokens_out_24h=int(aoai_metrics.get("completion_tokens") or 0),
-                call_count_24h=aoai_calls,
+                tokens_in_24h=int(aoai_metrics.get("prompt_tokens") or 0) if apply_acct_metrics else 0,
+                tokens_out_24h=int(aoai_metrics.get("completion_tokens") or 0) if apply_acct_metrics else 0,
+                call_count_24h=acct_calls,
                 raw_evidence=raw_ev,
             )
         )
@@ -188,10 +260,23 @@ def correlate_ai_inventory(
         is_native = any("azure" in p for p in providers_set) and not has_external_ai
         is_shadow = has_external_ai or (not app_insights_ok)
 
-        # Attach VNet NTANetAnalytics flows if workload runs inside VNet subnet
+        # Attach VNet NTANetAnalytics flows matching workload's VNet subnet when known
         combined_flows = list(flows)
-        if app["type"] == "microsoft.app/containerapps" and nta_flows:
-            combined_flows.extend(nta_flows[:4])
+        subnet_key, subnet_name = _extract_subnet_key(str(app.get("vnet_subnet_id") or ""))
+        if app["type"] == "microsoft.app/containerapps" and all_net_flows:
+            if subnet_key:
+                flow_src_ips = {f.src_ip for f in flows if f.src_ip}
+                matched_nta = [
+                    nf
+                    for nf in all_net_flows
+                    if (
+                        (nf.src_subnet and (nf.src_subnet.lower() == subnet_key or nf.src_subnet.lower().endswith(f"/{subnet_name}") or nf.src_subnet.lower() == subnet_name))
+                        or (not nf.src_subnet and (not nf.src_ip or nf.src_ip in flow_src_ips))
+                    )
+                ]
+                combined_flows.extend(matched_nta[:4])
+            else:
+                combined_flows.extend(all_net_flows[:4])
 
         workloads.append(
             DiscoveredWorkload(
@@ -231,6 +316,74 @@ def correlate_ai_inventory(
                     "console_ai_hits": console_hits[:10],
                     "network_flows": [f.model_dump() for f in combined_flows[:10]],
                     **({"activity_audit": activity_audit} if activity_audit else {}),
+                    **({"infra_posture": infra_posture} if has_infra_posture else {}),
+                },
+            )
+        )
+
+    # 3. Azure ML Workspaces & Online Endpoints (ADR-012)
+    for ws in arm_data.get("ml_workspaces", []):
+        ws_id_low = str(ws.get("id") or "").lower()
+        activity_audit = activity_map.get(ws_id_low)
+        ws_sources = ["ARM Resource Graph"]
+        if activity_audit:
+            ws_sources.append("Azure Activity Log")
+        workloads.append(
+            DiscoveredWorkload(
+                id=ws["name"],
+                name=ws["name"],
+                resource_id=ws["id"],
+                resource_type=ws["type"],
+                location=ws.get("location", ""),
+                workload_kind="NATIVE_MODEL_SERVICE",
+                is_agent=False,
+                is_multi_agent=False,
+                is_native_azure_ai=True,
+                is_shadow_ai=False,
+                discovery_sources=ws_sources,
+                models=["azureml-workspace"],
+                providers=["azure.machinelearning"],
+                managed_identity_roles=ws.get("roles", []),
+                app_insights_enabled=True,
+                local_auth_enabled=None,
+                raw_evidence={
+                    "arm_ml_workspace": ws,
+                    **({"activity_audit": activity_audit} if activity_audit else {}),
+                    **({"infra_posture": infra_posture} if has_infra_posture else {}),
+                },
+            )
+        )
+
+    for ep in arm_data.get("ml_endpoints", []):
+        ep_id_low = str(ep.get("id") or "").lower()
+        activity_audit = activity_map.get(ep_id_low)
+        ep_sources = ["ARM Resource Graph"]
+        if activity_audit:
+            ep_sources.append("Azure Activity Log")
+        auth_mode = str(ep.get("auth_mode") or "").lower()
+        local_auth = auth_mode in ("key", "aml_token") if auth_mode else None
+        workloads.append(
+            DiscoveredWorkload(
+                id=ep["name"],
+                name=ep["name"],
+                resource_id=ep["id"],
+                resource_type=ep["type"],
+                location=ep.get("location", ""),
+                workload_kind="NATIVE_MODEL_SERVICE",
+                is_agent=False,
+                is_multi_agent=False,
+                is_native_azure_ai=True,
+                is_shadow_ai=False,
+                discovery_sources=ep_sources,
+                models=[ep["name"]],
+                providers=["azure.machinelearning"],
+                managed_identity_roles=ep.get("roles", []),
+                app_insights_enabled=True,
+                local_auth_enabled=local_auth,
+                raw_evidence={
+                    "arm_ml_endpoint": ep,
+                    **({"activity_audit": activity_audit} if activity_audit else {}),
+                    **({"infra_posture": infra_posture} if has_infra_posture else {}),
                 },
             )
         )

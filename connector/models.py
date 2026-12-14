@@ -59,6 +59,7 @@ class TraceExecution(BaseModel):
 class NetworkFlowRecord(BaseModel):
     timestamp: str = ""
     src_ip: str = ""
+    src_subnet: str = ""
     dst_ip: str = ""
     dst_port: int = 443
     tls_sni: str = ""

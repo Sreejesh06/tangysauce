@@ -23,7 +23,7 @@ from azure.monitor.query import LogsQueryClient
 from collectors.app_log_miner import run_kql
 from config import ConnectorConfig
 from models import NetworkFlowRecord
-from registry import DEFAULT_WORKLOAD_SUBNET_CIDR, get_external_ai_domains
+from registry import DEFAULT_WORKLOAD_SUBNET_CIDR, format_kql_string_list, get_external_ai_domains
 
 
 def _resolve_ai_edge_ips(extra_hosts: list[str]) -> dict[str, list[str]]:
@@ -55,7 +55,9 @@ def mine_network_flows(
     edge_ip_map = _resolve_ai_edge_ips(aoai_hosts)
 
     nta_flows: list[NetworkFlowRecord] = []
+    azfw_flows: list[NetworkFlowRecord] = []
     egress_by_workload: dict[str, list[NetworkFlowRecord]] = {}
+    ext_domains_kql = format_kql_string_list(ext_domains)
 
     for ws_id in workspace_ids:
         if not ws_id:
@@ -83,9 +85,10 @@ def mine_network_flows(
                 NetworkFlowRecord(
                     timestamp=str(row.get("LastSeen", "")),
                     src_ip=str(row.get("SrcIP") or row.get("SrcSubnet") or ""),
+                    src_subnet=str(row.get("SrcSubnet") or ""),
                     dst_ip=dst_ip,
                     dst_port=int(row.get("DestPort") or 443),
-                    tls_sni=", ".join(matched_hosts) if matched_hosts else "external-443",
+                    tls_sni=matched_hosts[0] if matched_hosts else "external-443",
                     bytes_tx=int(row.get("BytesTx") or 0),
                     bytes_rx=int(row.get("BytesRx") or 0),
                     flow_count=int(row.get("FlowCount") or 1),
@@ -93,6 +96,32 @@ def mine_network_flows(
                     is_external_ai=is_ext,
                 )
             )
+
+        # 1b. Azure Firewall Application Rule logs for FQDN-level AI egress
+        if ext_domains_kql:
+            azfw_kql = f"""
+            AZFWApplicationRule
+            | where TimeGenerated > ago(24h)
+            | where Fqdn has_any ({ext_domains_kql}) or TargetUrl has_any ({ext_domains_kql})
+            | project TimeGenerated, SourceIp, Fqdn = tostring(column_ifexists("Fqdn", "")), TargetUrl = tostring(column_ifexists("TargetUrl", "")), Action = tostring(column_ifexists("Action", ""))
+            | order by TimeGenerated desc
+            | take 100
+            """
+            for row in run_kql(client, ws_id, azfw_kql):
+                fqdn = str(row.get("Fqdn") or "").strip().lower()
+                target_url = str(row.get("TargetUrl") or "").strip().lower()
+                matched_dom = next((d for d in ext_domains if d in fqdn or d in target_url), fqdn or "external-ai")
+                azfw_flows.append(
+                    NetworkFlowRecord(
+                        timestamp=str(row.get("TimeGenerated", "")),
+                        src_ip=str(row.get("SourceIp") or ""),
+                        dst_port=443,
+                        tls_sni=matched_dom,
+                        flow_count=1,
+                        source_table="AZFWApplicationRule",
+                        is_external_ai=True,
+                    )
+                )
 
         # 2. Socket / TLS SNI egress records from Container Apps & App Service logs
         ca_egress_kql = """
@@ -145,5 +174,6 @@ def mine_network_flows(
     return {
         "resolved_ai_edge_ips": edge_ip_map,
         "nta_flows": nta_flows,
+        "azfw_flows": azfw_flows,
         "egress_by_workload": egress_by_workload,
     }
