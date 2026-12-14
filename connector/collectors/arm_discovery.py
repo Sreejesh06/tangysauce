@@ -24,9 +24,11 @@ from azure.mgmt.resourcegraph.models import QueryRequest
 from config import ConnectorConfig
 from models import RoleAssignmentInfo
 from registry import (
+    COGNITIVE_SERVICE_KIND_MAP,
     DISCOVERED_ARM_RESOURCE_TYPES,
     KNOWN_ROLE_NAMES,
     PRIVILEGED_ROLES,
+    SECRET_ENV_NAME_PATTERN,
     format_kql_string_list,
 )
 
@@ -34,6 +36,26 @@ from registry import (
 def _parse_rg(resource_id: str) -> str:
     m = re.search(r"/resourceGroups/([^/]+)", resource_id, re.IGNORECASE)
     return m.group(1) if m else ""
+
+
+def _unique_strs(values: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for val in values:
+        clean = str(val or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _extract_system_metadata(row: dict[str, Any]) -> tuple[str, str, str]:
+    sys_data = row.get("systemData") or {}
+    return (
+        str(sys_data.get("createdAt") or ""),
+        str(sys_data.get("lastModifiedAt") or ""),
+        str(sys_data.get("createdBy") or ""),
+    )
 
 
 def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
@@ -48,7 +70,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     kql = f"""
     Resources
     | where type in~ ({arm_type_list})
-    | project id, name, type, location, resourceGroup, kind, sku, identity, tags, properties
+    | project id, name, type, location, resourceGroup, kind, sku, identity, tags, properties, systemData
     """
     resp = rg_client.resources(QueryRequest(subscriptions=[cfg.subscription_id], query=kql))
     rows: list[dict[str, Any]] = list(resp.data or [])
@@ -88,6 +110,13 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     flow_logs: list[dict[str, Any]] = []
     vnets: list[dict[str, Any]] = []
     nsgs: list[dict[str, Any]] = []
+    ml_workspaces: list[dict[str, Any]] = []
+    search_services: list[dict[str, Any]] = []
+    apim_gateways: list[dict[str, Any]] = []
+    aks_clusters: list[dict[str, Any]] = []
+    container_registries: list[dict[str, Any]] = []
+    private_endpoints: list[dict[str, Any]] = []
+    defender_pricings: list[dict[str, Any]] = []
 
     for r in rows:
         rtype = str(r.get("type", "")).lower()
@@ -96,10 +125,15 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         props = r.get("properties") or {}
         identity = r.get("identity") or {}
         principal_id = str(identity.get("principalId") or "")
+        tags = r.get("tags") or {}
+        kind_val = str(r.get("kind") or "")
+        created_at, updated_at, created_by = _extract_system_metadata(r)
 
         if rtype == "microsoft.cognitiveservices/accounts":
             deployments = []
             diag_enabled = False
+            diag_workspace_ids: list[str] = []
+            rai_policies: list[str] = []
             try:
                 for d in cog_client.deployments.list(rg_name, r["name"]):
                     model = getattr(d.properties, "model", None)
@@ -117,17 +151,58 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             except Exception:
                 pass
             try:
+                listed_policies = cog_client.rai_policies.list(rg_name, r["name"])
+                rai_policies = _unique_strs(
+                    [
+                        str(getattr(rp, "name", None) or (rp.get("name") if isinstance(rp, dict) else rp) or "")
+                        for rp in listed_policies
+                    ]
+                )
+            except Exception:
+                rai_policies = []
+            if not rai_policies:
+                rai_policies = _unique_strs([str(d.get("rai_policy") or "") for d in deployments])
+
+            try:
                 diags = list(mon_client.diagnostic_settings.list(rid))
                 diag_enabled = len(diags) > 0
+                diag_workspace_ids = _unique_strs(
+                    [
+                        str(
+                            getattr(d, "workspace_id", None)
+                            or (d.get("workspace_id") if isinstance(d, dict) else "")
+                            or ""
+                        )
+                        for d in diags
+                    ]
+                )
             except Exception:
                 pass
+
+            raw_kind = kind_val or "OpenAI"
+            service_category = COGNITIVE_SERVICE_KIND_MAP.get(raw_kind.lower(), raw_kind.lower())
+            pe_conns: list[dict[str, str]] = []
+            for conn in props.get("privateEndpointConnections") or []:
+                if isinstance(conn, dict):
+                    conn_props = conn.get("properties") or {}
+                    state = conn_props.get("privateLinkServiceConnectionState") or {}
+                    pe_conns.append(
+                        {
+                            "id": str(conn.get("id") or ""),
+                            "name": str(conn.get("name") or ""),
+                            "status": str(state.get("status") or ""),
+                        }
+                    )
+                elif conn:
+                    pe_conns.append({"id": str(conn), "name": "", "status": ""})
 
             ai_accounts.append(
                 {
                     "id": rid,
                     "name": r["name"],
                     "type": rtype,
-                    "kind": r.get("kind", "OpenAI"),
+                    "kind": raw_kind,
+                    "service_category": service_category,
                     "location": r.get("location", ""),
                     "resource_group": rg_name,
                     "endpoint": props.get("endpoint", ""),
@@ -135,44 +210,235 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "public_network_access": props.get("publicNetworkAccess", "Enabled"),
                     "deployments": deployments,
                     "diagnostic_settings_enabled": diag_enabled,
+                    "diagnostic_workspace_ids": diag_workspace_ids,
+                    "rai_policies": rai_policies,
+                    "private_endpoint_connections": pe_conns,
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
                 }
             )
 
         elif rtype in ("microsoft.app/containerapps", "microsoft.web/sites", "microsoft.compute/virtualmachines"):
-            # Inspect container env var NAMES (never secret values) for APM instrumentation check
+            # Inspect container env var NAMES (never secret values) for APM instrumentation & secret ref checks
             env_names: list[str] = []
+            secret_ref_env_names: list[str] = []
+            inline_secret_env_names: list[str] = []
             container_images: list[str] = []
             fqdn = ""
+            ingress_external: bool | None = None
+            vnet_subnet_id = str(
+                props.get("virtualNetworkSubnetId")
+                or ((props.get("configuration") or {}).get("vnetConfiguration") or {}).get("infrastructureSubnetId")
+                or ""
+            )
+
             if rtype == "microsoft.app/containerapps":
-                fqdn = ((props.get("configuration") or {}).get("ingress") or {}).get("fqdn", "")
+                ingress = (props.get("configuration") or {}).get("ingress") or {}
+                fqdn = ingress.get("fqdn", "")
+                if isinstance(ingress, dict) and "external" in ingress:
+                    ingress_external = bool(ingress.get("external"))
                 for c in (props.get("template") or {}).get("containers") or []:
                     container_images.append(str(c.get("image", "")))
                     for ev in c.get("env") or []:
-                        if ev.get("name"):
-                            env_names.append(str(ev["name"]))
+                        ev_name = str(ev.get("name") or "")
+                        if ev_name:
+                            env_names.append(ev_name)
+                            if ev.get("secretRef"):
+                                secret_ref_env_names.append(ev_name)
+                            elif SECRET_ENV_NAME_PATTERN.search(ev_name):
+                                inline_secret_env_names.append(ev_name)
             elif rtype == "microsoft.web/sites":
                 fqdn = props.get("defaultHostName", "")
+                if "publicNetworkAccess" in props:
+                    ingress_external = str(props.get("publicNetworkAccess") or "").lower() != "disabled"
                 linux_fx = ((props.get("siteConfig") or {}).get("linuxFxVersion")) or ""
                 if linux_fx:
                     container_images.append(str(linux_fx))
+                for setting in (props.get("siteConfig") or {}).get("appSettings") or []:
+                    s_name = str(setting.get("name") or "")
+                    if s_name:
+                        env_names.append(s_name)
+                        s_val = str(setting.get("value") or "")
+                        if s_val.startswith("@Microsoft.KeyVault("):
+                            secret_ref_env_names.append(s_name)
+                        elif SECRET_ENV_NAME_PATTERN.search(s_name):
+                            inline_secret_env_names.append(s_name)
 
             compute_apps.append(
                 {
                     "id": rid,
                     "name": r["name"],
                     "type": rtype,
+                    "kind": kind_val,
+                    "is_function_app": "functionapp" in kind_val.lower(),
                     "location": r.get("location", ""),
                     "resource_group": rg_name,
                     "fqdn": fqdn,
-                    "tags": r.get("tags") or {},
+                    "tags": tags,
                     "principal_id": principal_id,
                     "roles": role_by_principal.get(principal_id, []),
                     "env_var_names": env_names,
+                    "secret_ref_env_names": _unique_strs(secret_ref_env_names),
+                    "inline_secret_env_names": _unique_strs(inline_secret_env_names),
                     "container_images": container_images,
                     "has_app_insights_env": (
                         "APPLICATIONINSIGHTS_CONNECTION_STRING" in env_names
                         and "DISABLE_APP_INSIGHTS" not in env_names
                     ),
+                    "ingress_external": ingress_external,
+                    "vnet_subnet_id": vnet_subnet_id,
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.machinelearningservices/workspaces":
+            ml_workspaces.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "kind": kind_val,
+                    "is_foundry": kind_val.lower() in ("hub", "project"),
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "public_network_access": props.get("publicNetworkAccess", "Enabled"),
+                    "hbi_workspace": bool(props.get("hbiWorkspace", False)),
+                    "discovery_url": str(props.get("discoveryUrl") or ""),
+                    "hub_resource_id": str(props.get("hubResourceId") or ""),
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.search/searchservices":
+            search_services.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "public_network_access": props.get("publicNetworkAccess", "Enabled"),
+                    "disable_local_auth": bool(props.get("disableLocalAuth", False)),
+                    "semantic_search": str(props.get("semanticSearch") or ""),
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.apimanagement/service":
+            apim_gateways.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "gateway_url": str(props.get("gatewayUrl") or ""),
+                    "public_network_access": props.get("publicNetworkAccess", "Enabled"),
+                    "virtual_network_type": str(props.get("virtualNetworkType") or "None"),
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.containerservice/managedclusters":
+            aks_clusters.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "kubernetes_version": str(props.get("kubernetesVersion") or ""),
+                    "fqdn": str(props.get("fqdn") or ""),
+                    "private_cluster": bool((props.get("apiServerAccessProfile") or {}).get("enablePrivateCluster", False)),
+                    "oidc_issuer_enabled": bool((props.get("oidcIssuerProfile") or {}).get("enabled", False)),
+                    "workload_identity_enabled": bool(
+                        ((props.get("securityProfile") or {}).get("workloadIdentity") or {}).get("enabled", False)
+                    ),
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.containerregistry/registries":
+            container_registries.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "login_server": str(props.get("loginServer") or ""),
+                    "admin_user_enabled": bool(props.get("adminUserEnabled", False)),
+                    "public_network_access": props.get("publicNetworkAccess", "Enabled"),
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.network/privateendpoints":
+            pe_targets: list[str] = []
+            for conn in (
+                *(props.get("privateLinkServiceConnections") or []),
+                *(props.get("manualPrivateLinkServiceConnections") or []),
+            ):
+                if isinstance(conn, dict):
+                    target_id = str((conn.get("properties") or {}).get("privateLinkServiceId") or "")
+                    if target_id:
+                        pe_targets.append(target_id)
+            private_endpoints.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "subnet_id": str((props.get("subnet") or {}).get("id") or ""),
+                    "target_resource_ids": _unique_strs(pe_targets),
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.security/pricings":
+            defender_pricings.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "pricing_tier": str(props.get("pricingTier") or ""),
+                    "sub_plan": str(props.get("subPlan") or ""),
                 }
             )
 
@@ -217,4 +483,11 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "flow_logs": flow_logs,
         "vnets": vnets,
         "nsgs": nsgs,
+        "ml_workspaces": ml_workspaces,
+        "search_services": search_services,
+        "apim_gateways": apim_gateways,
+        "aks_clusters": aks_clusters,
+        "container_registries": container_registries,
+        "private_endpoints": private_endpoints,
+        "defender_pricings": defender_pricings,
     }

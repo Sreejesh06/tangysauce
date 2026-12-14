@@ -8,6 +8,7 @@ benchmarking (`scan --fail-on CRITICAL`), and serving the local dashboard (`serv
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import threading
@@ -26,6 +27,8 @@ else:
 import auth_verifier  # noqa: E402
 import config  # noqa: E402
 import main as main_mod  # noqa: E402
+from aibom import build_cyclonedx_aibom  # noqa: E402
+from normalizer import build_capabilities_report  # noqa: E402
 from registry import FAIL_ON_THRESHOLDS  # noqa: E402
 
 
@@ -194,6 +197,71 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export(args: argparse.Namespace) -> int:
+    _apply_env_file(args.env_file)
+    try:
+        summary = main_mod.load_or_scan()
+    except KeyError as exc:
+        print(
+            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
+            file=sys.stderr,
+        )
+        return 1
+
+    _, registry_records, assets, passports = main_mod._build_normalized_context(summary)
+    if args.kind == "assets":
+        payload = [a.model_dump() for a in assets]
+    elif args.kind == "passports":
+        payload = [p.model_dump() for p in passports]
+    elif args.kind == "aibom":
+        payload = build_cyclonedx_aibom(summary, assets, passports)
+    else:
+        payload = main_mod._format_registry_response(registry_records)
+
+    payload_json = json.dumps(payload, indent=2)
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(payload_json + "\n", encoding="utf-8")
+
+    print(payload_json)
+    return 0
+
+
+def _cmd_capabilities(args: argparse.Namespace) -> int:
+    _apply_env_file(args.env_file)
+    try:
+        summary = main_mod.load_or_scan()
+    except KeyError as exc:
+        print(
+            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
+            file=sys.stderr,
+        )
+        return 1
+
+    report = build_capabilities_report(summary, arm_data=main_mod._last_arm_data)
+    if args.json:
+        print(report.model_dump_json(indent=2))
+    else:
+        print(f"Connector Version       : {report.connector_version}")
+        print(f"Platform                : {report.platform}")
+        print(
+            f"Reader SP Verified      : {report.identity_posture.get('is_least_privilege_reader')}"
+        )
+        print(
+            f"Supported Methods ({len(report.supported_methods)})  : "
+            + ", ".join(m["code"] for m in report.supported_methods)
+        )
+        print("Azure Surfaces Covered  :")
+        for surf in report.azure_surfaces_covered:
+            state = "active" if surf.get("active_in_scan") else "ready"
+            print(f"  - {surf['surface']} [{state}]")
+        print(f"Framework Pieces ({len(report.framework_pieces)})   :")
+        for piece in report.framework_pieces:
+            print(f"  - {piece['id']}: {piece['name']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aispm",
@@ -253,6 +321,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Open the UI in the default browser after startup",
     )
 
+    p_export = subparsers.add_parser(
+        "export",
+        help="Export normalized Common Assets, AI Passports, CycloneDX 1.7 AI-BOM, or AI Registry JSON",
+    )
+    p_export.add_argument(
+        "--kind",
+        choices=["assets", "passports", "aibom", "registry"],
+        required=True,
+        help="Normalized artifact kind to export",
+    )
+    p_export.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_export.add_argument("--output", default=None, help="Optional path to save exported JSON")
+
+    p_caps = subparsers.add_parser(
+        "capabilities",
+        help="Display connector identity posture, supported discovery methods, Azure surfaces, and framework coverage",
+    )
+    p_caps.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_caps.add_argument("--json", action="store_true", help="Print JSON output")
+
     return parser
 
 
@@ -272,6 +360,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_scan(args)
     if args.command == "serve":
         return _cmd_serve(args)
+    if args.command == "export":
+        return _cmd_export(args)
+    if args.command == "capabilities":
+        return _cmd_capabilities(args)
 
     parser.print_help()
     return 0

@@ -102,6 +102,114 @@ DISCOVERED_ARM_RESOURCE_TYPES: tuple[str, ...] = (
     "microsoft.network/networksecuritygroups",
     "microsoft.network/networkwatchers/flowlogs",
     "microsoft.storage/storageaccounts",
+    "microsoft.search/searchservices",
+    "microsoft.apimanagement/service",
+    "microsoft.containerservice/managedclusters",
+    "microsoft.containerregistry/registries",
+    "microsoft.network/privateendpoints",
+    "microsoft.security/pricings",
+)
+
+COGNITIVE_SERVICE_KIND_MAP: dict[str, str] = {
+    "openai": "azure_openai",
+    "aiservices": "azure_ai_foundry",
+    "cognitiveservices": "multi_service_ai",
+    "speechservices": "speech",
+    "computervision": "vision",
+    "textanalytics": "language",
+    "formrecognizer": "document_intelligence",
+    "contentsafety": "content_safety",
+}
+
+DISCOVERY_METHOD_CATALOG: dict[str, dict[str, str]] = {
+    "R01": {"name": "Cloud Control-Plane Resource Inventory", "surface": "Cloud Control Plane"},
+    "R02": {"name": "AI Service & Model Endpoint Enumeration", "surface": "AI Platforms & Models"},
+    "R03": {"name": "Managed Identity & RBAC Posture Inspection", "surface": "IAM & Identities"},
+    "R04": {"name": "Compute Runtime & Container Inspection", "surface": "Compute & Containers"},
+    "R05": {"name": "Diagnostic Settings & Telemetry Routing", "surface": "Logging & Diagnostics"},
+    "R08": {"name": "OpenTelemetry & Application Trace Mining", "surface": "Application Telemetry"},
+    "R09": {"name": "Container & App Console Log Mining", "surface": "Workload Logs"},
+    "R10": {"name": "Network Flow & AI Egress Inspection", "surface": "Network & Egress"},
+    "R14": {"name": "Control-Plane Activity Audit Mining", "surface": "Audit & Activity Logs"},
+    "O02": {"name": "Agent Execution & Tool Invocation Tracing", "surface": "Agent Runtime"},
+    "O07": {"name": "API Gateway & Inference Proxy Inspection", "surface": "AI & API Gateways"},
+    "O08": {"name": "External AI Gateway Egress Detection", "surface": "Egress & Shadow AI"},
+    "C01": {"name": "IaC & Repository Declaration Matching", "surface": "IaC & Source Control"},
+    "C03": {"name": "Private Endpoint & Network Isolation Check", "surface": "Network Security"},
+    "C04": {"name": "Secret Reference & Credential Hygiene Check", "surface": "Secrets & Credentials"},
+    "C06": {"name": "Cloud Security Posture & Defender Plan Check", "surface": "Cloud Security Posture"},
+}
+
+MODEL_TOKEN_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-oss-20b": (0.10, 0.30),
+    "default": (0.50, 1.50),
+}
+
+
+def _resolve_model_pricing(model_name: str) -> tuple[float, float] | None:
+    """Resolve (input_usd_per_1m, output_usd_per_1m) for a model identifier."""
+    norm = str(model_name or "").strip().lower()
+    if not norm:
+        return None
+    if norm in MODEL_TOKEN_PRICING_USD_PER_1M and norm != "default":
+        return MODEL_TOKEN_PRICING_USD_PER_1M[norm]
+    short = norm.rsplit("/", 1)[-1]
+    if short in MODEL_TOKEN_PRICING_USD_PER_1M and short != "default":
+        return MODEL_TOKEN_PRICING_USD_PER_1M[short]
+    for key in sorted((k for k in MODEL_TOKEN_PRICING_USD_PER_1M if k != "default"), key=len, reverse=True):
+        if key in norm:
+            return MODEL_TOKEN_PRICING_USD_PER_1M[key]
+    return None
+
+
+def estimate_token_cost_usd(models: Iterable[str], tokens_in: int, tokens_out: int) -> float:
+    """Estimate USD cost for input/output tokens using the first recognized model rate."""
+    rate: tuple[float, float] | None = None
+    for model in models or ():
+        rate = _resolve_model_pricing(model)
+        if rate is not None:
+            break
+    if rate is None:
+        rate = MODEL_TOKEN_PRICING_USD_PER_1M["default"]
+    in_rate, out_rate = rate
+    safe_in = max(0, int(tokens_in))
+    safe_out = max(0, int(tokens_out))
+    return round((safe_in / 1_000_000.0) * in_rate + (safe_out / 1_000_000.0) * out_rate, 6)
+
+
+SECRET_ENV_NAME_PATTERN = re.compile(
+    r"(API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY|CLIENT_SECRET)",
+    re.IGNORECASE,
+)
+
+OWNER_TAG_KEYS: tuple[str, ...] = (
+    "owner",
+    "owner_email",
+    "maintainer",
+    "contact",
+    "created_by",
+    "createdby",
+)
+TEAM_TAG_KEYS: tuple[str, ...] = (
+    "team",
+    "project",
+    "department",
+    "cost_center",
+    "costcenter",
+    "bu",
+    "service",
+)
+IAC_TAG_KEYS: tuple[str, ...] = (
+    "iac",
+    "managed_by",
+    "managedby",
+    "terraform",
+    "bicep",
+    "git_repo",
+    "repo",
 )
 
 READER_ROLE_GUID = "acdd72a7-3385-48ef-bd42-f606fba81ae7"

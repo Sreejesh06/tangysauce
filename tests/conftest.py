@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,21 @@ import pytest
 CONNECTOR_DIR = Path(__file__).resolve().parent.parent / "connector"
 if str(CONNECTOR_DIR) not in sys.path:
     sys.path.insert(0, str(CONNECTOR_DIR))
+
+_init_file = CONNECTOR_DIR / "__init__.py"
+if _init_file.is_file():
+    _loaded_pkg = sys.modules.get("azure_aispm")
+    _loaded_path = getattr(_loaded_pkg, "__file__", None) if _loaded_pkg else None
+    if not _loaded_path or Path(_loaded_path).resolve() != _init_file.resolve():
+        _spec = importlib.util.spec_from_file_location(
+            "azure_aispm",
+            _init_file,
+            submodule_search_locations=[str(CONNECTOR_DIR)],
+        )
+        if _spec and _spec.loader:
+            _pkg = importlib.util.module_from_spec(_spec)
+            sys.modules["azure_aispm"] = _pkg
+            _spec.loader.exec_module(_pkg)
 
 from config import ConnectorConfig  # noqa: E402
 from models import (  # noqa: E402

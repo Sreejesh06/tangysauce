@@ -265,7 +265,7 @@ def synthesize_assisted_remediation(
 
     system_prompt = (
         "You are an Azure AI Security Posture Copilot generating Tier 2 advisory remediations "
-        "(similar to Wiz Remediation 2.0 / Defender Security Copilot). "
+        "for Azure AI workloads. "
         "CRITICAL: Commands are advisory only for a human engineer to review and are NEVER auto-executed. "
         "Return ONLY valid JSON with exact concise string keys (`<= 6` lines per snippet): "
         "`rationale`, `azure_cli`, `bicep_patch`, `code_guardrail`, `verification_step`. "

@@ -12,15 +12,19 @@ import os
 import sys
 import threading
 from pathlib import Path
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
+from aibom import build_cyclonedx_aibom
 from analyzer.benchmark_engine import build_posture_summary
 from analyzer.correlator import correlate_ai_inventory
 from analyzer.drift_tracker import compare_posture_snapshots
+from analyzer.policy_engine import PolicyMode, evaluate_runtime_policies
 from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
@@ -28,8 +32,16 @@ from collectors.arm_discovery import discover_control_plane
 from collectors.network_flow_miner import mine_network_flows
 from config import ConnectorConfig, ROOT_DIR
 from history_store import ScanHistoryStore
-from models import AssistedRemediationRequest, PostureSummary
+from models import AssistedRemediationRequest, PostureDriftReport, PostureSummary
+from normalizer import (
+    AIPassport,
+    CommonAssetRecord,
+    build_capabilities_report,
+    build_passports,
+    normalize_posture,
+)
 from registry import WORKLOAD_ENV_HINTS
+from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest
 
 app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0")
 app.add_middleware(
@@ -43,7 +55,14 @@ WORKLOAD_HINTS = WORKLOAD_ENV_HINTS
 
 _scan_lock = threading.Lock()
 _live_posture: PostureSummary | None = None
+_last_arm_data: dict[str, Any] | None = None
 _history_store = ScanHistoryStore()
+_registry_store = AIRegistryStore()
+
+
+class PolicyEvalRequest(BaseModel):
+    mode: PolicyMode = "merged"
+    client_policy: str | dict[str, Any] | None = None
 
 
 def get_history_store() -> ScanHistoryStore:
@@ -51,12 +70,18 @@ def get_history_store() -> ScanHistoryStore:
     return getattr(app.state, "history_store", None) or _history_store
 
 
+def get_registry_store() -> AIRegistryStore:
+    """Return app-scoped AI registry store if injected (e.g., tests), else default store."""
+    return getattr(app.state, "registry_store", None) or _registry_store
+
+
 def _execute_live_scan_unlocked() -> PostureSummary:
     """Run full 3-stage crawl using ONLY the Reader Service Principal."""
-    global _live_posture
+    global _live_posture, _last_arm_data
     cfg = ConnectorConfig.from_env()
     identity = verify_reader_only_access(cfg)
     arm_data = discover_control_plane(cfg)
+    _last_arm_data = arm_data
     ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
     aoai_hosts = [
         acct.get("endpoint", "").replace("https://", "").rstrip("/")
@@ -207,6 +232,171 @@ def get_posture_drift(
         baseline_scan_id=latest[1][0].scan_id,
         total_scans_recorded=total_recorded,
     ).model_dump()
+
+
+def _resolve_drift_for_summary(summary: PostureSummary) -> PostureDriftReport:
+    store = get_history_store()
+    latest = store.get_latest_two()
+    total_recorded = store.count_scans()
+    if not latest:
+        return compare_posture_snapshots(
+            summary,
+            None,
+            total_scans_recorded=max(1, total_recorded),
+        )
+    if len(latest) == 1:
+        same_snapshot = latest[0][1].scanned_at == summary.scanned_at
+        return compare_posture_snapshots(
+            summary,
+            None if same_snapshot else latest[0][1],
+            current_scan_id=latest[0][0].scan_id if same_snapshot else None,
+            baseline_scan_id=None if same_snapshot else latest[0][0].scan_id,
+            total_scans_recorded=total_recorded,
+        )
+    return compare_posture_snapshots(
+        latest[0][1],
+        latest[1][1],
+        current_scan_id=latest[0][0].scan_id,
+        baseline_scan_id=latest[1][0].scan_id,
+        total_scans_recorded=total_recorded,
+    )
+
+
+def _build_normalized_context(
+    summary: PostureSummary,
+) -> tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]]:
+    """Resolve drift, Step-2 registry records, 34-field Common Assets, and 11-section AI Passports."""
+    drift = _resolve_drift_for_summary(summary)
+    registry_records = get_registry_store().reconcile_posture(summary)
+    assets = normalize_posture(
+        summary,
+        drift=drift,
+        registry_records=registry_records,
+        arm_data=_last_arm_data,
+    )
+    passports = build_passports(summary, assets, registry_records=registry_records)
+    return drift, registry_records, assets, passports
+
+
+def _format_registry_response(records: list[RegistryRecord]) -> dict[str, Any]:
+    return {
+        "summary": {
+            "total": len(records),
+            "approved_count": sum(1 for r in records if r.validation_status == "APPROVED_AI"),
+            "shadow_count": sum(1 for r in records if r.validation_status == "SHADOW_AI"),
+            "retired_count": sum(1 for r in records if r.validation_status == "RETIRED"),
+            "sla_overdue_count": sum(1 for r in records if r.is_sla_overdue),
+        },
+        "records": [r.model_dump() for r in records],
+    }
+
+
+def _load_recent_history_scans(limit: int = 10) -> list[PostureSummary]:
+    store = get_history_store()
+    scans: list[PostureSummary] = []
+    for meta in store.list_scans(limit=limit):
+        pair = store.get_scan(meta.scan_id)
+        if pair is not None:
+            scans.append(pair[1])
+    return scans
+
+
+def _evaluate_policies_for_posture(
+    mode: PolicyMode,
+    client_policy: str | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    summary = load_or_scan()
+    registry_records = get_registry_store().reconcile_posture(summary)
+    history_scans = _load_recent_history_scans(limit=10)
+    return evaluate_runtime_policies(
+        summary,
+        history_scans=history_scans,
+        mode=mode,
+        client_policy=client_policy,
+        registry_records=registry_records,
+    )
+
+
+@app.get("/api/assets")
+def list_normalized_assets() -> list[dict]:
+    summary = load_or_scan()
+    _, _, assets, _ = _build_normalized_context(summary)
+    return [a.model_dump() for a in assets]
+
+
+@app.get("/api/assets/{asset_id}")
+def get_normalized_asset(asset_id: str) -> dict:
+    summary = load_or_scan()
+    _, _, assets, _ = _build_normalized_context(summary)
+    for asset in assets:
+        if (
+            asset.asset_id == asset_id
+            or asset.name == asset_id
+            or asset.asset_id.endswith(f":{asset_id}")
+        ):
+            return asset.model_dump()
+    raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found")
+
+
+@app.get("/api/passports")
+def list_ai_passports() -> list[dict]:
+    summary = load_or_scan()
+    _, _, _, passports = _build_normalized_context(summary)
+    return [p.model_dump() for p in passports]
+
+
+@app.get("/api/passports/{workload_id}")
+def get_ai_passport(workload_id: str) -> dict:
+    summary = load_or_scan()
+    _, _, _, passports = _build_normalized_context(summary)
+    for passport in passports:
+        if (
+            passport.workload_id == workload_id
+            or passport.asset_id == workload_id
+            or passport.passport_id == workload_id
+        ):
+            return passport.model_dump()
+    raise HTTPException(status_code=404, detail=f"Passport {workload_id} not found")
+
+
+@app.get("/api/aibom")
+def get_cyclonedx_aibom() -> dict:
+    summary = load_or_scan()
+    _, _, assets, passports = _build_normalized_context(summary)
+    return build_cyclonedx_aibom(summary, assets, passports)
+
+
+@app.get("/api/registry")
+def get_ai_registry() -> dict:
+    summary = load_or_scan()
+    records = get_registry_store().reconcile_posture(summary)
+    return _format_registry_response(records)
+
+
+@app.post("/api/registry/{workload_id}/triage")
+def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) -> dict:
+    summary = load_or_scan()
+    try:
+        record = get_registry_store().apply_triage(workload_id, req, summary)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return record.model_dump()
+
+
+@app.get("/api/capabilities")
+def get_connector_capabilities() -> dict:
+    summary = load_or_scan()
+    return build_capabilities_report(summary, arm_data=_last_arm_data).model_dump()
+
+
+@app.get("/api/policies/evaluate")
+def evaluate_policies_get(mode: Literal["default", "client", "merged"] = "merged") -> dict:
+    return _evaluate_policies_for_posture(mode=mode)
+
+
+@app.post("/api/policies/evaluate")
+def evaluate_policies_post(req: PolicyEvalRequest) -> dict:
+    return _evaluate_policies_for_posture(mode=req.mode, client_policy=req.client_policy)
 
 
 @app.get("/api/testcases")
