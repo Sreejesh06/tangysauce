@@ -57,6 +57,34 @@ def _provider_for_ai_account(acct: dict[str, Any]) -> str:
     }.get(cat, "azure.ai.openai")
 
 
+def _extract_sub_and_rg(resource_id: str) -> tuple[str, str]:
+    rid = str(resource_id or "")
+    sub_m = re.search(r"/subscriptions/([^/]+)", rid, re.IGNORECASE)
+    rg_m = re.search(r"/resourcegroups/([^/]+)", rid, re.IGNORECASE)
+    return (sub_m.group(1).lower() if sub_m else "", rg_m.group(1).lower() if rg_m else "")
+
+
+def _unique_workload_id(
+    raw_name: str,
+    resource_id: str,
+    name_counts: dict[str, int],
+    used_ids: set[str],
+) -> str:
+    if name_counts.get(raw_name, 0) <= 1 and raw_name not in used_ids:
+        used_ids.add(raw_name)
+        return raw_name
+    sub_id, rg_name = _extract_sub_and_rg(resource_id)
+    parts = [p for p in (sub_id[:8], rg_name, raw_name) if p]
+    candidate = "-".join(parts) if parts else raw_name
+    if candidate in used_ids:
+        idx = 2
+        while f"{candidate}-{idx}" in used_ids:
+            idx += 1
+        candidate = f"{candidate}-{idx}"
+    used_ids.add(candidate)
+    return candidate
+
+
 def _extract_subnet_key(subnet_id: str) -> tuple[str, str]:
     """Return `(rg/vnet/subnet, subnet_name)` lowercased from an ARM subnet resource ID."""
     raw = str(subnet_id or "").strip().lower()
@@ -94,17 +122,14 @@ def correlate_ai_inventory(
     all_net_flows = [*nta_flows, *azfw_flows]
 
     foundry_projects = arm_data.get("foundry_projects", [])
-    apim_gateways = arm_data.get("apim_gateways", [])
-    search_services = arm_data.get("search_services", [])
-    aks_clusters = arm_data.get("aks_clusters", [])
-    container_registries = arm_data.get("container_registries", [])
-    infra_posture = {
-        "apim_gateways": [{"id": g.get("id"), "name": g.get("name"), "gateway_url": g.get("gateway_url")} for g in apim_gateways],
-        "search_services": [{"id": s.get("id"), "name": s.get("name"), "disable_local_auth": s.get("disable_local_auth")} for s in search_services],
-        "aks_clusters": [{"id": a.get("id"), "name": a.get("name"), "private_cluster": a.get("private_cluster")} for a in aks_clusters],
-        "container_registries": [{"id": r.get("id"), "name": r.get("name"), "admin_user_enabled": r.get("admin_user_enabled")} for r in container_registries],
-    }
-    has_infra_posture = any(infra_posture.values())
+
+    name_counts: dict[str, int] = {}
+    for group_key in ("ai_accounts", "compute_apps", "ml_workspaces", "ml_endpoints"):
+        for item in arm_data.get(group_key, []):
+            nm = str(item.get("name") or "")
+            if nm:
+                name_counts[nm] = name_counts.get(nm, 0) + 1
+    used_ids: set[str] = set()
 
     # 1. Native Azure OpenAI / Cognitive Services accounts
     aoai_metrics = app_logs.get("aoai_metrics", {})
@@ -113,6 +138,7 @@ def correlate_ai_inventory(
 
     for acct in arm_data.get("ai_accounts", []):
         acct_id_low = str(acct["id"]).lower()
+        wl_id = _unique_workload_id(acct["name"], acct["id"], name_counts, used_ids)
         models = [d["model_name"] for d in acct.get("deployments", [])]
         matched_projects = _match_foundry_projects(acct, foundry_projects)
         activity_audit = activity_map.get(acct_id_low)
@@ -147,13 +173,18 @@ def correlate_ai_inventory(
         if activity_audit:
             raw_ev["activity_audit"] = activity_audit
         if apim_llm_summary:
-            raw_ev["apim_llm_summary"] = apim_llm_summary[:10]
-        if has_infra_posture:
-            raw_ev["infra_posture"] = infra_posture
+            matched_apim = [
+                row
+                for row in apim_llm_summary
+                if not row.get("ResourceId")
+                or _extract_sub_and_rg(str(row.get("ResourceId") or "")) == _extract_sub_and_rg(acct["id"])
+            ]
+            if matched_apim:
+                raw_ev["apim_llm_summary"] = matched_apim[:10]
 
         workloads.append(
             DiscoveredWorkload(
-                id=acct["name"],
+                id=wl_id,
                 name=acct["name"],
                 resource_id=acct["id"],
                 resource_type=acct["type"],
@@ -278,9 +309,11 @@ def correlate_ai_inventory(
             else:
                 combined_flows.extend(all_net_flows[:4])
 
+        wl_id = _unique_workload_id(name, app["id"], name_counts, used_ids)
+
         workloads.append(
             DiscoveredWorkload(
-                id=name,
+                id=wl_id,
                 name=name,
                 resource_id=app["id"],
                 resource_type=app["type"],
@@ -306,17 +339,32 @@ def correlate_ai_inventory(
                 raw_evidence={
                     "arm_compute": {
                         "id": app["id"],
+                        "name": name,
                         "type": app["type"],
+                        "kind": app.get("kind", ""),
+                        "is_function_app": bool(app.get("is_function_app", False)),
+                        "location": app.get("location", ""),
+                        "resource_group": app.get("resource_group", ""),
                         "fqdn": app.get("fqdn"),
+                        "tags": app.get("tags") or {},
                         "principal_id": app.get("principal_id"),
-                        "env_var_names": app.get("env_var_names"),
                         "roles": [r.model_dump() for r in app.get("roles", [])],
+                        "env_var_names": app.get("env_var_names") or [],
+                        "secret_ref_env_names": app.get("secret_ref_env_names") or [],
+                        "inline_secret_env_names": app.get("inline_secret_env_names") or [],
+                        "container_images": app.get("container_images") or [],
+                        "has_app_insights_env": bool(app.get("has_app_insights_env", False)),
+                        "ingress_external": app.get("ingress_external"),
+                        "vnet_subnet_id": app.get("vnet_subnet_id", ""),
+                        "provisioning_state": app.get("provisioning_state", ""),
+                        "created_at": app.get("created_at", ""),
+                        "updated_at": app.get("updated_at", ""),
+                        "created_by": app.get("created_by", ""),
                     },
                     "shadow_http_hits": shadow_hits[:10],
                     "console_ai_hits": console_hits[:10],
                     "network_flows": [f.model_dump() for f in combined_flows[:10]],
                     **({"activity_audit": activity_audit} if activity_audit else {}),
-                    **({"infra_posture": infra_posture} if has_infra_posture else {}),
                 },
             )
         )
@@ -324,13 +372,14 @@ def correlate_ai_inventory(
     # 3. Azure ML Workspaces & Online Endpoints (ADR-012)
     for ws in arm_data.get("ml_workspaces", []):
         ws_id_low = str(ws.get("id") or "").lower()
+        wl_id = _unique_workload_id(ws["name"], ws["id"], name_counts, used_ids)
         activity_audit = activity_map.get(ws_id_low)
         ws_sources = ["ARM Resource Graph"]
         if activity_audit:
             ws_sources.append("Azure Activity Log")
         workloads.append(
             DiscoveredWorkload(
-                id=ws["name"],
+                id=wl_id,
                 name=ws["name"],
                 resource_id=ws["id"],
                 resource_type=ws["type"],
@@ -349,13 +398,13 @@ def correlate_ai_inventory(
                 raw_evidence={
                     "arm_ml_workspace": ws,
                     **({"activity_audit": activity_audit} if activity_audit else {}),
-                    **({"infra_posture": infra_posture} if has_infra_posture else {}),
                 },
             )
         )
 
     for ep in arm_data.get("ml_endpoints", []):
         ep_id_low = str(ep.get("id") or "").lower()
+        wl_id = _unique_workload_id(ep["name"], ep["id"], name_counts, used_ids)
         activity_audit = activity_map.get(ep_id_low)
         ep_sources = ["ARM Resource Graph"]
         if activity_audit:
@@ -364,7 +413,7 @@ def correlate_ai_inventory(
         local_auth = auth_mode in ("key", "aml_token") if auth_mode else None
         workloads.append(
             DiscoveredWorkload(
-                id=ep["name"],
+                id=wl_id,
                 name=ep["name"],
                 resource_id=ep["id"],
                 resource_type=ep["type"],
@@ -383,7 +432,6 @@ def correlate_ai_inventory(
                 raw_evidence={
                     "arm_ml_endpoint": ep,
                     **({"activity_audit": activity_audit} if activity_audit else {}),
-                    **({"infra_posture": infra_posture} if has_infra_posture else {}),
                 },
             )
         )

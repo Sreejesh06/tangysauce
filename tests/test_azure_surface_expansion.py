@@ -70,7 +70,7 @@ def test_registry_expansion_constants_and_token_cost(tmp_path, monkeypatch):
     }
 
     expected_codes = {
-        "R01", "R02", "R03", "R04", "R05", "R08", "R09", "R10", "R14",
+        "R01", "R02", "R03", "R04", "R05", "R08", "R09", "R10", "R12", "R14",
         "O02", "O07", "O08", "C01", "C03", "C04", "C06",
     }
     assert set(DISCOVERY_METHOD_CATALOG.keys()) == expected_codes
@@ -666,7 +666,7 @@ def test_adr003_activity_logs_rest_api_primary_and_correlator_wiring(monkeypatch
     assets = normalize_posture(summary, arm_data=arm_data)
     assert assets[0].owner == "rest-operator@example.com"
     assert assets[0].last_activity == "2026-12-13T11:00:00Z"
-    assert "R14" in assets[0].collected_by
+    assert "R05" in assets[0].collected_by
     assert workloads[0].providers == ["azure.ai.openai"]
 
 
@@ -911,7 +911,18 @@ def test_adr012_ml_endpoints_subnet_flows_func_azfw_and_infra_wiring(monkeypatch
                     "ingress": {"fqdn": "ca-subnet-a.azurecontainerapps.io", "external": True},
                     "vnetConfiguration": {"infrastructureSubnetId": f"{sub_prefix}/providers/Microsoft.Network/virtualNetworks/vnet1/subnets/snet-a"},
                 },
-                "template": {"containers": [{"image": "img:1", "env": [{"name": "APPLICATIONINSIGHTS_CONNECTION_STRING", "value": "x"}]}]},
+                "template": {
+                    "containers": [
+                        {
+                            "image": "img:1",
+                            "env": [
+                                {"name": "APPLICATIONINSIGHTS_CONNECTION_STRING", "value": "x"},
+                                {"name": "AZURE_SEARCH_ENDPOINT", "value": "https://srch-01.search.windows.net"},
+                                {"name": "APIM_GATEWAY_URL", "value": "https://apim-mcp-gw.azure-api.net/mcp"},
+                            ],
+                        }
+                    ]
+                },
             },
             "systemData": {},
         },
@@ -929,7 +940,16 @@ def test_adr012_ml_endpoints_subnet_flows_func_azfw_and_infra_wiring(monkeypatch
                     "ingress": {"fqdn": "ca-subnet-b.azurecontainerapps.io", "external": True},
                     "vnetConfiguration": {"infrastructureSubnetId": f"{sub_prefix}/providers/Microsoft.Network/virtualNetworks/vnet1/subnets/snet-b"},
                 },
-                "template": {"containers": [{"image": "img:1", "env": [{"name": "APPLICATIONINSIGHTS_CONNECTION_STRING", "value": "x"}]}]},
+                "template": {
+                    "containers": [
+                        {
+                            "image": "img:1",
+                            "env": [
+                                {"name": "APPLICATIONINSIGHTS_CONNECTION_STRING", "value": "x"},
+                            ],
+                        }
+                    ]
+                },
             },
             "systemData": {},
         },
@@ -1038,7 +1058,12 @@ def test_adr012_ml_endpoints_subnet_flows_func_azfw_and_infra_wiring(monkeypatch
     summary = build_posture_summary(sample_config, sample_identity, workloads, arm_data=arm_data)
     assets = normalize_posture(summary, arm_data=arm_data)
     ca_a = next(a for a in assets if a.name == "ca-subnet-a")
+    ca_b = next(a for a in assets if a.name == "ca-subnet-b")
     assert "O07" in ca_a.collected_by
+    assert "R12" in ca_a.collected_by
     assert "C06" in ca_a.collected_by
-    assert any(m["transport"] == "apim_gateway" for m in ca_a.mcp_servers)
-    assert any(k["kind"] == "azure_ai_search" for k in ca_a.knowledge_sources)
+    assert any(m.transport == "apim_gateway" for m in ca_a.mcp_servers)
+    assert any(k.kind == "azure_ai_search" for k in ca_a.knowledge_sources)
+    assert "O07" not in ca_b.collected_by
+    assert ca_b.mcp_servers == []
+    assert ca_b.knowledge_sources == []

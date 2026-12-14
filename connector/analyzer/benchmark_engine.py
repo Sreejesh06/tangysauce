@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 from config import ConnectorConfig
@@ -84,6 +85,7 @@ def evaluate_workload(
     *,
     aoai_account_name: str = "",
     nsg_name: str = "",
+    ext_domains: tuple[str, ...] | None = None,
 ) -> DiscoveredWorkload:
     """Apply deterministic rules to score a workload and separate indicators vs. observed events."""
     findings: list[BenchmarkFinding] = []
@@ -103,7 +105,7 @@ def evaluate_workload(
     is_web_app = w.resource_type.lower() == "microsoft.web/sites"
 
     # R1: Indirect Prompt Injection & Goal Hijack Indicator
-    ext_domains = get_external_ai_domains()
+    ext_domains = ext_domains if ext_domains is not None else get_external_ai_domains()
     injection_hits = sorted({m.group(0) for m in INJECTION_PATTERN.finditer(combined_text)})
     has_high_impact_tools = w.is_agent and any(t in w.tools_observed for t in HIGH_IMPACT_AGENT_TOOLS)
     if injection_hits or has_high_impact_tools:
@@ -480,9 +482,14 @@ def _cap_risk_level(child_risk: str, parent_risk: str) -> str:
     return child_risk
 
 
-def _assess_sub_agent(w: DiscoveredWorkload, ag: str) -> tuple[str, str]:
+def _assess_sub_agent(
+    w: DiscoveredWorkload,
+    ag: str,
+    *,
+    ext_domains: tuple[str, ...] | None = None,
+) -> tuple[str, str]:
     """Compute per-agent risk level and concise role subtitle from its own trace spans."""
-    ext_domains = get_external_ai_domains()
+    ext_domains = ext_domains if ext_domains is not None else get_external_ai_domains()
     ag_spans = [sp for tr in w.traces for sp in tr.spans if sp.agent_name == ag]
     ag_tools = sorted({sp.tool_name for sp in ag_spans if sp.tool_name})
     ag_ext_hosts = sorted(
@@ -518,8 +525,11 @@ def _assess_sub_agent(w: DiscoveredWorkload, ag: str) -> tuple[str, str]:
 def _build_topology_graph(
     cfg: ConnectorConfig,
     scored: list[DiscoveredWorkload],
+    *,
+    ext_domains: tuple[str, ...] | None = None,
 ) -> tuple[list[GraphNode], list[GraphEdge]]:
     """Build causal AI blast-radius topology strictly from live traces, flows, and RBAC."""
+    ext_domains = ext_domains if ext_domains is not None else get_external_ai_domains()
     nodes: list[GraphNode] = [
         GraphNode(
             id="sub-root",
@@ -531,6 +541,7 @@ def _build_topology_graph(
     ]
     seen_nodes = {"sub-root"}
     edge_map: dict[tuple[str, str, str], GraphEdge] = {}
+    incoming_by_target: dict[str, set[str]] = {}
 
     def add_node(node: GraphNode) -> None:
         if node.id not in seen_nodes:
@@ -545,6 +556,7 @@ def _build_topology_graph(
                 edge_map[key] = GraphEdge(source=source, target=target, label=label, risky=True)
             return
         edge_map[key] = GraphEdge(source=source, target=target, label=label, risky=risky)
+        incoming_by_target.setdefault(target, set()).add(source)
 
     for w in scored:
         cat = "native_ai" if w.workload_kind == "NATIVE_MODEL_SERVICE" else "compute"
@@ -563,7 +575,7 @@ def _build_topology_graph(
         ordered_agents = _order_sub_agents(w)
         sub_agent_set = set(ordered_agents)
         for ag in ordered_agents:
-            ag_risk, ag_subtitle = _assess_sub_agent(w, ag)
+            ag_risk, ag_subtitle = _assess_sub_agent(w, ag, ext_domains=ext_domains)
             add_node(
                 GraphNode(
                     id=f"{w.id}::{ag}",
@@ -600,10 +612,9 @@ def _build_topology_graph(
                     add_edge(f"{w.id}::{sp.handoff_from}", f"{w.id}::{sp.agent_name}", "handoff", True)
 
         valid_sources = {w.id} | {f"{w.id}::{other}" for other in ordered_agents}
-        agents_with_incoming = {edge.target for edge in edge_map.values() if edge.source in valid_sources}
         for ag in ordered_agents:
             ag_id = f"{w.id}::{ag}"
-            if ag_id not in agents_with_incoming:
+            if not (incoming_by_target.get(ag_id, set()) & valid_sources):
                 add_edge(w.id, ag_id, "invoke_agent", w.risk_score >= 60)
 
         # Tool nodes & caller-attributed edges
@@ -623,7 +634,6 @@ def _build_topology_graph(
                 add_edge(w.id, t_id, "execute_tool", True)
 
         # Shared external shadow AI egress hosts & caller-attributed edges
-        ext_domains = get_external_ai_domains()
         for host in w.network_egress_hosts:
             if not any(d in host for d in ext_domains):
                 continue
@@ -686,12 +696,14 @@ def build_posture_summary(
         )
     nsg_name = str(nsgs[0].get("name") or "") if nsgs else ""
 
+    ext_domains = get_external_ai_domains()
     scored = [
         evaluate_workload(
             w,
             cfg.resource_group,
             aoai_account_name=aoai_account_name,
             nsg_name=nsg_name,
+            ext_domains=ext_domains,
         )
         for w in workloads
     ]
@@ -706,7 +718,8 @@ def build_posture_summary(
     ):
         for cid, cname in catalog:
             failing = sorted({w.name for w in scored for f in w.findings if not f.passed and cid in getattr(f, attr)})
-            passing = [w.name for w in scored if w.name not in failing and w.workload_kind != "NATIVE_MODEL_SERVICE"]
+            failing_set = set(failing)
+            passing = [w.name for w in scored if w.name not in failing_set and w.workload_kind != "NATIVE_MODEL_SERVICE"]
             status = "FAIL" if failing else "PASS"
             matrix.append(
                 FrameworkControlStatus(
@@ -720,7 +733,7 @@ def build_posture_summary(
             )
 
     # Build Blast-Radius Topology Graph
-    nodes, edges = _build_topology_graph(cfg, scored)
+    nodes, edges = _build_topology_graph(cfg, scored, ext_domains=ext_domains)
 
     total_tokens = sum(w.tokens_in_24h + w.tokens_out_24h for w in scored)
     ext_bytes = sum(f.bytes_tx + f.bytes_rx for w in scored for f in w.network_flows if f.is_external_ai)

@@ -39,14 +39,15 @@ _FALLBACK_SECRET_ENV_RE = re.compile(
 
 _FALLBACK_METHOD_CATALOG: dict[str, dict[str, str]] = {
     "R01": {"name": "Cloud Control-Plane Resource Inventory", "surface": "Cloud Control Plane"},
-    "R02": {"name": "AI Service & Model Endpoint Enumeration", "surface": "AI Platforms & Models"},
-    "R03": {"name": "Managed Identity & RBAC Posture Inspection", "surface": "IAM & Identities"},
-    "R04": {"name": "Compute Runtime & Container Inspection", "surface": "Compute & Containers"},
-    "R05": {"name": "Diagnostic Settings & Telemetry Routing", "surface": "Logging & Diagnostics"},
-    "R08": {"name": "OpenTelemetry & Application Trace Mining", "surface": "Application Telemetry"},
-    "R09": {"name": "Container & App Console Log Mining", "surface": "Workload Logs"},
+    "R02": {"name": "IaC, Repo & Configuration Inspection", "surface": "IaC & Configuration"},
+    "R03": {"name": "Container Registry, Image & SBOM Inspection", "surface": "Supply Chain & Containers"},
+    "R04": {"name": "Managed Identity & RBAC Posture Inspection", "surface": "IAM & Identities"},
+    "R05": {"name": "Control-Plane Activity & Audit Log Mining", "surface": "Audit & Activity Logs"},
+    "R08": {"name": "Security Posture, APIM & Firewall Inspection", "surface": "Security & Gateways"},
+    "R09": {"name": "OpenTelemetry & Application Trace Mining", "surface": "Application Telemetry"},
     "R10": {"name": "Network Flow & AI Egress Inspection", "surface": "Network & Egress"},
-    "R14": {"name": "Control-Plane Activity Audit Mining", "surface": "Audit & Activity Logs"},
+    "R12": {"name": "MCP Server & Tool Endpoint Discovery", "surface": "Agent Tools & MCP"},
+    "R14": {"name": "Invocation, Diagnostic & Console Logging", "surface": "Logging & Diagnostics"},
     "O02": {"name": "Agent Execution & Tool Invocation Tracing", "surface": "Agent Runtime"},
     "O07": {"name": "API Gateway & Inference Proxy Inspection", "surface": "AI & API Gateways"},
     "O08": {"name": "External AI Gateway Egress Detection", "surface": "Egress & Shadow AI"},
@@ -76,10 +77,82 @@ class FieldProvenance(BaseModel):
     confidence: Literal["high", "medium", "low"]
 
 
+class ModelAsset(BaseModel):
+    name: str
+    provider: str = "unknown"
+    deployment_source: str = "telemetry"
+    version: str | None = None
+
+
+class ToolAsset(BaseModel):
+    name: str
+    call_count: int = 1
+    risk_category: Literal["high", "standard"] = "standard"
+
+
+class McpServerAsset(BaseModel):
+    name: str
+    transport: str = "unknown"
+    verified: bool = False
+
+
+class KnowledgeSourceAsset(BaseModel):
+    name: str
+    kind: str
+    role: str | None = None
+
+
+class CredentialRefAsset(BaseModel):
+    kind: str
+    role_name: str | None = None
+    role_guid: str | None = None
+    scope: str | None = None
+    is_privileged: bool | None = None
+    enabled: bool | None = None
+    env_name: str | None = None
+
+
+class NetworkPlacement(BaseModel):
+    fqdn: str = ""
+    vnet_subnet_id: str = ""
+    private_endpoints: list[dict[str, Any]] = Field(default_factory=list)
+    egress_hosts: list[str] = Field(default_factory=list)
+    external_egress_bytes_24h: int = 0
+
+
+class InvocationLogging(BaseModel):
+    app_insights_enabled: bool = False
+    diagnostic_settings_enabled: bool = False
+    sources: list[str] = Field(default_factory=list)
+    tokens_in_24h: int = 0
+    tokens_out_24h: int = 0
+    call_count_24h: int = 0
+
+
+class IaCSource(BaseModel):
+    iac_matched: bool = False
+    source: str = ""
+    template_name: str = ""
+    resource_type: str = ""
+
+
+class ChangeEvent(BaseModel):
+    has_drift: bool = False
+    drift_status: str = "NO_BASELINE"
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class CommonAssetRecord(BaseModel):
     # Identity
     asset_id: str
-    asset_type: str
+    asset_type: Literal[
+        "model_service",
+        "multi_agent_system",
+        "ai_agent",
+        "stealth_shadow_llm",
+        "llm_application",
+        "ai_workload",
+    ] = "ai_workload"
     platform: str = "azure"
     tenant_ref: str
     name: str
@@ -92,23 +165,23 @@ class CommonAssetRecord(BaseModel):
     status: Literal["retired", "active"] = "active"
     last_activity: str | None = None
     # AI Content
-    models: list[dict[str, Any]] = Field(default_factory=list)
-    tools: list[dict[str, Any]] = Field(default_factory=list)
-    mcp_servers: list[dict[str, Any]] = Field(default_factory=list)
-    knowledge_sources: list[dict[str, Any]] = Field(default_factory=list)
+    models: list[ModelAsset] = Field(default_factory=list)
+    tools: list[ToolAsset] = Field(default_factory=list)
+    mcp_servers: list[McpServerAsset] = Field(default_factory=list)
+    knowledge_sources: list[KnowledgeSourceAsset] = Field(default_factory=list)
     prompts_ref: str
     # Access
-    credential_refs: list[dict[str, Any]] = Field(default_factory=list)
+    credential_refs: list[CredentialRefAsset] = Field(default_factory=list)
     embedded_secret_flag: bool = False
     embedded_secret_locations: list[str] = Field(default_factory=list)
     data_reach: list[str] = Field(default_factory=list)
     exposure: Literal["public_endpoint", "internal_vnet", "managed_service"] = "public_endpoint"
     # Cloud
     region_or_location: str
-    network_placement: dict[str, Any] = Field(default_factory=dict)
+    network_placement: NetworkPlacement = Field(default_factory=NetworkPlacement)
     guardrails_attached: list[dict[str, str]] = Field(default_factory=list)
-    invocation_logging: dict[str, Any] = Field(default_factory=dict)
-    iac_source: dict[str, Any] = Field(default_factory=dict)
+    invocation_logging: InvocationLogging = Field(default_factory=InvocationLogging)
+    iac_source: IaCSource = Field(default_factory=IaCSource)
     # Endpoint parity fields
     device_id_or_user: str | None = None
     agent_product_version: str | None = None
@@ -121,14 +194,14 @@ class CommonAssetRecord(BaseModel):
     collected_at: str
     confidence: Literal["high", "medium", "low"] = "medium"
     field_evidence: dict[str, FieldProvenance] = Field(default_factory=dict)
-    change_event: dict[str, Any] = Field(default_factory=dict)
+    change_event: ChangeEvent = Field(default_factory=ChangeEvent)
     redaction_applied: bool = True
     redacted_items_count: int = 0
     # Governance summary
-    validation_status: str = "SHADOW_AI"
+    validation_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"] = "SHADOW_AI"
     risk_score: int = 0
-    risk_level: str = "SAFE"
-    risk_tier: str = "TIER_4_LOW"
+    risk_level: Literal["SAFE", "GUARDED", "HIGH", "CRITICAL"] = "SAFE"
+    risk_tier: Literal["TIER_1_CRITICAL", "TIER_2_HIGH", "TIER_3_GUARDED", "TIER_4_LOW"] = "TIER_4_LOW"
 
 
 class AIPassport(BaseModel):
@@ -212,54 +285,168 @@ def _asset_type_from_workload(w: DiscoveredWorkload) -> str:
     }.get(w.workload_kind, "ai_workload")
 
 
+def _sub_and_rg_from_rid(
+    resource_id: str,
+    fallback_sub: str = "",
+    fallback_rg: str = "",
+) -> tuple[str, str]:
+    rid = str(resource_id or "")
+    sub_m = re.search(r"/subscriptions/([^/]+)", rid, re.IGNORECASE)
+    rg_m = re.search(r"/resourcegroups/([^/]+)", rid, re.IGNORECASE)
+    return (
+        sub_m.group(1) if sub_m else fallback_sub,
+        rg_m.group(1) if rg_m else fallback_rg,
+    )
+
+
+def _match_apim_gateways(
+    w: DiscoveredWorkload,
+    arm_meta: dict[str, Any],
+    apim_gateways: list[dict[str, Any]],
+    wl_sub: str,
+    wl_rg: str,
+) -> list[dict[str, Any]]:
+    if not apim_gateways:
+        return []
+    raw = w.raw_evidence or {}
+    apim_llm_ids = {
+        str(row.get("ResourceId") or "").strip().lower()
+        for row in (raw.get("apim_llm_summary") or [])
+        if row.get("ResourceId")
+    }
+    env_names = [str(e).upper() for e in (arm_meta.get("env_var_names") or [])]
+    has_apim_env = any("APIM" in e or "GATEWAY" in e for e in env_names)
+    refs_blob = " ".join(
+        [
+            *w.network_egress_hosts,
+            *(sp.target_host or "" for tr in w.traces for sp in tr.spans),
+            *(sp.tool_args or "" for tr in w.traces for sp in tr.spans),
+            *(str(c.get("log") or "") for c in (raw.get("console_ai_hits") or [])),
+            *(r.scope for r in w.managed_identity_roles),
+        ]
+    ).lower()
+
+    matched: list[dict[str, Any]] = []
+    for gw in apim_gateways:
+        gw_id = str(gw.get("id") or "").strip().lower()
+        gw_name = str(gw.get("name") or "").strip().lower()
+        gw_url = str(gw.get("gateway_url") or "").strip().lower()
+        gw_host = gw_url.replace("https://", "").replace("http://", "").split("/", 1)[0]
+        gw_sub, gw_rg = _sub_and_rg_from_rid(gw_id, wl_sub, str(gw.get("resource_group") or ""))
+        same_rg = gw_sub.lower() == wl_sub.lower() and gw_rg.lower() == wl_rg.lower()
+        if (
+            (gw_id and gw_id in apim_llm_ids)
+            or (gw_host and gw_host in refs_blob)
+            or (gw_name and gw_name in refs_blob)
+            or (same_rg and has_apim_env)
+        ):
+            matched.append(gw)
+    return matched
+
+
+def _match_search_services(
+    w: DiscoveredWorkload,
+    arm_meta: dict[str, Any],
+    search_services: list[dict[str, Any]],
+    wl_sub: str,
+    wl_rg: str,
+) -> list[dict[str, Any]]:
+    if not search_services:
+        return []
+    raw = w.raw_evidence or {}
+    env_names = [str(e).upper() for e in (arm_meta.get("env_var_names") or [])]
+    has_search_env = any("SEARCH" in e or "RAG" in e for e in env_names)
+    has_search_tool = any(
+        any(k in t.lower() for k in ("search", "rag", "vector"))
+        for t in w.tools_observed
+    )
+    is_foundry = str(arm_meta.get("service_category") or "").lower() == "azure_ai_foundry"
+    refs_blob = " ".join(
+        [
+            *(sp.target_host or "" for tr in w.traces for sp in tr.spans),
+            *(sp.tool_args or "" for tr in w.traces for sp in tr.spans),
+            *(str(c.get("log") or "") for c in (raw.get("console_ai_hits") or [])),
+            *(r.scope for r in w.managed_identity_roles),
+        ]
+    ).lower()
+
+    matched: list[dict[str, Any]] = []
+    for svc in search_services:
+        svc_id = str(svc.get("id") or "").strip().lower()
+        svc_name = str(svc.get("name") or "").strip().lower()
+        svc_sub, svc_rg = _sub_and_rg_from_rid(svc_id, wl_sub, str(svc.get("resource_group") or ""))
+        same_rg = svc_sub.lower() == wl_sub.lower() and svc_rg.lower() == wl_rg.lower()
+        if (
+            (svc_id and svc_id in refs_blob)
+            or (svc_name and svc_name in refs_blob)
+            or (same_rg and (has_search_env or has_search_tool or is_foundry))
+        ):
+            matched.append(svc)
+    return matched
+
+
 def _map_methods(
     w: DiscoveredWorkload,
     iac_matched: bool,
-    arm_data: dict[str, Any] | None,
+    arm_meta: dict[str, Any],
     *,
     has_secret_checks: bool = False,
+    has_mcp: bool = False,
+    matched_apim: list[dict[str, Any]] | None = None,
+    matched_private_endpoints: list[dict[str, Any]] | None = None,
+    matched_acr: bool = False,
+    defender_pricings: list[dict[str, Any]] | None = None,
+    wl_sub: str = "",
 ) -> list[str]:
     methods: list[str] = ["R01"]
-    if w.is_native_azure_ai:
+    if iac_matched or arm_meta.get("env_var_names") or w.is_native_azure_ai:
         methods.append("R02")
-    else:
-        methods.append("R04")
-    if w.managed_identity_roles or w.local_auth_enabled is not None:
+    if matched_acr or arm_meta.get("container_images"):
         methods.append("R03")
-    if w.app_insights_enabled or any("diagnostics" in s.lower() for s in w.discovery_sources):
+    if w.managed_identity_roles or w.local_auth_enabled is not None:
+        methods.append("R04")
+    if (w.raw_evidence or {}).get("activity_audit") or any("activity" in s.lower() for s in w.discovery_sources):
         methods.append("R05")
-    for src in w.discovery_sources:
-        low = src.lower()
-        if "app insights" in low or "otel" in low:
-            methods.append("R08")
-        elif "console" in low:
-            methods.append("R09")
-        elif "network" in low or "vnet" in low:
-            methods.append("R10")
-        elif "activity" in low:
-            methods.append("R14")
-    if (w.raw_evidence or {}).get("activity_audit"):
+
+    has_azfw = any(nf.source_table == "AZFWApplicationRule" for nf in w.network_flows)
+    has_defender_std = False
+    for p in defender_pricings or []:
+        if str(p.get("pricing_tier") or "").strip().lower() != "standard":
+            continue
+        if str(p.get("name") or "").strip().lower() not in {"ai", "cloudposture"}:
+            continue
+        p_sub, _ = _sub_and_rg_from_rid(str(p.get("id") or ""), wl_sub, "")
+        if not wl_sub or not p_sub or p_sub.lower() == wl_sub.lower():
+            has_defender_std = True
+            break
+
+    if matched_apim or has_defender_std or has_azfw:
+        methods.append("R08")
+    if any("app insights" in s.lower() or "otel" in s.lower() for s in w.discovery_sources):
+        methods.append("R09")
+    if any("network" in s.lower() or "vnet" in s.lower() for s in w.discovery_sources):
+        methods.append("R10")
+    if has_mcp:
+        methods.append("R12")
+    if w.app_insights_enabled or any(
+        any(k in s.lower() for k in ("diagnostics", "console", "metrics"))
+        for s in w.discovery_sources
+    ):
         methods.append("R14")
     if w.is_agent or w.tools_observed:
         methods.append("O02")
-    if arm_data and arm_data.get("apim_gateways"):
+    if matched_apim:
         methods.append("O07")
     if w.is_shadow_ai or w.network_egress_hosts:
         methods.append("O08")
     if iac_matched:
         methods.append("C01")
-    arm_meta = (w.raw_evidence or {}).get("arm_account") or (w.raw_evidence or {}).get("arm_compute") or {}
-    if (arm_data and arm_data.get("private_endpoints")) or arm_meta.get("private_endpoint_connections"):
+    if matched_private_endpoints or arm_meta.get("private_endpoint_connections"):
         methods.append("C03")
     if has_secret_checks or arm_meta.get("secret_ref_env_names") or arm_meta.get("inline_secret_env_names"):
         methods.append("C04")
-    if arm_data and any(
-        str(p.get("pricing_tier") or "").strip().lower() == "standard"
-        and str(p.get("name") or "").strip().lower() in {"ai", "cloudposture"}
-        for p in (arm_data.get("defender_pricings") or [])
-    ):
+    if has_defender_std:
         methods.append("C06")
-    # Deduplicate preserving order
     return list(dict.fromkeys(methods))
 
 
@@ -302,14 +489,15 @@ def _compute_last_activity(w: DiscoveredWorkload, fallback: str) -> str:
 
 def _extract_mcp_and_knowledge(
     w: DiscoveredWorkload,
-    arm_data: dict[str, Any] | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    mcp_servers: list[dict[str, Any]] = []
+    matched_apim: list[dict[str, Any]],
+    matched_search: list[dict[str, Any]],
+) -> tuple[list[McpServerAsset], list[KnowledgeSourceAsset]]:
+    mcp_servers: list[McpServerAsset] = []
     seen_mcp: set[str] = set()
     for tool in w.tools_observed:
         if "mcp" in tool.lower():
             seen_mcp.add(tool)
-            mcp_servers.append({"name": tool, "transport": "observed_tool", "verified": False})
+            mcp_servers.append(McpServerAsset(name=tool, transport="observed_tool", verified=False))
     for tr in w.traces:
         for sp in tr.spans:
             host = (sp.target_host or "").strip()
@@ -319,48 +507,54 @@ def _extract_mcp_and_knowledge(
                 if candidate and ("mcp" in low or "/sse" in low) and candidate not in seen_mcp:
                     seen_mcp.add(candidate)
                     transport = "sse" if "/sse" in low else "remote_http"
-                    mcp_servers.append({"name": candidate, "transport": transport, "verified": False})
-    if arm_data:
-        for gw in arm_data.get("apim_gateways") or []:
-            gw_url = str(gw.get("gateway_url") or "").strip()
-            if gw_url and ("mcp" in gw_url.lower() or "/sse" in gw_url.lower()) and gw_url not in seen_mcp:
-                seen_mcp.add(gw_url)
-                mcp_servers.append({"name": gw_url, "transport": "apim_gateway", "verified": True})
+                    mcp_servers.append(McpServerAsset(name=candidate, transport=transport, verified=False))
+    for gw in matched_apim:
+        gw_url = str(gw.get("gateway_url") or "").strip()
+        if gw_url and ("mcp" in gw_url.lower() or "/sse" in gw_url.lower()) and gw_url not in seen_mcp:
+            seen_mcp.add(gw_url)
+            mcp_servers.append(McpServerAsset(name=gw_url, transport="apim_gateway", verified=True))
 
-    knowledge: list[dict[str, Any]] = []
+    knowledge: list[KnowledgeSourceAsset] = []
     seen_ks: set[str] = set()
     for role in w.managed_identity_roles:
         if "storage" in role.role_name.lower() and role.scope not in seen_ks:
             seen_ks.add(role.scope)
-            knowledge.append({"name": role.scope.rsplit("/", 1)[-1] or "azure-storage", "kind": "azure_blob_storage", "role": role.role_name})
+            knowledge.append(
+                KnowledgeSourceAsset(
+                    name=role.scope.rsplit("/", 1)[-1] or "azure-storage",
+                    kind="azure_blob_storage",
+                    role=role.role_name,
+                )
+            )
     for tool in w.tools_observed:
         if any(k in tool.lower() for k in ("sql", "search", "rag", "vector", "lookup", "db")) and tool not in seen_ks:
             seen_ks.add(tool)
-            knowledge.append({"name": tool, "kind": "tool_data_source"})
-    if arm_data:
-        for svc in arm_data.get("search_services") or []:
-            sname = str(svc.get("name") or "")
-            if sname and sname not in seen_ks:
-                seen_ks.add(sname)
-                knowledge.append({"name": sname, "kind": "azure_ai_search"})
+            knowledge.append(KnowledgeSourceAsset(name=tool, kind="tool_data_source"))
+    for svc in matched_search:
+        sname = str(svc.get("name") or "")
+        if sname and sname not in seen_ks:
+            seen_ks.add(sname)
+            knowledge.append(KnowledgeSourceAsset(name=sname, kind="azure_ai_search"))
     return mcp_servers, knowledge
 
 
 def _compute_exposure(
     w: DiscoveredWorkload,
     arm_meta: dict[str, Any],
-    arm_data: dict[str, Any] | None,
+    matched_private_endpoints: list[dict[str, Any]],
 ) -> Literal["public_endpoint", "internal_vnet", "managed_service"]:
     pe_conns = arm_meta.get("private_endpoint_connections") or []
     ingress_ext = arm_meta.get("ingress_external")
-    pub_net = str(arm_meta.get("public_network_access") or "").lower()
+    pub_net = str(arm_meta.get("public_network_access") or "").strip().lower()
     if w.workload_kind == "NATIVE_MODEL_SERVICE":
-        if pub_net == "disabled" or pe_conns:
+        if pub_net == "disabled" or pe_conns or matched_private_endpoints:
             return "managed_service"
-        return "managed_service" if not w.network_egress_hosts else "public_endpoint"
+        if pub_net == "enabled" or not pub_net:
+            return "public_endpoint"
+        return "managed_service"
     if ingress_ext is False or (arm_meta.get("vnet_subnet_id") and not arm_meta.get("fqdn")):
         return "internal_vnet"
-    if arm_data and arm_data.get("private_endpoints") and not arm_meta.get("fqdn"):
+    if matched_private_endpoints and not arm_meta.get("fqdn"):
         return "internal_vnet"
     return "public_endpoint"
 
@@ -377,10 +571,30 @@ def normalize_posture(
     secret_env_re = getattr(registry, "SECRET_ENV_NAME_PATTERN", _FALLBACK_SECRET_ENV_RE)
     high_risk_keywords = getattr(registry, "HIGH_RISK_TOOL_KEYWORDS", ("shell", "exec", "sql", "refund", "delete"))
 
+    drift_by_wl: dict[str, list[dict[str, Any]]] = {}
+    if drift and drift.events:
+        for ev in drift.events:
+            drift_by_wl.setdefault(ev.workload_id, []).append(ev.model_dump())
+
+    pe_by_target: dict[str, list[dict[str, Any]]] = {}
+    for pe in (arm_data or {}).get("private_endpoints") or []:
+        for tid in pe.get("target_resource_ids") or []:
+            pe_by_target.setdefault(str(tid).strip().lower(), []).append(pe)
+
+    search_services = list((arm_data or {}).get("search_services") or [])
+    apim_gateways = list((arm_data or {}).get("apim_gateways") or [])
+    acr_servers = {
+        str(r.get("login_server") or "").strip().lower()
+        for r in ((arm_data or {}).get("container_registries") or [])
+        if r.get("login_server")
+    }
+    defender_pricings = list((arm_data or {}).get("defender_pricings") or [])
+
     assets: list[CommonAssetRecord] = []
     for w in summary.workloads:
         reg = reg_by_id.get(w.id)
-        asset_id = f"azure:{summary.subscription_id}:{w.id}"
+        wl_sub, wl_rg = _sub_and_rg_from_rid(w.resource_id, summary.subscription_id, summary.resource_group)
+        asset_id = f"azure:{wl_sub}:{w.id}"
 
         raw = w.raw_evidence or {}
         arm_meta = (
@@ -421,7 +635,7 @@ def normalize_posture(
         iac_matched = reg.iac_matched if reg is not None else (decl is not None)
         iac_source_path = reg.iac_source if reg is not None else (decl["source"] if decl is not None else "")
         if reg is not None:
-            validation_status = reg.validation_status
+            validation_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"] = reg.validation_status
         elif iac_matched and (not w.is_shadow_ai) and w.app_insights_enabled:
             validation_status = "APPROVED_AI"
         else:
@@ -437,7 +651,7 @@ def normalize_posture(
         team = (
             reg.team
             if (reg and reg.team)
-            else (tags.get("team") or tags.get("project") or summary.resource_group)
+            else (tags.get("team") or tags.get("project") or wl_rg or summary.resource_group)
         )
         created_at = str(arm_meta.get("created_at") or (reg.first_seen_at if reg else summary.scanned_at))
         updated_at = str(arm_meta.get("updated_at") or (reg.updated_at if reg else summary.scanned_at))
@@ -446,11 +660,11 @@ def normalize_posture(
 
         # AI Content
         models_list = [
-            {
-                "name": m,
-                "provider": w.providers[0] if w.providers else ("azure.ai.openai" if w.is_native_azure_ai else "external"),
-                "deployment_source": "arm_deployment" if w.is_native_azure_ai else "runtime_telemetry",
-            }
+            ModelAsset(
+                name=m,
+                provider=w.providers[0] if w.providers else ("azure.ai.openai" if w.is_native_azure_ai else "external"),
+                deployment_source="arm_deployment" if w.is_native_azure_ai else "runtime_telemetry",
+            )
             for m in w.models
         ]
         tool_counts: dict[str, int] = {}
@@ -459,31 +673,39 @@ def normalize_posture(
                 if sp.tool_name:
                     tool_counts[sp.tool_name] = tool_counts.get(sp.tool_name, 0) + 1
         tools_list = [
-            {
-                "name": t,
-                "call_count": tool_counts.get(t, 1),
-                "risk_category": "high" if any(k in t.lower() for k in high_risk_keywords) else "standard",
-            }
+            ToolAsset(
+                name=t,
+                call_count=tool_counts.get(t, 1),
+                risk_category="high" if any(k in t.lower() for k in high_risk_keywords) else "standard",
+            )
             for t in w.tools_observed
         ]
-        mcp_servers, knowledge_sources = _extract_mcp_and_knowledge(w, arm_data)
+
+        matched_apim = _match_apim_gateways(w, arm_meta, apim_gateways, wl_sub, wl_rg)
+        matched_search = _match_search_services(w, arm_meta, search_services, wl_sub, wl_rg)
+        matched_pes = pe_by_target.get(str(w.resource_id or "").strip().lower(), [])
+        matched_acr = any(
+            any(srv in str(img).lower() for srv in acr_servers)
+            for img in (arm_meta.get("container_images") or [])
+        ) if acr_servers else False
+        mcp_servers, knowledge_sources = _extract_mcp_and_knowledge(w, matched_apim, matched_search)
 
         # Access & Secrets
-        credential_refs: list[dict[str, Any]] = []
+        credential_refs: list[CredentialRefAsset] = []
         for role in w.managed_identity_roles:
             credential_refs.append(
-                {
-                    "kind": "managed_identity_role",
-                    "role_name": role.role_name,
-                    "role_guid": role.role_guid,
-                    "scope": role.scope,
-                    "is_privileged": role.is_privileged,
-                }
+                CredentialRefAsset(
+                    kind="managed_identity_role",
+                    role_name=role.role_name,
+                    role_guid=role.role_guid,
+                    scope=role.scope,
+                    is_privileged=role.is_privileged,
+                )
             )
         if w.local_auth_enabled:
-            credential_refs.append({"kind": "azure_local_api_key", "enabled": True})
+            credential_refs.append(CredentialRefAsset(kind="azure_local_api_key", enabled=True))
         for sref in arm_meta.get("secret_ref_env_names") or []:
-            credential_refs.append({"kind": "container_secret_ref", "env_name": str(sref)})
+            credential_refs.append(CredentialRefAsset(kind="container_secret_ref", env_name=str(sref)))
 
         secret_locations: list[str] = []
         inline_envs = list(arm_meta.get("inline_secret_env_names") or [])
@@ -502,20 +724,20 @@ def normalize_posture(
             {
                 *(f"rbac:{r.role_name}" for r in w.managed_identity_roles),
                 *(f"egress:{h}" for h in w.network_egress_hosts),
-                *(f"data:{k['kind']}" for k in knowledge_sources),
+                *(f"data:{k.kind}" for k in knowledge_sources),
             }
         )
-        exposure = _compute_exposure(w, arm_meta, arm_data)
+        exposure = _compute_exposure(w, arm_meta, matched_pes)
 
         # Cloud placement & guardrails
         ext_bytes = sum(f.bytes_tx + f.bytes_rx for f in w.network_flows if f.is_external_ai)
-        network_placement = {
-            "fqdn": arm_meta.get("fqdn") or arm_meta.get("endpoint") or "",
-            "vnet_subnet_id": arm_meta.get("vnet_subnet_id") or "",
-            "private_endpoints": arm_meta.get("private_endpoint_connections") or [],
-            "egress_hosts": w.network_egress_hosts,
-            "external_egress_bytes_24h": ext_bytes,
-        }
+        network_placement = NetworkPlacement(
+            fqdn=str(arm_meta.get("fqdn") or arm_meta.get("endpoint") or arm_meta.get("scoring_uri") or ""),
+            vnet_subnet_id=str(arm_meta.get("vnet_subnet_id") or ""),
+            private_endpoints=list(arm_meta.get("private_endpoint_connections") or matched_pes or []),
+            egress_hosts=list(w.network_egress_hosts),
+            external_egress_bytes_24h=ext_bytes,
+        )
         guardrails: list[dict[str, str]] = []
         for pol in arm_meta.get("rai_policies") or []:
             guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
@@ -524,55 +746,79 @@ def normalize_posture(
             if pol and not any(g["name"] == pol for g in guardrails):
                 guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
 
-        invocation_logging = {
-            "app_insights_enabled": w.app_insights_enabled,
-            "diagnostic_settings_enabled": bool(arm_meta.get("diagnostic_settings_enabled", w.app_insights_enabled)),
-            "sources": w.discovery_sources,
-            "tokens_in_24h": w.tokens_in_24h,
-            "tokens_out_24h": w.tokens_out_24h,
-            "call_count_24h": w.call_count_24h,
-        }
-        iac_source = {
-            "iac_matched": iac_matched,
-            "source": iac_source_path,
-            "template_name": decl.get("template_name", "") if decl else "",
-            "resource_type": w.resource_type,
-        }
+        invocation_logging = InvocationLogging(
+            app_insights_enabled=w.app_insights_enabled,
+            diagnostic_settings_enabled=bool(arm_meta.get("diagnostic_settings_enabled", w.app_insights_enabled)),
+            sources=list(w.discovery_sources),
+            tokens_in_24h=w.tokens_in_24h,
+            tokens_out_24h=w.tokens_out_24h,
+            call_count_24h=w.call_count_24h,
+        )
+        iac_source = IaCSource(
+            iac_matched=iac_matched,
+            source=iac_source_path,
+            template_name=decl.get("template_name", "") if decl else "",
+            resource_type=w.resource_type,
+        )
 
-        methods = _map_methods(w, iac_matched, arm_data, has_secret_checks=embedded_secret_flag)
+        methods = _map_methods(
+            w,
+            iac_matched,
+            arm_meta,
+            has_secret_checks=embedded_secret_flag,
+            has_mcp=bool(mcp_servers),
+            matched_apim=matched_apim,
+            matched_private_endpoints=matched_pes,
+            matched_acr=matched_acr,
+            defender_pricings=defender_pricings,
+            wl_sub=wl_sub,
+        )
         confidence = _confidence_for_workload(w)
         ownership_sources = ["R01"]
         if iac_matched:
             ownership_sources.append("C01")
-        if "R14" in methods:
-            ownership_sources.append("R14")
+        if "R05" in methods:
+            ownership_sources.append("R05")
         field_evidence: dict[str, FieldProvenance] = {
             "identity": FieldProvenance(collected_by=["R01"], collected_at=summary.scanned_at, confidence="high"),
             "ownership": FieldProvenance(collected_by=ownership_sources, collected_at=summary.scanned_at, confidence="medium" if owner else "low"),
-            "lifecycle": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R08", "R10", "R14", "C04"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
-            "models": FieldProvenance(collected_by=["R02"] if w.is_native_azure_ai else [m for m in methods if m in {"R08", "R09", "O08"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
-            "tools": FieldProvenance(collected_by=["O02"] if w.tools_observed else ["R01"], collected_at=summary.scanned_at, confidence="high" if w.tools_observed else "medium"),
-            "access": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R03", "C04"}] or ["R01"], collected_at=summary.scanned_at, confidence="high"),
-            "network": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R10", "O08", "C03"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
-            "logging": FieldProvenance(collected_by=[m for m in methods if m in {"R05", "R08", "R09"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
-            "iac_source": FieldProvenance(collected_by=["C01"] if iac_matched else ["R01"], collected_at=summary.scanned_at, confidence="high" if iac_matched else "medium"),
+            "lifecycle": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R05", "R09", "R10"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
+            "models": FieldProvenance(collected_by=["R01", "R02"] if w.is_native_azure_ai else [m for m in methods if m in {"R09", "R14", "O08"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
+            "tools": FieldProvenance(collected_by=[m for m in methods if m in {"O02", "R12"}] or ["R01"], collected_at=summary.scanned_at, confidence="high" if w.tools_observed else "medium"),
+            "access": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R04", "C04"}] or ["R01"], collected_at=summary.scanned_at, confidence="high"),
+            "network": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R10", "O08", "C03", "R08"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
+            "logging": FieldProvenance(collected_by=[m for m in methods if m in {"R09", "R14"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
+            "iac_source": FieldProvenance(collected_by=[m for m in methods if m in {"C01", "R02"}] or ["R01"], collected_at=summary.scanned_at, confidence="high" if iac_matched else "medium"),
         }
 
-        drift_events = [
-            ev.model_dump() for ev in (drift.events if drift else []) if ev.workload_id == w.id
-        ]
-        change_event = {
-            "has_drift": bool(drift_events),
-            "drift_status": drift.status if drift else "NO_BASELINE",
-            "events": drift_events,
-        }
+        drift_events = drift_by_wl.get(w.id, [])
+        change_event = ChangeEvent(
+            has_drift=bool(drift_events),
+            drift_status=drift.status if drift else "NO_BASELINE",
+            events=drift_events,
+        )
+
+        safe_risk_level: Literal["SAFE", "GUARDED", "HIGH", "CRITICAL"] = (
+            w.risk_level if w.risk_level in ("SAFE", "GUARDED", "HIGH", "CRITICAL") else "SAFE"  # type: ignore[assignment]
+        )
+        safe_asset_type: Literal[
+            "model_service",
+            "multi_agent_system",
+            "ai_agent",
+            "stealth_shadow_llm",
+            "llm_application",
+            "ai_workload",
+        ] = _asset_type_from_workload(w)  # type: ignore[assignment]
+        safe_risk_tier: Literal["TIER_1_CRITICAL", "TIER_2_HIGH", "TIER_3_GUARDED", "TIER_4_LOW"] = (
+            _risk_tier_from_level(w.risk_level)  # type: ignore[assignment]
+        )
 
         assets.append(
             CommonAssetRecord(
                 asset_id=asset_id,
-                asset_type=_asset_type_from_workload(w),
+                asset_type=safe_asset_type,
                 platform="azure",
-                tenant_ref=summary.subscription_id,
+                tenant_ref=wl_sub,
                 name=w.name,
                 owner=owner,
                 team_or_project=team,
@@ -604,8 +850,8 @@ def normalize_posture(
                 redacted_items_count=redacted_count,
                 validation_status=validation_status,
                 risk_score=w.risk_score,
-                risk_level=w.risk_level,
-                risk_tier=_risk_tier_from_level(w.risk_level),
+                risk_level=safe_risk_level,
+                risk_tier=safe_risk_tier,
             )
         )
 
@@ -660,7 +906,7 @@ def build_passports(
 
     passports: list[AIPassport] = []
     for asset in assets:
-        wid = asset.asset_id.rsplit(":", 1)[-1]
+        wid = asset.asset_id.split(":", 2)[2] if asset.asset_id.count(":") >= 2 else asset.name
         w = workload_by_id.get(wid)
         if w is None:
             continue
@@ -707,7 +953,7 @@ def build_passports(
                 "tools_observed": w.tools_observed,
                 "tool_count": len(w.tools_observed),
                 "high_risk_tools": [t for t in w.tools_observed if any(k in t.lower() for k in high_risk_keywords)],
-                "mcp_servers": asset.mcp_servers,
+                "mcp_servers": [m.model_dump() for m in asset.mcp_servers],
                 "hitl_verified": hitl_verified,
             }
 
@@ -732,8 +978,8 @@ def build_passports(
                     "autonomy_level": autonomy,
                     "is_multi_agent": w.is_multi_agent,
                     "sub_agents": w.sub_agents,
-                    "iac_matched": bool(asset.iac_source.get("iac_matched")),
-                    "iac_source": asset.iac_source.get("source", ""),
+                    "iac_matched": bool(asset.iac_source.iac_matched),
+                    "iac_source": asset.iac_source.source,
                 },
                 model={
                     "models": w.models,
@@ -746,16 +992,16 @@ def build_passports(
                     "managed_identity_roles": [r.model_dump() for r in w.managed_identity_roles],
                     "privileged_roles": priv_roles,
                     "has_privileged_role": bool(priv_roles),
-                    "credential_refs": asset.credential_refs,
+                    "credential_refs": [c.model_dump() for c in asset.credential_refs],
                     "embedded_secret_flag": asset.embedded_secret_flag,
                 },
                 tools_and_mcp=tools_section,
                 data_access={
                     "data_reach": asset.data_reach,
-                    "knowledge_sources": asset.knowledge_sources,
+                    "knowledge_sources": [k.model_dump() for k in asset.knowledge_sources],
                     "pii_indicators_observed": sorted({m.group(0) for m in pii_re.finditer(combined)}),
                     "external_egress_hosts": w.network_egress_hosts,
-                    "external_egress_bytes_24h": asset.network_placement.get("external_egress_bytes_24h", 0),
+                    "external_egress_bytes_24h": asset.network_placement.external_egress_bytes_24h,
                     "exposure": asset.exposure,
                 },
                 context_and_memory={

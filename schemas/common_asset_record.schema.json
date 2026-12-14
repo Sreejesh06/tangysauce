@@ -1,5 +1,113 @@
 {
   "$defs": {
+    "ChangeEvent": {
+      "properties": {
+        "has_drift": {
+          "default": false,
+          "title": "Has Drift",
+          "type": "boolean"
+        },
+        "drift_status": {
+          "default": "NO_BASELINE",
+          "title": "Drift Status",
+          "type": "string"
+        },
+        "events": {
+          "items": {
+            "type": "object"
+          },
+          "title": "Events",
+          "type": "array"
+        }
+      },
+      "title": "ChangeEvent",
+      "type": "object"
+    },
+    "CredentialRefAsset": {
+      "properties": {
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "role_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Role Name"
+        },
+        "role_guid": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Role Guid"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scope"
+        },
+        "is_privileged": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Is Privileged"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Enabled"
+        },
+        "env_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Env Name"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "CredentialRefAsset",
+      "type": "object"
+    },
     "FieldProvenance": {
       "properties": {
         "collected_by": {
@@ -35,6 +143,220 @@
       ],
       "title": "FieldProvenance",
       "type": "object"
+    },
+    "IaCSource": {
+      "properties": {
+        "iac_matched": {
+          "default": false,
+          "title": "Iac Matched",
+          "type": "boolean"
+        },
+        "source": {
+          "default": "",
+          "title": "Source",
+          "type": "string"
+        },
+        "template_name": {
+          "default": "",
+          "title": "Template Name",
+          "type": "string"
+        },
+        "resource_type": {
+          "default": "",
+          "title": "Resource Type",
+          "type": "string"
+        }
+      },
+      "title": "IaCSource",
+      "type": "object"
+    },
+    "InvocationLogging": {
+      "properties": {
+        "app_insights_enabled": {
+          "default": false,
+          "title": "App Insights Enabled",
+          "type": "boolean"
+        },
+        "diagnostic_settings_enabled": {
+          "default": false,
+          "title": "Diagnostic Settings Enabled",
+          "type": "boolean"
+        },
+        "sources": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "tokens_in_24h": {
+          "default": 0,
+          "title": "Tokens In 24H",
+          "type": "integer"
+        },
+        "tokens_out_24h": {
+          "default": 0,
+          "title": "Tokens Out 24H",
+          "type": "integer"
+        },
+        "call_count_24h": {
+          "default": 0,
+          "title": "Call Count 24H",
+          "type": "integer"
+        }
+      },
+      "title": "InvocationLogging",
+      "type": "object"
+    },
+    "KnowledgeSourceAsset": {
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Role"
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "title": "KnowledgeSourceAsset",
+      "type": "object"
+    },
+    "McpServerAsset": {
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "transport": {
+          "default": "unknown",
+          "title": "Transport",
+          "type": "string"
+        },
+        "verified": {
+          "default": false,
+          "title": "Verified",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "McpServerAsset",
+      "type": "object"
+    },
+    "ModelAsset": {
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "provider": {
+          "default": "unknown",
+          "title": "Provider",
+          "type": "string"
+        },
+        "deployment_source": {
+          "default": "telemetry",
+          "title": "Deployment Source",
+          "type": "string"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Version"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ModelAsset",
+      "type": "object"
+    },
+    "NetworkPlacement": {
+      "properties": {
+        "fqdn": {
+          "default": "",
+          "title": "Fqdn",
+          "type": "string"
+        },
+        "vnet_subnet_id": {
+          "default": "",
+          "title": "Vnet Subnet Id",
+          "type": "string"
+        },
+        "private_endpoints": {
+          "items": {
+            "type": "object"
+          },
+          "title": "Private Endpoints",
+          "type": "array"
+        },
+        "egress_hosts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Egress Hosts",
+          "type": "array"
+        },
+        "external_egress_bytes_24h": {
+          "default": 0,
+          "title": "External Egress Bytes 24H",
+          "type": "integer"
+        }
+      },
+      "title": "NetworkPlacement",
+      "type": "object"
+    },
+    "ToolAsset": {
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "call_count": {
+          "default": 1,
+          "title": "Call Count",
+          "type": "integer"
+        },
+        "risk_category": {
+          "default": "standard",
+          "enum": [
+            "high",
+            "standard"
+          ],
+          "title": "Risk Category",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ToolAsset",
+      "type": "object"
     }
   },
   "properties": {
@@ -43,6 +365,15 @@
       "type": "string"
     },
     "asset_type": {
+      "default": "ai_workload",
+      "enum": [
+        "model_service",
+        "multi_agent_system",
+        "ai_agent",
+        "stealth_shadow_llm",
+        "llm_application",
+        "ai_workload"
+      ],
       "title": "Asset Type",
       "type": "string"
     },
@@ -130,28 +461,28 @@
     },
     "models": {
       "items": {
-        "type": "object"
+        "$ref": "#/$defs/ModelAsset"
       },
       "title": "Models",
       "type": "array"
     },
     "tools": {
       "items": {
-        "type": "object"
+        "$ref": "#/$defs/ToolAsset"
       },
       "title": "Tools",
       "type": "array"
     },
     "mcp_servers": {
       "items": {
-        "type": "object"
+        "$ref": "#/$defs/McpServerAsset"
       },
       "title": "Mcp Servers",
       "type": "array"
     },
     "knowledge_sources": {
       "items": {
-        "type": "object"
+        "$ref": "#/$defs/KnowledgeSourceAsset"
       },
       "title": "Knowledge Sources",
       "type": "array"
@@ -162,7 +493,7 @@
     },
     "credential_refs": {
       "items": {
-        "type": "object"
+        "$ref": "#/$defs/CredentialRefAsset"
       },
       "title": "Credential Refs",
       "type": "array"
@@ -201,8 +532,7 @@
       "type": "string"
     },
     "network_placement": {
-      "title": "Network Placement",
-      "type": "object"
+      "$ref": "#/$defs/NetworkPlacement"
     },
     "guardrails_attached": {
       "items": {
@@ -215,12 +545,10 @@
       "type": "array"
     },
     "invocation_logging": {
-      "title": "Invocation Logging",
-      "type": "object"
+      "$ref": "#/$defs/InvocationLogging"
     },
     "iac_source": {
-      "title": "Iac Source",
-      "type": "object"
+      "$ref": "#/$defs/IaCSource"
     },
     "device_id_or_user": {
       "anyOf": [
@@ -313,8 +641,7 @@
       "type": "object"
     },
     "change_event": {
-      "title": "Change Event",
-      "type": "object"
+      "$ref": "#/$defs/ChangeEvent"
     },
     "redaction_applied": {
       "default": true,
@@ -328,6 +655,11 @@
     },
     "validation_status": {
       "default": "SHADOW_AI",
+      "enum": [
+        "APPROVED_AI",
+        "SHADOW_AI",
+        "RETIRED"
+      ],
       "title": "Validation Status",
       "type": "string"
     },
@@ -338,18 +670,29 @@
     },
     "risk_level": {
       "default": "SAFE",
+      "enum": [
+        "SAFE",
+        "GUARDED",
+        "HIGH",
+        "CRITICAL"
+      ],
       "title": "Risk Level",
       "type": "string"
     },
     "risk_tier": {
       "default": "TIER_4_LOW",
+      "enum": [
+        "TIER_1_CRITICAL",
+        "TIER_2_HIGH",
+        "TIER_3_GUARDED",
+        "TIER_4_LOW"
+      ],
       "title": "Risk Tier",
       "type": "string"
     }
   },
   "required": [
     "asset_id",
-    "asset_type",
     "tenant_ref",
     "name",
     "prompts_ref",

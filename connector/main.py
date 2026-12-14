@@ -58,6 +58,17 @@ _live_posture: PostureSummary | None = None
 _last_arm_data: dict[str, Any] | None = None
 _history_store = ScanHistoryStore()
 _registry_store = AIRegistryStore()
+_context_cache_lock = threading.Lock()
+_context_cache_key: tuple[Any, ...] | None = None
+_context_cache_val: tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]] | None = None
+_registry_revision: int = 0
+
+
+def _invalidate_normalized_cache() -> None:
+    global _context_cache_key, _context_cache_val
+    with _context_cache_lock:
+        _context_cache_key = None
+        _context_cache_val = None
 
 
 class PolicyEvalRequest(BaseModel):
@@ -94,6 +105,7 @@ def _execute_live_scan_unlocked() -> PostureSummary:
     summary = build_posture_summary(cfg, identity, correlated, arm_data=arm_data)
     _live_posture = summary
     get_history_store().record_scan(summary)
+    _invalidate_normalized_cache()
     return summary
 
 
@@ -266,8 +278,25 @@ def _build_normalized_context(
     summary: PostureSummary,
 ) -> tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]]:
     """Resolve drift, Step-2 registry records, 34-field Common Assets, and 11-section AI Passports."""
+    global _context_cache_key, _context_cache_val
+    hist_store = get_history_store()
+    reg_store = get_registry_store()
+    cache_key = (
+        id(summary),
+        summary.scanned_at,
+        len(summary.workloads),
+        id(hist_store),
+        hist_store.count_scans(),
+        id(reg_store),
+        _registry_revision,
+        id(_last_arm_data),
+    )
+    with _context_cache_lock:
+        if _context_cache_key == cache_key and _context_cache_val is not None:
+            return _context_cache_val
+
     drift = _resolve_drift_for_summary(summary)
-    registry_records = get_registry_store().reconcile_posture(summary)
+    registry_records = reg_store.reconcile_posture(summary)
     assets = normalize_posture(
         summary,
         drift=drift,
@@ -275,7 +304,11 @@ def _build_normalized_context(
         arm_data=_last_arm_data,
     )
     passports = build_passports(summary, assets, registry_records=registry_records)
-    return drift, registry_records, assets, passports
+    result = (drift, registry_records, assets, passports)
+    with _context_cache_lock:
+        _context_cache_key = cache_key
+        _context_cache_val = result
+    return result
 
 
 def _format_registry_response(records: list[RegistryRecord]) -> dict[str, Any]:
@@ -375,11 +408,14 @@ def get_ai_registry() -> dict:
 
 @app.post("/api/registry/{workload_id}/triage")
 def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) -> dict:
+    global _registry_revision
     summary = load_or_scan()
     try:
         record = get_registry_store().apply_triage(workload_id, req, summary)
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _registry_revision += 1
+    _invalidate_normalized_cache()
     return record.model_dump()
 
 

@@ -89,6 +89,7 @@ def build_cyclonedx_aibom(
     services: list[dict[str, Any]] = []
     seen_service_refs: set[str] = set()
     dependencies: list[dict[str, Any]] = []
+    seen_dep_refs: set[str] = set()
 
     def _add_component(comp: dict[str, Any]) -> None:
         ref = comp["bom-ref"]
@@ -104,9 +105,13 @@ def build_cyclonedx_aibom(
 
     root_ref = f"azure-sub:{summary.subscription_id}"
     root_deps: list[str] = []
+    asset_by_wid: dict[str, CommonAssetRecord] = {}
 
     for asset in assets:
-        root_deps.append(asset.asset_id)
+        wid = asset.asset_id.split(":", 2)[2] if asset.asset_id.count(":") >= 2 else asset.name
+        asset_by_wid[wid] = asset
+        if asset.asset_id not in root_deps:
+            root_deps.append(asset.asset_id)
         psp = passport_by_asset.get(asset.asset_id)
         comp_type = "platform" if asset.asset_type == "model_service" else "application"
         asset_props: list[dict[str, str]] = [
@@ -116,7 +121,7 @@ def build_cyclonedx_aibom(
             {"name": "aispm:risk_tier", "value": asset.risk_tier},
             {"name": "aispm:prompts_ref", "value": asset.prompts_ref},
             {"name": "aispm:exposure", "value": asset.exposure},
-            {"name": "aispm:iac_matched", "value": str(bool(asset.iac_source.get("iac_matched"))).lower()},
+            {"name": "aispm:iac_matched", "value": str(bool(asset.iac_source.iac_matched)).lower()},
             {"name": "aispm:collected_by", "value": ",".join(asset.collected_by)},
         ]
         if psp is not None:
@@ -137,36 +142,38 @@ def build_cyclonedx_aibom(
 
         # ML Models with CycloneDX modelCard
         for m in asset.models:
-            mname = str(m.get("name") or "").strip()
+            mname = str(m.name or "").strip()
             if not mname:
                 continue
-            mref = f"model:{_slug(mname)}"
+            mprovider = str(m.provider or "unknown").strip() or "unknown"
+            mref = f"model:{_slug(mprovider)}:{_slug(mname)}"
             depends_on.append(mref)
             _add_component(
                 {
                     "type": "machine-learning-model",
                     "bom-ref": mref,
                     "name": mname,
-                    "version": str(m.get("version") or "latest"),
+                    "version": str(m.version or "latest"),
                     "modelCard": {
                         "modelParameters": {
                             "architectureFamily": _infer_architecture_family(mname),
                             "task": "text-generation",
                         },
                         "properties": [
-                            {"name": "provider", "value": str(m.get("provider") or "unknown")},
-                            {"name": "deployment_source", "value": str(m.get("deployment_source") or "telemetry")},
+                            {"name": "provider", "value": mprovider},
+                            {"name": "deployment_source", "value": str(m.deployment_source or "telemetry")},
                         ],
                     },
                 }
             )
 
         # Agent Tools
+        asset_slug = _slug(asset.asset_id)
         for t in asset.tools:
-            tname = str(t.get("name") or "").strip()
+            tname = str(t.name or "").strip()
             if not tname:
                 continue
-            tref = f"tool:{_slug(asset.name)}:{_slug(tname)}"
+            tref = f"tool:{asset_slug}:{_slug(tname)}"
             depends_on.append(tref)
             _add_component(
                 {
@@ -175,18 +182,18 @@ def build_cyclonedx_aibom(
                     "name": tname,
                     "group": "agent-tool",
                     "properties": [
-                        {"name": "risk_category", "value": str(t.get("risk_category") or "standard")},
-                        {"name": "call_count", "value": str(t.get("call_count") or 1)},
+                        {"name": "risk_category", "value": str(t.risk_category or "standard")},
+                        {"name": "call_count", "value": str(t.call_count or 1)},
                     ],
                 }
             )
 
         # MCP Servers
         for mcp in asset.mcp_servers:
-            mname = str(mcp.get("name") or "").strip()
+            mname = str(mcp.name or "").strip()
             if not mname:
                 continue
-            mcp_ref = f"mcp:{_slug(asset.name)}:{_slug(mname)}"
+            mcp_ref = f"mcp:{asset_slug}:{_slug(mname)}"
             depends_on.append(mcp_ref)
             _add_component(
                 {
@@ -195,17 +202,17 @@ def build_cyclonedx_aibom(
                     "name": mname,
                     "group": "mcp-server",
                     "properties": [
-                        {"name": "transport", "value": str(mcp.get("transport") or "unknown")},
+                        {"name": "transport", "value": str(mcp.transport or "unknown")},
                     ],
                 }
             )
 
         # Knowledge & Data Sources
         for ks in asset.knowledge_sources:
-            kname = str(ks.get("name") or "").strip()
+            kname = str(ks.name or "").strip()
             if not kname:
                 continue
-            kref = f"data:{_slug(asset.name)}:{_slug(kname)}"
+            kref = f"data:{asset_slug}:{_slug(kname)}"
             depends_on.append(kref)
             _add_component(
                 {
@@ -213,15 +220,15 @@ def build_cyclonedx_aibom(
                     "bom-ref": kref,
                     "name": kname,
                     "properties": [
-                        {"name": "kind", "value": str(ks.get("kind") or "knowledge_store")},
+                        {"name": "kind", "value": str(ks.kind or "knowledge_store")},
                     ],
                 }
             )
 
         # Services (Azure OpenAI & external endpoints)
-        fqdn = str((asset.network_placement or {}).get("fqdn") or "").strip()
+        fqdn = str(asset.network_placement.fqdn or "").strip()
         if asset.asset_type == "model_service" and fqdn:
-            sref = f"service:{_slug(asset.name)}"
+            sref = f"service:{asset_slug}"
             depends_on.append(sref)
             _add_service(
                 {
@@ -235,7 +242,7 @@ def build_cyclonedx_aibom(
                 }
             )
 
-        for raw_host in (asset.network_placement or {}).get("egress_hosts") or []:
+        for raw_host in asset.network_placement.egress_hosts or []:
             for part in str(raw_host).split(","):
                 host_str = part.strip()
                 if not host_str:
@@ -260,22 +267,30 @@ def build_cyclonedx_aibom(
                     }
                 )
 
-        dependencies.append(
-            {
-                "ref": asset.asset_id,
-                "dependsOn": list(dict.fromkeys(depends_on)),
-            }
-        )
+        if asset.asset_id not in seen_dep_refs:
+            seen_dep_refs.add(asset.asset_id)
+            dependencies.append(
+                {
+                    "ref": asset.asset_id,
+                    "dependsOn": list(dict.fromkeys(depends_on)),
+                }
+            )
 
     dependencies.insert(0, {"ref": root_ref, "dependsOn": root_deps})
 
     # Vulnerabilities from failing BenchmarkFindings
     vulnerabilities: list[dict[str, Any]] = []
+    seen_vuln_refs: set[str] = set()
     for w in summary.workloads:
-        asset_ref = f"azure:{summary.subscription_id}:{w.id}"
+        matched_asset = asset_by_wid.get(w.id)
+        asset_ref = matched_asset.asset_id if matched_asset is not None else f"azure:{summary.subscription_id}:{w.id}"
         for f in w.findings:
             if f.passed:
                 continue
+            vuln_ref = f"vuln:{_slug(asset_ref)}:{f.rule_id}"
+            if vuln_ref in seen_vuln_refs:
+                continue
+            seen_vuln_refs.add(vuln_ref)
             clean_desc, _ = redact_sensitive_text(f.evidence)
             clean_rec, _ = redact_sensitive_text(f.remediation_cli)
             advisories = [
@@ -284,7 +299,7 @@ def build_cyclonedx_aibom(
             ]
             vulnerabilities.append(
                 {
-                    "bom-ref": f"vuln:{w.id}:{f.rule_id}",
+                    "bom-ref": vuln_ref,
                     "id": f.rule_id,
                     "source": {"name": "Azure AI-SPM Benchmark Engine"},
                     "ratings": [

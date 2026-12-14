@@ -145,13 +145,25 @@ def _parse_bicep_file(bicep_path: Path, root_dir: Path) -> dict[str, dict[str, s
     return declarations
 
 
+_IAC_DECL_CACHE: dict[tuple[Any, ...], dict[str, dict[str, str]]] = {}
+
+
+def _extract_sub_from_rid(resource_id: str, fallback: str) -> str:
+    m = re.search(r"/subscriptions/([^/]+)", str(resource_id or ""), re.IGNORECASE)
+    return m.group(1) if m else fallback
+
+
 def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
-    """Parse `AISPM_IAC_MANIFEST` JSON or `infra/*.bicep` for declared AI/compute resources."""
+    """Parse `AISPM_IAC_MANIFEST` JSON or `infra/*.bicep` for declared AI/compute resources (cached by mtime)."""
     manifest_env = os.getenv("AISPM_IAC_MANIFEST", "").strip()
     if manifest_env:
         manifest_path = Path(manifest_env)
         if manifest_path.is_file():
             try:
+                m_stat = manifest_path.stat()
+                m_key = ("manifest", str(manifest_path.resolve()), m_stat.st_mtime_ns, m_stat.st_size)
+                if m_key in _IAC_DECL_CACHE:
+                    return _IAC_DECL_CACHE[m_key]
                 raw = json.loads(manifest_path.read_text(encoding="utf-8"))
                 out: dict[str, dict[str, str]] = {}
                 if isinstance(raw, dict):
@@ -201,6 +213,7 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
                                 "source": str(entry.get("source", str(manifest_path))),
                                 "bicep_file": str(entry.get("source", str(manifest_path))),
                             }
+                _IAC_DECL_CACHE[m_key] = out
                 return out
             except (OSError, ValueError):
                 pass
@@ -209,9 +222,16 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
     if not infra_dir.is_dir():
         return {}
 
+    bicep_files = sorted(infra_dir.glob("*.bicep"))
+    bicep_sig = tuple((str(p), p.stat().st_mtime_ns) for p in bicep_files)
+    cache_key = ("bicep", str(Path(root_dir).resolve()), bicep_sig)
+    if cache_key in _IAC_DECL_CACHE:
+        return _IAC_DECL_CACHE[cache_key]
+
     declarations: dict[str, dict[str, str]] = {}
-    for bicep_file in sorted(infra_dir.glob("*.bicep")):
+    for bicep_file in bicep_files:
         declarations.update(_parse_bicep_file(bicep_file, Path(root_dir)))
+    _IAC_DECL_CACHE[cache_key] = declarations
     return declarations
 
 
@@ -242,7 +262,13 @@ def match_iac_declaration(
 
 def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | None]:
     raw = w.raw_evidence or {}
-    arm_meta = raw.get("arm_account") or raw.get("arm_compute") or {}
+    arm_meta = (
+        raw.get("arm_account")
+        or raw.get("arm_compute")
+        or raw.get("arm_ml_workspace")
+        or raw.get("arm_ml_endpoint")
+        or {}
+    )
     tags = arm_meta.get("tags") or {}
     if not isinstance(tags, dict):
         tags = {}
@@ -396,34 +422,32 @@ class AIRegistryStore:
 
         declarations = discover_iac_declarations(root_dir=root_dir)
         records: list[RegistryRecord] = []
+        inserts: list[tuple[Any, ...]] = []
+        updates: list[tuple[Any, ...]] = []
 
         with self._connect() as conn:
+            existing_rows = conn.execute("SELECT * FROM ai_registry").fetchall()
+            existing_by_id = {str(r["workload_id"]): r for r in existing_rows}
+
             for w in summary.workloads:
-                asset_id = f"azure:{summary.subscription_id}:{w.id}"
+                sub_id = _extract_sub_from_rid(w.resource_id, summary.subscription_id)
+                asset_id = f"azure:{sub_id}:{w.id}"
                 decl = match_iac_declaration(w.name, w.resource_type, declarations)
                 iac_matched = decl is not None
                 iac_source = decl["source"] if decl is not None else ""
                 active_traffic = _has_active_traffic(w)
 
-                existing = conn.execute(
-                    "SELECT * FROM ai_registry WHERE workload_id = ?",
-                    (w.id,),
-                ).fetchone()
-
+                existing = existing_by_id.get(w.id)
                 if existing is None:
                     val_status, triage_action = _default_validation(w, iac_matched)
                     tag_owner, tag_team = _extract_tags_ownership(w)
                     retired_traffic = val_status == "RETIRED" and active_traffic
-                    conn.execute(
-                        """
-                        INSERT INTO ai_registry (
-                            workload_id, asset_id, name, workload_kind, is_agent,
-                            iac_matched, iac_source, validation_status, triage_action,
-                            owner, team, first_seen_at, updated_at, sla_hours,
-                            retired_with_active_traffic, notes, actor
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
+                    first_seen_at = seed_iso
+                    sla_hours = self.sla_hours
+                    owner = tag_owner
+                    team = tag_team
+                    notes = ""
+                    inserts.append(
                         (
                             w.id,
                             asset_id,
@@ -434,26 +458,26 @@ class AIRegistryStore:
                             iac_source,
                             val_status,
                             triage_action,
-                            tag_owner,
-                            tag_team,
-                            seed_iso,
+                            owner,
+                            team,
+                            first_seen_at,
                             now_iso,
-                            self.sla_hours,
+                            sla_hours,
                             int(retired_traffic),
-                            "",
+                            notes,
                             "system",
-                        ),
+                        )
                     )
                 else:
                     existing_action = str(existing["triage_action"])
                     existing_status = str(existing["validation_status"])
-                    existing_owner = existing["owner"]
-                    existing_team = existing["team"]
+                    existing_owner = str(existing["owner"]) if existing["owner"] else None
+                    existing_team = str(existing["team"]) if existing["team"] else None
+                    first_seen_at = str(existing["first_seen_at"])
+                    sla_hours = int(existing["sla_hours"])
+                    notes = str(existing["notes"] or "")
 
-                    if existing_action in {"APPROVE", "RETIRE", "FLAG_SHADOW"}:
-                        val_status = existing_status
-                        triage_action = existing_action
-                    elif existing_action == "ASSIGN_OWNER":
+                    if existing_action in {"APPROVE", "RETIRE", "FLAG_SHADOW", "ASSIGN_OWNER"}:
                         val_status = existing_status
                         triage_action = existing_action
                     else:
@@ -464,41 +488,94 @@ class AIRegistryStore:
                         existing_owner = existing_owner or tag_owner
                         existing_team = existing_team or tag_team
 
+                    owner = existing_owner
+                    team = existing_team
                     retired_traffic = val_status == "RETIRED" and active_traffic
-                    conn.execute(
-                        """
-                        UPDATE ai_registry
-                        SET asset_id = ?, name = ?, workload_kind = ?, is_agent = ?,
-                            iac_matched = ?, iac_source = ?, validation_status = ?,
-                            triage_action = ?, owner = ?, team = ?,
-                            updated_at = ?, retired_with_active_traffic = ?
-                        WHERE workload_id = ?
-                        """,
-                        (
-                            asset_id,
-                            w.name,
-                            w.workload_kind,
-                            int(w.is_agent),
-                            int(iac_matched),
-                            iac_source,
-                            val_status,
-                            triage_action,
-                            existing_owner,
-                            existing_team,
-                            now_iso,
-                            int(retired_traffic),
-                            w.id,
-                        ),
+                    row_changed = (
+                        str(existing["asset_id"]) != asset_id
+                        or str(existing["name"]) != w.name
+                        or str(existing["workload_kind"]) != w.workload_kind
+                        or bool(existing["is_agent"]) != bool(w.is_agent)
+                        or bool(existing["iac_matched"]) != iac_matched
+                        or str(existing["iac_source"]) != iac_source
+                        or existing_status != val_status
+                        or existing_action != triage_action
+                        or (str(existing["owner"]) if existing["owner"] else None) != owner
+                        or (str(existing["team"]) if existing["team"] else None) != team
+                        or bool(existing["retired_with_active_traffic"]) != retired_traffic
                     )
+                    if row_changed:
+                        updates.append(
+                            (
+                                asset_id,
+                                w.name,
+                                w.workload_kind,
+                                int(w.is_agent),
+                                int(iac_matched),
+                                iac_source,
+                                val_status,
+                                triage_action,
+                                owner,
+                                team,
+                                now_iso,
+                                int(retired_traffic),
+                                w.id,
+                            )
+                        )
 
-                row = conn.execute(
-                    "SELECT * FROM ai_registry WHERE workload_id = ?",
-                    (w.id,),
-                ).fetchone()
-                if row is not None:
-                    records.append(self._row_to_record(row, ref_now))
+                hours_unassigned, is_sla_overdue = self._compute_sla(first_seen_at, owner, sla_hours, ref_now)
+                records.append(
+                    RegistryRecord(
+                        workload_id=w.id,
+                        asset_id=asset_id,
+                        name=w.name,
+                        workload_kind=w.workload_kind,
+                        is_agent=bool(w.is_agent),
+                        iac_matched=iac_matched,
+                        iac_source=iac_source,
+                        validation_status=val_status,  # type: ignore[arg-type]
+                        triage_action=triage_action,
+                        owner=owner,
+                        team=team,
+                        first_seen_at=first_seen_at,
+                        updated_at=now_iso if (existing is None or row_changed) else str(existing["updated_at"]),
+                        hours_unassigned=hours_unassigned,
+                        sla_hours=sla_hours,
+                        is_sla_overdue=is_sla_overdue,
+                        retired_with_active_traffic=retired_traffic,
+                        notes=notes,
+                    )
+                )
 
-            conn.commit()
+            if inserts:
+                cols_sql = (
+                    "INSERT INTO ai_registry ("
+                    "workload_id, asset_id, name, workload_kind, is_agent, "
+                    "iac_matched, iac_source, validation_status, triage_action, "
+                    "owner, team, first_seen_at, updated_at, sla_hours, "
+                    "retired_with_active_traffic, notes, actor) VALUES "
+                )
+                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                chunk_size = 50
+                for start in range(0, len(inserts), chunk_size):
+                    chunk = inserts[start : start + chunk_size]
+                    placeholders = ", ".join(row_placeholder for _ in chunk)
+                    flat_params = [val for tup in chunk for val in tup]
+                    conn.execute(cols_sql + placeholders, flat_params)
+            if updates:
+                conn.executemany(
+                    """
+                    UPDATE ai_registry
+                    SET asset_id = ?, name = ?, workload_kind = ?, is_agent = ?,
+                        iac_matched = ?, iac_source = ?, validation_status = ?,
+                        triage_action = ?, owner = ?, team = ?,
+                        updated_at = ?, retired_with_active_traffic = ?
+                    WHERE workload_id = ?
+                    """,
+                    updates,
+                )
+            if inserts or updates:
+                conn.commit()
 
         return records
 
