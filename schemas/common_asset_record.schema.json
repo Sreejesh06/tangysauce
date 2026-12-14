@@ -1,0 +1,361 @@
+{
+  "$defs": {
+    "FieldProvenance": {
+      "properties": {
+        "collected_by": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Collected By",
+          "type": "array"
+        },
+        "connector_version": {
+          "default": "azure-aispm/0.2.0",
+          "title": "Connector Version",
+          "type": "string"
+        },
+        "collected_at": {
+          "title": "Collected At",
+          "type": "string"
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Confidence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "collected_by",
+        "collected_at",
+        "confidence"
+      ],
+      "title": "FieldProvenance",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "asset_id": {
+      "title": "Asset Id",
+      "type": "string"
+    },
+    "asset_type": {
+      "title": "Asset Type",
+      "type": "string"
+    },
+    "platform": {
+      "default": "azure",
+      "title": "Platform",
+      "type": "string"
+    },
+    "tenant_ref": {
+      "title": "Tenant Ref",
+      "type": "string"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "owner": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Owner"
+    },
+    "team_or_project": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Team Or Project"
+    },
+    "created_at": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Created At"
+    },
+    "updated_at": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Updated At"
+    },
+    "status": {
+      "default": "active",
+      "enum": [
+        "retired",
+        "active"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "last_activity": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Last Activity"
+    },
+    "models": {
+      "items": {
+        "type": "object"
+      },
+      "title": "Models",
+      "type": "array"
+    },
+    "tools": {
+      "items": {
+        "type": "object"
+      },
+      "title": "Tools",
+      "type": "array"
+    },
+    "mcp_servers": {
+      "items": {
+        "type": "object"
+      },
+      "title": "Mcp Servers",
+      "type": "array"
+    },
+    "knowledge_sources": {
+      "items": {
+        "type": "object"
+      },
+      "title": "Knowledge Sources",
+      "type": "array"
+    },
+    "prompts_ref": {
+      "title": "Prompts Ref",
+      "type": "string"
+    },
+    "credential_refs": {
+      "items": {
+        "type": "object"
+      },
+      "title": "Credential Refs",
+      "type": "array"
+    },
+    "embedded_secret_flag": {
+      "default": false,
+      "title": "Embedded Secret Flag",
+      "type": "boolean"
+    },
+    "embedded_secret_locations": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Embedded Secret Locations",
+      "type": "array"
+    },
+    "data_reach": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Data Reach",
+      "type": "array"
+    },
+    "exposure": {
+      "default": "public_endpoint",
+      "enum": [
+        "public_endpoint",
+        "internal_vnet",
+        "managed_service"
+      ],
+      "title": "Exposure",
+      "type": "string"
+    },
+    "region_or_location": {
+      "title": "Region Or Location",
+      "type": "string"
+    },
+    "network_placement": {
+      "title": "Network Placement",
+      "type": "object"
+    },
+    "guardrails_attached": {
+      "items": {
+        "additionalProperties": {
+          "type": "string"
+        },
+        "type": "object"
+      },
+      "title": "Guardrails Attached",
+      "type": "array"
+    },
+    "invocation_logging": {
+      "title": "Invocation Logging",
+      "type": "object"
+    },
+    "iac_source": {
+      "title": "Iac Source",
+      "type": "object"
+    },
+    "device_id_or_user": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Device Id Or User"
+    },
+    "agent_product_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Agent Product Version"
+    },
+    "permission_mode": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Permission Mode"
+    },
+    "hooks_skills_extensions": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Hooks Skills Extensions",
+      "type": "array"
+    },
+    "local_models": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Local Models",
+      "type": "array"
+    },
+    "security_agent_state": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Security Agent State"
+    },
+    "collected_by": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Collected By",
+      "type": "array"
+    },
+    "collected_at": {
+      "title": "Collected At",
+      "type": "string"
+    },
+    "confidence": {
+      "default": "medium",
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "title": "Confidence",
+      "type": "string"
+    },
+    "field_evidence": {
+      "additionalProperties": {
+        "$ref": "#/$defs/FieldProvenance"
+      },
+      "title": "Field Evidence",
+      "type": "object"
+    },
+    "change_event": {
+      "title": "Change Event",
+      "type": "object"
+    },
+    "redaction_applied": {
+      "default": true,
+      "title": "Redaction Applied",
+      "type": "boolean"
+    },
+    "redacted_items_count": {
+      "default": 0,
+      "title": "Redacted Items Count",
+      "type": "integer"
+    },
+    "validation_status": {
+      "default": "SHADOW_AI",
+      "title": "Validation Status",
+      "type": "string"
+    },
+    "risk_score": {
+      "default": 0,
+      "title": "Risk Score",
+      "type": "integer"
+    },
+    "risk_level": {
+      "default": "SAFE",
+      "title": "Risk Level",
+      "type": "string"
+    },
+    "risk_tier": {
+      "default": "TIER_4_LOW",
+      "title": "Risk Tier",
+      "type": "string"
+    }
+  },
+  "required": [
+    "asset_id",
+    "asset_type",
+    "tenant_ref",
+    "name",
+    "prompts_ref",
+    "region_or_location",
+    "collected_at"
+  ],
+  "title": "CommonAssetRecord",
+  "type": "object"
+}

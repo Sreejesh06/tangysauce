@@ -1,0 +1,196 @@
+"""
+Multi-Cloud Provider Adapter & Repository Contracts (`connector/provider_contract.py`).
+
+Defines the non-breaking Python `Protocol` boundary separating provider-specific
+collection/correlation (Azure today; AWS/GCP adapters in future connectors) from
+provider-neutral normalization, redaction, AI Passport, AI-BOM, Registry/SLA,
+and Policy-as-Code modules (`ADR-009`, `ADR-011`).
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from analyzer.benchmark_engine import build_posture_summary
+from analyzer.correlator import correlate_ai_inventory
+from auth_verifier import verify_reader_only_access
+from collectors.app_log_miner import mine_application_logs
+from collectors.arm_discovery import discover_control_plane
+from collectors.network_flow_miner import mine_network_flows
+from config import ROOT_DIR
+from models import (
+    DiscoveredWorkload,
+    IdentityVerification,
+    PostureDriftReport,
+    PostureSummary,
+    ScanSnapshotMeta,
+)
+from normalizer import (
+    CapabilitiesReport,
+    CommonAssetRecord,
+    build_capabilities_report,
+    normalize_posture,
+)
+from registry_store import RegistryRecord, RegistryTriageRequest
+
+
+@runtime_checkable
+class ScanHistoryRepository(Protocol):
+    """Repository protocol for historical posture scan snapshots (SQLite -> Postgres)."""
+
+    def record_scan(self, summary: PostureSummary) -> int: ...
+
+    def list_scans(self, limit: int = 20) -> list[ScanSnapshotMeta]: ...
+
+    def get_scan(self, scan_id: int) -> tuple[ScanSnapshotMeta, PostureSummary] | None: ...
+
+    def get_latest_two(self) -> list[tuple[ScanSnapshotMeta, PostureSummary]]: ...
+
+    def count_scans(self) -> int: ...
+
+
+@runtime_checkable
+class AIRegistryRepository(Protocol):
+    """Repository protocol for Step-2 IaC validation and SLA registry state."""
+
+    def get_record(
+        self,
+        workload_id: str,
+        *,
+        reference_now: datetime | None = None,
+    ) -> RegistryRecord | None: ...
+
+    def reconcile_posture(
+        self,
+        summary: PostureSummary,
+        *,
+        reference_now: datetime | None = None,
+        root_dir: Path = ROOT_DIR,
+    ) -> list[RegistryRecord]: ...
+
+    def apply_triage(
+        self,
+        workload_id: str,
+        req: RegistryTriageRequest,
+        summary: PostureSummary,
+        *,
+        reference_now: datetime | None = None,
+        root_dir: Path = ROOT_DIR,
+    ) -> RegistryRecord: ...
+
+
+@runtime_checkable
+class CloudProviderAdapter(Protocol):
+    """Provider adapter contract emitting normalized `PostureSummary` and `CommonAssetRecord`s."""
+
+    provider_name: str
+
+    def verify_identity(self, cfg: Any) -> IdentityVerification: ...
+
+    def collect(self, cfg: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]: ...
+
+    def correlate(
+        self,
+        control_plane: dict[str, Any],
+        app_logs: dict[str, Any],
+        net_flows: dict[str, Any],
+    ) -> list[DiscoveredWorkload]: ...
+
+    def build_summary(
+        self,
+        cfg: Any,
+        identity: IdentityVerification,
+        workloads: list[DiscoveredWorkload],
+        *,
+        arm_data: dict[str, Any] | None = None,
+    ) -> PostureSummary: ...
+
+    def normalize(
+        self,
+        summary: PostureSummary,
+        *,
+        drift: PostureDriftReport | None = None,
+        registry_records: list[RegistryRecord] | None = None,
+        arm_data: dict[str, Any] | None = None,
+    ) -> list[CommonAssetRecord]: ...
+
+    def build_capabilities(
+        self,
+        summary: PostureSummary,
+        *,
+        arm_data: dict[str, Any] | None = None,
+    ) -> CapabilitiesReport: ...
+
+
+class AzureProviderAdapter:
+    """Reference Azure read-only adapter implementing `CloudProviderAdapter`."""
+
+    provider_name: str = "azure"
+
+    def verify_identity(self, cfg: Any) -> IdentityVerification:
+        return verify_reader_only_access(cfg)
+
+    def collect(self, cfg: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        arm_data = discover_control_plane(cfg)
+        ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
+        aoai_hosts = [
+            acct.get("endpoint", "").replace("https://", "").rstrip("/")
+            for acct in arm_data.get("ai_accounts", [])
+        ]
+        app_logs = mine_application_logs(cfg, ws_ids)
+        net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
+        return arm_data, app_logs, net_flows
+
+    def correlate(
+        self,
+        control_plane: dict[str, Any],
+        app_logs: dict[str, Any],
+        net_flows: dict[str, Any],
+    ) -> list[DiscoveredWorkload]:
+        return correlate_ai_inventory(control_plane, app_logs, net_flows)
+
+    def build_summary(
+        self,
+        cfg: Any,
+        identity: IdentityVerification,
+        workloads: list[DiscoveredWorkload],
+        *,
+        arm_data: dict[str, Any] | None = None,
+    ) -> PostureSummary:
+        return build_posture_summary(cfg, identity, workloads, arm_data=arm_data)
+
+    def normalize(
+        self,
+        summary: PostureSummary,
+        *,
+        drift: PostureDriftReport | None = None,
+        registry_records: list[RegistryRecord] | None = None,
+        arm_data: dict[str, Any] | None = None,
+    ) -> list[CommonAssetRecord]:
+        return normalize_posture(
+            summary,
+            drift=drift,
+            registry_records=registry_records,
+            arm_data=arm_data,
+        )
+
+    def build_capabilities(
+        self,
+        summary: PostureSummary,
+        *,
+        arm_data: dict[str, Any] | None = None,
+    ) -> CapabilitiesReport:
+        return build_capabilities_report(summary, arm_data=arm_data)
+
+
+def export_common_asset_schema(output_path: Path | None = None) -> dict[str, Any]:
+    """Generate JSON Schema from `CommonAssetRecord.model_json_schema()`."""
+    schema = CommonAssetRecord.model_json_schema()
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    return schema
