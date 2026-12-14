@@ -165,7 +165,23 @@ def test_build_cyclonedx_aibom_schema_and_determinism(
 
     svc_names = {s["name"] for s in bom_a["services"]}
     assert "api.groq.com" in svc_names
+    for svc in bom_a["services"]:
+        assert isinstance(svc["x-trust-boundary"], bool)
+        assert svc.get("trustZone") in {"azure-subscription", "external-public"}
+        if svc["name"] == "api.groq.com":
+            assert svc["x-trust-boundary"] is True
+            assert svc["trustZone"] == "external-public"
+        elif svc["name"] == "aoai-aispm-a1b2c3":
+            assert svc["x-trust-boundary"] is False
+            assert svc["trustZone"] == "azure-subscription"
 
     assert len(bom_a["dependencies"]) >= len(assets) + 1
     assert len(bom_a["vulnerabilities"]) > 0
-    assert all(v["affects"] for v in bom_a["vulnerabilities"])
+    valid_cdx_severities = {"critical", "high", "medium", "low", "info", "none", "unknown"}
+    for vuln in bom_a["vulnerabilities"]:
+        assert vuln["affects"]
+        for rating in vuln["ratings"]:
+            assert rating["severity"] in valid_cdx_severities
+        for adv in vuln["advisories"]:
+            assert adv.get("title")
+            assert str(adv.get("url", "")).startswith("https://")

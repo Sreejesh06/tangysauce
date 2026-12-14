@@ -92,6 +92,7 @@ def format_kql_string_list(items: Iterable[str]) -> str:
 
 DISCOVERED_ARM_RESOURCE_TYPES: tuple[str, ...] = (
     "microsoft.cognitiveservices/accounts",
+    "microsoft.cognitiveservices/accounts/projects",
     "microsoft.machinelearningservices/workspaces",
     "microsoft.app/containerapps",
     "microsoft.web/sites",
@@ -107,6 +108,9 @@ DISCOVERED_ARM_RESOURCE_TYPES: tuple[str, ...] = (
     "microsoft.containerservice/managedclusters",
     "microsoft.containerregistry/registries",
     "microsoft.network/privateendpoints",
+)
+
+DISCOVERED_SECURITY_RESOURCE_TYPES: tuple[str, ...] = (
     "microsoft.security/pricings",
 )
 
@@ -145,39 +149,107 @@ MODEL_TOKEN_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
     "gpt-oss-20b": (0.10, 0.30),
+    "llama-3.1-8b-instant": (0.05, 0.08),
     "default": (0.50, 1.50),
 }
 
 
-def _resolve_model_pricing(model_name: str) -> tuple[float, float] | None:
+def _parse_pricing_overrides(raw_map: object) -> dict[str, tuple[float, float]]:
+    if not isinstance(raw_map, dict):
+        return {}
+    parsed: dict[str, tuple[float, float]] = {}
+    for model_key, val in raw_map.items():
+        clean_key = str(model_key or "").strip().lower()
+        if not clean_key:
+            continue
+        if isinstance(val, (list, tuple)) and len(val) >= 2:
+            try:
+                parsed[clean_key] = (float(val[0]), float(val[1]))
+            except (TypeError, ValueError):
+                continue
+        elif isinstance(val, dict) and ("input" in val or "output" in val):
+            try:
+                parsed[clean_key] = (float(val.get("input", 0.0)), float(val.get("output", 0.0)))
+            except (TypeError, ValueError):
+                continue
+    return parsed
+
+
+def get_model_token_pricing() -> tuple[dict[str, tuple[float, float]], str]:
+    """Return effective per-1M token USD pricing table and source label."""
+    rates = dict(MODEL_TOKEN_PRICING_USD_PER_1M)
+    source = "registry.MODEL_TOKEN_PRICING_USD_PER_1M"
+
+    policy_file = os.getenv("AISPM_POLICY_FILE", "").strip()
+    if policy_file:
+        path = Path(policy_file)
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    overrides = _parse_pricing_overrides(data.get("model_pricing_usd_per_1m"))
+                    if overrides:
+                        rates.update(overrides)
+                        source = "policy_file"
+            except (OSError, ValueError):
+                pass
+
+    env_json = os.getenv("AISPM_MODEL_PRICING_JSON", "").strip()
+    if env_json:
+        try:
+            raw_env = json.loads(env_json)
+            overrides = _parse_pricing_overrides(raw_env)
+            if overrides:
+                rates.update(overrides)
+                source = "env_override"
+        except ValueError:
+            pass
+
+    return rates, source
+
+
+def _resolve_model_pricing(
+    model_name: str,
+    pricing_table: dict[str, tuple[float, float]] | None = None,
+) -> tuple[float, float] | None:
     """Resolve (input_usd_per_1m, output_usd_per_1m) for a model identifier."""
+    table = pricing_table or MODEL_TOKEN_PRICING_USD_PER_1M
     norm = str(model_name or "").strip().lower()
     if not norm:
         return None
-    if norm in MODEL_TOKEN_PRICING_USD_PER_1M and norm != "default":
-        return MODEL_TOKEN_PRICING_USD_PER_1M[norm]
+    if norm in table and norm != "default":
+        return table[norm]
     short = norm.rsplit("/", 1)[-1]
-    if short in MODEL_TOKEN_PRICING_USD_PER_1M and short != "default":
-        return MODEL_TOKEN_PRICING_USD_PER_1M[short]
-    for key in sorted((k for k in MODEL_TOKEN_PRICING_USD_PER_1M if k != "default"), key=len, reverse=True):
+    if short in table and short != "default":
+        return table[short]
+    for key in sorted((k for k in table if k != "default"), key=len, reverse=True):
         if key in norm:
-            return MODEL_TOKEN_PRICING_USD_PER_1M[key]
+            return table[key]
     return None
+
+
+def estimate_token_cost_with_source(
+    models: Iterable[str], tokens_in: int, tokens_out: int
+) -> tuple[float, str]:
+    """Estimate USD cost and report the pricing source used."""
+    table, source = get_model_token_pricing()
+    rate: tuple[float, float] | None = None
+    for model in models or ():
+        rate = _resolve_model_pricing(model, table)
+        if rate is not None:
+            break
+    if rate is None:
+        rate = table.get("default", MODEL_TOKEN_PRICING_USD_PER_1M["default"])
+    in_rate, out_rate = rate
+    safe_in = max(0, int(tokens_in))
+    safe_out = max(0, int(tokens_out))
+    usd = round((safe_in / 1_000_000.0) * in_rate + (safe_out / 1_000_000.0) * out_rate, 6)
+    return usd, source
 
 
 def estimate_token_cost_usd(models: Iterable[str], tokens_in: int, tokens_out: int) -> float:
     """Estimate USD cost for input/output tokens using the first recognized model rate."""
-    rate: tuple[float, float] | None = None
-    for model in models or ():
-        rate = _resolve_model_pricing(model)
-        if rate is not None:
-            break
-    if rate is None:
-        rate = MODEL_TOKEN_PRICING_USD_PER_1M["default"]
-    in_rate, out_rate = rate
-    safe_in = max(0, int(tokens_in))
-    safe_out = max(0, int(tokens_out))
-    return round((safe_in / 1_000_000.0) * in_rate + (safe_out / 1_000_000.0) * out_rate, 6)
+    return estimate_token_cost_with_source(models, tokens_in, tokens_out)[0]
 
 
 SECRET_ENV_NAME_PATTERN = re.compile(
@@ -220,8 +292,12 @@ KNOWN_ROLE_NAMES: dict[str, str] = {
     "8e3af657-a8ff-443c-a75c-2fe8c4bcb635": "Owner",
     "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd": "Cognitive Services OpenAI User",
     "25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68": "Cognitive Services Contributor",
+    "53ca6127-db72-4b80-b1b0-d745d6d5456d": "Foundry User",
+    "a97b65f3-24c7-4388-baec-2e87135dc908": "Cognitive Services User",
     "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1": "Storage Blob Data Reader",
     "ba92f5b4-2d11-453d-a403-e96b0029c9fe": "Storage Blob Data Contributor",
+    "4633458b-17de-408a-b874-0445c86b69e6": "Key Vault Secrets User",
+    "00482a5a-887f-4fb3-b363-3b7fe8e74483": "Key Vault Administrator",
 }
 
 PRIVILEGED_ROLES: set[str] = {

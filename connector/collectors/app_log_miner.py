@@ -12,12 +12,14 @@ to execute KQL queries via `LogsQueryClient` against:
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from azure.core.exceptions import HttpResponseError
+from azure.mgmt.monitor import MonitorManagementClient
 from azure.monitor.query import LogsQueryClient, LogsQueryStatus
 
 from config import ConnectorConfig
@@ -33,7 +35,109 @@ from registry import (
 )
 
 
-def run_kql(client: LogsQueryClient, workspace_id: str, kql: str, hours: int = 24) -> list[dict[str, Any]]:
+_MONITORED_ACTIVITY_RPS = frozenset(
+    {
+        "MICROSOFT.COGNITIVESERVICES",
+        "MICROSOFT.MACHINELEARNINGSERVICES",
+        "MICROSOFT.APP",
+        "MICROSOFT.WEB",
+        "MICROSOFT.AUTHORIZATION",
+    }
+)
+
+
+def _merge_activity_entry(
+    activity_by_resource: dict[str, dict[str, Any]],
+    rid: str,
+    last_event: str,
+    caller: str,
+    ops: list[str],
+) -> None:
+    clean_rid = str(rid or "").strip().lower()
+    if not clean_rid:
+        return
+    clean_ops = list(dict.fromkeys(str(o) for o in ops if o))
+    existing = activity_by_resource.get(clean_rid)
+    if existing is None:
+        activity_by_resource[clean_rid] = {
+            "last_event": str(last_event or ""),
+            "caller": str(caller or ""),
+            "operations": clean_ops,
+        }
+        return
+    if last_event and last_event > existing["last_event"]:
+        existing["last_event"] = last_event
+        if caller:
+            existing["caller"] = caller
+    elif not existing["caller"] and caller:
+        existing["caller"] = caller
+    existing["operations"] = list(dict.fromkeys([*existing["operations"], *clean_ops]))
+
+
+def _collect_monitor_activity_logs(
+    cred: Any,
+    subscription_id: str,
+    hours: int = 168,
+) -> dict[str, dict[str, Any]]:
+    """Query Azure Monitor Activity Logs REST API (native `Reader` permission, 90d retention)."""
+    activity_by_resource: dict[str, dict[str, Any]] = {}
+    if not subscription_id:
+        return activity_by_resource
+    start_dt = datetime.now(timezone.utc) - timedelta(hours=max(1, int(hours)))
+    start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        mon_client = MonitorManagementClient(cred, subscription_id)
+        events = mon_client.activity_logs.list(filter=f"eventTimestamp ge '{start_iso}'")
+        count = 0
+        for ev in events:
+            rid = str(getattr(ev, "resource_id", "") or "").strip()
+            if not rid:
+                continue
+            rp_obj = getattr(ev, "resource_provider_name", None)
+            rp_val = str(getattr(rp_obj, "value", None) or "").upper()
+            if not rp_val:
+                m = re.search(r"/providers/([^/]+)", rid, re.IGNORECASE)
+                rp_val = m.group(1).upper() if m else ""
+            if rp_val not in _MONITORED_ACTIVITY_RPS:
+                continue
+            ts_obj = getattr(ev, "event_timestamp", None)
+            ts_str = ts_obj.isoformat() if hasattr(ts_obj, "isoformat") else str(ts_obj or "")
+            caller = str(getattr(ev, "caller", "") or "")
+            op_obj = getattr(ev, "operation_name", None)
+            op_val = str(
+                getattr(op_obj, "value", None)
+                or getattr(op_obj, "localized_value", None)
+                or ""
+            )
+            _merge_activity_entry(
+                activity_by_resource,
+                rid,
+                ts_str,
+                caller,
+                [op_val] if op_val else [],
+            )
+            count += 1
+            if count >= 500:
+                break
+    except Exception:
+        return activity_by_resource
+    return activity_by_resource
+
+
+_PERMISSION_WARNINGS_CTX: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "_PERMISSION_WARNINGS_CTX",
+    default=None,
+)
+
+
+def run_kql(
+    client: LogsQueryClient,
+    workspace_id: str,
+    kql: str,
+    hours: int = 24,
+    *,
+    permission_warnings: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Run a KQL query safely; missing or unpopulated tables return [] instead of crashing."""
     try:
         resp = client.query_workspace(
@@ -47,7 +151,15 @@ def run_kql(client: LogsQueryClient, workspace_id: str, kql: str, hours: int = 2
         table = tables[0]
         cols = [c.name if hasattr(c, "name") else str(c) for c in table.columns]
         return [dict(zip(cols, row)) for row in table.rows]
-    except HttpResponseError:
+    except HttpResponseError as exc:
+        target_warnings = permission_warnings if permission_warnings is not None else _PERMISSION_WARNINGS_CTX.get()
+        if target_warnings is not None:
+            msg = str(exc)
+            status_code = getattr(exc, "status_code", None)
+            if status_code == 403 or any(
+                tok in msg for tok in ("InsufficientAccess", "AuthorizationFailed", "Forbidden", "403")
+            ):
+                target_warnings.append(f"Workspace {workspace_id} denied KQL query: {msg[:180]}")
         return []
     except Exception:
         return []
@@ -74,214 +186,245 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
     shadow_http_hits: dict[str, list[dict[str, Any]]] = {}
     console_ai_hits: dict[str, list[dict[str, Any]]] = {}
     activity_by_resource: dict[str, dict[str, Any]] = {}
-
-    for ws_id in workspace_ids:
-        if not ws_id:
-            continue
-
-        # 1. Native Azure OpenAI diagnostics + token metrics
-        aoai_diag_kql = """
-        AzureDiagnostics
-        | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
-        | summarize Calls = count(), Errors = countif(toint(ResultSignature) >= 400) by OperationName, Category, _ResourceId
-        | take 25
-        """
-        aoai_diag_summary.extend(run_kql(client, ws_id, aoai_diag_kql))
-
-        metrics_kql = """
-        AzureMetrics
-        | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
-        | where MetricName in ("ProcessedPromptTokens", "GeneratedCompletionTokens")
-        | summarize Total = sum(Total) by MetricName
-        """
-        for m in run_kql(client, ws_id, metrics_kql):
-            if m.get("MetricName") == "ProcessedPromptTokens":
-                aoai_metrics["prompt_tokens"] += int(m.get("Total") or 0)
-            elif m.get("MetricName") == "GeneratedCompletionTokens":
-                aoai_metrics["completion_tokens"] += int(m.get("Total") or 0)
-
-        # 2. OTel GenAI spans from workspace-based App Insights (`AppDependencies` + `AppRequests`)
-        otel_kql = f"""
-        union isfuzzy=true AppDependencies, AppRequests
-        | where TimeGenerated > ago(24h)
-        | extend Props = parse_json(Properties)
-        | extend OpName = tostring(Props["gen_ai.operation.name"]),
-                 TargetCol = tostring(column_ifexists("Target", "")),
-                 DataCol = tostring(column_ifexists("Data", "")),
-                 AppRole = iff(isnotempty(tostring(column_ifexists("AppRoleName", ""))), tostring(column_ifexists("AppRoleName", "")), tostring(Props["workload.role"]))
-        | where isnotempty(OpName) or TargetCol has_any ({otel_targets_kql})
-        | project TimeGenerated, AppRoleName = AppRole, OperationId, Name, Target = TargetCol, Data = DataCol, DurationMs, Success,
-                  OpName,
-                  AgentName = tostring(Props["gen_ai.agent.name"]),
-                  Model = tostring(Props["gen_ai.request.model"]),
-                  Provider = tostring(Props["gen_ai.provider.name"]),
-                  ConvId = tostring(Props["gen_ai.conversation.id"]),
-                  ToolName = tostring(Props["gen_ai.tool.name"]),
-                  ToolArgs = tostring(Props["gen_ai.tool.call.arguments"]),
-                  ToolResult = tostring(Props["gen_ai.tool.call.result"]),
-                  HandoffFrom = tostring(Props["gen_ai.handoff.from"]),
-                  HandoffTo = tostring(Props["gen_ai.handoff.to"]),
-                  TokensIn = toint(Props["gen_ai.usage.input_tokens"]),
-                  TokensOut = toint(Props["gen_ai.usage.output_tokens"]),
-                  TargetPeer = tostring(Props["server.address"]),
-                  HitlRaw = tostring(Props["ai.hitl.required"])
-        | order by TimeGenerated asc
-        | take 500
-        """
-        span_rows = run_kql(client, ws_id, otel_kql)
-
-        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for row in span_rows:
-            wl = _normalize_role_name(str(row.get("AppRoleName") or ""))
-            op_id = str(row.get("OperationId") or "unknown-op")
-            grouped.setdefault((wl, op_id), []).append(row)
-
-            target_text = f"{row.get('Target', '')} {row.get('TargetPeer', '')} {row.get('Data', '')}"
-            for dom in ext_domains:
-                if dom in target_text:
-                    shadow_http_hits.setdefault(wl, []).append(
-                        {
-                            "timestamp": str(row.get("TimeGenerated", "")),
-                            "domain": dom,
-                            "model": row.get("Model") or "",
-                            "target": row.get("Target") or dom,
-                            "source": "AppDependencies",
-                        }
-                    )
-
-        for (wl, op_id), rows in grouped.items():
-            spans: list[AgentSpanNode] = []
-            conv_id = op_id
-            for r in rows:
-                if r.get("ConvId"):
-                    conv_id = str(r["ConvId"])
-                hitl_val: bool | None = None
-                hitl_raw = str(r.get("HitlRaw") or "").strip().lower()
-                tool_res_str = str(r.get("ToolResult") or "")
-                if hitl_raw in ("true", "1", "yes"):
-                    hitl_val = True
-                elif hitl_raw in ("false", "0", "no") or '"hitl_approval": false' in tool_res_str.lower():
-                    hitl_val = False
-                elif '"hitl_approval": true' in tool_res_str.lower():
-                    hitl_val = True
-                spans.append(
-                    AgentSpanNode(
-                        timestamp=str(r.get("TimeGenerated", "")),
-                        operation=str(r.get("OpName") or r.get("Name") or "http"),
-                        agent_name=r.get("AgentName") or None,
-                        model=r.get("Model") or None,
-                        provider=r.get("Provider") or None,
-                        tool_name=r.get("ToolName") or None,
-                        tool_args=r.get("ToolArgs") or None,
-                        tool_result=r.get("ToolResult") or None,
-                        handoff_from=r.get("HandoffFrom") or None,
-                        handoff_to=r.get("HandoffTo") or None,
-                        tokens_in=int(r.get("TokensIn") or 0),
-                        tokens_out=int(r.get("TokensOut") or 0),
-                        duration_ms=float(r.get("DurationMs") or 0.0),
-                        target_host=r.get("TargetPeer") or r.get("Target") or None,
-                        success=bool(r.get("Success", True)),
-                        hitl_required=hitl_val,
-                    )
-                )
-            traces_by_workload.setdefault(wl, []).append(
-                TraceExecution(
-                    operation_id=op_id,
-                    conversation_id=conv_id,
-                    span_count=len(spans),
-                    is_runaway_loop=len(spans) >= RUNAWAY_SPAN_THRESHOLD,
-                    spans=spans,
-                )
-            )
-
-        # 3. Container Apps & App Service Console Logs (catches stdout LLM logs even without App Insights)
-        ca_logs_kql = f"""
-        union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
-        | where TimeGenerated > ago(24h)
-        | extend AppName = iff(isnotempty(tostring(column_ifexists("ContainerAppName_s", ""))), tostring(column_ifexists("ContainerAppName_s", "")), tostring(column_ifexists("ContainerAppName", ""))),
-                 LogLine = iff(isnotempty(tostring(column_ifexists("Log_s", ""))), tostring(column_ifexists("Log_s", "")), tostring(column_ifexists("Log", "")))
-        | where LogLine has_any ({log_markers_kql})
-        | project TimeGenerated, AppName, LogLine
-        | order by TimeGenerated desc
-        | take 200
-        """
-        for row in run_kql(client, ws_id, ca_logs_kql):
-            app = str(row.get("AppName") or "").strip()
-            line = str(row.get("LogLine") or "")
-            if not app:
-                m = re.search(r'"workload":\s*"([^"]+)"', line)
-                if m:
-                    app = m.group(1)
-            if app and not line.startswith("NETFLOW_EGRESS"):
-                console_ai_hits.setdefault(app, []).append(
-                    {"timestamp": str(row.get("TimeGenerated", "")), "log": line[:400], "table": "ContainerAppConsoleLogs_CL"}
+    permission_warnings: list[str] = []
+    ctx_token = _PERMISSION_WARNINGS_CTX.set(permission_warnings)
+    try:
+        target_subs = list(getattr(cfg, "subscription_ids", ()) or ()) or [cfg.subscription_id]
+        for sub_id in target_subs:
+            for rid, entry in _collect_monitor_activity_logs(cred, sub_id, hours=168).items():
+                _merge_activity_entry(
+                    activity_by_resource,
+                    rid,
+                    entry["last_event"],
+                    entry["caller"],
+                    entry["operations"],
                 )
 
-        web_logs_kql = f"""
-        AppServiceConsoleLogs
-        | where TimeGenerated > ago(24h)
-        | extend Line = tostring(column_ifexists("ResultDescription", ""))
-        | where Line has_any ({log_markers_kql})
-        | project TimeGenerated, ResourceId = tostring(_ResourceId), Line
-        | order by TimeGenerated desc
-        | take 100
-        """
-        for row in run_kql(client, ws_id, web_logs_kql):
-            rid = str(row.get("ResourceId") or "")
-            app = rid.rsplit("/", 1)[-1] if rid else "app-contract-shadow"
-            line = str(row.get("Line") or "")
-            if not line.startswith("NETFLOW_EGRESS"):
-                console_ai_hits.setdefault(app, []).append(
-                    {"timestamp": str(row.get("TimeGenerated", "")), "log": line[:400], "table": "AppServiceConsoleLogs"}
-                )
-
-        # 4. Control-plane activity audit (`AzureActivity`, 7-day lookback)
-        activity_kql = """
-        AzureActivity
-        | where TimeGenerated > ago(168h)
-        | extend RP = toupper(iff(isnotempty(tostring(column_ifexists("ResourceProviderValue", ""))), tostring(column_ifexists("ResourceProviderValue", "")), tostring(column_ifexists("ResourceProvider", "")))),
-                 OpVal = iff(isnotempty(tostring(column_ifexists("OperationNameValue", ""))), tostring(column_ifexists("OperationNameValue", "")), tostring(column_ifexists("OperationName", ""))),
-                 ResourceId = tolower(tostring(_ResourceId))
-        | where RP in ("MICROSOFT.COGNITIVESERVICES", "MICROSOFT.MACHINELEARNINGSERVICES", "MICROSOFT.APP", "MICROSOFT.WEB", "MICROSOFT.AUTHORIZATION")
-        | where isnotempty(ResourceId)
-        | summarize LastEvent = max(TimeGenerated), Caller = take_any(Caller), Operations = make_set(OpVal, 10) by ResourceId
-        | take 500
-        """
-        for row in run_kql(client, ws_id, activity_kql, hours=168):
-            rid = str(row.get("ResourceId") or "").strip().lower()
-            if not rid:
+        for ws_id in workspace_ids:
+            if not ws_id:
                 continue
-            last_event = str(row.get("LastEvent") or "")
-            caller = str(row.get("Caller") or "")
-            raw_ops = row.get("Operations") or []
-            if isinstance(raw_ops, str):
-                try:
-                    parsed = json.loads(raw_ops)
-                    ops = [str(o) for o in parsed if o] if isinstance(parsed, list) else [raw_ops]
-                except ValueError:
-                    ops = [raw_ops] if raw_ops else []
-            elif isinstance(raw_ops, (list, tuple, set)):
-                ops = [str(o) for o in raw_ops if o]
-            else:
-                ops = [str(raw_ops)] if raw_ops else []
 
-            existing = activity_by_resource.get(rid)
-            if existing is None:
-                activity_by_resource[rid] = {
-                    "last_event": last_event,
-                    "caller": caller,
-                    "operations": list(dict.fromkeys(ops)),
-                }
-            else:
-                if last_event and last_event > existing["last_event"]:
-                    existing["last_event"] = last_event
-                    if caller:
-                        existing["caller"] = caller
-                elif not existing["caller"] and caller:
-                    existing["caller"] = caller
-                existing["operations"] = list(dict.fromkeys([*existing["operations"], *ops]))
+            # 1. Native Azure OpenAI diagnostics + token metrics
+            aoai_diag_kql = """
+            AzureDiagnostics
+            | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
+            | summarize Calls = count(), Errors = countif(toint(ResultSignature) >= 400) by OperationName, Category, _ResourceId
+            | take 25
+            """
+            aoai_diag_summary.extend(run_kql(client, ws_id, aoai_diag_kql))
 
-    return {
+            metrics_kql = """
+            AzureMetrics
+            | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
+            | where MetricName in ("ProcessedPromptTokens", "GeneratedCompletionTokens")
+            | summarize Total = sum(Total) by MetricName
+            """
+            for m in run_kql(client, ws_id, metrics_kql):
+                if m.get("MetricName") == "ProcessedPromptTokens":
+                    aoai_metrics["prompt_tokens"] += int(m.get("Total") or 0)
+                elif m.get("MetricName") == "GeneratedCompletionTokens":
+                    aoai_metrics["completion_tokens"] += int(m.get("Total") or 0)
+
+            # 2. OTel GenAI spans from workspace-based App Insights (`AppDependencies` + `AppRequests`)
+            otel_kql = f"""
+            union isfuzzy=true AppDependencies, AppRequests
+            | where TimeGenerated > ago(24h)
+            | extend Props = parse_json(Properties)
+            | extend OpName = tostring(Props["gen_ai.operation.name"]),
+                     TargetCol = tostring(column_ifexists("Target", "")),
+                     DataCol = tostring(column_ifexists("Data", "")),
+                     AppRole = iff(isnotempty(tostring(column_ifexists("AppRoleName", ""))), tostring(column_ifexists("AppRoleName", "")), tostring(Props["workload.role"]))
+            | where isnotempty(OpName) or TargetCol has_any ({otel_targets_kql})
+            | project TimeGenerated, AppRoleName = AppRole, OperationId, Name, Target = TargetCol, Data = DataCol, DurationMs, Success,
+                      SpanId = tostring(column_ifexists("Id", "")),
+                      ParentSpanId = tostring(column_ifexists("ParentId", "")),
+                      OpName,
+                      AgentName = tostring(Props["gen_ai.agent.name"]),
+                      Model = coalesce(tostring(Props["gen_ai.request.model"]), tostring(Props["gen_ai.response.model"])),
+                      Provider = coalesce(tostring(Props["gen_ai.provider.name"]), tostring(Props["gen_ai.system"])),
+                      ConvId = tostring(Props["gen_ai.conversation.id"]),
+                      ToolName = tostring(Props["gen_ai.tool.name"]),
+                      ToolCallId = tostring(Props["gen_ai.tool.call.id"]),
+                      ToolArgs = tostring(Props["gen_ai.tool.call.arguments"]),
+                      ToolResult = tostring(Props["gen_ai.tool.call.result"]),
+                      HandoffFrom = tostring(Props["gen_ai.handoff.from"]),
+                      HandoffTo = tostring(Props["gen_ai.handoff.to"]),
+                      TokensIn = coalesce(toint(Props["gen_ai.usage.input_tokens"]), toint(Props["gen_ai.usage.prompt_tokens"])),
+                      TokensOut = coalesce(toint(Props["gen_ai.usage.output_tokens"]), toint(Props["gen_ai.usage.completion_tokens"])),
+                      TargetPeer = tostring(Props["server.address"]),
+                      HitlRaw = tostring(Props["ai.hitl.required"])
+            | order by TimeGenerated asc
+            | take 500
+            """
+            span_rows = run_kql(client, ws_id, otel_kql)
+
+            grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for row in span_rows:
+                wl = _normalize_role_name(str(row.get("AppRoleName") or ""))
+                op_id = str(row.get("OperationId") or "unknown-op")
+                grouped.setdefault((wl, op_id), []).append(row)
+
+                target_text = f"{row.get('Target', '')} {row.get('TargetPeer', '')} {row.get('Data', '')}"
+                for dom in ext_domains:
+                    if dom in target_text:
+                        shadow_http_hits.setdefault(wl, []).append(
+                            {
+                                "timestamp": str(row.get("TimeGenerated", "")),
+                                "domain": dom,
+                                "model": row.get("Model") or "",
+                                "target": row.get("Target") or dom,
+                                "source": "AppDependencies",
+                            }
+                        )
+
+            for (wl, op_id), rows in grouped.items():
+                spans: list[AgentSpanNode] = []
+                conv_id = op_id
+                agent_by_span_id: dict[str, str] = {}
+                for r in rows:
+                    sid = str(r.get("SpanId") or "").strip()
+                    op_val = str(r.get("OpName") or "")
+                    ag_val = str(r.get("AgentName") or "").strip()
+                    if sid and ag_val and op_val in ("invoke_agent", "invoke_workflow"):
+                        agent_by_span_id[sid] = ag_val
+
+                for r in rows:
+                    if r.get("ConvId"):
+                        conv_id = str(r["ConvId"])
+                    hitl_val: bool | None = None
+                    hitl_raw = str(r.get("HitlRaw") or "").strip().lower()
+                    tool_res_str = str(r.get("ToolResult") or "")
+                    if hitl_raw in ("true", "1", "yes"):
+                        hitl_val = True
+                    elif hitl_raw in ("false", "0", "no") or '"hitl_approval": false' in tool_res_str.lower():
+                        hitl_val = False
+                    elif '"hitl_approval": true' in tool_res_str.lower():
+                        hitl_val = True
+
+                    sid = str(r.get("SpanId") or "").strip() or None
+                    psid = str(r.get("ParentSpanId") or "").strip() or None
+                    op_val = str(r.get("OpName") or r.get("Name") or "http")
+                    ag_val = r.get("AgentName") or None
+                    handoff_from = r.get("HandoffFrom") or None
+                    if (
+                        not handoff_from
+                        and psid
+                        and ag_val
+                        and op_val in ("invoke_agent", "invoke_workflow")
+                        and psid in agent_by_span_id
+                        and agent_by_span_id[psid] != ag_val
+                    ):
+                        handoff_from = agent_by_span_id[psid]
+
+                    spans.append(
+                        AgentSpanNode(
+                            timestamp=str(r.get("TimeGenerated", "")),
+                            operation=op_val,
+                            span_id=sid,
+                            parent_span_id=psid,
+                            agent_name=ag_val,
+                            model=r.get("Model") or None,
+                            provider=r.get("Provider") or None,
+                            tool_name=r.get("ToolName") or None,
+                            tool_call_id=r.get("ToolCallId") or None,
+                            tool_args=r.get("ToolArgs") or None,
+                            tool_result=r.get("ToolResult") or None,
+                            handoff_from=handoff_from,
+                            handoff_to=r.get("HandoffTo") or None,
+                            tokens_in=int(r.get("TokensIn") or 0),
+                            tokens_out=int(r.get("TokensOut") or 0),
+                            duration_ms=float(r.get("DurationMs") or 0.0),
+                            target_host=r.get("TargetPeer") or r.get("Target") or None,
+                            success=bool(r.get("Success", True)),
+                            hitl_required=hitl_val,
+                        )
+                    )
+                traces_by_workload.setdefault(wl, []).append(
+                    TraceExecution(
+                        operation_id=op_id,
+                        conversation_id=conv_id,
+                        span_count=len(spans),
+                        is_runaway_loop=len(spans) >= RUNAWAY_SPAN_THRESHOLD,
+                        spans=spans,
+                    )
+                )
+
+            # 3. Container Apps & App Service Console Logs (catches stdout LLM logs even without App Insights)
+            ca_logs_kql = f"""
+            union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
+            | where TimeGenerated > ago(24h)
+            | extend AppName = iff(isnotempty(tostring(column_ifexists("ContainerAppName_s", ""))), tostring(column_ifexists("ContainerAppName_s", "")), tostring(column_ifexists("ContainerAppName", ""))),
+                     LogLine = iff(isnotempty(tostring(column_ifexists("Log_s", ""))), tostring(column_ifexists("Log_s", "")), tostring(column_ifexists("Log", "")))
+            | where LogLine has_any ({log_markers_kql})
+            | project TimeGenerated, AppName, LogLine
+            | order by TimeGenerated desc
+            | take 200
+            """
+            for row in run_kql(client, ws_id, ca_logs_kql):
+                app = str(row.get("AppName") or "").strip()
+                line = str(row.get("LogLine") or "")
+                if not app:
+                    m = re.search(r'"workload":\s*"([^"]+)"', line)
+                    if m:
+                        app = m.group(1)
+                if app and not line.startswith("NETFLOW_EGRESS"):
+                    console_ai_hits.setdefault(app, []).append(
+                        {"timestamp": str(row.get("TimeGenerated", "")), "log": line[:400], "table": "ContainerAppConsoleLogs_CL"}
+                    )
+
+            web_logs_kql = f"""
+            AppServiceConsoleLogs
+            | where TimeGenerated > ago(24h)
+            | extend Line = tostring(column_ifexists("ResultDescription", ""))
+            | where Line has_any ({log_markers_kql})
+            | project TimeGenerated, ResourceId = tostring(_ResourceId), Line
+            | order by TimeGenerated desc
+            | take 100
+            """
+            for row in run_kql(client, ws_id, web_logs_kql):
+                rid = str(row.get("ResourceId") or "")
+                app = rid.rsplit("/", 1)[-1] if rid else "app-contract-shadow"
+                line = str(row.get("Line") or "")
+                if not line.startswith("NETFLOW_EGRESS"):
+                    console_ai_hits.setdefault(app, []).append(
+                        {"timestamp": str(row.get("TimeGenerated", "")), "log": line[:400], "table": "AppServiceConsoleLogs"}
+                    )
+
+            # 4. Control-plane activity audit (`AzureActivity`, 7-day lookback)
+            activity_kql = """
+            AzureActivity
+            | where TimeGenerated > ago(168h)
+            | extend RP = toupper(iff(isnotempty(tostring(column_ifexists("ResourceProviderValue", ""))), tostring(column_ifexists("ResourceProviderValue", "")), tostring(column_ifexists("ResourceProvider", "")))),
+                     OpVal = iff(isnotempty(tostring(column_ifexists("OperationNameValue", ""))), tostring(column_ifexists("OperationNameValue", "")), tostring(column_ifexists("OperationName", ""))),
+                     ResourceId = tolower(tostring(_ResourceId))
+            | where RP in ("MICROSOFT.COGNITIVESERVICES", "MICROSOFT.MACHINELEARNINGSERVICES", "MICROSOFT.APP", "MICROSOFT.WEB", "MICROSOFT.AUTHORIZATION")
+            | where isnotempty(ResourceId)
+            | summarize LastEvent = max(TimeGenerated), Caller = take_any(Caller), Operations = make_set(OpVal, 10) by ResourceId
+            | take 500
+            """
+            for row in run_kql(client, ws_id, activity_kql, hours=168):
+                rid = str(row.get("ResourceId") or "").strip().lower()
+                if not rid:
+                    continue
+                last_event = str(row.get("LastEvent") or "")
+                caller = str(row.get("Caller") or "")
+                raw_ops = row.get("Operations") or []
+                if isinstance(raw_ops, str):
+                    try:
+                        parsed = json.loads(raw_ops)
+                        ops = [str(o) for o in parsed if o] if isinstance(parsed, list) else [raw_ops]
+                    except ValueError:
+                        ops = [raw_ops] if raw_ops else []
+                elif isinstance(raw_ops, (list, tuple, set)):
+                    ops = [str(o) for o in raw_ops if o]
+                else:
+                    ops = [str(raw_ops)] if raw_ops else []
+
+                _merge_activity_entry(activity_by_resource, rid, last_event, caller, ops)
+    finally:
+        _PERMISSION_WARNINGS_CTX.reset(ctx_token)
+
+    result: dict[str, Any] = {
         "aoai_diag_summary": aoai_diag_summary,
         "aoai_metrics": aoai_metrics,
         "traces_by_workload": traces_by_workload,
@@ -289,3 +432,6 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         "console_ai_hits": console_ai_hits,
         "activity_by_resource": activity_by_resource,
     }
+    if permission_warnings:
+        result["permission_warnings"] = list(dict.fromkeys(permission_warnings))
+    return result

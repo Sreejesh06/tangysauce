@@ -64,17 +64,47 @@ class ConnectorConfig:
     subscription_id: str
     resource_group: str
     location: str
+    subscription_ids: tuple[str, ...] = ()
+    management_group_id: str = ""
+    scope_mode: str = "rg"
 
     @classmethod
     def from_env(cls) -> "ConnectorConfig":
         load_env()
+        primary_sub = os.environ["CONNECTOR_SUBSCRIPTION_ID"]
+        raw_sub_ids = os.getenv("CONNECTOR_SUBSCRIPTION_IDS", "").strip()
+        sub_list: list[str] = []
+        for s in [primary_sub, *(raw_sub_ids.split(",") if raw_sub_ids else [])]:
+            clean = s.strip()
+            if clean and clean not in sub_list:
+                sub_list.append(clean)
+
+        rg_present = "AZURE_RESOURCE_GROUP" in os.environ
+        resource_group = os.getenv("AZURE_RESOURCE_GROUP", "rg-aispm-demo").strip()
+        mg_id = os.getenv("AZURE_MANAGEMENT_GROUP_ID", "").strip()
+        explicit_scope = os.getenv("AISPM_SCOPE_MODE", "").strip().lower()
+
+        if explicit_scope in {"rg", "subscription", "multi_sub", "management_group"}:
+            scope_mode = explicit_scope
+        elif mg_id:
+            scope_mode = "management_group"
+        elif len(sub_list) > 1:
+            scope_mode = "multi_sub"
+        elif rg_present and not resource_group:
+            scope_mode = "subscription"
+        else:
+            scope_mode = "rg"
+
         return cls(
             tenant_id=os.environ["CONNECTOR_TENANT_ID"],
             client_id=os.environ["CONNECTOR_CLIENT_ID"],
             client_secret=os.environ["CONNECTOR_CLIENT_SECRET"],
-            subscription_id=os.environ["CONNECTOR_SUBSCRIPTION_ID"],
-            resource_group=os.getenv("AZURE_RESOURCE_GROUP", "rg-aispm-demo"),
+            subscription_id=primary_sub,
+            resource_group=resource_group,
             location=os.getenv("AZURE_LOCATION", "uaenorth"),
+            subscription_ids=tuple(sub_list),
+            management_group_id=mg_id,
+            scope_mode=scope_mode,
         )
 
     def build_credential(self) -> ClientSecretCredential:

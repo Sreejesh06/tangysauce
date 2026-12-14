@@ -29,10 +29,13 @@ class RoleAssignmentInfo(BaseModel):
 class AgentSpanNode(BaseModel):
     timestamp: str
     operation: str
+    span_id: str | None = None
+    parent_span_id: str | None = None
     agent_name: str | None = None
     model: str | None = None
     provider: str | None = None
     tool_name: str | None = None
+    tool_call_id: str | None = None
     tool_args: str | None = None
     tool_result: str | None = None
     handoff_from: str | None = None

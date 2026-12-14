@@ -163,10 +163,18 @@ class CapabilitiesReport(BaseModel):
 
 
 def _estimate_cost_usd(models: Iterable[str], tokens_in: int, tokens_out: int) -> tuple[float, str]:
-    reg_fn = getattr(registry, "estimate_token_cost_usd", None)
+    reg_fn = getattr(registry, "estimate_token_cost_with_source", None)
     if callable(reg_fn):
         try:
-            val = float(reg_fn(list(models), tokens_in, tokens_out))
+            usd, src = reg_fn(list(models), tokens_in, tokens_out)
+            return round(float(usd), 6), str(src)
+        except Exception:
+            pass
+
+    reg_basic = getattr(registry, "estimate_token_cost_usd", None)
+    if callable(reg_basic):
+        try:
+            val = float(reg_basic(list(models), tokens_in, tokens_out))
             return round(val, 6), "registry.MODEL_TOKEN_PRICING_USD_PER_1M"
         except Exception:
             pass
@@ -233,6 +241,8 @@ def _map_methods(w: DiscoveredWorkload, iac_matched: bool, arm_data: dict[str, A
             methods.append("C03")
         if arm_data.get("defender_pricings"):
             methods.append("C06")
+    if (w.raw_evidence or {}).get("activity_audit"):
+        methods.append("C04")
     # Deduplicate preserving order
     return list(dict.fromkeys(methods))
 
@@ -268,6 +278,9 @@ def _compute_last_activity(w: DiscoveredWorkload, fallback: str) -> str:
     for nf in w.network_flows:
         if nf.timestamp:
             timestamps.append(nf.timestamp)
+    audit = (w.raw_evidence or {}).get("activity_audit") or {}
+    if audit.get("last_event"):
+        timestamps.append(str(audit["last_event"]))
     return max(timestamps) if timestamps else fallback
 
 
@@ -383,7 +396,12 @@ def normalize_posture(
             validation_status = "SHADOW_AI"
 
         # Ownership & Lifecycle
-        owner = reg.owner if (reg and reg.owner) else (tags.get("owner") or tags.get("Owner") or arm_meta.get("created_by"))
+        audit_caller = str((raw.get("activity_audit") or {}).get("caller") or "").strip() or None
+        owner = (
+            reg.owner
+            if (reg and reg.owner)
+            else (tags.get("owner") or tags.get("Owner") or arm_meta.get("created_by") or audit_caller)
+        )
         team = (
             reg.team
             if (reg and reg.team)
@@ -491,9 +509,14 @@ def normalize_posture(
 
         methods = _map_methods(w, iac_matched, arm_data)
         confidence = _confidence_for_workload(w)
+        ownership_sources = ["R01"]
+        if iac_matched:
+            ownership_sources.append("R08")
+        if "C04" in methods:
+            ownership_sources.append("C04")
         field_evidence: dict[str, FieldProvenance] = {
             "identity": FieldProvenance(collected_by=["R01"], collected_at=summary.scanned_at, confidence="high"),
-            "ownership": FieldProvenance(collected_by=["R01", "R08"] if iac_matched else ["R01"], collected_at=summary.scanned_at, confidence="medium" if owner else "low"),
+            "ownership": FieldProvenance(collected_by=ownership_sources, collected_at=summary.scanned_at, confidence="medium" if owner else "low"),
             "lifecycle": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "O02", "R10", "C04"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
             "models": FieldProvenance(collected_by=["R02"] if w.is_native_azure_ai else [m for m in methods if m in {"O02", "R14", "O08"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
             "tools": FieldProvenance(collected_by=["O02"] if w.tools_observed else ["R01"], collected_at=summary.scanned_at, confidence="high" if w.tools_observed else "medium"),
@@ -764,7 +787,12 @@ def build_capabilities_report(
         {
             "surface": "Azure AI Foundry / ML Workspaces",
             "resource_type": "microsoft.machinelearningservices/workspaces",
-            "active_in_scan": bool((arm_data or {}).get("ml_workspaces")),
+            "active_in_scan": bool((arm_data or {}).get("ml_workspaces") or (arm_data or {}).get("foundry_projects")),
+        },
+        {
+            "surface": "Azure AI Foundry Projects",
+            "resource_type": "microsoft.cognitiveservices/accounts/projects",
+            "active_in_scan": bool((arm_data or {}).get("foundry_projects")),
         },
         {
             "surface": "Azure Container Apps",

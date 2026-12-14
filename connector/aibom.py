@@ -37,6 +37,28 @@ def _infer_architecture_family(model_name: str) -> str:
     return "transformer"
 
 
+_CDX_SEVERITY_MAP: dict[str, str] = {
+    "CRITICAL": "critical",
+    "HIGH": "high",
+    "MEDIUM": "medium",
+    "GUARDED": "low",
+    "LOW": "low",
+    "SAFE": "info",
+}
+
+
+def _advisory_url(tag: str) -> str:
+    clean = str(tag or "").strip()
+    upper = clean.upper()
+    if upper.startswith("LLM"):
+        return f"https://genai.owasp.org/llm-top-10/#{clean.lower()}"
+    if upper.startswith("ASI"):
+        return f"https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications/#{clean.lower()}"
+    if upper.startswith("AML."):
+        return f"https://atlas.mitre.org/techniques/{clean}"
+    return "https://cyclonedx.org/docs/1.7/json/"
+
+
 def build_cyclonedx_aibom(
     summary: PostureSummary,
     assets: list[CommonAssetRecord],
@@ -194,7 +216,8 @@ def build_cyclonedx_aibom(
                     "name": asset.name,
                     "endpoints": [fqdn if fqdn.startswith("http") else f"https://{fqdn}"],
                     "authenticated": True,
-                    "x-trust-boundary": "azure-subscription",
+                    "x-trust-boundary": False,
+                    "trustZone": "azure-subscription",
                     "properties": [{"name": "classification", "value": "native_azure_ai"}],
                 }
             )
@@ -212,7 +235,8 @@ def build_cyclonedx_aibom(
                     "name": host_str,
                     "endpoints": [f"https://{host_str}"],
                     "authenticated": True,
-                    "x-trust-boundary": "azure-subscription" if is_native else "external-public",
+                    "x-trust-boundary": not is_native,
+                    "trustZone": "azure-subscription" if is_native else "external-public",
                     "properties": [
                         {
                             "name": "classification",
@@ -241,7 +265,7 @@ def build_cyclonedx_aibom(
             clean_desc, _ = redact_sensitive_text(f.evidence)
             clean_rec, _ = redact_sensitive_text(f.remediation_cli)
             advisories = [
-                {"title": tag}
+                {"title": tag, "url": _advisory_url(tag)}
                 for tag in [*f.owasp_llm, *f.owasp_agentic, *f.mitre_atlas]
             ]
             vulnerabilities.append(
@@ -251,7 +275,7 @@ def build_cyclonedx_aibom(
                     "source": {"name": "Azure AI-SPM Benchmark Engine"},
                     "ratings": [
                         {
-                            "severity": f.severity.lower(),
+                            "severity": _CDX_SEVERITY_MAP.get(f.severity.upper(), "unknown"),
                             "score": round(w.risk_score / 10.0, 1),
                             "method": "other",
                         }

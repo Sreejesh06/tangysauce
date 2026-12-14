@@ -19,13 +19,14 @@ from azure.mgmt.authorization import AuthorizationManagementClient
 from azure.mgmt.cognitiveservices import CognitiveServicesManagementClient
 from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.resourcegraph import ResourceGraphClient
-from azure.mgmt.resourcegraph.models import QueryRequest
+from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
 from config import ConnectorConfig
 from models import RoleAssignmentInfo
 from registry import (
     COGNITIVE_SERVICE_KIND_MAP,
     DISCOVERED_ARM_RESOURCE_TYPES,
+    DISCOVERED_SECURITY_RESOURCE_TYPES,
     KNOWN_ROLE_NAMES,
     PRIVILEGED_ROLES,
     SECRET_ENV_NAME_PATTERN,
@@ -36,6 +37,36 @@ from registry import (
 def _parse_rg(resource_id: str) -> str:
     m = re.search(r"/resourceGroups/([^/]+)", resource_id, re.IGNORECASE)
     return m.group(1) if m else ""
+
+
+def _parse_sub_id(resource_id: str, default_sub: str) -> str:
+    m = re.search(r"/subscriptions/([^/]+)", resource_id, re.IGNORECASE)
+    return m.group(1) if m else default_sub
+
+
+def _query_rg_paginated(
+    rg_client: ResourceGraphClient,
+    kql: str,
+    *,
+    subscriptions: list[str] | None = None,
+    management_groups: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Execute an Azure Resource Graph query across all `$skipToken` pages (top=1000)."""
+    rows: list[dict[str, Any]] = []
+    skip_token: str | None = None
+    while True:
+        opts = QueryRequestOptions(top=1000, skip_token=skip_token)
+        req_kwargs: dict[str, Any] = {"query": kql, "options": opts}
+        if management_groups:
+            req_kwargs["management_groups"] = management_groups
+        elif subscriptions:
+            req_kwargs["subscriptions"] = subscriptions
+        resp = rg_client.resources(QueryRequest(**req_kwargs))
+        rows.extend(list(getattr(resp, "data", None) or []))
+        skip_token = getattr(resp, "skip_token", None)
+        if not skip_token:
+            break
+    return rows
 
 
 def _unique_strs(values: list[str]) -> list[str]:
@@ -59,52 +90,134 @@ def _extract_system_metadata(row: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
-    """Crawl Azure Resource Graph, AI deployments, diagnostics, and MI RBAC."""
+    """Crawl Azure Resource Graph, AI deployments, diagnostics, security plans, and MI RBAC."""
     cred = cfg.build_credential()
     rg_client = ResourceGraphClient(cred)
-    cog_client = CognitiveServicesManagementClient(cred, cfg.subscription_id)
-    mon_client = MonitorManagementClient(cred, cfg.subscription_id)
+    cog_clients: dict[str, CognitiveServicesManagementClient] = {
+        cfg.subscription_id: CognitiveServicesManagementClient(cred, cfg.subscription_id)
+    }
+    mon_clients: dict[str, MonitorManagementClient] = {
+        cfg.subscription_id: MonitorManagementClient(cred, cfg.subscription_id)
+    }
     auth_client = AuthorizationManagementClient(cred, cfg.subscription_id)
 
+    def _get_cog_client(sub_id: str) -> CognitiveServicesManagementClient:
+        if sub_id not in cog_clients:
+            cog_clients[sub_id] = CognitiveServicesManagementClient(cred, sub_id)
+        return cog_clients[sub_id]
+
+    def _get_mon_client(sub_id: str) -> MonitorManagementClient:
+        if sub_id not in mon_clients:
+            mon_clients[sub_id] = MonitorManagementClient(cred, sub_id)
+        return mon_clients[sub_id]
+
+    scope_mode = (getattr(cfg, "scope_mode", "rg") or "rg").lower()
+    mg_id = (getattr(cfg, "management_group_id", "") or "").strip()
+    sub_ids = list(getattr(cfg, "subscription_ids", ()) or ()) or [cfg.subscription_id]
+    arg_subs = None if (scope_mode == "management_group" and mg_id) else sub_ids
+    arg_mgs = [mg_id] if (scope_mode == "management_group" and mg_id) else None
+
     arm_type_list = format_kql_string_list(DISCOVERED_ARM_RESOURCE_TYPES)
+    rg_filter = ""
+    if scope_mode == "rg" and cfg.resource_group:
+        safe_rg = cfg.resource_group.replace('"', '\\"')
+        rg_filter = f'\n    | where resourceGroup =~ "{safe_rg}"'
     kql = f"""
     Resources
-    | where type in~ ({arm_type_list})
-    | project id, name, type, location, resourceGroup, kind, sku, identity, tags, properties, systemData
+    | where type in~ ({arm_type_list}){rg_filter}
+    | project id, name, type, subscriptionId, location, resourceGroup, kind, sku, identity, tags, properties, systemData
+    | order by id asc
     """
-    resp = rg_client.resources(QueryRequest(subscriptions=[cfg.subscription_id], query=kql))
-    rows: list[dict[str, Any]] = list(resp.data or [])
+    rows = _query_rg_paginated(rg_client, kql, subscriptions=arg_subs, management_groups=arg_mgs)
 
-    # Build role assignment index keyed by principal_id
+    # Build role assignment index keyed by principal_id (AuthorizationResources primary, ARM fallback)
     role_by_principal: dict[str, list[RoleAssignmentInfo]] = {}
     role_name_cache = dict(KNOWN_ROLE_NAMES)
-    scope = f"/subscriptions/{cfg.subscription_id}/resourceGroups/{cfg.resource_group}"
+    seen_role_edges: set[tuple[str, str, str]] = set()
     try:
-        for ra in auth_client.role_assignments.list_for_scope(scope):
-            pid = str(ra.principal_id or "")
+        auth_kql = """
+        AuthorizationResources
+        | where type in~ ("microsoft.authorization/roleassignments", "microsoft.authorization/roledefinitions")
+        | project id, type, properties
+        | order by id asc
+        """
+        auth_rows = _query_rg_paginated(
+            rg_client,
+            auth_kql,
+            subscriptions=arg_subs,
+            management_groups=arg_mgs,
+        )
+        for ar in auth_rows:
+            if str(ar.get("type") or "").lower() == "microsoft.authorization/roledefinitions":
+                rd_id = str(ar.get("id") or "")
+                rd_guid = rd_id.rsplit("/", 1)[-1]
+                rd_name = str((ar.get("properties") or {}).get("roleName") or "")
+                if rd_guid and rd_name:
+                    role_name_cache[rd_guid] = rd_name
+        for ar in auth_rows:
+            if str(ar.get("type") or "").lower() != "microsoft.authorization/roleassignments":
+                continue
+            aprops = ar.get("properties") or {}
+            pid = str(aprops.get("principalId") or "")
             if not pid:
                 continue
-            rdef_id = str(ra.role_definition_id or "")
+            rdef_id = str(aprops.get("roleDefinitionId") or "")
             rguid = rdef_id.rsplit("/", 1)[-1]
-            if rguid not in role_name_cache:
-                try:
-                    rd = auth_client.role_definitions.get_by_id(rdef_id)
-                    role_name_cache[rguid] = rd.role_name or rguid
-                except Exception:
-                    role_name_cache[rguid] = rguid
-            rname = role_name_cache[rguid]
+            rname = role_name_cache.get(rguid, rguid)
+            rscope = str(aprops.get("scope") or "")
+            edge = (pid, rguid, rscope)
+            if edge in seen_role_edges:
+                continue
+            seen_role_edges.add(edge)
             role_by_principal.setdefault(pid, []).append(
                 RoleAssignmentInfo(
                     role_name=rname,
                     role_guid=rguid,
-                    scope=str(ra.scope or ""),
+                    scope=rscope,
                     is_privileged=rname in PRIVILEGED_ROLES,
                 )
             )
     except Exception:
         pass
 
+    if not role_by_principal:
+        fallback_scope = (
+            f"/subscriptions/{cfg.subscription_id}/resourceGroups/{cfg.resource_group}"
+            if (scope_mode == "rg" and cfg.resource_group)
+            else f"/subscriptions/{cfg.subscription_id}"
+        )
+        try:
+            for ra in auth_client.role_assignments.list_for_scope(fallback_scope):
+                pid = str(ra.principal_id or "")
+                if not pid:
+                    continue
+                rdef_id = str(ra.role_definition_id or "")
+                rguid = rdef_id.rsplit("/", 1)[-1]
+                if rguid not in role_name_cache:
+                    try:
+                        rd = auth_client.role_definitions.get_by_id(rdef_id)
+                        role_name_cache[rguid] = rd.role_name or rguid
+                    except Exception:
+                        role_name_cache[rguid] = rguid
+                rname = role_name_cache[rguid]
+                rscope = str(ra.scope or "")
+                edge = (pid, rguid, rscope)
+                if edge in seen_role_edges:
+                    continue
+                seen_role_edges.add(edge)
+                role_by_principal.setdefault(pid, []).append(
+                    RoleAssignmentInfo(
+                        role_name=rname,
+                        role_guid=rguid,
+                        scope=rscope,
+                        is_privileged=rname in PRIVILEGED_ROLES,
+                    )
+                )
+        except Exception:
+            pass
+
     ai_accounts: list[dict[str, Any]] = []
+    foundry_projects: list[dict[str, Any]] = []
     compute_apps: list[dict[str, Any]] = []
     workspaces: list[dict[str, Any]] = []
     flow_logs: list[dict[str, Any]] = []
@@ -118,9 +231,39 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     private_endpoints: list[dict[str, Any]] = []
     defender_pricings: list[dict[str, Any]] = []
 
+    sec_type_list = format_kql_string_list(DISCOVERED_SECURITY_RESOURCE_TYPES)
+    if sec_type_list:
+        try:
+            sec_kql = f"""
+            SecurityResources
+            | where type in~ ({sec_type_list})
+            | project id, name, type, subscriptionId, properties
+            | order by id asc
+            """
+            sec_rows = _query_rg_paginated(
+                rg_client,
+                sec_kql,
+                subscriptions=arg_subs,
+                management_groups=arg_mgs,
+            )
+            for sr in sec_rows:
+                sprops = sr.get("properties") or {}
+                defender_pricings.append(
+                    {
+                        "id": str(sr.get("id") or ""),
+                        "name": str(sr.get("name") or ""),
+                        "pricing_tier": str(sprops.get("pricingTier") or ""),
+                        "sub_plan": str(sprops.get("subPlan") or ""),
+                        "extensions": sprops.get("extensions") or [],
+                    }
+                )
+        except Exception:
+            pass
+
     for r in rows:
         rtype = str(r.get("type", "")).lower()
         rid = str(r.get("id", ""))
+        row_sub = str(r.get("subscriptionId") or _parse_sub_id(rid, cfg.subscription_id))
         rg_name = str(r.get("resourceGroup") or _parse_rg(rid))
         props = r.get("properties") or {}
         identity = r.get("identity") or {}
@@ -130,12 +273,14 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         created_at, updated_at, created_by = _extract_system_metadata(r)
 
         if rtype == "microsoft.cognitiveservices/accounts":
+            row_cog = _get_cog_client(row_sub)
+            row_mon = _get_mon_client(row_sub)
             deployments = []
             diag_enabled = False
             diag_workspace_ids: list[str] = []
             rai_policies: list[str] = []
             try:
-                for d in cog_client.deployments.list(rg_name, r["name"]):
+                for d in row_cog.deployments.list(rg_name, r["name"]):
                     model = getattr(d.properties, "model", None)
                     sku = getattr(d, "sku", None)
                     deployments.append(
@@ -151,7 +296,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             except Exception:
                 pass
             try:
-                listed_policies = cog_client.rai_policies.list(rg_name, r["name"])
+                listed_policies = row_cog.rai_policies.list(rg_name, r["name"])
                 rai_policies = _unique_strs(
                     [
                         str(getattr(rp, "name", None) or (rp.get("name") if isinstance(rp, dict) else rp) or "")
@@ -164,7 +309,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 rai_policies = _unique_strs([str(d.get("rai_policy") or "") for d in deployments])
 
             try:
-                diags = list(mon_client.diagnostic_settings.list(rid))
+                diags = list(row_mon.diagnostic_settings.list(rid))
                 diag_enabled = len(diags) > 0
                 diag_workspace_ids = _unique_strs(
                     [
@@ -213,6 +358,30 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "diagnostic_workspace_ids": diag_workspace_ids,
                     "rai_policies": rai_policies,
                     "private_endpoint_connections": pe_conns,
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.cognitiveservices/accounts/projects":
+            parent_match = re.search(r"/accounts/([^/]+)/projects/", rid, re.IGNORECASE)
+            parent_account = parent_match.group(1) if parent_match else ""
+            foundry_projects.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "parent_account": parent_account,
+                    "display_name": str(props.get("displayName") or r["name"]),
+                    "description": str(props.get("description") or ""),
+                    "is_default": bool(props.get("isDefault", False)),
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
                     "provisioning_state": str(props.get("provisioningState") or ""),
                     "tags": tags,
                     "created_at": created_at,
@@ -432,52 +601,9 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 }
             )
 
-        elif rtype == "microsoft.security/pricings":
-            defender_pricings.append(
-                {
-                    "id": rid,
-                    "name": r["name"],
-                    "pricing_tier": str(props.get("pricingTier") or ""),
-                    "sub_plan": str(props.get("subPlan") or ""),
-                }
-            )
-
-        elif rtype == "microsoft.operationalinsights/workspaces":
-            workspaces.append(
-                {
-                    "id": rid,
-                    "name": r["name"],
-                    "customer_id": props.get("customerId", ""),
-                    "resource_group": rg_name,
-                    "daily_quota_gb": (props.get("workspaceCapping") or {}).get("dailyQuotaGb"),
-                }
-            )
-
-        elif rtype == "microsoft.network/networkwatchers/flowlogs":
-            flow_logs.append(
-                {
-                    "id": rid,
-                    "name": r["name"],
-                    "enabled": bool(props.get("enabled", False)),
-                    "target_resource_id": props.get("targetResourceId", ""),
-                }
-            )
-
-        elif rtype == "microsoft.network/virtualnetworks":
-            vnets.append({"id": rid, "name": r["name"], "location": r.get("location", "")})
-
-        elif rtype == "microsoft.network/networksecuritygroups":
-            nsgs.append(
-                {
-                    "id": rid,
-                    "name": r["name"],
-                    "resource_group": rg_name,
-                    "location": r.get("location", ""),
-                }
-            )
-
     return {
         "ai_accounts": ai_accounts,
+        "foundry_projects": foundry_projects,
         "compute_apps": compute_apps,
         "workspaces": workspaces,
         "flow_logs": flow_logs,

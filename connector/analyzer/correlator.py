@@ -40,8 +40,15 @@ def correlate_ai_inventory(
     traces_map: dict[str, list[TraceExecution]] = app_logs.get("traces_by_workload", {})
     shadow_map: dict[str, list[dict[str, Any]]] = app_logs.get("shadow_http_hits", {})
     console_map: dict[str, list[dict[str, Any]]] = app_logs.get("console_ai_hits", {})
+    activity_map: dict[str, dict[str, Any]] = app_logs.get("activity_by_resource", {})
     egress_map: dict[str, list[NetworkFlowRecord]] = net_flows.get("egress_by_workload", {})
     nta_flows: list[NetworkFlowRecord] = net_flows.get("nta_flows", [])
+
+    foundry_projects_by_acct: dict[str, list[dict[str, Any]]] = {}
+    for proj in arm_data.get("foundry_projects", []):
+        parent = str(proj.get("parent_account") or "").strip().lower()
+        if parent:
+            foundry_projects_by_acct.setdefault(parent, []).append(proj)
 
     # 1. Native Azure OpenAI / Cognitive Services accounts
     aoai_metrics = app_logs.get("aoai_metrics", {})
@@ -50,11 +57,27 @@ def correlate_ai_inventory(
 
     for acct in arm_data.get("ai_accounts", []):
         models = [d["model_name"] for d in acct.get("deployments", [])]
+        matched_projects = foundry_projects_by_acct.get(str(acct["name"]).lower(), [])
+        activity_audit = activity_map.get(str(acct["id"]).lower())
         sources = ["ARM Resource Graph"]
         if acct.get("diagnostic_settings_enabled"):
             sources.append("AzureDiagnostics")
         if aoai_diag:
             sources.append("AzureMetrics")
+        if matched_projects:
+            sources.append("Foundry Projects")
+        if activity_audit:
+            sources.append("Azure Activity Log")
+
+        raw_ev: dict[str, Any] = {
+            "arm_account": acct,
+            "azure_diagnostics": aoai_diag[:10],
+            "azure_metrics": aoai_metrics,
+        }
+        if matched_projects:
+            raw_ev["foundry_projects"] = matched_projects
+        if activity_audit:
+            raw_ev["activity_audit"] = activity_audit
 
         workloads.append(
             DiscoveredWorkload(
@@ -76,11 +99,7 @@ def correlate_ai_inventory(
                 tokens_in_24h=int(aoai_metrics.get("prompt_tokens") or 0),
                 tokens_out_24h=int(aoai_metrics.get("completion_tokens") or 0),
                 call_count_24h=aoai_calls,
-                raw_evidence={
-                    "arm_account": acct,
-                    "azure_diagnostics": aoai_diag[:10],
-                    "azure_metrics": aoai_metrics,
-                },
+                raw_evidence=raw_ev,
             )
         )
 
@@ -105,6 +124,8 @@ def correlate_ai_inventory(
         if not (traces or shadow_hits or console_hits or flows or "workload" in app.get("tags", {})):
             continue
 
+        activity_audit = activity_map.get(str(app["id"]).lower())
+
         sources = ["ARM Resource Graph"]
         if traces:
             sources.append("App Insights (OTel)")
@@ -112,6 +133,8 @@ def correlate_ai_inventory(
             sources.append("Console Logs")
         if flows or nta_flows:
             sources.append("Network / VNet Flow Logs")
+        if activity_audit:
+            sources.append("Azure Activity Log")
 
         models_set: set[str] = set()
         providers_set: set[str] = set()
@@ -130,9 +153,9 @@ def correlate_ai_inventory(
                     providers_set.add(sp.provider)
                 if sp.tool_name:
                     tools_set.add(sp.tool_name)
-                if sp.operation in ("invoke_agent", "execute_tool"):
+                if sp.operation in ("invoke_agent", "execute_tool", "invoke_workflow"):
                     is_agent = True
-                if sp.agent_name and sp.operation == "invoke_agent":
+                if sp.agent_name and sp.operation in ("invoke_agent", "invoke_workflow"):
                     agents_set.add(sp.agent_name)
                 tokens_in += sp.tokens_in
                 tokens_out += sp.tokens_out
@@ -207,6 +230,7 @@ def correlate_ai_inventory(
                     "shadow_http_hits": shadow_hits[:10],
                     "console_ai_hits": console_hits[:10],
                     "network_flows": [f.model_dump() for f in combined_flows[:10]],
+                    **({"activity_audit": activity_audit} if activity_audit else {}),
                 },
             )
         )

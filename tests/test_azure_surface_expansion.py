@@ -7,36 +7,51 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+from azure.core.exceptions import HttpResponseError
 import pytest
 
 CONNECTOR_DIR = Path(__file__).resolve().parent.parent / "connector"
 if str(CONNECTOR_DIR) not in sys.path:
     sys.path.insert(0, str(CONNECTOR_DIR))
 
+from analyzer.correlator import correlate_ai_inventory  # noqa: E402
 from collectors import app_log_miner, arm_discovery  # noqa: E402
+from config import ConnectorConfig  # noqa: E402
+from normalizer import normalize_posture  # noqa: E402
+from analyzer.benchmark_engine import build_posture_summary  # noqa: E402
 from registry import (  # noqa: E402
     COGNITIVE_SERVICE_KIND_MAP,
     DISCOVERED_ARM_RESOURCE_TYPES,
+    DISCOVERED_SECURITY_RESOURCE_TYPES,
     DISCOVERY_METHOD_CATALOG,
     IAC_TAG_KEYS,
+    KNOWN_ROLE_NAMES,
     MODEL_TOKEN_PRICING_USD_PER_1M,
     OWNER_TAG_KEYS,
     SECRET_ENV_NAME_PATTERN,
     TEAM_TAG_KEYS,
     estimate_token_cost_usd,
+    estimate_token_cost_with_source,
 )
 
 
-def test_registry_expansion_constants_and_token_cost():
+def test_registry_expansion_constants_and_token_cost(tmp_path, monkeypatch):
     expected_types = {
+        "microsoft.cognitiveservices/accounts/projects",
         "microsoft.search/searchservices",
         "microsoft.apimanagement/service",
         "microsoft.containerservice/managedclusters",
         "microsoft.containerregistry/registries",
         "microsoft.network/privateendpoints",
-        "microsoft.security/pricings",
     }
     assert expected_types.issubset(set(DISCOVERED_ARM_RESOURCE_TYPES))
+    assert "microsoft.security/pricings" not in DISCOVERED_ARM_RESOURCE_TYPES
+    assert "microsoft.security/pricings" in DISCOVERED_SECURITY_RESOURCE_TYPES
+
+    assert KNOWN_ROLE_NAMES["53ca6127-db72-4b80-b1b0-d745d6d5456d"] == "Foundry User"
+    assert KNOWN_ROLE_NAMES["a97b65f3-24c7-4388-baec-2e87135dc908"] == "Cognitive Services User"
+    assert KNOWN_ROLE_NAMES["4633458b-17de-408a-b874-0445c86b69e6"] == "Key Vault Secrets User"
+    assert KNOWN_ROLE_NAMES["00482a5a-887f-4fb3-b363-3b7fe8e74483"] == "Key Vault Administrator"
 
     assert COGNITIVE_SERVICE_KIND_MAP == {
         "openai": "azure_openai",
@@ -63,6 +78,7 @@ def test_registry_expansion_constants_and_token_cost():
     assert MODEL_TOKEN_PRICING_USD_PER_1M["gpt-4o-mini"] == (0.15, 0.60)
     assert MODEL_TOKEN_PRICING_USD_PER_1M["gpt-4o"] == (2.50, 10.00)
     assert MODEL_TOKEN_PRICING_USD_PER_1M["gpt-oss-20b"] == (0.10, 0.30)
+    assert MODEL_TOKEN_PRICING_USD_PER_1M["llama-3.1-8b-instant"] == (0.05, 0.08)
     assert MODEL_TOKEN_PRICING_USD_PER_1M["default"] == (0.50, 1.50)
 
     assert estimate_token_cost_usd(["gpt-4o"], 1_000_000, 500_000) == pytest.approx(7.50)
@@ -70,6 +86,23 @@ def test_registry_expansion_constants_and_token_cost():
     assert estimate_token_cost_usd([], 1_000_000, 1_000_000) == pytest.approx(2.00)
     assert estimate_token_cost_usd(["unknown-model"], 2_000_000, 0) == pytest.approx(1.00)
     assert estimate_token_cost_usd(["gpt-4o-mini"], -50, 0) == 0.0
+
+    # ADR-005 layered overrides: policy file then env JSON
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(
+        json.dumps({"model_pricing_usd_per_1m": {"gpt-4o": [2.0, 8.0]}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AISPM_POLICY_FILE", str(policy_path))
+    monkeypatch.delenv("AISPM_MODEL_PRICING_JSON", raising=False)
+    usd_pol, src_pol = estimate_token_cost_with_source(["gpt-4o"], 1_000_000, 500_000)
+    assert usd_pol == pytest.approx(6.0)
+    assert src_pol == "policy_file"
+
+    monkeypatch.setenv("AISPM_MODEL_PRICING_JSON", json.dumps({"gpt-4o": {"input": 1.0, "output": 4.0}}))
+    usd_env, src_env = estimate_token_cost_with_source(["gpt-4o"], 1_000_000, 500_000)
+    assert usd_env == pytest.approx(3.0)
+    assert src_env == "env_override"
 
     assert SECRET_ENV_NAME_PATTERN.search("GROQ_API_KEY")
     assert SECRET_ENV_NAME_PATTERN.search("app_client_secret")
@@ -282,6 +315,22 @@ def test_arm_discovery_expanded_surfaces(monkeypatch, sample_config):
             "properties": {"loginServer": "acrai01.azurecr.io", "adminUserEnabled": False, "publicNetworkAccess": "Disabled"},
         },
         {
+            "id": f"{sub_prefix}/providers/Microsoft.CognitiveServices/accounts/foundry-ai-01/projects/proj-foundry-01",
+            "name": "foundry-ai-01/proj-foundry-01",
+            "type": "Microsoft.CognitiveServices/accounts/projects",
+            "location": "eastus2",
+            "resourceGroup": rg,
+            "identity": {"principalId": "mi-fproj-1"},
+            "tags": {"team": "foundry-agents"},
+            "systemData": {"createdAt": "2026-12-06T08:00:00Z", "createdBy": "alice@example.com"},
+            "properties": {
+                "displayName": "Foundry Agents Project",
+                "description": "Primary Foundry project",
+                "isDefault": True,
+                "provisioningState": "Succeeded",
+            },
+        },
+        {
             "id": f"{sub_prefix}/providers/Microsoft.Network/privateEndpoints/pe-foundry-01",
             "name": "pe-foundry-01",
             "type": "Microsoft.Network/privateEndpoints",
@@ -295,13 +344,20 @@ def test_arm_discovery_expanded_surfaces(monkeypatch, sample_config):
                 ],
             },
         },
+    ]
+
+    security_rows = [
         {
             "id": f"/subscriptions/{sub_id}/providers/Microsoft.Security/pricings/AI",
             "name": "AI",
             "type": "Microsoft.Security/pricings",
-            "location": "global",
-            "properties": {"pricingTier": "Standard", "subPlan": "AI"},
-        },
+            "subscriptionId": sub_id,
+            "properties": {
+                "pricingTier": "Standard",
+                "subPlan": "AI",
+                "extensions": [{"name": "AIPromptEvidence", "isEnabled": "True"}],
+            },
+        }
     ]
 
     class FakeRGClient:
@@ -310,7 +366,11 @@ def test_arm_discovery_expanded_surfaces(monkeypatch, sample_config):
 
         def resources(self, req):
             captured_queries.append(req.query)
-            return SimpleNamespace(data=rows)
+            if "SecurityResources" in req.query:
+                return SimpleNamespace(data=security_rows, skip_token=None)
+            if "AuthorizationResources" in req.query:
+                return SimpleNamespace(data=[], skip_token=None)
+            return SimpleNamespace(data=rows, skip_token=None)
 
     class FakeCogClient:
         def __init__(self, _cred, _sub):
@@ -376,8 +436,11 @@ def test_arm_discovery_expanded_surfaces(monkeypatch, sample_config):
 
     result = arm_discovery.discover_control_plane(sample_config)
 
-    assert len(captured_queries) == 1
+    assert len(captured_queries) == 3
     assert "systemData" in captured_queries[0]
+    assert f'resourceGroup =~ "{rg}"' in captured_queries[0]
+    assert any("SecurityResources" in q for q in captured_queries)
+    assert any("AuthorizationResources" in q for q in captured_queries)
 
     # AI accounts (kinds, RAI policies with API + deployment fallback, systemData, diagnostics)
     by_ai = {a["name"]: a for a in result["ai_accounts"]}
@@ -439,13 +502,19 @@ def test_arm_discovery_expanded_surfaces(monkeypatch, sample_config):
             "name": "AI",
             "pricing_tier": "Standard",
             "sub_plan": "AI",
+            "extensions": [{"name": "AIPromptEvidence", "isEnabled": "True"}],
         }
     ]
+    assert len(result["foundry_projects"]) == 1
+    assert result["foundry_projects"][0]["parent_account"] == "foundry-ai-01"
+    assert result["foundry_projects"][0]["display_name"] == "Foundry Agents Project"
+    assert result["foundry_projects"][0]["is_default"] is True
 
 
 def test_app_log_miner_azure_activity(monkeypatch, sample_config):
     monkeypatch.setattr(sample_config.__class__, "build_credential", lambda self: object())
     monkeypatch.setattr(app_log_miner, "LogsQueryClient", lambda _cred: object())
+    monkeypatch.setattr(app_log_miner, "_collect_monitor_activity_logs", lambda _cred, _sub, hours=168: {})
 
     seen_activity_queries: list[tuple[str, int]] = []
 
@@ -515,3 +584,244 @@ def test_app_log_miner_azure_activity(monkeypatch, sample_config):
         "/subscriptions/sub1/resourcegroups/rg/providers/microsoft.app/containerapps/ca-1"
     ]
     assert ca_act["caller"] == "bob@example.com"
+
+
+def test_adr003_activity_logs_rest_api_primary_and_correlator_wiring(monkeypatch, sample_config, sample_identity):
+    sub_id = sample_config.subscription_id
+    aoai_rid = f"/subscriptions/{sub_id}/resourceGroups/{sample_config.resource_group}/providers/Microsoft.CognitiveServices/accounts/aoai-1"
+
+    class FakeMonClient:
+        def __init__(self, _cred, _sub):
+            self.activity_logs = SimpleNamespace(
+                list=lambda **_kw: [
+                    SimpleNamespace(
+                        resource_id=aoai_rid,
+                        resource_provider_name=SimpleNamespace(value="Microsoft.CognitiveServices"),
+                        event_timestamp="2026-12-13T11:00:00Z",
+                        caller="rest-operator@example.com",
+                        operation_name=SimpleNamespace(value="Microsoft.CognitiveServices/accounts/write"),
+                    ),
+                    SimpleNamespace(
+                        resource_id=f"/subscriptions/{sub_id}/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/st1",
+                        resource_provider_name=SimpleNamespace(value="Microsoft.Storage"),
+                        event_timestamp="2026-12-13T11:05:00Z",
+                        caller="ignored@example.com",
+                        operation_name=SimpleNamespace(value="Microsoft.Storage/storageAccounts/write"),
+                    ),
+                ]
+            )
+
+    monkeypatch.setattr(sample_config.__class__, "build_credential", lambda self: object())
+    monkeypatch.setattr(app_log_miner, "LogsQueryClient", lambda _cred: object())
+    monkeypatch.setattr(app_log_miner, "MonitorManagementClient", FakeMonClient)
+    monkeypatch.setattr(app_log_miner, "run_kql", lambda *_args, **_kw: [])
+
+    out = app_log_miner.mine_application_logs(sample_config, [])
+    assert aoai_rid.lower() in out["activity_by_resource"]
+    assert out["activity_by_resource"][aoai_rid.lower()]["caller"] == "rest-operator@example.com"
+    assert len(out["activity_by_resource"]) == 1
+
+    # Verify correlator + normalizer consume activity_by_resource & foundry_projects (ADR-002 & ADR-003)
+    arm_data = {
+        "ai_accounts": [
+            {
+                "id": aoai_rid,
+                "name": "aoai-1",
+                "type": "microsoft.cognitiveservices/accounts",
+                "location": "eastus2",
+                "deployments": [],
+                "diagnostic_settings_enabled": False,
+                "disable_local_auth": True,
+                "tags": {},
+            }
+        ],
+        "foundry_projects": [
+            {
+                "id": f"{aoai_rid}/projects/proj-1",
+                "name": "aoai-1/proj-1",
+                "parent_account": "aoai-1",
+                "display_name": "Proj 1",
+            }
+        ],
+        "compute_apps": [],
+    }
+    workloads = correlate_ai_inventory(arm_data, out, {"egress_by_workload": {}, "nta_flows": []})
+    assert "Foundry Projects" in workloads[0].discovery_sources
+    assert "Azure Activity Log" in workloads[0].discovery_sources
+    summary = build_posture_summary(sample_config, sample_identity, workloads, arm_data=arm_data)
+    assets = normalize_posture(summary, arm_data=arm_data)
+    assert assets[0].owner == "rest-operator@example.com"
+    assert assets[0].last_activity == "2026-12-13T11:00:00Z"
+    assert "C04" in assets[0].collected_by
+
+
+def test_adr007_otel_dual_read_parent_handoff_and_adr001_403_warning(monkeypatch, sample_config):
+    monkeypatch.setattr(sample_config.__class__, "build_credential", lambda self: object())
+    monkeypatch.setattr(app_log_miner, "_collect_monitor_activity_logs", lambda _cred, _sub, hours=168: {})
+
+    captured_kql: list[str] = []
+
+    class FakeLogsClient:
+        def query_workspace(self, workspace_id, query, timespan=None):
+            if "AzureActivity" in query:
+                raise HttpResponseError("403 InsufficientAccess to Protected Table")
+            if "AppDependencies" in query:
+                captured_kql.append(query)
+                cols = [
+                    "TimeGenerated", "AppRoleName", "OperationId", "Name", "Target", "Data",
+                    "DurationMs", "Success", "SpanId", "ParentSpanId", "OpName", "AgentName",
+                    "Model", "Provider", "ConvId", "ToolName", "ToolCallId", "ToolArgs",
+                    "ToolResult", "HandoffFrom", "HandoffTo", "TokensIn", "TokensOut",
+                    "TargetPeer", "HitlRaw",
+                ]
+                rows = [
+                    [
+                        "2026-12-13T10:00:00Z", "ca-crew", "op-1", "invoke_agent", "", "", 100.0, True,
+                        "span-root", "", "invoke_agent", "SupervisorAgent", "gpt-4o", "openai", "conv-1",
+                        "", "", "", "", "", "", 50, 20, "", "",
+                    ],
+                    [
+                        "2026-12-13T10:00:01Z", "ca-crew", "op-1", "invoke_agent", "", "", 80.0, True,
+                        "span-child", "span-root", "invoke_agent", "SqlAgent", "gpt-4o", "openai", "conv-1",
+                        "", "", "", "", "", "", 30, 10, "", "",
+                    ],
+                ]
+                return SimpleNamespace(
+                    status=app_log_miner.LogsQueryStatus.SUCCESS,
+                    tables=[SimpleNamespace(columns=[SimpleNamespace(name=c) for c in cols], rows=rows)],
+                )
+            return SimpleNamespace(status=app_log_miner.LogsQueryStatus.SUCCESS, tables=[])
+
+    monkeypatch.setattr(app_log_miner, "LogsQueryClient", lambda _cred: FakeLogsClient())
+
+    out = app_log_miner.mine_application_logs(sample_config, ["ws-1"])
+    assert captured_kql
+    assert 'Props["gen_ai.system"]' in captured_kql[0]
+    assert 'Props["gen_ai.usage.prompt_tokens"]' in captured_kql[0]
+    assert 'Props["gen_ai.usage.completion_tokens"]' in captured_kql[0]
+    assert 'Props["gen_ai.response.model"]' in captured_kql[0]
+    assert 'Props["gen_ai.tool.call.id"]' in captured_kql[0]
+
+    spans = out["traces_by_workload"]["ca-crew"][0].spans
+    assert spans[1].span_id == "span-child"
+    assert spans[1].parent_span_id == "span-root"
+    assert spans[1].handoff_from == "SupervisorAgent"
+    assert out.get("permission_warnings")
+    assert "403" in out["permission_warnings"][0]
+
+
+def test_adr008_config_scopes_and_arg_pagination(monkeypatch, sample_config):
+    # Config scope modes
+    monkeypatch.setenv("CONNECTOR_TENANT_ID", "t1")
+    monkeypatch.setenv("CONNECTOR_CLIENT_ID", "c1")
+    monkeypatch.setenv("CONNECTOR_CLIENT_SECRET", "s1")
+    monkeypatch.setenv("CONNECTOR_SUBSCRIPTION_ID", "sub-a")
+    monkeypatch.setenv("CONNECTOR_SUBSCRIPTION_IDS", "sub-a,sub-b")
+    monkeypatch.delenv("AZURE_MANAGEMENT_GROUP_ID", raising=False)
+    monkeypatch.delenv("AISPM_SCOPE_MODE", raising=False)
+    cfg_multi = ConnectorConfig.from_env()
+    assert cfg_multi.scope_mode == "multi_sub"
+    assert cfg_multi.subscription_ids == ("sub-a", "sub-b")
+
+    monkeypatch.setenv("AZURE_MANAGEMENT_GROUP_ID", "mg-root")
+    cfg_mg = ConnectorConfig.from_env()
+    assert cfg_mg.scope_mode == "management_group"
+    assert cfg_mg.management_group_id == "mg-root"
+
+    monkeypatch.delenv("AZURE_MANAGEMENT_GROUP_ID", raising=False)
+    monkeypatch.delenv("CONNECTOR_SUBSCRIPTION_IDS", raising=False)
+    monkeypatch.setenv("AZURE_RESOURCE_GROUP", "")
+    cfg_sub = ConnectorConfig.from_env()
+    assert cfg_sub.scope_mode == "subscription"
+
+    # Paginated ARG + AuthorizationResources RBAC
+    seen_reqs: list[object] = []
+
+    class PaginatedRGClient:
+        def __init__(self, _cred):
+            pass
+
+        def resources(self, req):
+            seen_reqs.append(req)
+            if "SecurityResources" in req.query:
+                return SimpleNamespace(data=[], skip_token=None)
+            if "AuthorizationResources" in req.query:
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "id": "/subscriptions/sub-a/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c",
+                            "type": "microsoft.authorization/roledefinitions",
+                            "properties": {"roleName": "Contributor"},
+                        },
+                        {
+                            "id": "/subscriptions/sub-a/providers/Microsoft.Authorization/roleAssignments/ra1",
+                            "type": "microsoft.authorization/roleassignments",
+                            "properties": {
+                                "principalId": "mi-1",
+                                "roleDefinitionId": "/subscriptions/sub-a/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c",
+                                "scope": "/subscriptions/sub-a",
+                            },
+                        },
+                    ],
+                    skip_token=None,
+                )
+            # Resources: return 2 pages
+            if getattr(req.options, "skip_token", None) is None:
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "id": "/subscriptions/sub-a/resourceGroups/rg1/providers/Microsoft.App/containerApps/ca-1",
+                            "name": "ca-1",
+                            "type": "Microsoft.App/containerApps",
+                            "subscriptionId": "sub-a",
+                            "location": "eastus2",
+                            "resourceGroup": "rg1",
+                            "identity": {"principalId": "mi-1"},
+                            "tags": {},
+                            "properties": {},
+                            "systemData": {},
+                        }
+                    ],
+                    skip_token="page-2",
+                )
+            return SimpleNamespace(
+                data=[
+                    {
+                        "id": "/subscriptions/sub-b/resourceGroups/rg2/providers/Microsoft.App/containerApps/ca-2",
+                        "name": "ca-2",
+                        "type": "Microsoft.App/containerApps",
+                        "subscriptionId": "sub-b",
+                        "location": "eastus2",
+                        "resourceGroup": "rg2",
+                        "identity": {},
+                        "tags": {},
+                        "properties": {},
+                        "systemData": {},
+                    }
+                ],
+                skip_token=None,
+            )
+
+    monkeypatch.setattr(ConnectorConfig, "build_credential", lambda self: object())
+    monkeypatch.setattr(arm_discovery, "ResourceGraphClient", PaginatedRGClient)
+    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "MonitorManagementClient", lambda _c, _s: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "AuthorizationManagementClient", lambda _c, _s: SimpleNamespace())
+
+    res = arm_discovery.discover_control_plane(
+        ConnectorConfig(
+            tenant_id="t1",
+            client_id="c1",
+            client_secret="s1",
+            subscription_id="sub-a",
+            resource_group="",
+            location="eastus2",
+            subscription_ids=("sub-a", "sub-b"),
+            scope_mode="multi_sub",
+        )
+    )
+    assert [c["name"] for c in res["compute_apps"]] == ["ca-1", "ca-2"]
+    assert res["compute_apps"][0]["roles"][0].role_name == "Contributor"
+    assert res["compute_apps"][0]["roles"][0].is_privileged is True
+    assert "resourceGroup =~" not in seen_reqs[0].query
+    assert seen_reqs[0].subscriptions == ["sub-a", "sub-b"]
