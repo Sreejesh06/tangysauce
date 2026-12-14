@@ -26,9 +26,10 @@ from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import discover_control_plane
 from collectors.network_flow_miner import mine_network_flows
-from config import ConnectorConfig, ROOT_DIR
+from config import ConnectorConfig, DEFAULT_DATA_DIR, ROOT_DIR
+import demo_replay
 from history_store import ScanHistoryStore
-from models import AssistedRemediationRequest, PostureSummary
+from models import AssistedRemediationRequest, ModeSwitchRequest, PostureSummary
 from registry import WORKLOAD_ENV_HINTS
 
 app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0")
@@ -43,17 +44,27 @@ WORKLOAD_HINTS = WORKLOAD_ENV_HINTS
 
 _scan_lock = threading.Lock()
 _live_posture: PostureSummary | None = None
+_demo_posture: PostureSummary | None = None
 _history_store = ScanHistoryStore()
+_demo_history_store = ScanHistoryStore(db_path=DEFAULT_DATA_DIR / "demo_scan_history.sqlite3")
 
 
-def get_history_store() -> ScanHistoryStore:
-    """Return app-scoped history store if injected (e.g., tests), else default store."""
+def get_history_store(demo: bool | None = None) -> ScanHistoryStore:
+    """Return app-scoped history store (isolated demo SQLite DB when in demo mode)."""
+    use_demo = demo_replay.is_demo_mode() if demo is None else demo
+    if use_demo:
+        return getattr(app.state, "demo_history_store", None) or _demo_history_store
     return getattr(app.state, "history_store", None) or _history_store
 
 
 def _execute_live_scan_unlocked() -> PostureSummary:
     """Run full 3-stage crawl using ONLY the Reader Service Principal."""
-    global _live_posture
+    global _live_posture, _demo_posture
+    if demo_replay.is_demo_mode():
+        summary = demo_replay.execute_demo_scan(get_history_store(demo=True))
+        _demo_posture = summary
+        return summary
+
     cfg = ConnectorConfig.from_env()
     identity = verify_reader_only_access(cfg)
     arm_data = discover_control_plane(cfg)
@@ -68,18 +79,28 @@ def _execute_live_scan_unlocked() -> PostureSummary:
     correlated = correlate_ai_inventory(arm_data, app_logs, net_flows)
     summary = build_posture_summary(cfg, identity, correlated, arm_data=arm_data)
     _live_posture = summary
-    get_history_store().record_scan(summary)
+    get_history_store(demo=False).record_scan(summary)
     return summary
 
 
 def execute_live_scan() -> PostureSummary:
-    """Always perform a fresh live Azure scan and update in-memory posture."""
+    """Always perform a fresh scan (live Azure or Demo Replay) and update posture."""
     with _scan_lock:
         return _execute_live_scan_unlocked()
 
 
 def load_or_scan() -> PostureSummary:
-    """Return in-memory live posture if present, else execute a live Azure scan."""
+    """Return in-memory posture for active mode, else seed demo or run live Azure scan."""
+    if demo_replay.is_demo_mode():
+        global _demo_posture
+        if _demo_posture is not None:
+            return _demo_posture
+        with _scan_lock:
+            if _demo_posture is not None:
+                return _demo_posture
+            _demo_posture = demo_replay.ensure_demo_history_seeded(get_history_store(demo=True))
+            return _demo_posture
+
     if _live_posture is not None:
         return _live_posture
     with _scan_lock:
@@ -99,11 +120,35 @@ def _import_run_testcases():
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "ok", "scanned": _live_posture is not None}
+    active_posture = _demo_posture if demo_replay.is_demo_mode() else _live_posture
+    return {"status": "ok", "scanned": active_posture is not None}
+
+
+@app.get("/api/mode")
+def get_runtime_mode() -> dict:
+    return {
+        "mode": "demo" if demo_replay.is_demo_mode() else "live",
+        "demo_available": demo_replay.demo_assets_available(),
+        "source": demo_replay.DEMO_SOURCE_LABEL,
+    }
+
+
+@app.post("/api/mode")
+def set_runtime_mode(req: ModeSwitchRequest) -> dict:
+    demo_replay.set_demo_mode(req.mode == "demo")
+    if req.mode == "demo":
+        load_or_scan()
+    return {
+        "mode": req.mode,
+        "demo_available": demo_replay.demo_assets_available(),
+        "source": demo_replay.DEMO_SOURCE_LABEL,
+    }
 
 
 @app.get("/api/identity")
 def get_identity() -> dict:
+    if demo_replay.is_demo_mode():
+        return demo_replay.get_demo_identity().model_dump()
     cfg = ConnectorConfig.from_env()
     return verify_reader_only_access(cfg).model_dump()
 
@@ -211,6 +256,8 @@ def get_posture_drift(
 
 @app.get("/api/testcases")
 def list_testcases() -> list[dict]:
+    if demo_replay.is_demo_mode():
+        return demo_replay.list_demo_testcases()
     try:
         run_testcases = _import_run_testcases()
     except (ModuleNotFoundError, ImportError):
@@ -245,6 +292,11 @@ def list_testcases() -> list[dict]:
 
 @app.post("/api/run-testcase/{tc_id}")
 def run_single_testcase(tc_id: str) -> dict:
+    if demo_replay.is_demo_mode():
+        try:
+            return demo_replay.replay_single_testcase(tc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Test case {tc_id} not found") from exc
     try:
         run_testcases = _import_run_testcases()
     except (ModuleNotFoundError, ImportError) as exc:
@@ -286,6 +338,8 @@ def run_single_testcase(tc_id: str) -> dict:
 
 @app.post("/api/run-testcases")
 def trigger_live_testcases() -> dict:
+    if demo_replay.is_demo_mode():
+        return demo_replay.replay_all_testcases()
     try:
         run_testcases = _import_run_testcases()
     except (ModuleNotFoundError, ImportError) as exc:

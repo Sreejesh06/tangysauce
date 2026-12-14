@@ -64,6 +64,7 @@ export default function LiveTrafficDrawer({
   onClose,
   onScan,
   scanning,
+  isDemo = false,
   onInspectWorkload,
 }) {
   const [scenarios, setScenarios] = useState([])
@@ -94,7 +95,7 @@ export default function LiveTrafficDrawer({
     if (open) {
       fetchScenarios()
     }
-  }, [open, fetchScenarios])
+  }, [open, isDemo, fetchScenarios])
 
   useEffect(() => {
     if (!open) return
@@ -217,18 +218,26 @@ export default function LiveTrafficDrawer({
         <div className="flex items-start justify-between gap-3 border-b border-white/[0.08] bg-[#252525] px-5 py-4">
           <div>
             <div className="flex items-center gap-2">
-              <span className="inline-flex items-center gap-1 rounded-full border border-[#9A6DD7]/25 bg-[#312442] px-2.5 py-0.5 text-[11px] font-semibold text-[#9A6DD7]">
-                <Zap className="h-3 w-3" /> Live Azure workloads
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                  isDemo
+                    ? 'border-[#FFA344]/30 bg-[#2B211B] text-[#FFA344]'
+                    : 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]'
+                }`}
+              >
+                <Zap className="h-3 w-3" /> {isDemo ? 'Captured Azure replay' : 'Live Azure workloads'}
               </span>
               <span className="font-sans text-[11px] font-medium text-[#9B9A97] tabular-nums">
                 {scenarios.length} scenarios
               </span>
             </div>
             <h2 className="mt-1.5 text-base font-semibold text-[#F0F0EF]">
-              Simulate live AI app traffic
+              {isDemo ? 'Replay captured AI app traffic' : 'Simulate live AI app traffic'}
             </h2>
             <p className="mt-0.5 text-xs text-[#9B9A97]">
-              Fire real prompts against the deployed Azure Container Apps and App Service, then re-crawl live telemetry.
+              {isDemo
+                ? 'Replay real captured prompts, OTel traces, and VNet egress responses offline at $0.00 cloud cost.'
+                : 'Fire real prompts against the deployed Azure Container Apps and App Service, then re-crawl live telemetry.'}
             </p>
           </div>
 
@@ -269,7 +278,15 @@ export default function LiveTrafficDrawer({
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#4DAB9A]/25 bg-[#1F352E] px-3.5 py-2 text-xs font-semibold text-[#4DAB9A] transition hover:bg-[#254038] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
-            <span>{scanning ? 'Crawling Azure…' : 'Re-crawl Azure now →'}</span>
+            <span>
+              {scanning
+                ? isDemo
+                  ? 'Replaying…'
+                  : 'Crawling Azure…'
+                : isDemo
+                  ? 'Replay crawl now →'
+                  : 'Re-crawl Azure now →'}
+            </span>
           </button>
         </div>
 
@@ -320,10 +337,14 @@ export default function LiveTrafficDrawer({
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4DAB9A]/25 bg-[#1B2825] px-3 py-2 text-xs text-[#4DAB9A]">
                 <span className="font-medium tabular-nums">
-                  Completed {batchSummary.passed}/{batchSummary.total} live Azure workload calls.
+                  {isDemo
+                    ? `Replayed ${batchSummary.passed}/${batchSummary.total} captured Azure workload calls.`
+                    : `Completed ${batchSummary.passed}/${batchSummary.total} live Azure workload calls.`}
                 </span>
                 <span className="text-[11px] text-[#9B9A97]">
-                  Wait ~30–60s for Log Analytics ingestion, then click Re-crawl Azure now.
+                  {isDemo
+                    ? 'Demo Replay mode active · all telemetry replayed offline from captured uaenorth scans.'
+                    : 'Wait ~30–60s for Log Analytics ingestion, then click Re-crawl Azure now.'}
                 </span>
               </div>
             )}
@@ -380,7 +401,11 @@ export default function LiveTrafficDrawer({
                           group.configured ? 'text-[#4DAB9A]' : 'text-[#F2C94C]'
                         }`}
                       >
-                        {group.configured ? 'Endpoint ready' : 'Endpoint unconfigured'}
+                        {group.configured
+                          ? isDemo
+                            ? 'Replay ready'
+                            : 'Endpoint ready'
+                          : 'Endpoint unconfigured'}
                       </span>
                       {onInspectWorkload && (
                         <button

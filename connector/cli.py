@@ -25,8 +25,16 @@ else:
 
 import auth_verifier  # noqa: E402
 import config  # noqa: E402
+import demo_replay  # noqa: E402
 import main as main_mod  # noqa: E402
 from registry import FAIL_ON_THRESHOLDS  # noqa: E402
+
+
+def _apply_cli_runtime_flags(args: argparse.Namespace) -> None:
+    _apply_env_file(getattr(args, "env_file", None))
+    if getattr(args, "demo", False):
+        os.environ["AISPM_DEMO_MODE"] = "1"
+        demo_replay.set_demo_mode(True)
 
 
 def _apply_env_file(env_file: str | None) -> None:
@@ -125,17 +133,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_identity(args: argparse.Namespace) -> int:
-    _apply_env_file(args.env_file)
-    try:
-        cfg = config.ConnectorConfig.from_env()
-    except KeyError as exc:
-        print(
-            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
-            file=sys.stderr,
-        )
-        return 1
+    _apply_cli_runtime_flags(args)
+    if demo_replay.is_demo_mode():
+        identity = demo_replay.get_demo_identity()
+    else:
+        try:
+            cfg = config.ConnectorConfig.from_env()
+        except KeyError as exc:
+            print(
+                f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
+                file=sys.stderr,
+            )
+            return 1
 
-    identity = auth_verifier.verify_reader_only_access(cfg)
+        identity = auth_verifier.verify_reader_only_access(cfg)
     if args.json:
         print(identity.model_dump_json(indent=2))
     else:
@@ -153,7 +164,7 @@ def _cmd_verify_identity(args: argparse.Namespace) -> int:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    _apply_env_file(args.env_file)
+    _apply_cli_runtime_flags(args)
     try:
         summary = main_mod.execute_live_scan()
     except KeyError as exc:
@@ -181,8 +192,14 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    _apply_env_file(args.env_file)
+    _apply_cli_runtime_flags(args)
     import uvicorn
+
+    if demo_replay.is_demo_mode():
+        print(
+            f"Starting Azure AI-SPM Studio in DEMO REPLAY mode ($0.00/day · {demo_replay.DEMO_SOURCE_LABEL})...",
+            flush=True,
+        )
 
     if args.open_browser:
         url = f"http://{args.host}:{args.port}"
@@ -218,6 +235,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prove the connector Service Principal holds only the Azure Reader role",
     )
     p_verify.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_verify.add_argument(
+        "--demo",
+        action="store_true",
+        help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
+    )
     p_verify.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_scan = subparsers.add_parser(
@@ -225,6 +247,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the 3-stage Azure AI-SPM crawl and MITRE ATLAS / OWASP benchmark",
     )
     p_scan.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_scan.add_argument(
+        "--demo",
+        action="store_true",
+        help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
+    )
     p_scan.add_argument(
         "--format",
         choices=["table", "json"],
@@ -247,6 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     p_serve.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_serve.add_argument(
+        "--demo",
+        action="store_true",
+        help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
+    )
     p_serve.add_argument(
         "--open-browser",
         action="store_true",

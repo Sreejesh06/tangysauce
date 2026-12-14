@@ -4,7 +4,7 @@ Pydantic Data Contracts for Azure AI-SPM Discovery & Risk Benchmarking.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -204,6 +204,10 @@ class PostureDriftReport(BaseModel):
     status: str = "BASELINE_ESTABLISHED"  # BASELINE_ESTABLISHED | REGRESSION_DETECTED | IMPROVED | UNCHANGED
     summary_headline: str = ""
     events: list[DriftEvent] = Field(default_factory=list)
+
+
+class ModeSwitchRequest(BaseModel):
+    mode: Literal["demo", "live"]
 
 
 class AssistedRemediationRequest(BaseModel):

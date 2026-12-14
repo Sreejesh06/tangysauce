@@ -35,4 +35,4 @@ include-package-data = true
 azure_aispm = "connector"
 
 [tool.setuptools.package-data]
-azure_aispm = ["static/*", "static/**/*"]
+azure_aispm = ["static/*", "static/**/*", "demo_data/*.json"]

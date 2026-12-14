@@ -69,6 +69,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState(readInitialTab)
   const [posture, setPosture] = useState(null)
   const [drift, setDrift] = useState(null)
+  const [runtimeMode, setRuntimeMode] = useState('live')
+  const [switchingMode, setSwitchingMode] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [selectedId, setSelectedId] = useState('')
@@ -120,10 +122,24 @@ export default function App() {
     }
   }, [])
 
+  const fetchRuntimeMode = useCallback(async () => {
+    try {
+      const res = await fetch('/api/mode')
+      if (!res.ok) return 'live'
+      const data = await res.json()
+      const next = data?.mode === 'demo' ? 'demo' : 'live'
+      setRuntimeMode(next)
+      return next
+    } catch {
+      return 'live'
+    }
+  }, [])
+
   const fetchLivePosture = useCallback(async () => {
     setLoading(true)
     setLoadError('')
     try {
+      await fetchRuntimeMode()
       const res = await fetch('/api/posture')
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
@@ -135,7 +151,7 @@ export default function App() {
     } finally {
       setLoading(false)
     }
-  }, [fetchDrift])
+  }, [fetchDrift, fetchRuntimeMode])
 
   useEffect(() => {
     fetchLivePosture()
@@ -153,11 +169,41 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  const handleToggleMode = useCallback(
+    async (targetMode) => {
+      const nextMode = targetMode === 'demo' ? 'demo' : 'live'
+      setSwitchingMode(true)
+      setBanner('')
+      setLoadError('')
+      try {
+        const res = await fetch('/api/mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: nextMode }),
+        })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        setRuntimeMode(nextMode)
+        await fetchLivePosture()
+        setBanner(
+          nextMode === 'demo'
+            ? 'Demo Replay active ($0.00/day · replaying captured Azure uaenorth telemetry).'
+            : 'Switched to Live Azure crawl mode.'
+        )
+      } catch (err) {
+        setBanner(`Mode switch error: ${err.message}`)
+      } finally {
+        setSwitchingMode(false)
+      }
+    },
+    [fetchLivePosture]
+  )
+
   const handleScan = useCallback(async () => {
     setScanning(true)
     setBanner('')
     setLoadError('')
     try {
+      const activeMode = await fetchRuntimeMode()
       const res = await fetch('/api/scan', { method: 'POST' })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
@@ -165,14 +211,16 @@ export default function App() {
       setSelectedId((prev) => prev || data.workloads?.[0]?.id || '')
       fetchDrift()
       setBanner(
-        `Live Azure crawl completed (${data.total_workloads} AI assets verified with Reader SP).`
+        activeMode === 'demo'
+          ? `Demo replay completed from captured Azure uaenorth logs (${data.total_workloads} AI assets, $0.00 cloud cost).`
+          : `Live Azure crawl completed (${data.total_workloads} AI assets verified with Reader SP).`
       )
     } catch (err) {
       setBanner(`Azure crawl error: ${err.message}`)
     } finally {
       setScanning(false)
     }
-  }, [fetchDrift])
+  }, [fetchDrift, fetchRuntimeMode])
 
   const handleEnterStudio = useCallback((tab = 'overview', workloadId = null) => {
     const nextTab = VALID_TABS.includes(tab) ? tab : 'overview'
@@ -406,8 +454,27 @@ export default function App() {
                 })}
               </nav>
 
-              {/* Right: Run test cases + Crawl Azure live */}
+              {/* Right: Mode toggle + Run test cases + Crawl Azure / Replay */}
               <div data-tour="live-actions" className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleToggleMode(runtimeMode === 'demo' ? 'live' : 'demo')}
+                  disabled={switchingMode}
+                  title="Switch between offline Demo Replay ($0/day) and Live Azure crawl"
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition disabled:opacity-50 ${
+                    runtimeMode === 'demo'
+                      ? 'border-[#FFA344]/40 bg-[#2B211B] text-[#FFA344] hover:bg-[#36281F]'
+                      : 'border-[#4DAB9A]/30 bg-[#1B2825] text-[#4DAB9A] hover:bg-[#1F352E]'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      runtimeMode === 'demo' ? 'bg-[#FFA344]' : 'bg-[#4DAB9A]'
+                    }`}
+                  />
+                  <span>{runtimeMode === 'demo' ? 'Demo Replay · $0/day' : 'Live Azure'}</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => setSimulateOpen(true)}
@@ -424,7 +491,15 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[#E6E6E5] px-3.5 py-1.5 text-xs font-semibold text-[#191919] transition hover:bg-[#F2F2F0] disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
-                  <span>{scanning ? 'Crawling Azure…' : 'Crawl Azure live'}</span>
+                  <span>
+                    {scanning
+                      ? runtimeMode === 'demo'
+                        ? 'Replaying…'
+                        : 'Crawling Azure…'
+                      : runtimeMode === 'demo'
+                        ? 'Replay crawl'
+                        : 'Crawl Azure live'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -486,8 +561,14 @@ export default function App() {
 
                 {scannedTime && (
                   <div className="studio-well inline-flex items-center gap-2 rounded-xl px-3 py-1.5 text-[11px] font-medium text-[#9B9A97] tabular-nums">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#4DAB9A]" />
-                    <span>Crawled {scannedTime}</span>
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        runtimeMode === 'demo' ? 'bg-[#FFA344]' : 'bg-[#4DAB9A]'
+                      }`}
+                    />
+                    <span>
+                      {runtimeMode === 'demo' ? `Replayed · ${scannedTime}` : `Crawled ${scannedTime}`}
+                    </span>
                   </div>
                 )}
               </div>
@@ -535,11 +616,21 @@ export default function App() {
                   Live Azure connector unreachable
                 </h2>
                 <p className="mt-1 text-xs text-[#E6E6E5]">{loadError}</p>
-                <div className="mt-4 flex justify-center gap-2">
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleMode('demo')}
+                    disabled={switchingMode}
+                    className="rounded-xl bg-[#FFA344] px-4 py-2 text-xs font-semibold text-[#191919] hover:bg-[#FFB566] disabled:opacity-50"
+                  >
+                    {switchingMode
+                      ? 'Loading Demo Replay…'
+                      : 'Load Demo Replay (Captured Azure Telemetry)'}
+                  </button>
                   <button
                     type="button"
                     onClick={fetchLivePosture}
-                    className="rounded-xl bg-[#E6E6E5] px-4 py-2 text-xs font-semibold text-[#191919] hover:bg-[#F2F2F0]"
+                    className="rounded-xl border border-white/[0.12] bg-[#2F2F2F] px-4 py-2 text-xs font-semibold text-[#E6E6E5] hover:bg-[#3A3A39]"
                   >
                     Retry live crawl
                   </button>
@@ -591,6 +682,7 @@ export default function App() {
         onClose={() => setSimulateOpen(false)}
         onScan={handleScan}
         scanning={scanning}
+        isDemo={runtimeMode === 'demo'}
         onInspectWorkload={(hint) => {
           const match = (posture?.workloads || []).find(
             (w) => w.id === hint || w.name.startsWith(hint)
