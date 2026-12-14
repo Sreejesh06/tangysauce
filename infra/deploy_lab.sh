@@ -3,7 +3,7 @@
 # - Creates rg-aispm-demo in uaenorth
 # - Builds workload container image in ACR (no heavy local Docker push)
 # - Deploys main.bicep (with automatic fallback if F1 App Service quota is full)
-# - Applies $5 budget + token spike metric alert (budget.bicep)
+# - Applies $5 USD (~₹465 INR in billing currency) budget + token spike metric alert (budget.bicep)
 # - Enables VNet Flow Logs + Traffic Analytics into Log Analytics
 # - Creates dedicated Read-Only Service Principal (`Reader` role only) -> writes .env
 set -euo pipefail
@@ -72,7 +72,7 @@ UC3_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["uc3Url"]["val
 UC4_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["uc4Url"]["value"])' <<< "$DEPLOY_OUT")
 UC5_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["uc5Url"]["value"])' <<< "$DEPLOY_OUT")
 
-echo '[4/6] Applying student cost budget ($5/mo) and OpenAI token spike metric alert...'
+echo '[4/6] Applying student cost budget ($5 USD / ~₹465 INR in billing currency) and OpenAI token spike metric alert...'
 BUDGET_START="$(date -u +%Y-%m-01T00:00:00Z)"
 BUDGET_END="$(python3 -c 'import datetime; d=datetime.date.today(); print(f"{d.year+1}-{d.month:02d}-01T00:00:00Z")')"
 ALERT_EMAIL="$(az account show --query user.name -o tsv)"

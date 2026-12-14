@@ -153,6 +153,7 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
                 extra={"ai.agent.step": step + 1},
             ) as chat_span:
                 try:
+                    # pyrefly: ignore[no-matching-overload]
                     resp = client.chat.completions.create(
                         model=deployment,
                         messages=messages,

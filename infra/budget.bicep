@@ -1,7 +1,7 @@
 /*
  * Student Credit Cost-Protection Template (`infra/budget.bicep`)
  *
- * 1. Resource-Group Monthly Budget ($5 cap) with 50% / 80% / 100% email alerts.
+ * 1. Resource-Group Monthly Budget (465 in billing currency, ~₹465 INR ≈ $5 USD) with 50% / 80% / 100% email alerts.
  * 2. Azure Monitor Metric Alert firing if Azure OpenAI prompt tokens exceed 100K/hr.
  */
 targetScope = 'resourceGroup'
@@ -12,8 +12,8 @@ param aoaiAccountId string
 @description('Alert recipient email address')
 param alertEmail string
 
-@description('Monthly spend cap in USD for this demo resource group')
-param monthlyBudgetUsd int = 5
+@description('Monthly spend cap in your Billing Profile currency (Microsoft.Consumption/budgets has no currency field; 465 ≈ $5 USD on INR profiles)')
+param monthlyBudgetAmount int = 465
 
 @description('Budget window start date (first of current month, ISO-8601 UTC)')
 param budgetStartDate string
@@ -75,7 +75,7 @@ resource rgBudget 'Microsoft.Consumption/budgets@2023-11-01' = {
   name: 'budget-rg-aispm-demo'
   properties: {
     category: 'Cost'
-    amount: monthlyBudgetUsd
+    amount: monthlyBudgetAmount
     timeGrain: 'Monthly'
     timePeriod: {
       startDate: budgetStartDate
