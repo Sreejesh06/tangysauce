@@ -1,0 +1,1735 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Activity,
+  AlertTriangle,
+  Bot,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Code2,
+  Copy,
+  Cpu,
+  Database,
+  Download,
+  FileCode2,
+  FileJson,
+  Fingerprint,
+  KeyRound,
+  Layers,
+  Loader2,
+  Lock,
+  Network,
+  Radar,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
+  Sparkles,
+  UserCheck,
+  Wrench,
+} from 'lucide-react'
+
+const VALIDATION_BADGE = {
+  APPROVED_AI: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
+  SHADOW_AI: 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]',
+  RETIRED: 'border-white/[0.12] bg-[#2A2A29] text-[#9B9A97]',
+}
+
+const RISK_BADGE = {
+  CRITICAL: 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]',
+  TIER_1_CRITICAL: 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]',
+  HIGH: 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]',
+  TIER_2_HIGH: 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]',
+  GUARDED: 'border-[#F2C94C]/30 bg-[#3B2E1D] text-[#F2C94C]',
+  TIER_3_GUARDED: 'border-[#F2C94C]/30 bg-[#3B2E1D] text-[#F2C94C]',
+  MEDIUM: 'border-[#F2C94C]/30 bg-[#3B2E1D] text-[#F2C94C]',
+  SAFE: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
+  TIER_4_LOW: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
+  LOW: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
+}
+
+const CONFIDENCE_BADGE = {
+  HIGH: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
+  MEDIUM: 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]',
+  LOW: 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]',
+}
+
+const METHOD_COLORS = {
+  R: 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]',
+  O: 'border-[#9A6DD7]/30 bg-[#312442] text-[#9A6DD7]',
+  C: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
+}
+
+const RAIL_FILTERS = [
+  { key: 'ALL', label: 'All' },
+  { key: 'SHADOW', label: 'Shadow AI' },
+  { key: 'APPROVED', label: 'Approved' },
+  { key: 'OVERDUE', label: 'SLA Overdue' },
+  { key: 'AGENTS', label: 'Agents' },
+]
+
+const POLICY_MODES = [
+  { key: 'default', label: 'Default OWASP/MITRE' },
+  { key: 'client', label: 'Client YAML' },
+  { key: 'merged', label: 'Merged' },
+]
+
+const RUNTIME_SIGNAL_META = [
+  {
+    key: 'context_or_loop_drift',
+    label: 'Context or Loop Drift',
+    description: 'Detects runaway span loops, context window spikes, or agent step divergence.',
+  },
+  {
+    key: 'new_tool_or_mcp',
+    label: 'New Tool or MCP',
+    description: 'Flags unapproved or newly introduced function tools and MCP server bindings.',
+  },
+  {
+    key: 'permission_creep',
+    label: 'Permission Creep',
+    description: 'Monitors privileged RBAC roles, wildcard scopes, or expanded identity grants.',
+  },
+  {
+    key: 'unusual_data_access',
+    label: 'Unusual Data Access',
+    description: 'Tracks unexpected RAG stores, external egress hosts, or unvetted data reach.',
+  },
+  {
+    key: 'injection_signs',
+    label: 'Injection Signs',
+    description: 'Surfaces prompt-injection indicators, guardrail misses, or unsafe tool inputs.',
+  },
+  {
+    key: 'cost_or_latency_spike',
+    label: 'Cost or Latency Spike',
+    description: 'Detects token cost surges or p95 latency anomalies above learned baselines.',
+  },
+]
+
+const DEFAULT_CLIENT_YAML = `# Custom runtime governance policy
+policy_name: custom-runtime-policy
+max_span_depth: 6
+max_repeat_cycle: 3
+max_tokens_24h: 100000
+max_latency_ms: 4000
+allow_privileged_roles: false
+allow_local_auth: false
+block_injection_patterns: true
+block_pii_in_telemetry: true
+allow_unapproved_shadow_ai: false
+allowed_external_ai_domains:
+  - openai.azure.com
+blocked_tools:
+  - exec_shell_diagnostic
+  - run_sql_query
+`
+
+function getMethodBadgeStyle(methodId) {
+  const prefix = String(methodId || '').charAt(0).toUpperCase()
+  return METHOD_COLORS[prefix] || 'border-white/[0.10] bg-[#252525] text-[#E6E6E5]'
+}
+
+function getConfidenceStyle(conf) {
+  const upper = String(conf || 'MEDIUM').toUpperCase()
+  return CONFIDENCE_BADGE[upper] || CONFIDENCE_BADGE.MEDIUM
+}
+
+function formatStatusLabel(status) {
+  if (status === 'APPROVED_AI') return 'Approved AI'
+  if (status === 'SHADOW_AI') return 'Shadow AI'
+  if (status === 'RETIRED') return 'Retired'
+  return status || 'Shadow AI'
+}
+
+function formatFieldLabel(key) {
+  return String(key || '')
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+}
+
+function formatScalarValue(value) {
+  if (value === null || value === undefined || value === '') return '—'
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No'
+  if (typeof value === 'number') return Number.isFinite(value) ? value.toLocaleString() : String(value)
+  return String(value)
+}
+
+function renderValueNode(value) {
+  if (value === null || value === undefined || value === '') {
+    return <span className="text-[#6E6D6A]">—</span>
+  }
+  if (typeof value === 'boolean') {
+    return (
+      <span
+        className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] font-medium ${
+          value
+            ? 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]'
+            : 'border-white/[0.08] bg-[#252525] text-[#9B9A97]'
+        }`}
+      >
+        {value ? 'true' : 'false'}
+      </span>
+    )
+  }
+  if (typeof value === 'number') {
+    return (
+      <span className="font-mono text-xs text-[#E6E6E5] tabular-nums">
+        {value.toLocaleString()}
+      </span>
+    )
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return <span className="text-[#6E6D6A]">None</span>
+    return (
+      <div className="flex flex-wrap gap-1">
+        {value.map((item, idx) => {
+          const text =
+            item && typeof item === 'object'
+              ? item.name ||
+                item.id ||
+                item.host ||
+                item.role_name ||
+                item.model ||
+                item.type ||
+                JSON.stringify(item)
+              : String(item)
+          return (
+            <span
+              key={`${text}-${idx}`}
+              className="rounded-md border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[10.5px] text-[#E6E6E5]"
+            >
+              {text}
+            </span>
+          )
+        })}
+      </div>
+    )
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value)
+    if (entries.length === 0) return <span className="text-[#6E6D6A]">—</span>
+    return (
+      <div className="space-y-1">
+        {entries.map(([k, v]) => (
+          <div key={k} className="flex flex-wrap items-baseline justify-between gap-2 text-[11px]">
+            <span className="text-[#9B9A97]">{formatFieldLabel(k)}</span>
+            <span className="font-mono text-[#E6E6E5] tabular-nums">
+              {Array.isArray(v)
+                ? v.length === 0
+                  ? 'None'
+                  : v.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', ')
+                : typeof v === 'object' && v !== null
+                  ? JSON.stringify(v)
+                  : formatScalarValue(v)}
+            </span>
+          </div>
+        ))}
+      </div>
+    )
+  }
+  return <span className="break-all font-mono text-[11.5px] text-[#E6E6E5]">{String(value)}</span>
+}
+
+function downloadJsonBlob(filename, data) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+
+function MethodBadges({ methods }) {
+  const list = Array.isArray(methods) ? methods : []
+  if (list.length === 0) return <span className="text-[10.5px] text-[#6E6D6A]">—</span>
+  return (
+    <div className="flex flex-wrap gap-1">
+      {list.map((m) => (
+        <span
+          key={m}
+          className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${getMethodBadgeStyle(
+            m
+          )}`}
+        >
+          {m}
+        </span>
+      ))}
+    </div>
+  )
+}
+
+function ConfidenceBadge({ confidence }) {
+  const upper = String(confidence || 'MEDIUM').toUpperCase()
+  return (
+    <span
+      className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${getConfidenceStyle(
+        upper
+      )}`}
+    >
+      {upper}
+    </span>
+  )
+}
+
+function PassportSectionCard({ title, icon: Icon, accent = 'text-[#529CCA]', data, emptyMessage }) {
+  const isEmptyNull = data === null || data === undefined
+  const entries = !isEmptyNull && typeof data === 'object' ? Object.entries(data) : []
+
+  return (
+    <div className="studio-well rounded-xl p-3.5">
+      <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
+        <div className="flex items-center gap-2">
+          <Icon className={`h-3.5 w-3.5 shrink-0 ${accent}`} />
+          <h4 className="text-xs font-semibold text-[#F0F0EF]">{title}</h4>
+        </div>
+        {isEmptyNull && (
+          <span className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] text-[#9B9A97]">
+            N/A
+          </span>
+        )}
+      </div>
+
+      {isEmptyNull ? (
+        <p className="text-xs italic text-[#9B9A97]">{emptyMessage || 'Not applicable'}</p>
+      ) : entries.length === 0 ? (
+        <p className="text-xs text-[#6E6D6A]">No fields recorded</p>
+      ) : (
+        <dl className="space-y-2">
+          {entries.map(([key, val]) => (
+            <div key={key} className="flex flex-col gap-0.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+              <dt className="shrink-0 text-[11px] font-medium text-[#9B9A97]">
+                {formatFieldLabel(key)}
+              </dt>
+              <dd className="text-left sm:text-right">{renderValueNode(val)}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  )
+}
+
+function AssetGroupCard({ title, icon: Icon, fields, fieldEvidence = {} }) {
+  return (
+    <div className="studio-well rounded-xl p-4">
+      <div className="mb-3 flex items-center gap-2 border-b border-white/[0.06] pb-2">
+        <Icon className="h-3.5 w-3.5 text-[#529CCA]" />
+        <h4 className="text-xs font-semibold uppercase tracking-wide text-[#E6E6E5]">{title}</h4>
+      </div>
+      <div className="divide-y divide-white/[0.05]">
+        {fields.map(({ key, label, value, highlightHash, evidenceKey }) => {
+          const ev = fieldEvidence?.[evidenceKey || key]
+          return (
+            <div
+              key={key}
+              className="grid grid-cols-1 gap-2 py-2.5 first:pt-0 last:pb-0 sm:grid-cols-12 sm:items-start"
+            >
+              <div className="sm:col-span-4">
+                <div className="text-[11.5px] font-medium text-[#9B9A97]">{label}</div>
+                <div className="font-mono text-[10px] text-[#6E6D6A]">{key}</div>
+              </div>
+              <div className="sm:col-span-5">
+                {highlightHash ? (
+                  <div className="space-y-1">
+                    <span className="inline-flex items-center gap-1.5 rounded-md border border-[#4DAB9A]/25 bg-[#1B2825] px-2 py-0.5 font-mono text-[11px] text-[#4DAB9A]">
+                      <Fingerprint className="h-3 w-3 shrink-0" />
+                      {value || '—'}
+                    </span>
+                    <div className="text-[10px] text-[#9B9A97]">
+                      SHA-256 digest only · raw prompts never stored
+                    </div>
+                  </div>
+                ) : (
+                  renderValueNode(value)
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-start gap-1.5 sm:col-span-3 sm:justify-end">
+                {ev ? (
+                  <>
+                    <MethodBadges methods={ev.collected_by} />
+                    <ConfidenceBadge confidence={ev.confidence} />
+                  </>
+                ) : (
+                  <span className="text-[10px] text-[#6E6D6A]">Inherited</span>
+                )}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+export default function RegistryPassportsView({
+  posture,
+  selectedId,
+  onSelectWorkload,
+}) {
+  const [assets, setAssets] = useState([])
+  const [passports, setPassports] = useState([])
+  const [registryData, setRegistryData] = useState({ summary: {}, records: [] })
+  const [capabilities, setCapabilities] = useState(null)
+  const [policyReport, setPolicyReport] = useState(null)
+
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [railFilter, setRailFilter] = useState('ALL')
+  const [detailTab, setDetailTab] = useState('passport')
+  const [localSelectedId, setLocalSelectedId] = useState('')
+
+  // Stakeholder triage state
+  const [ownerInput, setOwnerInput] = useState('')
+  const [teamInput, setTeamInput] = useState('')
+  const [triageBusy, setTriageBusy] = useState(false)
+  const [triageFeedback, setTriageFeedback] = useState('')
+
+  // Policy mode & YAML editor state
+  const [policyMode, setPolicyMode] = useState('merged')
+  const [yamlOpen, setYamlOpen] = useState(false)
+  const [yamlText, setYamlText] = useState(DEFAULT_CLIENT_YAML)
+  const [policyBusy, setPolicyBusy] = useState(false)
+  const [policyError, setPolicyError] = useState('')
+
+  // Export & clipboard state
+  const [downloadingBom, setDownloadingBom] = useState(false)
+  const [copiedActionId, setCopiedActionId] = useState('')
+
+  const fetchAll = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const [assetsRes, passportsRes, registryRes, capsRes, policyRes] = await Promise.all([
+        fetch('/api/assets'),
+        fetch('/api/passports'),
+        fetch('/api/registry'),
+        fetch('/api/capabilities'),
+        fetch(`/api/policies/evaluate?mode=${encodeURIComponent(policyMode)}`),
+      ])
+
+      if (!assetsRes.ok || !passportsRes.ok || !registryRes.ok || !capsRes.ok || !policyRes.ok) {
+        throw new Error('One or more governance endpoints returned a non-200 status.')
+      }
+
+      const [assetsJson, passportsJson, registryJson, capsJson, policyJson] = await Promise.all([
+        assetsRes.json(),
+        passportsRes.json(),
+        registryRes.json(),
+        capsRes.json(),
+        policyRes.json(),
+      ])
+
+      setAssets(Array.isArray(assetsJson) ? assetsJson : [])
+      setPassports(Array.isArray(passportsJson) ? passportsJson : [])
+      setRegistryData(registryJson && typeof registryJson === 'object' ? registryJson : { summary: {}, records: [] })
+      setCapabilities(capsJson)
+      setPolicyReport(policyJson)
+    } catch (err) {
+      setError(err?.message || 'Unable to load normalized registry and passport data.')
+    } finally {
+      setLoading(false)
+    }
+  }, [policyMode])
+
+  useEffect(() => {
+    fetchAll()
+  }, [fetchAll, posture?.scanned_at])
+
+  // Merge assets, passports, and registry records by workload_id
+  const unifiedItems = useMemo(() => {
+    const registryByWorkload = new Map()
+    for (const r of registryData?.records || []) {
+      registryByWorkload.set(r.workload_id, r)
+    }
+
+    const passportByWorkload = new Map()
+    for (const p of passports) {
+      passportByWorkload.set(p.workload_id, p)
+    }
+
+    const assetById = new Map()
+    for (const a of assets) {
+      assetById.set(a.asset_id, a)
+      const parts = String(a.asset_id || '').split(':')
+      if (parts.length >= 3) {
+        assetById.set(parts.slice(2).join(':'), a)
+      }
+    }
+
+    const ids = new Set()
+    for (const p of passports) ids.add(p.workload_id)
+    for (const r of registryData?.records || []) ids.add(r.workload_id)
+    for (const a of assets) {
+      const p = passportByWorkload.get(
+        String(a.asset_id || '').split(':').slice(2).join(':')
+      )
+      if (p) ids.add(p.workload_id)
+      else {
+        const suffix = String(a.asset_id || '').split(':').slice(2).join(':')
+        if (suffix) ids.add(suffix)
+      }
+    }
+
+    return Array.from(ids).map((workloadId) => {
+      const passport = passportByWorkload.get(workloadId) || null
+      const reg = registryByWorkload.get(workloadId) || null
+      const asset =
+        (passport?.asset_id && assetById.get(passport.asset_id)) ||
+        (reg?.asset_id && assetById.get(reg.asset_id)) ||
+        assetById.get(workloadId) ||
+        null
+
+      const validationStatus =
+        reg?.validation_status ||
+        passport?.validation_status ||
+        asset?.validation_status ||
+        'SHADOW_AI'
+
+      const isAgent =
+        passport?.classification === 'AI_AGENT' ||
+        Boolean(reg?.is_agent)
+
+      const riskTier =
+        asset?.risk_tier ||
+        asset?.risk_level ||
+        passport?.risk?.tier ||
+        passport?.risk?.risk_level ||
+        'GUARDED'
+
+      return {
+        workloadId,
+        name: passport?.name || reg?.name || asset?.name || workloadId,
+        asset,
+        passport,
+        registry: reg,
+        validationStatus,
+        isAgent,
+        isSlaOverdue: Boolean(reg?.is_sla_overdue),
+        riskTier: String(riskTier).toUpperCase(),
+        riskScore: asset?.risk_score ?? passport?.risk?.score ?? passport?.risk?.risk_score ?? 0,
+      }
+    })
+  }, [assets, passports, registryData])
+
+  const filteredItems = useMemo(() => {
+    return unifiedItems.filter((item) => {
+      if (railFilter === 'SHADOW') return item.validationStatus === 'SHADOW_AI'
+      if (railFilter === 'APPROVED') return item.validationStatus === 'APPROVED_AI'
+      if (railFilter === 'OVERDUE') return item.isSlaOverdue
+      if (railFilter === 'AGENTS') return item.isAgent
+      return true
+    })
+  }, [unifiedItems, railFilter])
+
+  const activeWorkloadId = selectedId || localSelectedId
+  const selectedItem = useMemo(() => {
+    return (
+      unifiedItems.find((item) => item.workloadId === activeWorkloadId) ||
+      filteredItems[0] ||
+      unifiedItems[0] ||
+      null
+    )
+  }, [unifiedItems, filteredItems, activeWorkloadId])
+
+  useEffect(() => {
+    if (selectedItem) {
+      setOwnerInput(selectedItem.registry?.owner || selectedItem.asset?.owner || '')
+      setTeamInput(selectedItem.registry?.team || selectedItem.asset?.team_or_project || '')
+      setTriageFeedback('')
+    }
+  }, [selectedItem?.workloadId, selectedItem?.registry?.owner, selectedItem?.registry?.team])
+
+  const handleSelectItem = (workloadId) => {
+    setLocalSelectedId(workloadId)
+    onSelectWorkload?.(workloadId)
+  }
+
+  const handleTriage = async (action) => {
+    if (!selectedItem) return
+    if (action === 'ASSIGN_OWNER' && !ownerInput.trim()) {
+      setTriageFeedback('Enter an owner email or identifier before assigning.')
+      return
+    }
+    setTriageBusy(true)
+    setTriageFeedback('')
+    try {
+      const res = await fetch(`/api/registry/${encodeURIComponent(selectedItem.workloadId)}/triage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          owner: ownerInput.trim(),
+          team: teamInput.trim(),
+          notes: `Updated from Studio Registry (${action})`,
+        }),
+      })
+      if (!res.ok) {
+        const msg = await res.text()
+        throw new Error(msg || `HTTP ${res.status}`)
+      }
+      await fetchAll()
+      setTriageFeedback(
+        action === 'APPROVE'
+          ? 'Workload approved and registered.'
+          : action === 'ASSIGN_OWNER'
+            ? `Owner assigned to ${ownerInput.trim()}.`
+            : action === 'RETIRE'
+              ? 'Workload marked retired in AI Registry.'
+              : 'Registry status updated.'
+      )
+    } catch (err) {
+      setTriageFeedback(`Triage update failed: ${err?.message || 'unknown error'}`)
+    } finally {
+      setTriageBusy(false)
+    }
+  }
+
+  const handleEvaluateYaml = async () => {
+    setPolicyBusy(true)
+    setPolicyError('')
+    try {
+      const res = await fetch('/api/policies/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: policyMode,
+          client_policy: yamlText,
+        }),
+      })
+      if (!res.ok) {
+        const msg = await res.text()
+        throw new Error(msg || `HTTP ${res.status}`)
+      }
+      const json = await res.json()
+      setPolicyReport(json)
+    } catch (err) {
+      setPolicyError(err?.message || 'Policy evaluation failed.')
+    } finally {
+      setPolicyBusy(false)
+    }
+  }
+
+  const handleDownloadBom = async () => {
+    setDownloadingBom(true)
+    try {
+      const res = await fetch('/api/aibom')
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const bom = await res.json()
+      downloadJsonBlob('cyclonedx-1.7-aibom.json', bom)
+    } catch (err) {
+      setError(`AI-BOM export failed: ${err?.message || 'unknown error'}`)
+    } finally {
+      setDownloadingBom(false)
+    }
+  }
+
+  const handleDownloadAssets = async () => {
+    try {
+      if (assets.length > 0) {
+        downloadJsonBlob('common-asset-records.json', assets)
+        return
+      }
+      const res = await fetch('/api/assets')
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json()
+      downloadJsonBlob('common-asset-records.json', data)
+    } catch (err) {
+      setError(`Common Assets export failed: ${err?.message || 'unknown error'}`)
+    }
+  }
+
+  const handleCopyText = (id, text) => {
+    if (!text) return
+    navigator.clipboard?.writeText(text)
+    setCopiedActionId(id)
+    setTimeout(() => setCopiedActionId(''), 1800)
+  }
+
+  // Derived KPI counts
+  const summary = registryData?.summary || {}
+  const approvedCount =
+    summary.approved_count ??
+    unifiedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
+  const shadowCount =
+    summary.shadow_count ??
+    unifiedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
+  const agentsCount = unifiedItems.filter((i) => i.isAgent).length
+  const nonAgentsCount = Math.max(0, unifiedItems.length - agentsCount)
+  const overdueCount =
+    summary.sla_overdue_count ?? unifiedItems.filter((i) => i.isSlaOverdue).length
+  const methodsCount = (capabilities?.supported_methods || []).length
+
+  const railCounts = useMemo(
+    () => ({
+      ALL: unifiedItems.length,
+      SHADOW: unifiedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length,
+      APPROVED: unifiedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length,
+      OVERDUE: unifiedItems.filter((i) => i.isSlaOverdue).length,
+      AGENTS: unifiedItems.filter((i) => i.isAgent).length,
+    }),
+    [unifiedItems]
+  )
+
+  // Selected workload policy evaluation entry + alerts
+  const selectedPolicyWorkload = useMemo(() => {
+    if (!selectedItem || !policyReport) return null
+    const list = Array.isArray(policyReport.workloads) ? policyReport.workloads : []
+    return (
+      list.find(
+        (w) =>
+          w.workload_id === selectedItem.workloadId ||
+          w.name === selectedItem.name
+      ) || null
+    )
+  }, [selectedItem, policyReport])
+
+  const selectedAlerts = useMemo(() => {
+    if (!selectedItem || !policyReport) return []
+    const allAlerts = Array.isArray(policyReport.alerts) ? policyReport.alerts : []
+    return allAlerts.filter(
+      (a) =>
+        a.workload_id === selectedItem.workloadId ||
+        a.workload_name === selectedItem.name
+    )
+  }, [selectedItem, policyReport])
+
+  const resolvedSignals = useMemo(() => {
+    const raw = selectedPolicyWorkload?.signals || selectedPolicyWorkload?.runtime_signals || {}
+    return RUNTIME_SIGNAL_META.map((meta) => {
+      const entry = raw?.[meta.key]
+      if (entry && typeof entry === 'object') {
+        return {
+          ...meta,
+          triggered: Boolean(entry.triggered ?? entry.detected ?? entry.status === 'ALERT' ?? entry.active),
+          severity: String(entry.severity || (entry.triggered ? 'HIGH' : 'SAFE')).toUpperCase(),
+          detail: entry.reason || entry.detail || entry.summary || meta.description,
+          evidence: entry.evidence || '',
+          owasp: Array.isArray(entry.owasp_agentic) ? entry.owasp_agentic : [],
+          mitre: Array.isArray(entry.mitre_atlas) ? entry.mitre_atlas : [],
+          baseline: entry.baseline ?? null,
+          observed: entry.observed ?? null,
+        }
+      }
+      return {
+        ...meta,
+        triggered: Boolean(entry),
+        severity: entry ? 'HIGH' : 'SAFE',
+        detail: meta.description,
+        evidence: '',
+        owasp: [],
+        mitre: [],
+        baseline: null,
+        observed: null,
+      }
+    })
+  }, [selectedPolicyWorkload])
+
+  if (loading && unifiedItems.length === 0) {
+    return (
+      <div className="studio-card flex items-center justify-center gap-2.5 rounded-2xl p-10 text-xs text-[#9B9A97]">
+        <Loader2 className="h-4 w-4 animate-spin text-[#529CCA]" />
+        <span>Loading AI Registry, Passports, Capabilities & Runtime Policy Engine…</span>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-5">
+      {error && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-[#FF7369]/30 bg-[#2A1D1E] px-4 py-2.5 text-xs text-[#FF7369]">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={fetchAll}
+            className="inline-flex items-center gap-1 rounded-lg border border-[#FF7369]/30 px-2.5 py-1 font-semibold hover:bg-[#3D2222]"
+          >
+            <RefreshCw className="h-3 w-3" />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
+
+      {/* Top KPI Strip + Export Actions */}
+      <div className="space-y-3">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="studio-kpi studio-kpi-mint flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>Approved AI</span>
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
+                <ShieldCheck className="h-3.5 w-3.5 text-[#4DAB9A]" />
+              </span>
+            </div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
+                {approvedCount}
+              </span>
+              <span className="text-[11px] text-[#4DAB9A]">IaC / triaged</span>
+            </div>
+          </div>
+
+          <div className="studio-kpi studio-kpi-apricot flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>Shadow AI</span>
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
+                <ShieldAlert className="h-3.5 w-3.5 text-[#FFA344]" />
+              </span>
+            </div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
+                {shadowCount}
+              </span>
+              <span className="text-[11px] text-[#FFA344]">unregistered</span>
+            </div>
+          </div>
+
+          <div className="studio-kpi studio-kpi-sky flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>AI Agents</span>
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
+                <Bot className="h-3.5 w-3.5 text-[#529CCA]" />
+              </span>
+            </div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
+                {agentsCount}
+              </span>
+              <span className="text-[11px] text-[#9B9A97] tabular-nums">
+                + {nonAgentsCount} non-agent
+              </span>
+            </div>
+          </div>
+
+          <div
+            className={`studio-kpi ${
+              overdueCount > 0 ? 'studio-kpi-rose' : 'studio-kpi-mint'
+            } flex min-h-[120px] flex-col justify-between rounded-2xl p-4`}
+          >
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>SLA Overdue (&gt;72h)</span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
+                  overdueCount > 0
+                    ? 'border-[#FF7369]/35 bg-[#3D2222] text-[#FF7369]'
+                    : 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                }`}
+              >
+                <Clock className="h-3 w-3" />
+                <span>{overdueCount > 0 ? 'Action Due' : 'On Track'}</span>
+              </span>
+            </div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span
+                className={`font-display text-[30px] leading-none font-semibold tracking-[-0.03em] tabular-nums ${
+                  overdueCount > 0 ? 'text-[#FF7369]' : 'text-[#F0F0EF]'
+                }`}
+              >
+                {overdueCount}
+              </span>
+              <span className="text-[11px] text-[#9B9A97]">unowned &gt;72h</span>
+            </div>
+          </div>
+
+          <div className="studio-kpi studio-kpi-lavender flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>Discovery Methods</span>
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
+                <Radar className="h-3.5 w-3.5 text-[#9A6DD7]" />
+              </span>
+            </div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
+                {methodsCount}
+              </span>
+              <span className="truncate font-mono text-[10.5px] text-[#9A6DD7]">
+                {capabilities?.connector_version || 'azure-aispm'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Action Strip: Capabilities summary + CycloneDX & Common Assets Exports */}
+        <div className="studio-well flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9B9A97]">
+            <span className="font-semibold text-[#E6E6E5]">Normalized AI Registry &amp; BOM</span>
+            <span className="text-[#6E6D6A]">·</span>
+            <span>
+              {(capabilities?.azure_surfaces_covered || []).length} Azure surfaces ·{' '}
+              {(capabilities?.framework_pieces || []).length} framework layers
+            </span>
+            {policyReport?.summary && (
+              <>
+                <span className="text-[#6E6D6A]">·</span>
+                <span className="font-mono text-[#FFA344] tabular-nums">
+                  {policyReport.summary.alerts_count ?? 0} policy alerts (
+                  {policyReport.summary.learned_baselines_count ?? 0} learned baselines)
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDownloadBom}
+              disabled={downloadingBom}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-[11.5px] font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-50"
+            >
+              {downloadingBom ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>Export CycloneDX 1.7 AI-BOM</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadAssets}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F]"
+            >
+              <FileJson className="h-3.5 w-3.5 text-[#4DAB9A]" />
+              <span>Export Common Assets</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Split Workspace: Left Asset Rail + Right Detail Studio */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left Rail */}
+        <aside className="studio-card flex flex-col rounded-2xl p-4 lg:col-span-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-[#E6E6E5]">
+              AI Asset Inventory
+            </h3>
+            <span className="font-mono text-[11px] text-[#9B9A97] tabular-nums">
+              {filteredItems.length}/{unifiedItems.length}
+            </span>
+          </div>
+
+          {/* Filter Pills */}
+          <div className="studio-well mt-3 flex flex-wrap gap-1 rounded-xl p-1">
+            {RAIL_FILTERS.map((f) => {
+              const active = railFilter === f.key
+              return (
+                <button
+                  key={f.key}
+                  type="button"
+                  onClick={() => setRailFilter(f.key)}
+                  className={`rounded-lg px-2 py-1 text-[10.5px] font-medium transition tabular-nums ${
+                    active
+                      ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
+                      : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                  }`}
+                >
+                  {f.label} ({railCounts[f.key] ?? 0})
+                </button>
+              )
+            })}
+          </div>
+
+          {/* Asset Cards */}
+          <div className="mt-3 space-y-2.5">
+            {filteredItems.length === 0 ? (
+              <div className="studio-well rounded-xl p-6 text-center text-xs text-[#9B9A97]">
+                No assets match the selected filter.
+              </div>
+            ) : (
+              filteredItems.map((item) => {
+                const isSelected = selectedItem?.workloadId === item.workloadId
+                return (
+                  <button
+                    key={item.workloadId}
+                    type="button"
+                    onClick={() => handleSelectItem(item.workloadId)}
+                    className={`w-full rounded-xl border p-3 text-left transition ${
+                      isSelected
+                        ? 'border-[#529CCA]/45 bg-[#252524] shadow-sm'
+                        : 'border-white/[0.07] bg-[#191919]/75 hover:border-white/[0.15] hover:bg-[#222221]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${
+                          item.isAgent
+                            ? 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]'
+                            : 'border-white/[0.08] bg-[#252525] text-[#9B9A97]'
+                        }`}
+                      >
+                        {item.isAgent ? (
+                          <Bot className="h-2.5 w-2.5" />
+                        ) : (
+                          <Cpu className="h-2.5 w-2.5" />
+                        )}
+                        <span>{item.isAgent ? 'AI Agent' : 'Non-Agent AI'}</span>
+                      </span>
+
+                      <span
+                        className={`rounded-full border px-2 py-0.5 font-mono text-[9.5px] font-semibold ${
+                          RISK_BADGE[item.riskTier] || RISK_BADGE.GUARDED
+                        }`}
+                      >
+                        {item.riskTier}
+                      </span>
+                    </div>
+
+                    <div className="mt-2 truncate text-[13px] font-semibold text-[#F0F0EF]">
+                      {item.name}
+                    </div>
+
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                          VALIDATION_BADGE[item.validationStatus] || VALIDATION_BADGE.SHADOW_AI
+                        }`}
+                      >
+                        {item.validationStatus}
+                      </span>
+
+                      {item.isSlaOverdue && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FF7369]">
+                          <Clock className="h-2.5 w-2.5" />
+                          <span>OVERDUE &gt;72h</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="mt-2 flex items-center justify-between text-[10.5px] text-[#9B9A97]">
+                      <span className="truncate">
+                        {item.registry?.owner || item.asset?.owner || 'Unassigned owner'}
+                      </span>
+                      <span className="font-mono tabular-nums">
+                        {item.asset?.region_or_location || 'azure'}
+                      </span>
+                    </div>
+                  </button>
+                )
+              })
+            )}
+          </div>
+        </aside>
+
+        {/* Right Detail Workspace */}
+        <section className="studio-card rounded-2xl p-5 lg:col-span-8">
+          {!selectedItem ? (
+            <div className="py-12 text-center text-xs text-[#9B9A97]">
+              Select an AI asset from the inventory rail to inspect its Passport, Common Asset Record, and Runtime Signals.
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {/* Selected Asset Header */}
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.08] pb-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-display text-lg font-semibold tracking-[-0.02em] text-[#F0F0EF]">
+                      {selectedItem.name}
+                    </h2>
+                    <span
+                      className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                        VALIDATION_BADGE[selectedItem.validationStatus] || VALIDATION_BADGE.SHADOW_AI
+                      }`}
+                    >
+                      {formatStatusLabel(selectedItem.validationStatus)}
+                    </span>
+                    {selectedItem.isSlaOverdue && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FF7369]">
+                        <AlertTriangle className="h-3 w-3" />
+                        <span>
+                          SLA Overdue ({Math.round(selectedItem.registry?.hours_unassigned ?? 72)}h unassigned)
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#9B9A97]">
+                    <span>{selectedItem.asset?.asset_id || selectedItem.workloadId}</span>
+                    <span>·</span>
+                    <span>{selectedItem.passport?.classification || 'NON_AGENT_AI_SYSTEM'}</span>
+                    {selectedItem.registry?.iac_matched && (
+                      <>
+                        <span>·</span>
+                        <span className="text-[#4DAB9A]">
+                          IaC Verified ({selectedItem.registry.iac_source || 'Bicep'})
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Detail Sub-tabs */}
+                <div className="studio-well flex flex-wrap items-center gap-1 rounded-xl p-1">
+                  {[
+                    { key: 'passport', label: 'AI Passport' },
+                    { key: 'asset', label: 'Common Asset Record' },
+                    { key: 'signals', label: 'Runtime Policy & Signals' },
+                  ].map((tab) => {
+                    const active = detailTab === tab.key
+                    return (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setDetailTab(tab.key)}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                          active
+                            ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
+                            : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* SUB-TAB 1: AI PASSPORT */}
+              {detailTab === 'passport' && (
+                <div className="space-y-4">
+                  {/* Interactive Stakeholder Triage Bar */}
+                  <div className="studio-well rounded-xl p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[#F0F0EF]">
+                          <UserCheck className="h-3.5 w-3.5 text-[#4DAB9A]" />
+                          <span>Stakeholder Governance Triage (72h SLA)</span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[#9B9A97]">
+                          Assign an owner, approve into the AI Registry, or retire decommissioned workloads.
+                        </p>
+                      </div>
+                      {selectedItem.registry?.retired_with_active_traffic && (
+                        <span className="rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-2 py-0.5 text-[10.5px] font-semibold text-[#FF7369]">
+                          Retired with active traffic detected
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={ownerInput}
+                        onChange={(e) => setOwnerInput(e.target.value)}
+                        placeholder="Owner email (e.g. ml-ops@org.example)"
+                        aria-label="Assign owner"
+                        className="min-w-[200px] flex-1 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={teamInput}
+                        onChange={(e) => setTeamInput(e.target.value)}
+                        placeholder="Team / project"
+                        aria-label="Assign team"
+                        className="w-40 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={triageBusy}
+                        onClick={() => handleTriage('ASSIGN_OWNER')}
+                        className="rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-xs font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-50"
+                      >
+                        Assign Owner
+                      </button>
+                      <button
+                        type="button"
+                        disabled={triageBusy}
+                        onClick={() => handleTriage('APPROVE')}
+                        className="rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-xs font-semibold text-[#4DAB9A] transition hover:bg-[#254038] disabled:opacity-50"
+                      >
+                        Approve &amp; Register
+                      </button>
+                      <button
+                        type="button"
+                        disabled={triageBusy}
+                        onClick={() => handleTriage('RETIRE')}
+                        className="rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:border-[#FF7369]/40 hover:text-[#FF7369] disabled:opacity-50"
+                      >
+                        Retire
+                      </button>
+                    </div>
+
+                    {triageFeedback && (
+                      <p className="mt-2 text-[11px] font-medium text-[#529CCA]">{triageFeedback}</p>
+                    )}
+                  </div>
+
+                  {/* Telemetry Sources */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-[#9B9A97]">
+                      Telemetry Sources:
+                    </span>
+                    {(selectedItem.passport?.telemetry_sources || []).length === 0 ? (
+                      <span className="text-[11px] text-[#6E6D6A]">None recorded</span>
+                    ) : (
+                      (selectedItem.passport?.telemetry_sources || []).map((src) => (
+                        <span
+                          key={src}
+                          className="rounded-md border border-[#529CCA]/25 bg-[#1E3244] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[#529CCA]"
+                        >
+                          {src}
+                        </span>
+                      ))
+                    )}
+                  </div>
+
+                  {/* 11 Passport Sections in 2-Column Grid */}
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <PassportSectionCard
+                      title="1. Owner"
+                      icon={UserCheck}
+                      accent="text-[#4DAB9A]"
+                      data={selectedItem.passport?.owner}
+                    />
+                    <PassportSectionCard
+                      title="2. Purpose & Autonomy"
+                      icon={Sparkles}
+                      accent="text-[#FFA344]"
+                      data={selectedItem.passport?.purpose_and_autonomy}
+                    />
+                    <PassportSectionCard
+                      title="3. Model"
+                      icon={Cpu}
+                      accent="text-[#529CCA]"
+                      data={selectedItem.passport?.model}
+                    />
+                    <PassportSectionCard
+                      title="4. Permissions"
+                      icon={Lock}
+                      accent="text-[#9A6DD7]"
+                      data={selectedItem.passport?.permissions}
+                    />
+                    <PassportSectionCard
+                      title="5. Tools & MCP"
+                      icon={Wrench}
+                      accent="text-[#FFA344]"
+                      data={selectedItem.passport?.tools_and_mcp}
+                      emptyMessage="Not applicable — Non-agent AI system"
+                    />
+                    <PassportSectionCard
+                      title="6. Data Access"
+                      icon={Database}
+                      accent="text-[#529CCA]"
+                      data={selectedItem.passport?.data_access}
+                    />
+                    <PassportSectionCard
+                      title="7. Context & Memory"
+                      icon={Layers}
+                      accent="text-[#9A6DD7]"
+                      data={selectedItem.passport?.context_and_memory}
+                    />
+                    <PassportSectionCard
+                      title="8. Agent Loop"
+                      icon={Activity}
+                      accent="text-[#FFA344]"
+                      data={selectedItem.passport?.agent_loop}
+                    />
+                    <PassportSectionCard
+                      title="9. Cost"
+                      icon={KeyRound}
+                      accent="text-[#4DAB9A]"
+                      data={selectedItem.passport?.cost}
+                    />
+                    <PassportSectionCard
+                      title="10. Latency"
+                      icon={Clock}
+                      accent="text-[#529CCA]"
+                      data={selectedItem.passport?.latency}
+                    />
+                    <div className="md:col-span-2">
+                      <PassportSectionCard
+                        title="11. Risk"
+                        icon={ShieldAlert}
+                        accent="text-[#FF7369]"
+                        data={selectedItem.passport?.risk}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* SUB-TAB 2: COMMON ASSET RECORD */}
+              {detailTab === 'asset' && selectedItem.asset && (
+                <div className="space-y-4">
+                  {/* Redaction & Provenance Summary Banner */}
+                  <div className="studio-well flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-[#4DAB9A]/30 bg-[#1F352E] px-2 py-0.5 text-[11px] font-semibold text-[#4DAB9A]">
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        <span>
+                          {selectedItem.asset.redaction_applied !== false
+                            ? 'Redaction Verified'
+                            : 'Redaction Pending'}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[11px] text-[#E6E6E5] tabular-nums">
+                        {selectedItem.asset.redacted_items_count ?? 0} sensitive items redacted
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] text-[#9B9A97]">Methods:</span>
+                      <MethodBadges methods={selectedItem.asset.collected_by} />
+                      <ConfidenceBadge confidence={selectedItem.asset.confidence} />
+                    </div>
+                  </div>
+
+                  <AssetGroupCard
+                    title="Identity"
+                    icon={Fingerprint}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      { key: 'asset_id', evidenceKey: 'identity', label: 'Asset ID', value: selectedItem.asset.asset_id },
+                      { key: 'asset_type', evidenceKey: 'identity', label: 'Asset Type', value: selectedItem.asset.asset_type },
+                      { key: 'platform', evidenceKey: 'identity', label: 'Platform', value: selectedItem.asset.platform },
+                      { key: 'tenant_ref', evidenceKey: 'identity', label: 'Tenant / Scope Ref', value: selectedItem.asset.tenant_ref },
+                      { key: 'name', evidenceKey: 'identity', label: 'Workload Name', value: selectedItem.asset.name },
+                    ]}
+                  />
+
+                  <AssetGroupCard
+                    title="Ownership"
+                    icon={UserCheck}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      { key: 'owner', evidenceKey: 'ownership', label: 'Owner', value: selectedItem.asset.owner },
+                      {
+                        key: 'team_or_project',
+                        evidenceKey: 'ownership',
+                        label: 'Team or Project',
+                        value: selectedItem.asset.team_or_project,
+                      },
+                    ]}
+                  />
+
+                  <AssetGroupCard
+                    title="Lifecycle"
+                    icon={Clock}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      { key: 'created_at', evidenceKey: 'lifecycle', label: 'Created At', value: selectedItem.asset.created_at },
+                      { key: 'updated_at', evidenceKey: 'lifecycle', label: 'Updated At', value: selectedItem.asset.updated_at },
+                      { key: 'status', evidenceKey: 'lifecycle', label: 'Status', value: selectedItem.asset.status },
+                      { key: 'last_activity', evidenceKey: 'lifecycle', label: 'Last Activity', value: selectedItem.asset.last_activity },
+                    ]}
+                  />
+
+                  <AssetGroupCard
+                    title="AI Content"
+                    icon={Cpu}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      { key: 'models', evidenceKey: 'models', label: 'Models', value: selectedItem.asset.models },
+                      { key: 'tools', evidenceKey: 'tools', label: 'Tools', value: selectedItem.asset.tools },
+                      { key: 'mcp_servers', evidenceKey: 'tools', label: 'MCP Servers', value: selectedItem.asset.mcp_servers },
+                      {
+                        key: 'knowledge_sources',
+                        evidenceKey: 'access',
+                        label: 'Knowledge Sources',
+                        value: selectedItem.asset.knowledge_sources,
+                      },
+                      {
+                        key: 'prompts_ref',
+                        evidenceKey: 'logging',
+                        label: 'Prompts Reference',
+                        value: selectedItem.asset.prompts_ref,
+                        highlightHash: true,
+                      },
+                    ]}
+                  />
+
+                  <AssetGroupCard
+                    title="Access"
+                    icon={Lock}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      {
+                        key: 'credential_refs',
+                        evidenceKey: 'access',
+                        label: 'Credential References',
+                        value: selectedItem.asset.credential_refs,
+                      },
+                      {
+                        key: 'embedded_secret_flag',
+                        evidenceKey: 'access',
+                        label: 'Embedded Secret Flag',
+                        value: selectedItem.asset.embedded_secret_flag,
+                      },
+                      {
+                        key: 'embedded_secret_locations',
+                        evidenceKey: 'access',
+                        label: 'Embedded Secret Locations',
+                        value: selectedItem.asset.embedded_secret_locations,
+                      },
+                      { key: 'data_reach', evidenceKey: 'access', label: 'Data Reach', value: selectedItem.asset.data_reach },
+                      { key: 'exposure', evidenceKey: 'network', label: 'Exposure', value: selectedItem.asset.exposure },
+                    ]}
+                  />
+
+                  <AssetGroupCard
+                    title="Cloud"
+                    icon={Network}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      {
+                        key: 'region_or_location',
+                        evidenceKey: 'identity',
+                        label: 'Region or Location',
+                        value: selectedItem.asset.region_or_location,
+                      },
+                      {
+                        key: 'network_placement',
+                        evidenceKey: 'network',
+                        label: 'Network Placement',
+                        value: selectedItem.asset.network_placement,
+                      },
+                      {
+                        key: 'guardrails_attached',
+                        evidenceKey: 'models',
+                        label: 'Guardrails Attached',
+                        value: selectedItem.asset.guardrails_attached,
+                      },
+                      {
+                        key: 'invocation_logging',
+                        evidenceKey: 'logging',
+                        label: 'Invocation Logging',
+                        value: selectedItem.asset.invocation_logging,
+                      },
+                      { key: 'iac_source', evidenceKey: 'iac_source', label: 'IaC Source', value: selectedItem.asset.iac_source },
+                    ]}
+                  />
+
+                  <AssetGroupCard
+                    title="Evidence & Endpoint Schema Parity"
+                    icon={ShieldCheck}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      { key: 'collected_by', label: 'Collected By (Methods)', value: selectedItem.asset.collected_by },
+                      { key: 'collected_at', label: 'Collected At', value: selectedItem.asset.collected_at },
+                      { key: 'confidence', label: 'Overall Confidence', value: String(selectedItem.asset.confidence || '').toUpperCase() },
+                      { key: 'redaction_applied', label: 'Redaction Applied', value: selectedItem.asset.redaction_applied },
+                      {
+                        key: 'redacted_items_count',
+                        label: 'Redacted Items Count',
+                        value: selectedItem.asset.redacted_items_count,
+                      },
+                      { key: 'change_event', label: 'Change Event', value: selectedItem.asset.change_event },
+                    ]}
+                  />
+                </div>
+              )}
+
+              {detailTab === 'asset' && !selectedItem.asset && (
+                <div className="studio-well rounded-xl p-6 text-center text-xs text-[#9B9A97]">
+                  Common Asset Record unavailable for this workload.
+                </div>
+              )}
+
+              {/* SUB-TAB 3: RUNTIME POLICY & SIGNALS */}
+              {detailTab === 'signals' && (
+                <div className="space-y-4">
+                  {/* Policy Mode Selector + Collapsible YAML Editor */}
+                  <div className="studio-well space-y-3 rounded-xl p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <Sliders className="h-4 w-4 text-[#9A6DD7]" />
+                        <div>
+                          <h4 className="text-xs font-semibold text-[#F0F0EF]">
+                            Policy-as-Code Evaluation Mode
+                          </h4>
+                          <p className="text-[11px] text-[#9B9A97]">
+                            Evaluate runtime behavior against OWASP/MITRE defaults, custom client YAML, or merged policy.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.08] bg-[#191919] p-1">
+                        {POLICY_MODES.map((m) => {
+                          const active = policyMode === m.key
+                          return (
+                            <button
+                              key={m.key}
+                              type="button"
+                              onClick={() => setPolicyMode(m.key)}
+                              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                                active
+                                  ? 'bg-[#343433] text-[#F0F0EF]'
+                                  : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Collapsible YAML Policy Editor */}
+                    <div className="border-t border-white/[0.06] pt-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setYamlOpen((v) => !v)}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E6E6E5] hover:text-[#FFA344]"
+                      >
+                        {yamlOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                        <FileCode2 className="h-3.5 w-3.5 text-[#FFA344]" />
+                        <span>Client Policy YAML Editor</span>
+                      </button>
+
+                      {yamlOpen && (
+                        <div className="mt-3 space-y-2.5">
+                          <textarea
+                            value={yamlText}
+                            onChange={(e) => setYamlText(e.target.value)}
+                            rows={8}
+                            spellCheck={false}
+                            aria-label="Client YAML policy specification"
+                            className="w-full rounded-xl border border-white/[0.10] bg-[#141414] p-3 font-mono text-[11.5px] leading-relaxed text-[#E6E6E5] focus:border-[#9A6DD7]/60 focus:outline-none"
+                          />
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-[#9B9A97]">
+                              Submits to <code className="text-[#E6E6E5]">POST /api/policies/evaluate</code> in{' '}
+                              <code className="text-[#FFA344]">{policyMode}</code> mode.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleEvaluateYaml}
+                              disabled={policyBusy}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#E6E6E5] px-3 py-1.5 text-xs font-semibold text-[#191919] transition hover:bg-[#F2F2F0] disabled:opacity-50"
+                            >
+                              {policyBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Code2 className="h-3.5 w-3.5" />
+                              )}
+                              <span>Evaluate Policy</span>
+                            </button>
+                          </div>
+                          {policyError && (
+                            <p className="text-[11px] text-[#FF7369]">{policyError}</p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Learned Baseline Indicator */}
+                  <div className="studio-well flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3">
+                    <div className="flex items-center gap-2.5">
+                      <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#4DAB9A]/25 bg-[#1F352E]">
+                        <Activity className="h-4 w-4 text-[#4DAB9A]" />
+                      </span>
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-[#F0F0EF]">
+                            Learned Behavioral Baseline
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
+                              selectedPolicyWorkload?.baseline?.baseline_status === 'learned'
+                                ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                                : 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                            }`}
+                          >
+                            {selectedPolicyWorkload?.baseline?.baseline_status || 'cold_start'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#9B9A97]">
+                          {selectedPolicyWorkload?.baseline
+                            ? `Calibrated across ${
+                                selectedPolicyWorkload.baseline.samples_count ??
+                                selectedPolicyWorkload.baseline.sample_count ??
+                                0
+                              } historical scan snapshot(s)`
+                            : `Org-wide baselines active (${policyReport?.summary?.learned_baselines_count ?? 0} workloads profiled)`}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                      {selectedPolicyWorkload?.baseline && (
+                        <>
+                          <span className="rounded-md border border-white/[0.08] bg-[#252525] px-2 py-0.5 text-[#E6E6E5]">
+                            Avg Tokens: {formatScalarValue(selectedPolicyWorkload.baseline.avg_tokens_24h)}
+                          </span>
+                          <span className="rounded-md border border-white/[0.08] bg-[#252525] px-2 py-0.5 text-[#E6E6E5]">
+                            Avg Spans: {formatScalarValue(selectedPolicyWorkload.baseline.avg_span_depth)}
+                          </span>
+                          <span className="rounded-md border border-white/[0.08] bg-[#252525] px-2 py-0.5 text-[#E6E6E5]">
+                            Avg Latency: {formatScalarValue(selectedPolicyWorkload.baseline.avg_duration_ms)}ms
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 6 Runtime Signal Cards */}
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {resolvedSignals.map((sig) => (
+                      <div
+                        key={sig.key}
+                        className={`rounded-xl border p-3.5 ${
+                          sig.triggered
+                            ? 'border-[#FF7369]/30 bg-[#2A1D1E]/70'
+                            : 'border-white/[0.08] bg-[#151515]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#F0F0EF]">{sig.label}</span>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 font-mono text-[9.5px] font-semibold ${
+                              sig.triggered
+                                ? RISK_BADGE[sig.severity] || RISK_BADGE.HIGH
+                                : 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                            }`}
+                          >
+                            {sig.triggered ? `${sig.severity} ALERT` : 'NOMINAL'}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-[11.5px] leading-snug text-[#9B9A97]">
+                          {sig.detail}
+                        </p>
+                        {sig.evidence && (
+                          <div className="mt-1.5 truncate font-mono text-[10px] text-[#6E6D6A]" title={sig.evidence}>
+                            {sig.evidence}
+                          </div>
+                        )}
+                        {(sig.owasp?.length > 0 || sig.mitre?.length > 0) && (
+                          <div className="mt-2 flex flex-wrap gap-1">
+                            {sig.owasp.map((id) => (
+                              <span
+                                key={id}
+                                className="rounded border border-[#9A6DD7]/25 bg-[#312442] px-1.5 py-0.5 font-mono text-[9.5px] text-[#9A6DD7]"
+                              >
+                                {id}
+                              </span>
+                            ))}
+                            {sig.mitre.map((id) => (
+                              <span
+                                key={id}
+                                className="rounded border border-[#529CCA]/25 bg-[#1E3244] px-1.5 py-0.5 font-mono text-[9.5px] text-[#529CCA]"
+                              >
+                                {id}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {(sig.baseline !== null || sig.observed !== null) && (
+                          <div className="mt-2 flex flex-wrap gap-2 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
+                            {sig.baseline !== null && (
+                              <span className="rounded bg-[#252525] px-1.5 py-0.5">
+                                baseline: {formatScalarValue(sig.baseline)}
+                              </span>
+                            )}
+                            {sig.observed !== null && (
+                              <span className="rounded bg-[#252525] px-1.5 py-0.5">
+                                observed: {formatScalarValue(sig.observed)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Advisory Actions */}
+                  <div className="studio-well rounded-xl p-4">
+                    <div className="mb-2.5 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-3.5 w-3.5 text-[#529CCA]" />
+                        <h4 className="text-xs font-semibold text-[#F0F0EF]">
+                          Advisory Policy Actions
+                        </h4>
+                      </div>
+                      <span className="rounded border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[10px] text-[#9B9A97]">
+                        Read-only / Advisory
+                      </span>
+                    </div>
+
+                    {selectedAlerts.length === 0 ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#9B9A97]">
+                        <span>No active policy alerts for {selectedItem.name}.</span>
+                        <button
+                          type="button"
+                          onClick={() => handleTriage('FLAG_SHADOW')}
+                          disabled={triageBusy}
+                          className="rounded-lg border border-white/[0.12] bg-[#252525] px-2.5 py-1 text-[11px] font-semibold text-[#E6E6E5] hover:border-[#FFA344]/40 hover:text-[#FFA344]"
+                        >
+                          Flag for Shadow Review
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {selectedAlerts.map((alert, idx) => {
+                          const actions = Array.isArray(alert.ready_actions) ? alert.ready_actions : []
+                          return (
+                            <div
+                              key={`${alert.signal || alert.rule_id || idx}`}
+                              className="rounded-lg border border-white/[0.08] bg-[#191919] p-3"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-[#F0F0EF]">
+                                  {alert.title || alert.signal || 'Runtime Policy Alert'}
+                                </span>
+                                <span
+                                  className={`rounded-full border px-2 py-0.5 font-mono text-[9.5px] font-semibold ${
+                                    RISK_BADGE[String(alert.severity || 'HIGH').toUpperCase()] ||
+                                    RISK_BADGE.HIGH
+                                  }`}
+                                >
+                                  {alert.severity || 'HIGH'}
+                                </span>
+                              </div>
+                              {alert.detail && (
+                                <p className="mt-1 text-[11.5px] text-[#9B9A97]">{alert.detail}</p>
+                              )}
+                              {actions.length > 0 && (
+                                <div className="mt-2.5 flex flex-wrap gap-2">
+                                  {actions.map((act, actIdx) => {
+                                    const actionId = `${idx}-${actIdx}`
+                                    const cmdText = act.command || act.cli || act.description || act.label || ''
+                                    return (
+                                      <button
+                                        key={actionId}
+                                        type="button"
+                                        onClick={() => handleCopyText(actionId, cmdText)}
+                                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#529CCA]/30 bg-[#1E3244] px-2.5 py-1 text-[11px] font-semibold text-[#529CCA] transition hover:bg-[#253D52]"
+                                      >
+                                        {copiedActionId === actionId ? (
+                                          <>
+                                            <Check className="h-3 w-3 text-[#4DAB9A]" />
+                                            <span className="text-[#4DAB9A]">Copied action</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Copy className="h-3 w-3" />
+                                            <span>{act.label || act.action || 'Copy Advisory Command'}</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    )
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  )
+}

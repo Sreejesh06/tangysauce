@@ -13,19 +13,21 @@ import { summarizeLogScopes } from './utils/postureAdapter'
 import LandingPage from './components/landing/LandingPage'
 import InteractiveFlowchart from './components/dashboard/InteractiveFlowchart'
 import TriageOverview from './components/dashboard/TriageOverview'
+import RegistryPassportsView from './components/dashboard/RegistryPassportsView'
 import BenchmarkMatrixView from './components/dashboard/BenchmarkMatrixView'
 import BehaviorXrayView from './components/dashboard/BehaviorXrayView'
 import LiveTrafficDrawer from './components/dashboard/LiveTrafficDrawer'
 import { CommandPalette, RbacProofModal } from './components/dashboard/CommandPaletteAndModals'
 import GuidedWalkthrough from './components/dashboard/GuidedWalkthrough'
 
-const VALID_TABS = ['overview', 'benchmarks', 'xray', 'topology']
+const VALID_TABS = ['overview', 'registry', 'benchmarks', 'xray', 'topology']
 
 const EXEC_TABS = [
   { id: 'overview', step: '1', label: 'Risky vs Safe' },
   { id: 'benchmarks', step: '2', label: 'MITRE & OWASP' },
   { id: 'xray', step: '3', label: 'Agent & Log X-Ray' },
   { id: 'topology', step: '4', label: 'Topology' },
+  { id: 'registry', step: '5', label: 'Registry & Passports' },
 ]
 
 function readInitialMode() {
@@ -370,7 +372,7 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Center: 4 Clean Segmented Tabs */}
+              {/* Center: 5 Clean Segmented Tabs */}
               <nav
                 aria-label="Executive studio views"
                 className="studio-well flex flex-wrap items-center gap-1 rounded-xl p-1"
@@ -551,6 +553,12 @@ export default function App() {
                 drift={drift}
                 onOpenXray={(id) => handleOpenXray(id, 'proof')}
                 onOpenBenchmarks={handleOpenBenchmarks}
+              />
+            ) : activeTab === 'registry' ? (
+              <RegistryPassportsView
+                posture={posture}
+                selectedId={selectedId}
+                onSelectWorkload={setSelectedId}
               />
             ) : activeTab === 'benchmarks' ? (
               <BenchmarkMatrixView
