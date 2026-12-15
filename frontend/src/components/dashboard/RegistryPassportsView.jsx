@@ -408,6 +408,8 @@ export default function RegistryPassportsView({
   selectedId,
   onSelectWorkload,
   runtimeMode,
+  cloudFilter = 'all',
+  onChangeCloudFilter,
 }) {
   const [assets, setAssets] = useState([])
   const [passports, setPassports] = useState([])
@@ -539,9 +541,16 @@ export default function RegistryPassportsView({
         passport?.risk?.risk_level ||
         'GUARDED'
 
+      const cloud = String(
+        asset?.cloud ||
+          asset?.platform ||
+          (String(asset?.asset_id || '').startsWith('gcp:') ? 'gcp' : 'azure')
+      ).toLowerCase()
+
       return {
         workloadId,
         name: passport?.name || reg?.name || asset?.name || workloadId,
+        cloud: cloud === 'gcp' ? 'gcp' : 'azure',
         asset,
         passport,
         registry: reg,
@@ -554,25 +563,32 @@ export default function RegistryPassportsView({
     })
   }, [assets, passports, registryData])
 
+  const cloudScopedItems = useMemo(() => {
+    if (!cloudFilter || cloudFilter === 'all') return unifiedItems
+    const target = String(cloudFilter).toLowerCase()
+    return unifiedItems.filter((item) => item.cloud === target)
+  }, [unifiedItems, cloudFilter])
+
   const filteredItems = useMemo(() => {
-    return unifiedItems.filter((item) => {
+    return cloudScopedItems.filter((item) => {
       if (railFilter === 'SHADOW') return item.validationStatus === 'SHADOW_AI'
       if (railFilter === 'APPROVED') return item.validationStatus === 'APPROVED_AI'
       if (railFilter === 'OVERDUE') return item.isSlaOverdue
       if (railFilter === 'AGENTS') return item.isAgent
       return true
     })
-  }, [unifiedItems, railFilter])
+  }, [cloudScopedItems, railFilter])
 
   const activeWorkloadId = selectedId || localSelectedId
   const selectedItem = useMemo(() => {
     return (
-      unifiedItems.find((item) => item.workloadId === activeWorkloadId) ||
+      filteredItems.find((item) => item.workloadId === activeWorkloadId) ||
+      cloudScopedItems.find((item) => item.workloadId === activeWorkloadId) ||
       filteredItems[0] ||
-      unifiedItems[0] ||
+      cloudScopedItems[0] ||
       null
     )
-  }, [unifiedItems, filteredItems, activeWorkloadId])
+  }, [cloudScopedItems, filteredItems, activeWorkloadId])
 
   useEffect(() => {
     if (selectedItem) {
@@ -690,27 +706,31 @@ export default function RegistryPassportsView({
 
   // Derived KPI counts
   const summary = registryData?.summary || {}
-  const approvedCount =
-    summary.approved_count ??
-    unifiedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
-  const shadowCount =
-    summary.shadow_count ??
-    unifiedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
-  const agentsCount = unifiedItems.filter((i) => i.isAgent).length
-  const nonAgentsCount = Math.max(0, unifiedItems.length - agentsCount)
-  const overdueCount =
-    summary.sla_overdue_count ?? unifiedItems.filter((i) => i.isSlaOverdue).length
+  const isCloudFiltered = cloudFilter && cloudFilter !== 'all'
+  const approvedCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
+    : summary.approved_count ??
+      cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
+  const shadowCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
+    : summary.shadow_count ??
+      cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
+  const agentsCount = cloudScopedItems.filter((i) => i.isAgent).length
+  const nonAgentsCount = Math.max(0, cloudScopedItems.length - agentsCount)
+  const overdueCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.isSlaOverdue).length
+    : summary.sla_overdue_count ?? cloudScopedItems.filter((i) => i.isSlaOverdue).length
   const methodsCount = (capabilities?.supported_methods || []).length
 
   const railCounts = useMemo(
     () => ({
-      ALL: unifiedItems.length,
-      SHADOW: unifiedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length,
-      APPROVED: unifiedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length,
-      OVERDUE: unifiedItems.filter((i) => i.isSlaOverdue).length,
-      AGENTS: unifiedItems.filter((i) => i.isAgent).length,
+      ALL: cloudScopedItems.length,
+      SHADOW: cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length,
+      APPROVED: cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length,
+      OVERDUE: cloudScopedItems.filter((i) => i.isSlaOverdue).length,
+      AGENTS: cloudScopedItems.filter((i) => i.isAgent).length,
     }),
-    [unifiedItems]
+    [cloudScopedItems]
   )
 
   // Selected workload policy evaluation entry + alerts
@@ -962,9 +982,35 @@ export default function RegistryPassportsView({
               AI Asset Inventory
             </h3>
             <span className="font-mono text-[11px] text-[#9B9A97] tabular-nums">
-              {filteredItems.length}/{unifiedItems.length}
+              {filteredItems.length}/{cloudScopedItems.length}
             </span>
           </div>
+
+          {onChangeCloudFilter && (
+            <div className="studio-well mt-2.5 grid grid-cols-3 gap-1 rounded-xl p-1">
+              {[
+                { key: 'all', label: 'All Clouds' },
+                { key: 'azure', label: 'Azure' },
+                { key: 'gcp', label: 'GCP' },
+              ].map((c) => {
+                const active = cloudFilter === c.key
+                return (
+                  <button
+                    key={c.key}
+                    type="button"
+                    onClick={() => onChangeCloudFilter(c.key)}
+                    className={`rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
+                      active
+                        ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
+                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                    }`}
+                  >
+                    {c.label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
 
           {/* Filter Pills */}
           <div className="studio-well mt-3 flex flex-wrap gap-1 rounded-xl p-1">
@@ -1037,6 +1083,15 @@ export default function RegistryPassportsView({
                     </div>
 
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
+                          item.cloud === 'gcp'
+                            ? 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]'
+                            : 'border-white/[0.10] bg-[#252525] text-[#9B9A97]'
+                        }`}
+                      >
+                        {item.cloud === 'gcp' ? 'GCP' : 'Azure'}
+                      </span>
                       <span
                         className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
                           VALIDATION_BADGE[item.validationStatus] || VALIDATION_BADGE.SHADOW_AI

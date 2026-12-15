@@ -227,6 +227,17 @@ function LandingNavbar({
                     <span>Azure Posture &amp; Surface</span>
                     <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      onEnterStudio('gcp')
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+                  >
+                    <span>GCP Posture &amp; Surface</span>
+                    <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
+                  </button>
                   {onOpenConnectAzure && (
                     <button
                       type="button"
@@ -236,7 +247,7 @@ function LandingNavbar({
                       }}
                       className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#FFA344] transition hover:bg-[#2F2F2F]"
                     >
-                      <span>Connect your Azure</span>
+                      <span>Connect cloud</span>
                       <ArrowRight className="h-3 w-3" />
                     </button>
                   )}
@@ -347,6 +358,16 @@ function LandingNavbar({
             >
               Azure Posture &amp; Surface
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false)
+                onEnterStudio('gcp')
+              }}
+              className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              GCP Posture &amp; Surface
+            </button>
             {onOpenConnectAzure && (
               <button
                 type="button"
@@ -356,7 +377,7 @@ function LandingNavbar({
                 }}
                 className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#FFA344] transition hover:bg-[#2F2F2F]"
               >
-                Connect your Azure
+                Connect cloud
               </button>
             )}
             {onTriggerScan && (
@@ -481,7 +502,7 @@ export default function LandingPage({
                   onClick={onOpenConnectAzure}
                   className="landing-cta-secondary inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold"
                 >
-                  <span>Connect your Azure</span>
+                  <span>Connect cloud</span>
                 </button>
               )}
 
@@ -759,6 +780,15 @@ export default function LandingPage({
                     className="transition hover:text-[#E6E6E5]"
                   >
                     Azure Posture &amp; Surface
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => onEnterStudio('gcp')}
+                    className="transition hover:text-[#E6E6E5]"
+                  >
+                    GCP Posture &amp; Surface
                   </button>
                 </li>
               </ul>

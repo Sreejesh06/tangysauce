@@ -10,12 +10,13 @@ import {
 import { MotionProvider, CustomCursor, AmbientBackground } from './motion/MotionProvider'
 import { LottieSignal } from './components/shared/CardArtworks'
 import { TangyWordmark } from './components/landing/TangyMascotEmblem'
-import { summarizeLogScopes } from './utils/postureAdapter'
+import { filterPostureByCloud, summarizeLogScopes } from './utils/postureAdapter'
 import LandingPage from './components/landing/LandingPage'
 import InteractiveFlowchart from './components/dashboard/InteractiveFlowchart'
 import TriageOverview from './components/dashboard/TriageOverview'
 import RegistryPassportsView from './components/dashboard/RegistryPassportsView'
 import AzureSurfaceView from './components/dashboard/AzureSurfaceView'
+import GCPSurfaceView from './components/dashboard/GCPSurfaceView'
 import BenchmarkMatrixView from './components/dashboard/BenchmarkMatrixView'
 import BehaviorXrayView from './components/dashboard/BehaviorXrayView'
 import LiveTrafficDrawer from './components/dashboard/LiveTrafficDrawer'
@@ -23,7 +24,7 @@ import ConnectAzureModal from './components/dashboard/ConnectAzureModal'
 import { CommandPalette, RbacProofModal } from './components/dashboard/CommandPaletteAndModals'
 import GuidedWalkthrough from './components/dashboard/GuidedWalkthrough'
 
-const VALID_TABS = ['overview', 'registry', 'surface', 'benchmarks', 'xray', 'topology']
+const VALID_TABS = ['overview', 'registry', 'surface', 'gcp', 'benchmarks', 'xray', 'topology']
 
 const EXEC_TABS = [
   { id: 'overview', step: '1', label: 'Risky vs Safe' },
@@ -32,6 +33,7 @@ const EXEC_TABS = [
   { id: 'topology', step: '4', label: 'Topology' },
   { id: 'registry', step: '5', label: 'Registry & Passports' },
   { id: 'surface', step: '6', label: 'Azure Posture' },
+  { id: 'gcp', step: '7', label: 'GCP Posture' },
 ]
 
 function readInitialMode() {
@@ -89,6 +91,8 @@ export default function App() {
   const [connectOpen, setConnectOpen] = useState(false)
   const [simulateOpen, setSimulateOpen] = useState(false)
   const [surfaceSection, setSurfaceSection] = useState('ALL')
+  const [gcpSection, setGcpSection] = useState('ALL')
+  const [cloudFilter, setCloudFilter] = useState('all')
   const [tourStage, setTourStage] = useState(readInitialTourStage)
   const [tourMode, setTourMode] = useState(readInitialTourMode)
   const [tourStep, setTourStep] = useState(0)
@@ -313,6 +317,12 @@ export default function App() {
     setMode('dashboard')
   }, [])
 
+  const handleOpenGcpSurface = useCallback((sectionKey = 'ALL') => {
+    setGcpSection(sectionKey || 'ALL')
+    setActiveTab('gcp')
+    setMode('dashboard')
+  }, [])
+
   const handleFocusBenchmarkCell = useCallback((workloadId, controlId) => {
     if (workloadId) setSelectedId(workloadId)
     setBenchmarkFocusFramework('ALL')
@@ -321,15 +331,22 @@ export default function App() {
     setBenchmarkCellRequest({ workloadId, controlId, nonce: Date.now() })
   }, [])
 
+  const filteredPosture = useMemo(
+    () => filterPostureByCloud(posture, cloudFilter),
+    [posture, cloudFilter]
+  )
+
   const selectedWorkload = useMemo(
     () =>
+      (filteredPosture?.workloads || []).find((w) => w.id === selectedId) ||
+      filteredPosture?.workloads?.[0] ||
       (posture?.workloads || []).find((w) => w.id === selectedId) ||
       posture?.workloads?.[0],
-    [posture, selectedId]
+    [filteredPosture, posture, selectedId]
   )
 
   const scopeChannelCounts = useMemo(() => {
-    const workloads = posture?.workloads || []
+    const workloads = filteredPosture?.workloads || []
     let otelCount = 0
     let appLogCount = 0
     let vnetCount = 0
@@ -337,13 +354,13 @@ export default function App() {
       const { badges } = summarizeLogScopes(w)
       if (badges.includes('OTel Spans')) otelCount += 1
       if (badges.includes('App / Console Logs')) appLogCount += 1
-      if (badges.includes('VNet :443 Flow')) vnetCount += 1
+      if (badges.includes('VNet :443 Flow') || badges.includes('VPC / Egress :443')) vnetCount += 1
     }
     return { otelCount, appLogCount, vnetCount }
-  }, [posture])
+  }, [filteredPosture])
 
   const readerVerified = Boolean(posture?.identity?.is_least_privilege_reader)
-  const shellMaxW = activeTab === 'topology' ? 'max-w-[1360px]' : 'max-w-[1140px]'
+  const shellMaxW = activeTab === 'topology' ? 'max-w-[1360px]' : 'max-w-[1260px]'
   const scannedTime = posture?.scanned_at
     ? new Date(posture.scanned_at).toLocaleTimeString([], {
         hour: '2-digit',
@@ -449,7 +466,7 @@ export default function App() {
                         if (tab.id === 'xray') setXraySubTab('proof')
                         setActiveTab(tab.id)
                       }}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition ${
                         active
                           ? 'bg-[#343433] text-[#F0F0EF] shadow-sm'
                           : 'text-[#9B9A97] hover:text-[#E6E6E5]'
@@ -497,7 +514,7 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.10] bg-[#252525] px-2.5 py-1.5 text-[11px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.18] hover:bg-[#2F2F2F]"
                 >
                   <Cloud className="h-3.5 w-3.5 text-[#529CCA]" />
-                  <span>Connect Azure</span>
+                  <span>Connect cloud</span>
                 </button>
 
                 <button
@@ -552,6 +569,42 @@ export default function App() {
                     </span>
                   </span>
 
+                  {/* GCP Scope (if configured) */}
+                  {posture?.gcp_posture?.enabled && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenGcpSurface('ALL')}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#529CCA]/30 bg-[#1E3244] px-2 py-0.5 font-medium text-[#529CCA] transition hover:bg-[#253D52]"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#529CCA]" />
+                      <span className="font-mono text-[10.5px]">
+                        GCP {(posture.gcp_posture.project_ids || [])[0] || 'project'}
+                      </span>
+                    </button>
+                  )}
+
+                  {/* Cloud Switcher */}
+                  <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#191919] p-0.5">
+                    {[
+                      { key: 'all', label: 'All' },
+                      { key: 'azure', label: 'Azure' },
+                      { key: 'gcp', label: 'GCP' },
+                    ].map((c) => (
+                      <button
+                        key={c.key}
+                        type="button"
+                        onClick={() => setCloudFilter(c.key)}
+                        className={`rounded-md px-2 py-0.5 text-[10.5px] font-semibold transition ${
+                          cloudFilter === c.key
+                            ? 'bg-[#343433] text-[#F0F0EF]'
+                            : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                        }`}
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+
                   {/* Connector Scope */}
                   <button
                     type="button"
@@ -571,7 +624,7 @@ export default function App() {
 
                   {/* Discovery & Log Scopes */}
                   <span className="shrink-0 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-medium text-[#E6E6E5] tabular-nums">
-                    ARM ({posture.total_workloads ?? 0})
+                    Inventory ({filteredPosture?.total_workloads ?? 0})
                   </span>
                   <span className="shrink-0 whitespace-nowrap rounded-md border border-[#529CCA]/25 bg-[#1E3244] px-2 py-0.5 font-medium text-[#529CCA] tabular-nums">
                     OTel ({scopeChannelCounts.otelCount})
@@ -664,17 +717,20 @@ export default function App() {
                     onClick={() => setConnectOpen(true)}
                     className="rounded-xl border border-[#529CCA]/35 bg-[#1E3244] px-4 py-2 text-xs font-semibold text-[#529CCA] hover:bg-[#253D52]"
                   >
-                    Azure Setup Guide
+                    Cloud Setup Guide
                   </button>
                 </div>
               </div>
             ) : activeTab === 'overview' ? (
               <TriageOverview
-                posture={posture}
+                posture={filteredPosture}
                 drift={drift}
+                cloudFilter={cloudFilter}
+                onChangeCloudFilter={setCloudFilter}
                 onOpenXray={(id) => handleOpenXray(id, 'proof')}
                 onOpenBenchmarks={handleOpenBenchmarks}
                 onOpenSurface={handleOpenSurface}
+                onOpenGcpSurface={handleOpenGcpSurface}
               />
             ) : activeTab === 'registry' ? (
               <RegistryPassportsView
@@ -682,6 +738,8 @@ export default function App() {
                 selectedId={selectedId}
                 onSelectWorkload={setSelectedId}
                 runtimeMode={runtimeMode}
+                cloudFilter={cloudFilter}
+                onChangeCloudFilter={setCloudFilter}
               />
             ) : activeTab === 'surface' ? (
               <AzureSurfaceView
@@ -690,9 +748,16 @@ export default function App() {
                 onOpenConnectAzure={() => setConnectOpen(true)}
                 onOpenXray={(id) => handleOpenXray(id, 'proof')}
               />
+            ) : activeTab === 'gcp' ? (
+              <GCPSurfaceView
+                posture={posture}
+                initialSection={gcpSection}
+                onOpenConnectCloud={() => setConnectOpen(true)}
+                onOpenXray={(id) => handleOpenXray(id, 'proof')}
+              />
             ) : activeTab === 'benchmarks' ? (
               <BenchmarkMatrixView
-                posture={posture}
+                posture={filteredPosture}
                 selectedId={selectedWorkload?.id}
                 initialFramework={benchmarkFocusFramework}
                 focusCellRequest={benchmarkCellRequest}
@@ -701,7 +766,7 @@ export default function App() {
               />
             ) : activeTab === 'xray' ? (
               <BehaviorXrayView
-                posture={posture}
+                posture={filteredPosture}
                 selectedId={selectedWorkload?.id}
                 onSelect={setSelectedId}
                 initialSubTab={xraySubTab}
@@ -711,9 +776,9 @@ export default function App() {
               />
             ) : (
               <InteractiveFlowchart
-                nodes={posture.graph_nodes || []}
-                edges={posture.graph_edges || []}
-                workloads={posture.workloads || []}
+                nodes={filteredPosture.graph_nodes || []}
+                edges={filteredPosture.graph_edges || []}
+                workloads={filteredPosture.workloads || []}
                 selectedWorkloadId={selectedWorkload?.id}
                 onSelectWorkload={setSelectedId}
                 onOpenXray={(id) => handleOpenXray(id || selectedWorkload?.id, 'proof')}
@@ -764,6 +829,7 @@ export default function App() {
         open={rbacOpen}
         onClose={() => setRbacOpen(false)}
         identity={posture?.identity}
+        gcpIdentity={posture?.gcp_posture?.auth || posture?.gcp_identity}
         foundryPosture={posture?.foundry_posture}
         onOpenConnectAzure={() => setConnectOpen(true)}
       />

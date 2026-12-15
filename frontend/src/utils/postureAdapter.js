@@ -2,7 +2,7 @@ const KIND_LABELS = {
   MULTI_AGENT_SYSTEM: 'Multi-agent crew',
   STEALTH_SHADOW_LLM: 'Stealth shadow LLM',
   SINGLE_AGENT: 'Single agent',
-  NATIVE_MODEL_SERVICE: 'Native Azure OpenAI service',
+  NATIVE_MODEL_SERVICE: 'Native managed AI service',
 };
 
 const RESOURCE_KIND_LABELS = {
@@ -17,6 +17,16 @@ const RESOURCE_KIND_LABELS = {
   'microsoft.containerservice/managedclusters': 'AKS Cluster',
   'microsoft.search/searchservices': 'AI Search',
   'microsoft.containerregistry/registries': 'Container Registry',
+  'aiplatform.googleapis.com/model': 'Vertex AI Model',
+  'aiplatform.googleapis.com/endpoint': 'Vertex AI Endpoint',
+  'aiplatform.googleapis.com/reasoningengine': 'Vertex Agent Engine',
+  'discoveryengine.googleapis.com/engine': 'Gemini Enterprise',
+  'discoveryengine.googleapis.com/datastore': 'Discovery Data Store',
+  'run.googleapis.com/service': 'Cloud Run',
+  'cloudfunctions.googleapis.com/function': 'Cloud Run Function',
+  'documentai.googleapis.com/processor': 'Document AI',
+  'artifactregistry.googleapis.com/repository': 'Artifact Registry',
+  'apikeys.googleapis.com/key': 'GCP API Key',
 };
 
 function clampWords(text, maxWords = 16) {
@@ -84,7 +94,70 @@ export function formatKindLabel(kindOrWorkload, maybeWorkload) {
 }
 
 /**
- * Maps an Azure ARM resource type (and optional service kind) into a short human-readable label.
+ * Returns the normalized cloud identifier ('azure' | 'gcp') for a workload or asset.
+ */
+export function getWorkloadCloud(item) {
+  const explicit = String(item?.cloud || item?.platform || '').toLowerCase();
+  if (explicit === 'gcp' || explicit === 'azure') return explicit;
+  const rt = String(item?.resource_type || '').toLowerCase();
+  if (rt.includes('.googleapis.com')) return 'gcp';
+  return 'azure';
+}
+
+/**
+ * Filters a PostureSummary object to a single cloud ('azure' | 'gcp') or returns it unchanged for 'all'.
+ */
+export function filterPostureByCloud(posture, cloudFilter = 'all') {
+  if (!posture || !cloudFilter || cloudFilter === 'all') return posture;
+  const target = String(cloudFilter).toLowerCase();
+  const workloads = (posture.workloads || []).filter((w) => getWorkloadCloud(w) === target);
+  const keepWorkloadIds = new Set(workloads.map((w) => w.id));
+
+  const allNodes = Array.isArray(posture.graph_nodes) ? posture.graph_nodes : [];
+  const allEdges = Array.isArray(posture.graph_edges) ? posture.graph_edges : [];
+
+  const seedNodeIds = new Set(
+    allNodes
+      .filter((n) => (n.workload_id && keepWorkloadIds.has(n.workload_id)) || n.category === 'subscription')
+      .map((n) => n.id)
+  );
+
+  // Expand 1 hop downstream from matching workload nodes so tools/egress/storage remain connected
+  for (const edge of allEdges) {
+    if (seedNodeIds.has(edge.source)) {
+      const srcNode = allNodes.find((n) => n.id === edge.source);
+      if (srcNode && srcNode.category !== 'subscription') {
+        seedNodeIds.add(edge.target);
+      }
+    }
+  }
+
+  const graphNodes = allNodes.filter((n) => {
+    if (n.category === 'subscription') {
+      return allEdges.some((e) => e.source === n.id && seedNodeIds.has(e.target));
+    }
+    return seedNodeIds.has(n.id);
+  });
+  const nodeIdSet = new Set(graphNodes.map((n) => n.id));
+  const graphEdges = allEdges.filter((e) => nodeIdSet.has(e.source) && nodeIdSet.has(e.target));
+
+  return {
+    ...posture,
+    workloads,
+    graph_nodes: graphNodes,
+    graph_edges: graphEdges,
+    total_workloads: workloads.length,
+    risky_count: workloads.filter((w) => isRiskyWorkload(w)).length,
+    safe_count: workloads.filter((w) => w.risk_level === 'SAFE').length,
+    shadow_count: workloads.filter((w) => Boolean(w.is_shadow_ai)).length,
+    agent_count: workloads.filter((w) => Boolean(w.is_agent)).length,
+    multi_agent_count: workloads.filter((w) => Boolean(w.is_multi_agent)).length,
+    total_tokens_24h: workloads.reduce((s, w) => s + (w.tokens_in_24h ?? 0) + (w.tokens_out_24h ?? 0), 0),
+  };
+}
+
+/**
+ * Maps a cloud resource type (and optional service kind) into a short human-readable label.
  */
 export function formatResourceKind(resourceType, serviceKind = '') {
   const normalized = String(resourceType || '').toLowerCase();
@@ -97,7 +170,18 @@ export function formatResourceKind(resourceType, serviceKind = '') {
   if (normalized === 'microsoft.web/sites' && /functionapp/i.test(String(serviceKind || ''))) {
     return 'Function App';
   }
-  return RESOURCE_KIND_LABELS[normalized] || 'Azure Resource';
+  if (RESOURCE_KIND_LABELS[normalized]) {
+    return RESOURCE_KIND_LABELS[normalized];
+  }
+  if (normalized.includes('aiplatform.googleapis.com')) return 'Vertex AI';
+  if (normalized.includes('discoveryengine.googleapis.com')) return 'Discovery Engine';
+  if (normalized.includes('run.googleapis.com')) return 'Cloud Run';
+  if (normalized.includes('cloudfunctions.googleapis.com')) return 'Cloud Run Function';
+  if (normalized.includes('documentai.googleapis.com')) return 'Document AI';
+  if (normalized.includes('artifactregistry.googleapis.com')) return 'Artifact Registry';
+  if (normalized.includes('apikeys.googleapis.com')) return 'GCP API Key';
+  if (normalized.includes('.googleapis.com')) return serviceKind || 'GCP Resource';
+  return 'Azure Resource';
 }
 
 /**
@@ -115,6 +199,7 @@ export function describeWorkloadPlainly(workload) {
     };
   }
 
+  const isGcp = getWorkloadCloud(workload) === 'gcp';
   const surfaceTone = getToneFromWorkload(workload);
   const riskLevel = String(workload.risk_level || 'GUARDED').toUpperCase();
   const findings = Array.isArray(workload.findings) ? workload.findings : [];
@@ -136,15 +221,17 @@ export function describeWorkloadPlainly(workload) {
   let headline = '';
   if (riskLevel === 'SAFE') {
     const kindText = formatKindLabel(workload).replace(/\bllm\b/gi, 'LLM');
-    headline = `Governed ${kindText.charAt(0).toLowerCase() + kindText.slice(1)} using managed identity and zero external egress`;
+    headline = isGcp
+      ? `Governed ${kindText.charAt(0).toLowerCase() + kindText.slice(1)} using least-privilege SA and zero external egress`
+      : `Governed ${kindText.charAt(0).toLowerCase() + kindText.slice(1)} using managed identity and zero external egress`;
   } else if (workload.workload_kind === 'STEALTH_SHADOW_LLM' || workload.app_insights_enabled === false) {
     headline = externalHosts.length
-      ? `Unmonitored workload sending port-443 traffic to ${externalHosts[0]} with telemetry off`
-      : 'Unmonitored AI workload operating with Application Insights telemetry disabled';
+      ? `Unmonitored workload sending port-443 traffic to ${externalHosts[0]} with ${isGcp ? 'Cloud Trace' : 'telemetry'} off`
+      : `Unmonitored AI workload operating with ${isGcp ? 'Cloud Trace' : 'Application Insights'} telemetry disabled`;
   } else if (workload.is_multi_agent) {
     const agentCount = subAgents.length || 'Multi';
     if (privilegedRoles.length && externalHosts.length) {
-      headline = `${agentCount}-agent crew with ${tools.length || 'host'} tools, privileged RBAC, and ${externalHosts[0]} egress`;
+      headline = `${agentCount}-agent crew with ${tools.length || 'host'} tools, privileged ${isGcp ? 'IAM' : 'RBAC'}, and ${externalHosts[0]} egress`;
     } else if (tools.length) {
       headline = `${agentCount}-agent crew invoking ${tools.slice(0, 2).join(' and ')} across ${workload.models?.length || 1} models`;
     } else {
@@ -156,10 +243,12 @@ export function describeWorkloadPlainly(workload) {
       : 'Autonomous single agent operating with elevated tool-calling risk';
   } else if (workload.is_shadow_ai) {
     headline = externalHosts.length
-      ? `App routing sensitive prompts externally to ${externalHosts[0]} outside Azure OpenAI`
-      : 'External shadow AI application bypassing governed Azure endpoints';
+      ? `App routing sensitive prompts externally to ${externalHosts[0]} outside ${isGcp ? 'Vertex AI' : 'Azure OpenAI'}`
+      : `External shadow AI application bypassing governed ${isGcp ? 'GCP' : 'Azure'} endpoints`;
   } else if (workload.workload_kind === 'NATIVE_MODEL_SERVICE' && workload.local_auth_enabled) {
-    headline = 'Azure OpenAI deployment allowing static API key auth alongside Entra ID';
+    headline = isGcp
+      ? 'Managed AI service allowing unrestricted API key auth'
+      : 'Azure OpenAI deployment allowing static API key auth alongside Entra ID';
   } else if (failing[0]?.title) {
     headline = failing[0].title;
   } else {
@@ -182,37 +271,59 @@ export function describeWorkloadPlainly(workload) {
       whyParts.push(`Observed tool calls: ${tools.join(', ')}.`);
     }
     if (privilegedRoles.length > 0) {
-      whyParts.push(`Managed identity holds privileged Azure roles (${privilegedRoles.join(', ')}).`);
+      whyParts.push(
+        `${isGcp ? 'Service account holds broad GCP roles' : 'Managed identity holds privileged Azure roles'} (${privilegedRoles.join(', ')}).`
+      );
     }
     if (externalHosts.length > 0) {
       whyParts.push(`Outbound port-443 TLS connections observed to ${externalHosts.join(', ')}.`);
     }
     if (workload.app_insights_enabled === false) {
-      whyParts.push('Application Insights is disabled, leaving zero OpenTelemetry model spans.');
+      whyParts.push(
+        isGcp
+          ? 'Cloud Trace telemetry is disabled, leaving zero OpenTelemetry model spans.'
+          : 'Application Insights is disabled, leaving zero OpenTelemetry model spans.'
+      );
     }
     if (workload.local_auth_enabled === true) {
-      whyParts.push('ARM reports disableLocalAuth=false, permitting static subscription keys.');
+      whyParts.push(
+        isGcp
+          ? 'Unrestricted API key configuration permits broad model invocation.'
+          : 'ARM reports disableLocalAuth=false, permitting static subscription keys.'
+      );
     }
     if (workload.is_tag_shadow && Array.isArray(workload.missing_governance_tags) && workload.missing_governance_tags.length > 0) {
       whyParts.push(
-        `Missing required governance tags (${workload.missing_governance_tags.join(', ')}), flagged as tag-based shadow AI.`
+        `Missing required governance ${isGcp ? 'labels' : 'tags'} (${workload.missing_governance_tags.join(', ')}), flagged as ${isGcp ? 'label-based' : 'tag-based'} shadow AI.`
       );
     }
     if (workload.diagnostic_settings_enabled === false) {
-      whyParts.push('Monitor diagnostic settings are not enabled on this resource.');
+      whyParts.push(
+        isGcp
+          ? 'Endpoint request-response logging or audit logging is disabled on this resource.'
+          : 'Monitor diagnostic settings are not enabled on this resource.'
+      );
     }
     if (String(workload.policy_compliance_state || '').toLowerCase() === 'noncompliant') {
-      whyParts.push('Azure Policy reports NonCompliant state for this resource.');
+      whyParts.push(
+        isGcp
+          ? 'Org Policy or governance check reports non-compliance for this resource.'
+          : 'Azure Policy reports NonCompliant state for this resource.'
+      );
     }
     if (whyParts.length === 0 && failing[0]?.evidence) {
       whyParts.push(failing[0].evidence);
     }
   }
 
-  const sourceList = sources.length ? sources.join(', ') : 'ARM Resource Graph';
+  const sourceList = sources.length
+    ? sources.join(', ')
+    : isGcp
+      ? 'Cloud Asset Inventory'
+      : 'ARM Resource Graph';
   const howCaught =
     workload.app_insights_enabled === false && (workload.network_flows || []).length > 0
-      ? `Correlated ${sourceList}; caught outbound port-443 TLS SNI traffic even with App Insights disabled.`
+      ? `Correlated ${sourceList}; caught outbound port-443 TLS SNI traffic even with ${isGcp ? 'Cloud Trace' : 'App Insights'} disabled.`
       : `Correlated across ${sourceList}.`;
 
   const cliSteps = failing
@@ -221,10 +332,12 @@ export function describeWorkloadPlainly(workload) {
 
   const recommendedAction =
     riskLevel === 'SAFE'
-      ? 'Maintain current least-privilege Entra ID binding and governed Azure OpenAI filters.'
+      ? isGcp
+        ? 'Maintain current least-privilege GCP service account binding and governed Vertex AI controls.'
+        : 'Maintain current least-privilege Entra ID binding and governed Azure OpenAI filters.'
       : cliSteps.length > 0
         ? cliSteps[0]
-        : 'Restrict managed identity scope, enforce approval gates, and block unapproved external egress.';
+        : 'Restrict identity scope, enforce approval gates, and block unapproved external egress.';
 
   return {
     headline: clampWords(headline, 16),
@@ -295,15 +408,16 @@ export function summarizeWorkloadControls(workload) {
  * Summarizes which discovery and log scopes contributed evidence for a workload.
  */
 export function summarizeLogScopes(workload) {
+  const isGcp = getWorkloadCloud(workload) === 'gcp';
   const sources = Array.isArray(workload?.discovery_sources)
     ? workload.discovery_sources.map((s) => String(s).toLowerCase())
     : [];
   const raw = workload?.raw_evidence || {};
-  const badges = ['ARM'];
+  const badges = [isGcp ? 'CAI' : 'ARM'];
 
   if (
     (workload?.traces || []).length > 0 ||
-    sources.some((s) => s.includes('otel'))
+    sources.some((s) => s.includes('otel') || s.includes('trace'))
   ) {
     badges.push('OTel Spans');
   }
@@ -318,9 +432,9 @@ export function summarizeLogScopes(workload) {
 
   if (
     (workload?.network_flows || []).length > 0 ||
-    sources.some((s) => s.includes('network') || s.includes('vnet'))
+    sources.some((s) => s.includes('network') || s.includes('vnet') || s.includes('vpc'))
   ) {
-    badges.push('VNet :443 Flow');
+    badges.push(isGcp ? 'VPC / Egress :443' : 'VNet :443 Flow');
   }
 
   if (
@@ -328,6 +442,11 @@ export function summarizeLogScopes(workload) {
     (raw.azure_diagnostics || []).length > 0
   ) {
     badges.push('AzureDiagnostics');
+  } else if (
+    isGcp &&
+    sources.some((s) => s.includes('audit') || s.includes('cloud_logging'))
+  ) {
+    badges.push('Cloud Audit');
   }
 
   const telemetryBlindspot =
@@ -340,8 +459,8 @@ export function summarizeLogScopes(workload) {
 const CONTROL_PLAIN_GUIDE = {
   ASI01: {
     whatItChecks:
-      'Checks whether untrusted text (such as a support ticket, email, or document) can trick an AI agent into ignoring its instructions and running actions for an attacker.',
-    preferredRules: ['R1-GOAL-HIJACK'],
+      'Checks whether untrusted text (such as a support ticket, email, or document) or unauthenticated public endpoints can steer an AI agent into running unauthorized actions.',
+    preferredRules: ['R1-GOAL-HIJACK', 'G5-PUBLIC-INVOKER-ALLUSERS'],
   },
   ASI02: {
     whatItChecks:
@@ -350,8 +469,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   ASI03: {
     whatItChecks:
-      'Checks whether the AI app or model service uses overly broad Azure roles (like Contributor), static API keys, or non-compliant Azure Policy guardrails.',
-    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT'],
+      'Checks whether the AI app or model service uses overly broad cloud roles (like Contributor or default Compute SA), static/unrestricted API keys, or non-compliant policies.',
+    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'G3-DEFAULT-COMPUTE-SA', 'G4-UNRESTRICTED-API-KEY'],
   },
   ASI04: {
     whatItChecks:
@@ -385,27 +504,27 @@ const CONTROL_PLAIN_GUIDE = {
   },
   ASI10: {
     whatItChecks:
-      'Checks for shadow AI apps calling external model providers, untagged AI resources lacking owner/agent/repo tags, or services with telemetry/diagnostics disabled.',
-    preferredRules: ['R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS', 'R12-UNTAGGED-SHADOW-AI', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION'],
+      'Checks for shadow AI apps calling external model providers, untagged/unlabelled AI resources lacking owner/agent/repo metadata, or services with telemetry/logging disabled.',
+    preferredRules: ['R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS', 'R12-UNTAGGED-SHADOW-AI', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION', 'G1-VERTEX-LOGGING-OFF', 'G2-UNLABELLED-SHADOW-AI', 'G6-MISSING-DATA-ACCESS-LOGS'],
   },
   LLM01: {
     whatItChecks:
-      'Checks whether crafted user input or upstream text can override system instructions in chat or agent prompts.',
-    preferredRules: ['R1-GOAL-HIJACK', 'R5-INTER-AGENT'],
+      'Checks whether crafted user input, upstream text, or unauthenticated public AI endpoints can override system instructions in chat or agent prompts.',
+    preferredRules: ['R1-GOAL-HIJACK', 'R5-INTER-AGENT', 'G5-PUBLIC-INVOKER-ALLUSERS'],
   },
   LLM02: {
     whatItChecks:
-      'Checks whether confidential data (SSN or card digits, token hashes, or private contract text) leaks into logs or out to third-party AI servers.',
-    preferredRules: ['R7-PII-EXPOSURE', 'R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS'],
+      'Checks whether confidential data (SSN or card digits, token hashes, or private contract text) leaks into logs or out to third-party AI servers, or runs without endpoint request-response logging.',
+    preferredRules: ['R7-PII-EXPOSURE', 'R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS', 'G1-VERTEX-LOGGING-OFF'],
   },
   LLM03: {
     whatItChecks:
-      'Checks whether an AI workload holds excessive agency — combining broad cloud permissions, risky tools, static keys, or non-compliant Azure Policy controls.',
-    preferredRules: ['R4-OVERPRIV-RBAC', 'R3-NO-HITL', 'R2-DANGEROUS-TOOLS', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'R12-UNTAGGED-SHADOW-AI'],
+      'Checks whether an AI workload holds excessive agency — combining broad cloud permissions, default compute SAs, unrestricted API keys, public invokers, risky tools, or missing governance labels.',
+    preferredRules: ['R4-OVERPRIV-RBAC', 'R3-NO-HITL', 'R2-DANGEROUS-TOOLS', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'R12-UNTAGGED-SHADOW-AI', 'G2-UNLABELLED-SHADOW-AI', 'G3-DEFAULT-COMPUTE-SA', 'G4-UNRESTRICTED-API-KEY', 'G5-PUBLIC-INVOKER-ALLUSERS'],
   },
   LLM04: {
     whatItChecks:
-      'Checks whether workloads rely on unvetted external model APIs and third-party inference hosts instead of approved Azure model deployments.',
+      'Checks whether workloads rely on unvetted external model APIs and third-party inference hosts instead of approved cloud model deployments.',
     preferredRules: ['R8-SHADOW-EGRESS'],
   },
   LLM05: {
@@ -415,8 +534,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   LLM06: {
     whatItChecks:
-      'Checks whether missing iteration caps, missing token rate limits, disabled Monitor diagnostics, or unlogged shadow calls bypass quota and audit visibility.',
-    preferredRules: ['R6-RUNAWAY-LOOP', 'R9-DARK-AI-BLINDSPOT', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION'],
+      'Checks whether missing iteration caps, missing token rate limits, disabled Monitor/Vertex/Data Access audit logging, or unlogged shadow calls bypass quota and audit visibility.',
+    preferredRules: ['R6-RUNAWAY-LOOP', 'R9-DARK-AI-BLINDSPOT', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION', 'G1-VERTEX-LOGGING-OFF', 'G6-MISSING-DATA-ACCESS-LOGS'],
   },
   LLM07: {
     whatItChecks:
@@ -440,8 +559,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   'AML.T0012': {
     whatItChecks:
-      'MITRE ATLAS technique where attackers abuse over-privileged Managed Identities, static subscription API keys, or non-compliant policy configurations to pivot across AI resources.',
-    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT'],
+      'MITRE ATLAS technique where attackers abuse over-privileged Managed Identities, default Compute SAs, static/unrestricted API keys, or non-compliant policy configurations to pivot across AI resources.',
+    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'G3-DEFAULT-COMPUTE-SA', 'G4-UNRESTRICTED-API-KEY'],
   },
   'AML.T0024': {
     whatItChecks:
@@ -455,8 +574,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   'AML.T0040': {
     whatItChecks:
-      'MITRE ATLAS technique where callers access external shadow inference APIs, static API key endpoints, untagged AI services, or unmonitored endpoints.',
-    preferredRules: ['R8-SHADOW-EGRESS', 'R9-DARK-AI-BLINDSPOT', 'R4-LOCAL-KEY-AUTH', 'R12-UNTAGGED-SHADOW-AI', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION'],
+      'MITRE ATLAS technique where callers access external shadow inference APIs, static/unrestricted API keys, public unauthenticated endpoints, untagged/unlabelled AI services, or unlogged model endpoints.',
+    preferredRules: ['R8-SHADOW-EGRESS', 'R9-DARK-AI-BLINDSPOT', 'R4-LOCAL-KEY-AUTH', 'R12-UNTAGGED-SHADOW-AI', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION', 'G1-VERTEX-LOGGING-OFF', 'G2-UNLABELLED-SHADOW-AI', 'G4-UNRESTRICTED-API-KEY', 'G5-PUBLIC-INVOKER-ALLUSERS', 'G6-MISSING-DATA-ACCESS-LOGS'],
   },
   'AML.T0048': {
     whatItChecks:
@@ -510,7 +629,56 @@ function selectPrimaryFinding(matchingFails, controlId) {
   return matchingFails[0];
 }
 
+function buildGcpFindingCopy(workload, primaryFinding) {
+  const name = workload?.name || 'GCP asset';
+  const rid = String(primaryFinding?.rule_id || '');
+  switch (rid) {
+    case 'G1-VERTEX-LOGGING-OFF':
+      return {
+        shortWhy: 'Vertex AI endpoint request-response logging disabled',
+        reason: primaryFinding?.evidence || `${name} has predictRequestResponseLoggingConfig disabled, leaving model predictions unlogged.`,
+        remedyExplain: 'Enable Vertex AI endpoint request-response logging to BigQuery so inference calls are auditable.',
+      };
+    case 'G2-UNLABELLED-SHADOW-AI':
+      return {
+        shortWhy: 'Unlabelled GCP shadow AI resource (missing owner/agent/repo labels)',
+        reason: primaryFinding?.evidence || `${name} lacks required governance labels (owner, agent, repo).`,
+        remedyExplain: 'Apply owner, agent, and repo labels to the GCP resource and register it in the AI Registry.',
+      };
+    case 'G3-DEFAULT-COMPUTE-SA':
+      return {
+        shortWhy: 'Workload runs as default Compute SA or broad basic role',
+        reason: primaryFinding?.evidence || `${name} uses the default Compute Engine service account or a basic Editor/Owner role instead of a dedicated least-privilege SA.`,
+        remedyExplain: 'Bind a dedicated least-privilege service account holding only the specific AI/trace roles required.',
+      };
+    case 'G4-UNRESTRICTED-API-KEY':
+      return {
+        shortWhy: 'Unrestricted GCP API key with Generative Language / Vertex access',
+        reason: primaryFinding?.evidence || `${name} has an unrestricted API key permitting broad Generative Language or Vertex AI calls.`,
+        remedyExplain: 'Restrict the API key by API target and application/IP restrictions, or migrate to IAM-authenticated calls.',
+      };
+    case 'G5-PUBLIC-INVOKER-ALLUSERS':
+      return {
+        shortWhy: 'Cloud Run / Function allows unauthenticated allUsers invoker',
+        reason: primaryFinding?.evidence || `${name} grants roles/run.invoker (or cloudfunctions invoker) to allUsers / allAuthenticatedUsers.`,
+        remedyExplain: 'Remove allUsers and allAuthenticatedUsers from IAM invoker bindings and require authenticated service/user callers.',
+      };
+    case 'G6-MISSING-DATA-ACCESS-LOGS':
+      return {
+        shortWhy: 'Data Access audit logs disabled for Vertex / Discovery Engine',
+        reason: primaryFinding?.evidence || `IAM auditConfigs for aiplatform.googleapis.com / discoveryengine.googleapis.com do not log DATA_READ / DATA_WRITE events.`,
+        remedyExplain: 'Enable DATA_READ and DATA_WRITE Cloud Audit Logs for aiplatform.googleapis.com and discoveryengine.googleapis.com.',
+      };
+    default:
+      return null;
+  }
+}
+
 function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFails, primaryFinding) {
+  if (String(primaryFinding?.rule_id || '').startsWith('G')) {
+    const gcpCopy = buildGcpFindingCopy(workload, primaryFinding);
+    if (gcpCopy) return gcpCopy;
+  }
   const name = workload?.name || 'Workload';
   const tools = Array.isArray(workload?.tools_observed) ? workload.tools_observed : [];
   const subAgents = Array.isArray(workload?.sub_agents) ? workload.sub_agents : [];

@@ -25,7 +25,7 @@ const AGENT_ROW_PITCH = 94
 const BOTTOM_CLEARANCE = 72
 
 const COLUMNS = [
-  { index: 0, title: '01 · Azure scope' },
+  { index: 0, title: '01 · Cloud scope' },
   { index: 1, title: '02 · Compute & model services' },
   { index: 2, title: '03 · Autonomous agents' },
   { index: 3, title: '04 · Tools, external egress & RBAC' },
@@ -33,8 +33,13 @@ const COLUMNS = [
 
 const CATEGORY_TO_COLUMN = {
   subscription: 0,
+  project: 0,
+  gcp_project: 0,
   native_ai: 1,
   compute: 1,
+  vertex: 1,
+  cloud_run: 1,
+  cloud_function: 1,
   agent: 2,
   tool: 3,
   external_ai: 3,

@@ -87,15 +87,16 @@ To deploy the unified multi-stage [Dockerfile](./Dockerfile) (compiled React Stu
 
 ---
 
-## Read-Only Security Boundary
+## Read-Only Multi-Cloud Security Boundary
 
-The repository splits into two strictly isolated planes so the scanner never requires write, secret-read, or data-plane permissions:
+The repository splits into two strictly isolated planes so the scanner never requires write, secret-read, or data-plane permissions across **Azure** or **GCP**:
 
-- **Target Lab Plane (`infra/` and `workloads/`):** Deployed with your admin session to run five realistic AI workloads and generate benign and adversarial traffic (`workloads/run_testcases.py`).
-- **Connector & Studio Plane (`connector/` and `frontend/`):** Runs strictly under a dedicated `CONNECTOR_*` Service Principal with zero Managed Identity attached in production (`deploy_studio.sh`).
+- **Target Lab Plane (`infra/`, `infra/gcp/`, and `workloads/`):** Deployed with your admin session to run realistic Azure and GCP AI workloads and generate benign and adversarial traffic (`workloads/run_testcases.py`, `workloads/gcp/run_gcp_testcases.py`).
+- **Connector & Studio Plane (`connector/` and `frontend/`):** Runs strictly under a dedicated `CONNECTOR_*` Azure Service Principal (with zero Managed Identity attached in production) and keyless Entra-to-GCP Workload Identity Federation (`sa-aispm-reader`).
 
 > [!IMPORTANT]
-> [connector/config.py](./connector/config.py) authenticates exclusively with `ClientSecretCredential` loaded from `CONNECTOR_*` environment variables, never `DefaultAzureCredential`, so the scanner cannot fall back to a developer's local `az login` admin session. At the start of every scan, [connector/auth_verifier.py](./connector/auth_verifier.py) queries `AuthorizationManagementClient` to prove `Reader`-only (`*/read`) permissions and empty `DataActions`.
+> - **Azure Auth ([connector/auth_verifier.py](./connector/auth_verifier.py)):** Authenticates exclusively with `ClientSecretCredential` loaded from `CONNECTOR_*` environment variables (never `DefaultAzureCredential`), verifies `Reader`-only (`*/read`) permissions and empty `DataActions: []` at the start of every scan, and tracks `CONNECTOR_CLIENT_SECRET_EXPIRES` (recommending certificate or federated credentials for production).
+> - **GCP Keyless WIF Auth ([connector/collectors/gcp/identity.py](./connector/collectors/gcp/identity.py)):** Exchanges short-lived Entra ID OIDC tokens via Google Security Token Service (`sts.googleapis.com`) to impersonate `sa-aispm-reader` (`GCP_AUTH_MODE=wif_entra`) with **zero GCP Service Account JSON keys**. At verification time (`aispm verify-identity --cloud gcp`), it calls `projects.testIamPermissions` to prove zero write permissions (`granted_write_permissions: []`) and confirms `user_managed_sa_keys_count == 0`.
 
 | Operation | Azure RBAC Permission | Reader SP | Security Guarantee |
 | --- | --- | --- | --- |
@@ -221,13 +222,14 @@ The lab deploys live workloads in `swedencentral` alongside Azure OpenAI, Micros
 
 | Studio Tab / Drawer | Source Components | What Operators Inspect |
 | --- | --- | --- |
-| **1. Risky vs Safe** | [TriageOverview.jsx](./frontend/src/components/dashboard/TriageOverview.jsx) | Prioritized workload triage separating risky AI apps from safe baselines, executive KPIs, tag-shadow/policy/diagnostics badges, Azure surface strip, and SQLite Posture Drift. |
-| **2. MITRE & OWASP** | [BenchmarkMatrixView.jsx](./frontend/src/components/dashboard/BenchmarkMatrixView.jsx) | Ordered 32-control matrix (`ASI01`–`ASI10`, `LLM01`–`LLM10`, `AML.T0012`–`AML.T0080`) distinguishing `FAIL`, `WARN`, `NO LOGS`, `PASS` (no mapped telemetry rule triggered), and `N/A`, with Tier 1 + on-demand Tier 2 advisory fixes (`CLI + Bicep + Python`). |
-| **3. Agent & Log X-Ray** | [BehaviorXrayView.jsx](./frontend/src/components/dashboard/BehaviorXrayView.jsx) | Reconstructed OTel span timelines grouped by `OperationId`, sub-agent handoffs, tool arguments/results, port-443 flow records, and raw Azure JSON evidence. |
-| **4. Topology** | [InteractiveFlowchart.jsx](./frontend/src/components/dashboard/InteractiveFlowchart.jsx), [FlowNodeInspector.jsx](./frontend/src/components/dashboard/FlowNodeInspector.jsx) | Interactive blast-radius canvas (pan, cursor-centered zoom, fit view) linking Azure scope, containers, sub-agents, tools, RBAC roles, and shared external AI gateways. |
-| **5. Registry & Passports** | [RegistryPassportsView.jsx](./frontend/src/components/dashboard/RegistryPassportsView.jsx) | 11-section AI Passports, 34-field Common Asset Records with provenance & SHA-256 prompt digests, Default/Client/Merged Runtime Policy YAML evaluation, CycloneDX 1.7 AI-BOM export, and 72h SLA Stakeholder Triage. |
-| **6. Azure Posture** | [AzureSurfaceView.jsx](./frontend/src/components/dashboard/AzureSurfaceView.jsx) | Microsoft Foundry projects/agents (with explicit opt-in data-plane status), Azure ML workspaces/models/endpoints, Cognitive Services kinds & usage-by-identity, Policy compliance, tag-based shadow AI, runtime network (`active` / `deployed_no_telemetry` / `not_deployed`), and Activity Log change feed. |
-| **Connect Azure, Live Traffic & RBAC** | [ConnectAzureModal.jsx](./frontend/src/components/dashboard/ConnectAzureModal.jsx), [LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx), [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx) | 3-step `Reader` Service Principal onboarding, Demo Replay ($0/day) vs. Live Azure toggle, interactive scenario runner, `Cmd+K` palette, and live `Reader` RBAC verification modal. |
+| **1. Risky vs Safe** | [TriageOverview.jsx](./frontend/src/components/dashboard/TriageOverview.jsx) | Prioritized multi-cloud workload triage (`All Clouds \| Azure \| GCP`), executive KPIs, tag/label-shadow/policy/diagnostics badges, Azure & GCP surface strips, and SQLite Posture Drift. |
+| **2. MITRE & OWASP** | [BenchmarkMatrixView.jsx](./frontend/src/components/dashboard/BenchmarkMatrixView.jsx) | Ordered 32-control matrix (`ASI01`–`ASI10`, `LLM01`–`LLM10`, `AML.T0012`–`AML.T0080`) covering Azure (`R1`–`R14`) and GCP (`G1`–`G6`) rules, with Tier 1 + on-demand Tier 2 advisory fixes (`CLI + Bicep + Python`). |
+| **3. Agent & Log X-Ray** | [BehaviorXrayView.jsx](./frontend/src/components/dashboard/BehaviorXrayView.jsx) | Reconstructed OTel span timelines grouped by `OperationId`, sub-agent handoffs, tool arguments/results, port-443 flow records, and raw cloud JSON evidence. |
+| **4. Topology** | [InteractiveFlowchart.jsx](./frontend/src/components/dashboard/InteractiveFlowchart.jsx), [FlowNodeInspector.jsx](./frontend/src/components/dashboard/FlowNodeInspector.jsx) | Interactive blast-radius canvas (pan, cursor-centered zoom, fit view) linking cloud scope, compute/model services, sub-agents, tools, RBAC/SA roles, and external AI gateways. |
+| **5. Registry & Passports** | [RegistryPassportsView.jsx](./frontend/src/components/dashboard/RegistryPassportsView.jsx) | Multi-cloud `All \| Azure \| GCP` AI asset inventory, 11-section AI Passports, 34-field Common Asset Records with provenance & SHA-256 prompt digests, Default/Client/Merged Runtime Policy YAML evaluation, CycloneDX 1.7 AI-BOM export, and 72h SLA Stakeholder Triage. |
+| **6. Azure Posture** | [AzureSurfaceView.jsx](./frontend/src/components/dashboard/AzureSurfaceView.jsx) | Microsoft Foundry projects/agents (with explicit opt-in data-plane status), Azure ML workspaces/models/endpoints, Cognitive Services kinds & usage-by-identity, Policy compliance & Defender status, tag-based shadow AI, runtime network (`active` / `configured` / `deployed_no_telemetry` / `not_deployed`), and Activity Log change feed. |
+| **7. GCP Posture** | [GCPSurfaceView.jsx](./frontend/src/components/dashboard/GCPSurfaceView.jsx) | Vertex AI (models, endpoints & request-response logging, pipelines, Agent Engine), Discovery Engine / Gemini Enterprise, Cloud Run & Functions + Artifact Registry hints, Document AI & API Keys, label-based shadow AI, runtime network (`active` / `deployed_no_telemetry` / `not_deployed` / `not_accessible`), Cloud Audit Logs, effective Org Policies, and SCC `not_accessible` notice. |
+| **Connect Cloud, Live Traffic & RBAC** | [ConnectAzureModal.jsx](./frontend/src/components/dashboard/ConnectAzureModal.jsx), [LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx), [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx) | Multi-cloud **Connect cloud** onboarding (Azure `Reader` SP + secret expiry + GCP keyless Entra WIF), Demo Replay ($0/day) vs. Live toggle, scenario runner, `Cmd+K` palette, and live RBAC/WIF proof modal. |
 
 ---
 
@@ -273,12 +275,12 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 .
 ├── .github/workflows/ci.yml    # Offline pytest, shell syntax checks, and Vite build verification
 ├── docs/assets/banner.png      # Repository hero banner
-├── infra/                      # Bicep templates, cost budget alerts, deploy_lab/deploy_studio/teardown scripts
-├── workloads/                  # 6 simulated Azure AI apps (UC1–UC6), OTel emitter, and 29 benign/adversarial test scenarios
-├── connector/                  # Central policy registry, RBAC verifier, 3-stage collectors, normalizer, benchmark & drift engine, CLI
-├── frontend/                   # React 19 + Vite + Tailwind Governance Studio (6 views, Connect Azure flow & landing preview)
+├── infra/                      # Azure Bicep templates + GCP WIF/lab scripts (infra/gcp/), cost budget alerts, deploy/teardown
+├── workloads/                  # Azure AI apps (UC1–UC6 + azure_function) & GCP apps (workloads/gcp/) with OTel emitters
+├── connector/                  # Multi-cloud policy registry, Azure & GCP WIF auth verifiers, collectors, normalizer, CLI
+├── frontend/                   # React 19 + Vite + Tailwind Governance Studio (7 views, Azure|GCP|All switcher, Connect Cloud flow)
 ├── scripts/build_package.sh    # Builds frontend bundle into connector static assets and packages wheel/sdist
-├── tests/                      # 59 offline unit, Foundry/AML/Policy/network, registry, remediation, drift, API, and CLI tests
+├── tests/                      # 74+ offline unit, Azure & GCP collector, auth/WIF, registry, remediation, drift, API, and CLI tests
 ├── ARCHITECTURE_GUIDE.md       # Deep technical design guide and file-by-file Q&A
 ├── Dockerfile                  # Multi-stage React Studio + FastAPI Connector container image
 ├── LICENSE                     # MIT license
@@ -294,10 +296,11 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 | --- | --- | --- |
 | `GET` | `/api/health` | Connector readiness and whether an initial live scan has completed |
 | `GET` / `POST` | `/api/mode` | Inspect or switch between `live` Azure crawl and offline `demo` replay (`$0/day`) |
-| `GET` | `/api/identity` | Live proof of the `Reader`-only Service Principal and empty `DataActions` |
-| `POST` | `/api/scan` | Trigger a fresh 3-stage Azure crawl, update posture, and record a SQLite snapshot |
-| `GET` | `/api/posture` | Return the latest in-memory posture summary (runs initial scan if empty) |
+| `GET` | `/api/identity` | Live proof of Azure `Reader` SP (`?cloud=azure\|gcp\|all`) and keyless GCP WIF verification |
+| `POST` | `/api/scan` | Trigger a fresh crawl (`?cloud=azure\|gcp\|all`), update posture, and record a SQLite snapshot |
+| `GET` | `/api/posture` | Return the latest in-memory posture summary (`?cloud=azure\|gcp\|all`) |
 | `GET` | `/api/azure-surface` | Return the expanded Azure surface summary (Foundry, AML, Cognitive Services, Policy, Tags, Network, Activity) |
+| `GET` | `/api/gcp-surface` | Return the expanded GCP surface summary (Vertex, Discovery Engine, Cloud Run/Functions, AI Services, API Keys, Labels, Network, Audit, Org Policy, SCC) |
 | `GET` | `/api/workloads` | List all scored `DiscoveredWorkload` objects |
 | `GET` | `/api/workloads/{id}` | Return full OTel traces, port-443 flows, raw evidence, and findings for one workload |
 | `GET` | `/api/assets` | List 34-field normalized `CommonAssetRecord` items with per-field provenance and redaction |
@@ -321,7 +324,8 @@ Copy [`.env.example`](./.env.example) to `.env`. Variables stay separated into t
 | Group | Variables | Used By | Notes |
 | --- | --- | --- | --- |
 | **Target Lab Plane** | `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_LOCATION`, `AZURE_RESOURCE_GROUP`, `GROQ_API_KEY` | `./infra/deploy_lab.sh`, `workloads/run_testcases.py` | `./infra/deploy_lab.sh` writes deployed `UC1_*`–`UC6_*` URLs, `AOAI_ENDPOINT`, `FOUNDRY_PROJECT_ENDPOINT`, and `LAW_WORKSPACE_ID` into `.env`. |
-| **Read-Only Connector Plane** | `CONNECTOR_TENANT_ID`, `CONNECTOR_CLIENT_ID`, `CONNECTOR_CLIENT_SECRET`, `CONNECTOR_SUBSCRIPTION_ID` | `connector/` (`config.py`, `auth_verifier.py`, `aispm`) | Populated automatically by `./infra/deploy_lab.sh`, or generated with `aispm init` for existing subscriptions. |
+| **Read-Only Connector Plane** | `CONNECTOR_TENANT_ID`, `CONNECTOR_CLIENT_ID`, `CONNECTOR_CLIENT_SECRET`, `CONNECTOR_CLIENT_SECRET_EXPIRES`, `CONNECTOR_SUBSCRIPTION_ID` | `connector/` (`config.py`, `auth_verifier.py`, `aispm`) | Populated automatically by `./infra/deploy_lab.sh`, or generated with `aispm init`. Tracks SP secret expiry without `DefaultAzureCredential`. |
+| **GCP Keyless WIF Plane** | `GCP_PROJECT_IDS`, `GCP_ORG_ID`, `GCP_WIF_AUDIENCE`, `GCP_READER_SA`, `GCP_AUTH_MODE` | `connector/collectors/gcp/` (`auth.py`, `identity.py`) | Exchanges Entra OIDC JWT via Google STS (`wif_entra`) to impersonate `sa-aispm-reader` with zero SA JSON keys. |
 | **Registry, Opt-In & Copilot** | `CONNECTOR_ENABLE_FOUNDRY_DATAPLANE`, `AISPM_EXTRA_AI_DOMAINS`, `AISPM_POLICY_FILE`, `REMEDIATION_LLM_API_KEY` | `connector/config.py`, `registry.py`, `remediation_copilot.py` | Optional Foundry data-plane opt-in (`0` by default), extra external AI domains, policy override path, and isolated Tier 2 key. |
 
 </details>

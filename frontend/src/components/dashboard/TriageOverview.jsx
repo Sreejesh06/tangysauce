@@ -11,6 +11,7 @@ import {
 import {
   describeWorkloadPlainly,
   formatResourceKind,
+  getWorkloadCloud,
   isRiskyWorkload,
   splitRiskyAndSafe,
   summarizeLogScopes,
@@ -28,21 +29,26 @@ const RISK_PILL = {
 function getScopeBadgeStyle(badge) {
   if (badge === 'OTel Spans') return 'border-[#529CCA]/25 bg-[#1E3244] text-[#529CCA]'
   if (badge === 'App / Console Logs') return 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]'
-  if (badge === 'VNet :443 Flow') return 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]'
-  if (badge === 'AzureDiagnostics') return 'border-[#529CCA]/25 bg-[#1B252E] text-[#529CCA]'
+  if (badge === 'VNet :443 Flow' || badge === 'VPC / Egress :443') {
+    return 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]'
+  }
+  if (badge === 'AzureDiagnostics' || badge === 'Cloud Audit') {
+    return 'border-[#529CCA]/25 bg-[#1B252E] text-[#529CCA]'
+  }
   return 'border-white/[0.08] bg-[#2A2A29] text-[#9B9A97]'
 }
 
 function getAuthPosture(w) {
+  const isGcp = getWorkloadCloud(w) === 'gcp'
   const roles = Array.isArray(w?.managed_identity_roles) ? w.managed_identity_roles : []
   if (roles.some((r) => r?.is_privileged)) {
-    return { label: 'Over-privileged MI', tone: 'text-[#FF7369]' }
+    return { label: isGcp ? 'Over-privileged SA' : 'Over-privileged MI', tone: 'text-[#FF7369]' }
   }
   if (roles.length > 0) {
-    return { label: 'Scoped MI', tone: 'text-[#4DAB9A]' }
+    return { label: isGcp ? 'Scoped SA' : 'Scoped MI', tone: 'text-[#4DAB9A]' }
   }
   if (w?.local_auth_enabled === true) {
-    return { label: 'Local API key', tone: 'text-[#F2C94C]' }
+    return { label: isGcp ? 'Unrestricted API key' : 'Local API key', tone: 'text-[#F2C94C]' }
   }
   return { label: 'Static / external key', tone: 'text-[#FFA344]' }
 }
@@ -84,9 +90,12 @@ const DRIFT_EVENT_PILL = {
 export default function TriageOverview({
   posture,
   drift = null,
+  cloudFilter = 'all',
+  onChangeCloudFilter,
   onOpenXray,
   onOpenBenchmarks,
   onOpenSurface,
+  onOpenGcpSurface,
 }) {
   const [scopeFilter, setScopeFilter] = useState('ALL')
 
@@ -168,9 +177,10 @@ export default function TriageOverview({
         ? matrix.filter((ctrl) => evaluateWorkloadControlCell(w, ctrl).status === 'NO LOGS').length
         : 0
 
+    const isGcp = getWorkloadCloud(w) === 'gcp'
     return (
       <tr
-        key={w.id}
+        key={`${isGcp ? 'gcp' : 'azure'}:${w.resource_type || ''}:${w.id}`}
         data-tour={dataTour}
         onClick={() => onOpenXray?.(w.id)}
         className="cursor-pointer border-b border-white/[0.06] transition hover:bg-[#252525]/70"
@@ -193,6 +203,15 @@ export default function TriageOverview({
           </div>
 
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span
+              className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
+                getWorkloadCloud(w) === 'gcp'
+                  ? 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]'
+                  : 'border-white/[0.10] bg-[#252525] text-[#9B9A97]'
+              }`}
+            >
+              {getWorkloadCloud(w) === 'gcp' ? 'GCP' : 'Azure'}
+            </span>
             <span className="font-sans text-[13px] font-semibold tracking-[-0.015em] text-[#F0F0EF]">
               {w.name}
             </span>
@@ -237,7 +256,7 @@ export default function TriageOverview({
           </div>
           {telemetryBlindspot && (
             <div className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-[#FF7369]/25 bg-[#3D2222] px-1.5 py-0.5 text-[10px] font-semibold text-[#FF7369]">
-              <EyeOff className="h-3 w-3" /> Telemetry OFF → VNet Caught
+              <EyeOff className="h-3 w-3" /> {isGcp ? 'Trace OFF → Egress Caught' : 'Telemetry OFF → VNet Caught'}
             </div>
           )}
         </td>
@@ -253,7 +272,7 @@ export default function TriageOverview({
                 {externalHosts[0]}:443
               </span>
             ) : (
-              <span className="text-[#4DAB9A]">Azure OpenAI only</span>
+              <span className="text-[#4DAB9A]">{isGcp ? 'Vertex / GCP only' : 'Azure OpenAI only'}</span>
             )}
           </div>
           <div className="mt-1 font-sans text-[11px] text-[#9B9A97] tabular-nums">
@@ -411,7 +430,7 @@ export default function TriageOverview({
             </div>
           </div>
           <p className="mt-4 border-t border-white/[0.06] pt-3 text-xs text-[#9B9A97] tabular-nums">
-            {blindspotCount} with App Insights OFF · {egressKb} KB egress
+            {blindspotCount} with telemetry OFF · {egressKb} KB egress
           </p>
         </div>
 
@@ -502,6 +521,57 @@ export default function TriageOverview({
         </div>
       )}
 
+      {/* Compact GCP Surface Strip when GCP discovery is active */}
+      {posture?.gcp_posture?.enabled && (
+        <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-[#E6E6E5]">GCP Control &amp; Surface:</span>
+            <button
+              type="button"
+              onClick={() => onOpenGcpSurface?.('vertex')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#529CCA]/40 hover:text-[#529CCA]"
+            >
+              Vertex: {posture.gcp_posture.vertex?.endpoints_count ?? 0} ep / {posture.gcp_posture.vertex?.models_count ?? 0} models
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenGcpSurface?.('discovery')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#9A6DD7]/40 hover:text-[#9A6DD7]"
+            >
+              Discovery: {posture.gcp_posture.discovery_engine?.engines_count ?? 0} eng / {posture.gcp_posture.discovery_engine?.data_stores_count ?? 0} stores
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenGcpSurface?.('serverless')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#4DAB9A]/40 hover:text-[#4DAB9A]"
+            >
+              Run/Fn: {(posture.gcp_posture.serverless?.cloud_run_count ?? 0) + (posture.gcp_posture.serverless?.cloud_functions_count ?? 0)}
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenGcpSurface?.('labels')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#FFA344]/40 hover:text-[#FFA344]"
+            >
+              Label Shadow: {posture.gcp_posture.tag_governance?.untagged_or_incomplete_count ?? 0}
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenGcpSurface?.('audit')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#529CCA]/40 hover:text-[#529CCA]"
+            >
+              Audit: {(posture.gcp_posture.audit_feed || []).length}
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenGcpSurface?.('ALL')}
+            className="font-semibold text-[#529CCA] hover:underline"
+          >
+            Inspect GCP Posture →
+          </button>
+        </div>
+      )}
+
       {/* Main Centerpiece: Categorized AI Use Cases — Risky vs. Non-Risky (Safe) Executive Table */}
       <section data-tour="triage-table" className="studio-card overflow-hidden rounded-2xl">
         <div data-tour="triage-header" className="space-y-3 px-4 py-4">
@@ -511,7 +581,7 @@ export default function TriageOverview({
                 Categorized AI Use Cases — Risky vs. Non-Risky (Safe)
               </h2>
               <p className="mt-0.5 text-xs text-[#9B9A97]">
-                Correlated live across ARM Resource Graph, OpenTelemetry GenAI traces, App/Console logs, and VNet port-443 flows.
+                Correlated live across ARM Resource Graph, GCP Cloud Asset Inventory, OpenTelemetry GenAI traces, App/Console logs, and port-443 egress flows.
               </p>
             </div>
 
@@ -562,31 +632,59 @@ export default function TriageOverview({
             </div>
           )}
 
-          <div className="studio-well inline-flex flex-wrap items-center gap-1 rounded-xl p-1">
-            {[
-              { key: 'ALL', label: `All Scopes (${workloads.length})` },
-              { key: 'RISKY', label: `Risky (${risky.length})` },
-              { key: 'SAFE', label: `Non-Risky & Guarded (${safeAndNative.length})` },
-              { key: 'AGENTS', label: `Agents (${agents.length})` },
-              { key: 'NON_AGENTS', label: `Non-Agents (${nonAgentAppCount})` },
-              { key: 'LOGS_SHADOW', label: `Caught via App / Network Logs (${shadowApps.length})` },
-            ].map((pill) => {
-              const active = scopeFilter === pill.key
-              return (
-                <button
-                  key={pill.key}
-                  type="button"
-                  onClick={() => setScopeFilter(pill.key)}
-                  className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition tabular-nums ${
-                    active
-                      ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
-                      : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                  }`}
-                >
-                  {pill.label}
-                </button>
-              )
-            })}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="studio-well inline-flex flex-wrap items-center gap-1 rounded-xl p-1">
+              {[
+                { key: 'ALL', label: `All Scopes (${workloads.length})` },
+                { key: 'RISKY', label: `Risky (${risky.length})` },
+                { key: 'SAFE', label: `Non-Risky & Guarded (${safeAndNative.length})` },
+                { key: 'AGENTS', label: `Agents (${agents.length})` },
+                { key: 'NON_AGENTS', label: `Non-Agents (${nonAgentAppCount})` },
+                { key: 'LOGS_SHADOW', label: `Caught via App / Network Logs (${shadowApps.length})` },
+              ].map((pill) => {
+                const active = scopeFilter === pill.key
+                return (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    onClick={() => setScopeFilter(pill.key)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition tabular-nums ${
+                      active
+                        ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
+                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {onChangeCloudFilter && (
+              <div className="studio-well inline-flex items-center gap-1 rounded-xl p-1">
+                {[
+                  { key: 'all', label: 'All Clouds' },
+                  { key: 'azure', label: 'Azure' },
+                  { key: 'gcp', label: 'GCP' },
+                ].map((c) => {
+                  const active = cloudFilter === c.key
+                  return (
+                    <button
+                      key={c.key}
+                      type="button"
+                      onClick={() => onChangeCloudFilter(c.key)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                        active
+                          ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
+                          : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                      }`}
+                    >
+                      {c.label}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
           </div>
         </div>
 
