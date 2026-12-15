@@ -46,6 +46,7 @@ def _build_gcp_mock_transport(
     *,
     granted_permissions: list[str] | None = None,
     deny_model_armor: bool = False,
+    enable_floor_setting: bool = True,
 ) -> tuple[httpx.MockTransport, list[tuple[str, str, dict[str, str]]]]:
     """Build deterministic REST transport covering CAI, Vertex AI, Discovery, Model Armor, Cloud Run, GKE, Logging, and IAM."""
     seen_requests: list[tuple[str, str, dict[str, str]]] = []
@@ -93,9 +94,10 @@ def _build_gcp_mock_transport(
                 },
             )
 
-        # Cloud Asset Inventory v1 searchAllResources (with pageToken pagination)
+        # Cloud Asset Inventory v1 searchAllResources (supports POST + X-HTTP-Method-Override: GET and GET)
         if "cloudasset.googleapis.com/v1/" in url and ":searchAllResources" in url:
-            page_token = request.url.params.get("pageToken", "")
+            body_json = json.loads(request.content.decode("utf-8") or "{}") if request.content else {}
+            page_token = str(body_json.get("pageToken") or request.url.params.get("pageToken", ""))
             if not page_token:
                 return httpx.Response(
                     200,
@@ -120,6 +122,26 @@ def _build_gcp_mock_transport(
                             "location": "us-central1",
                         }
                     ]
+                },
+            )
+
+        # Model Armor global floorSetting
+        if "modelarmor.googleapis.com/v1/" in url and url.endswith("/floorSetting"):
+            if deny_model_armor:
+                return httpx.Response(403, json={"error": {"message": "Permission modelarmor.floorSettings.get denied"}})
+            return httpx.Response(
+                200,
+                json={
+                    "name": f"projects/{FAKE_GCP_PROJECT}/locations/global/floorSetting",
+                    "enableFloorSettingEnforcement": enable_floor_setting,
+                    "integratedServices": ["AI_PLATFORM"],
+                    "aiPlatformFloorSetting": {
+                        "inspectAndBlock": enable_floor_setting,
+                        "enableCloudLogging": enable_floor_setting,
+                    },
+                    "filterConfig": {
+                        "piAndJailbreakFilterSettings": {"filterEnforcement": "ENABLED"},
+                    },
                 },
             )
 
@@ -170,7 +192,6 @@ def _build_gcp_mock_transport(
                             "predictRequestResponseLoggingConfig": {
                                 "enabled": True,
                                 "samplingRate": 1.0,
-                                "enableOtelLogging": True,
                                 "bigqueryDestination": {"outputUri": f"bq://{FAKE_GCP_PROJECT}.ai_logs.predictions"},
                             },
                             "privateServiceConnectConfig": {
@@ -383,12 +404,13 @@ def _build_gcp_mock_transport(
                         "entries": [
                             {
                                 "timestamp": "2026-12-12T09:10:00Z",
-                                "resource": {"type": "dns_query", "labels": {"target_name": "sub-ai-apps"}},
+                                "resource": {"type": "dns_query", "labels": {"target_name": "clouddns-zone"}},
                                 "jsonPayload": {
                                     "queryName": "api.groq.com.",
                                     "sourceIP": "10.128.0.15",
-                                    "vmInstanceName": "cr-shadow-groq",
-                                    "rdata": [{"rdata": "104.18.10.20"}],
+                                    "sourceNetwork": "vpc-ai",
+                                    "vmInstanceName": "329088982544.cr-shadow-groq",
+                                    "structuredRdata": [{"rvalue": "104.18.10.20", "type": "A", "class": "IN"}],
                                 },
                             }
                         ]
@@ -404,6 +426,7 @@ def _build_gcp_mock_transport(
                                 "timestamp": "2026-12-12T09:11:00Z",
                                 "resource": {"type": "gce_subnetwork", "labels": {"subnetwork_name": "sub-ai-apps"}},
                                 "jsonPayload": {
+                                    "reporter": "SRC",
                                     "connection": {
                                         "src_ip": "10.128.0.15",
                                         "dest_ip": "104.18.10.20",
@@ -411,8 +434,8 @@ def _build_gcp_mock_transport(
                                         "protocol": 6,
                                     },
                                     "bytes_sent": 4096,
-                                    "bytes_received": 8192,
-                                    "src_vpc": {"subnetwork_name": "sub-ai-apps"},
+                                    "packets_sent": 12,
+                                    "src_vpc": {"subnetwork_name": "sub-ai-apps", "vpc_name": "vpc-ai"},
                                     "src_instance": {"vm_name": "cr-shadow-groq"},
                                 },
                             }
@@ -817,3 +840,654 @@ def test_cli_platform_gcp_and_azure_default(tmp_path, monkeypatch, capsys):
     bom_out = json.loads(capsys.readouterr().out)
     assert bom_out["specVersion"] == "1.7"
     assert bom_out["metadata"]["component"]["bom-ref"] == f"gcp-project:{FAKE_GCP_PROJECT}"
+
+
+def test_gcp_cloud_dns_and_vpc_flow_official_schemas_and_no_false_shadow_443():
+    from collectors.gcp_network_miner import mine_gcp_network_flows
+
+    seen_filters: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "logging.googleapis.com/v2/entries:list" in url:
+            body = json.loads(request.content.decode("utf-8") or "{}")
+            flt = str(body.get("filter") or "")
+            seen_filters.append(flt)
+            if 'resource.type="dns_query"' in flt:
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "timestamp": "2026-12-12T09:10:00Z",
+                                "resource": {"type": "dns_query", "labels": {"target_name": "corp-dns-zone"}},
+                                "jsonPayload": {
+                                    "queryName": "api.openai.com.",
+                                    "sourceIP": "10.0.1.10",
+                                    "sourceNetwork": "vpc-prod",
+                                    "vmInstanceName": "9876543210.vm-ai-proxy",
+                                    "structuredRdata": [{"rvalue": "198.51.100.44", "type": "A"}],
+                                },
+                            },
+                            {
+                                "timestamp": "2026-12-12T09:10:05Z",
+                                "resource": {"type": "dns_query", "labels": {"target_name": "corp-dns-zone"}},
+                                "jsonPayload": {
+                                    "queryName": "api.anthropic.com.",
+                                    "sourceIP": "10.0.1.11",
+                                    "sourceNetwork": "vpc-prod",
+                                    "vmInstanceName": "11223344.vm-claude-client",
+                                    "rdata": "203.0.113.10, 203.0.113.11",
+                                },
+                            },
+                        ]
+                    },
+                )
+            if "vpc_flow_logs_config" in flt:
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "timestamp": "2026-12-12T09:11:00Z",
+                                "resource": {"type": "vpc_flow_logs_config", "labels": {"subnetwork_name": "sub-gke"}},
+                                "jsonPayload": {
+                                    "reporter": "SRC",
+                                    "connection": {
+                                        "src_ip": "10.0.2.5",
+                                        "dest_ip": "198.51.100.44",
+                                        "dest_port": 443,
+                                    },
+                                    "bytes_sent": 2048,
+                                    "packets_sent": 5,
+                                    "src_vpc": {"subnetwork_name": "sub-gke", "vpc_name": "vpc-prod"},
+                                    "src_gke_details": {
+                                        "cluster": {"cluster_name": "gke-gpu-cluster"},
+                                        "pod": {"pod_name": "agent-pod-0", "pod_namespace": "ai"},
+                                        "service": {"service_name": "agent-svc"},
+                                    },
+                                },
+                            },
+                            {
+                                "timestamp": "2026-12-12T09:12:00Z",
+                                "resource": {"type": "gce_subnetwork", "labels": {"subnetwork_name": "sub-web"}},
+                                "jsonPayload": {
+                                    "reporter": "SRC",
+                                    "connection": {
+                                        "src_ip": "10.0.3.9",
+                                        "dest_ip": "93.184.216.34",
+                                        "dest_port": 443,
+                                    },
+                                    "bytes_sent": 1024,
+                                    "packets_sent": 3,
+                                    "src_instance": {"vm_name": "web-apt-updater"},
+                                },
+                            },
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"entries": []})
+        return httpx.Response(404, json={})
+
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, access_token="tok")
+    with GCPHttpClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        res = mine_gcp_network_flows(cfg, client=client)
+
+    dns_flt = next(f for f in seen_filters if 'resource.type="dns_query"' in f)
+    assert "jsonPayload.queryName:" in dns_flt
+    vpc_flt = next(f for f in seen_filters if "vpc_flow_logs_config" in f)
+    assert 'jsonPayload.reporter="SRC"' in vpc_flt
+    assert "jsonPayload.connection.dest_port=443" in vpc_flt
+
+    dns_by_hint = {r.workload_hint: r for r in res["dns_flows"]}
+    assert "vm-ai-proxy" in dns_by_hint
+    assert dns_by_hint["vm-ai-proxy"].dns_zone == "corp-dns-zone"
+    assert dns_by_hint["vm-ai-proxy"].vpc_network == "vpc-prod"
+    assert dns_by_hint["vm-ai-proxy"].src_subnet == ""
+    assert "vm-claude-client" in dns_by_hint
+    assert dns_by_hint["vm-claude-client"].dst_ip == "203.0.113.10"
+
+    # Generic unresolved 443 traffic must NOT be marked external AI or leak "external-443"
+    web_flows = res["egress_by_workload"]["web-apt-updater"]
+    assert web_flows[0].is_external_ai is False
+    assert web_flows[0].tls_sni == ""
+    assert web_flows[0].bytes_rx == 0
+
+    # GKE source attribution via src_gke_details + DNS-correlated IP -> api.openai.com
+    gke_flows = res["egress_by_workload"]["gke-gpu-cluster"]
+    assert gke_flows[0].is_external_ai is True
+    assert gke_flows[0].tls_sni == "api.openai.com"
+    assert gke_flows[0].bytes_tx == 2048
+    assert gke_flows[0].flow_count == 5
+    assert "agent-svc" in res["egress_by_workload"]
+
+
+def test_gcp_logging_split_queries_dedupe_nested_otel_and_folder_scope():
+    from collectors.gcp_log_miner import mine_gcp_logs
+
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "logging.googleapis.com/v2/entries:list" in str(request.url):
+            body = json.loads(request.content.decode("utf-8") or "{}")
+            seen_bodies.append(body)
+            flt = str(body.get("filter") or "")
+            if "cloudaudit.googleapis.com" in flt:
+                return httpx.Response(200, json={"entries": []})
+            return httpx.Response(
+                200,
+                json={
+                    "entries": [
+                        {
+                            "insertId": "ins-nested-1",
+                            "timestamp": "2026-12-12T09:01:00Z",
+                            "logName": "projects/p/logs/otel",
+                            "trace": "projects/p/traces/tr-nested",
+                            "spanId": "sp-1",
+                            "resource": {"type": "cloud_run_revision", "labels": {"service_name": "cr-nested"}},
+                            "jsonPayload": {
+                                "gen_ai": {
+                                    "operation": {"name": "invoke_agent"},
+                                    "system": "gcp.vertex.ai",
+                                    "agent": {"name": "RouterAgent"},
+                                    "request": {"model": "gemini-2.5-flash"},
+                                    "usage": {"input_tokens": 90, "output_tokens": 30},
+                                }
+                            },
+                        },
+                        {
+                            "insertId": "ins-http-1",
+                            "timestamp": "2026-12-12T09:02:00Z",
+                            "logName": "projects/p/logs/run.googleapis.com%2Frequests",
+                            "resource": {"type": "cloud_run_revision", "labels": {"service_name": "cr-http-shadow"}},
+                            "httpRequest": {"requestUrl": "https://api.openai.com/v1/chat/completions"},
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404, json={})
+
+    cfg = GCPConnectorConfig(
+        project_id=FAKE_GCP_PROJECT,
+        folder_id="123456789",
+        scope_mode="folder",
+        access_token="tok",
+    )
+    with GCPHttpClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        res = mine_gcp_logs(cfg, client=client)
+
+    assert all(b["resourceNames"] == ["folders/123456789"] for b in seen_bodies)
+    assert all("OR textPayload:*" not in str(b.get("filter", "")) for b in seen_bodies)
+    # Deduped by (insertId, timestamp, logName) across split queries
+    assert len(res["traces_by_workload"]["cr-nested"]) == 1
+    sp = res["traces_by_workload"]["cr-nested"][0].spans[0]
+    assert sp.operation == "invoke_agent"
+    assert sp.provider == "gcp.vertex.ai"
+    assert sp.agent_name == "RouterAgent"
+    assert sp.tokens_in == 90
+    assert len(res["shadow_http_hits"]["cr-http-shadow"]) == 1
+    assert res["shadow_http_hits"]["cr-http-shadow"][0]["domain"] == "api.openai.com"
+
+
+def test_gcp_discovery_multi_regions_floor_setting_vertex_schemas_cloud_run_and_cai():
+    from analyzer.benchmark_engine import build_posture_summary
+    from analyzer.gcp_correlator import _match_key, correlate_gcp_inventory
+    from analyzer.remediation_copilot import synthesize_assisted_remediation
+    from collectors.gcp_discovery import discover_gcp_control_plane
+    from models import AssistedRemediationRequest
+    from normalizer import normalize_posture
+    from registry import GCP_DISCOVERED_ASSET_TYPES
+
+    # NEW-1: modelarmor.googleapis.com/Template must NOT be in CAI assetTypes
+    assert "modelarmor.googleapis.com/Template" not in GCP_DISCOVERED_ASSET_TYPES
+    assert "run.googleapis.com/Job" in GCP_DISCOVERED_ASSET_TYPES
+    assert "cloudfunctions.googleapis.com/Function" in GCP_DISCOVERED_ASSET_TYPES
+
+    # BUG-10: _match_key must never prefix-collide "app" with "app-billing"
+    mapping = {"app": ["v1"], "app-billing": ["v2"], "projects/p/locations/us/services/svc": ["v3"]}
+    assert _match_key("app", mapping) == ["v1"]
+    assert _match_key("svc", mapping) == ["v3"]
+
+    seen_urls: list[tuple[str, str, dict[str, str], str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = request.content.decode("utf-8") if request.content else ""
+        seen_urls.append((request.method, url, dict(request.headers), body))
+
+        if ":getIamPolicy" in url:
+            return httpx.Response(200, json={"bindings": []})
+
+        if "cloudasset.googleapis.com/v1/" in url and ":searchAllResources" in url:
+            assert request.method == "POST"
+            assert request.headers.get("x-http-method-override") == "GET"
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "name": "//run.googleapis.com/projects/123456/locations/us-central1/jobs/job-rag-ingest",
+                            "assetType": "run.googleapis.com/Job",
+                            "project": "projects/123456",
+                            "location": "us-central1",
+                            "labels": {"workload": "rag-ingest"},
+                        },
+                        {
+                            "name": "//cloudfunctions.googleapis.com/projects/proj-a/locations/us-central1/functions/fn-llm-hook",
+                            "assetType": "cloudfunctions.googleapis.com/Function",
+                            "project": "projects/999",
+                            "location": "us-central1",
+                            "labels": {"ai-workload": "true"},
+                        },
+                        {
+                            "name": "//aiplatform.googleapis.com/projects/proj-a/locations/us-central1/customJobs/cj-finetune",
+                            "assetType": "aiplatform.googleapis.com/CustomJob",
+                            "project": "projects/999",
+                            "location": "us-central1",
+                        },
+                        {
+                            "name": "//compute.googleapis.com/projects/proj-a/zones/us-central1-a/instances/vm-gpu-vllm",
+                            "assetType": "compute.googleapis.com/Instance",
+                            "project": "projects/999",
+                            "location": "us-central1-a",
+                            "additionalAttributes": {"guestAccelerators": [{"acceleratorType": "nvidia-l4"}]},
+                        },
+                        {
+                            "name": "//compute.googleapis.com/projects/proj-a/zones/us-central1-a/instances/vm-plain-bastion",
+                            "assetType": "compute.googleapis.com/Instance",
+                            "project": "projects/999",
+                            "location": "us-central1-a",
+                        },
+                        {
+                            "name": "//apigateway.googleapis.com/projects/proj-a/locations/us-central1/gateways/gw-ai",
+                            "assetType": "apigateway.googleapis.com/Gateway",
+                            "project": "projects/999",
+                            "location": "us-central1",
+                        },
+                        {
+                            "name": "//aiplatform.googleapis.com/projects/proj-a/locations/asia-southeast1/endpoints/ep-out-of-region",
+                            "assetType": "aiplatform.googleapis.com/Endpoint",
+                            "project": "projects/999",
+                            "location": "asia-southeast1",
+                        },
+                    ]
+                },
+            )
+
+        # Model Armor floorSetting disabled everywhere -> standalone templates must NOT be credited
+        if "modelarmor.googleapis.com/v1/" in url and url.endswith("/floorSetting"):
+            return httpx.Response(200, json={"name": url, "enableFloorSettingEnforcement": False})
+
+        if "modelarmor." in url and url.endswith("/templates"):
+            return httpx.Response(
+                200,
+                json={
+                    "templates": [
+                        {
+                            "name": "projects/proj-a/locations/us-central1/templates/ma-unused",
+                            "filterConfig": {"piAndJailbreakFilterSettings": {"filterEnforcement": "ENABLED"}},
+                        },
+                        {
+                            "name": "projects/proj-a/locations/us-central1/templates/ma-bound",
+                            "filterConfig": {"piAndJailbreakFilterSettings": {"filterEnforcement": "ENABLED"}},
+                        },
+                    ]
+                },
+            )
+
+        if "discoveryengine.googleapis.com" in url and url.endswith("/engines"):
+            if "/locations/us/" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "engines": [
+                            {
+                                "name": "projects/proj-a/locations/us/collections/default_collection/engines/de-empty-ds",
+                                "displayName": "de-empty-ds",
+                                "solutionType": "SOLUTION_TYPE_SEARCH",
+                                "dataStoreIds": [],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"engines": []})
+
+        if "discoveryengine.googleapis.com" in url and url.endswith("/dataStores"):
+            if "/locations/us/" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "dataStores": [
+                            {
+                                "name": "projects/proj-a/locations/us/collections/default_collection/dataStores/ds-unrelated",
+                                "displayName": "ds-unrelated",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"dataStores": []})
+
+        if "/reasoningEngines" in url and "us-central1-aiplatform" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "reasoningEngines": [
+                        {
+                            "name": "projects/proj-a/locations/us-central1/reasoningEngines/re-shared-sa",
+                            "displayName": "re-shared-sa",
+                            "labels": {"model_armor_template": "ma-bound"},
+                            "spec": {
+                                "agentFramework": "google-adk",
+                                "sourceCodeSpec": {
+                                    "developerConnectSource": {
+                                        "config": {
+                                            "gitRepositoryLink": "projects/proj-a/locations/us-central1/connections/gh/gitRepositoryLink/org-repo",
+                                            "dir": "agent",
+                                            "revision": "main",
+                                        }
+                                    },
+                                    "pythonSpec": {"version": "3.12"},
+                                },
+                                "containerSpec": {"imageUri": "us-docker.pkg.dev/proj-a/repo/re:v1"},
+                            },
+                        }
+                    ]
+                },
+            )
+
+        if "/endpoints" in url and "us-central1-aiplatform" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "endpoints": [
+                        {
+                            "name": "projects/proj-a/locations/us-central1/endpoints/ep-ded",
+                            "displayName": "ep-ded",
+                            "enablePrivateServiceConnect": True,
+                            "dedicatedEndpointEnabled": True,
+                            "dedicatedEndpointDns": "https://ep-ded.us-central1-123.prediction.vertexai.goog",
+                            "genAiAdvancedFeaturesConfig": {"ragConfig": {"enableGroundedness": True}},
+                            "deployedModels": [{"id": "1", "displayName": "gemini-2.5-pro", "model": "gemini-2.5-pro"}],
+                            "predictRequestResponseLoggingConfig": {"enabled": True, "samplingRate": 0.5},
+                        }
+                    ]
+                },
+            )
+
+        if "run.googleapis.com/v2/" in url and "us-central1/services" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "services": [
+                        {
+                            "name": "projects/proj-a/locations/us-central1/services/cr-public-unauth",
+                            "uri": "https://cr-public-unauth.a.run.app",
+                            "urls": ["https://cr-public-unauth.a.run.app"],
+                            "ingress": "INGRESS_TRAFFIC_ALL",
+                            "invokerIamDisabled": True,
+                            "labels": {"ai-workload": "true"},
+                            "template": {
+                                "containers": [{"image": "nginx:1.27", "env": [{"name": "GEMINI_MODEL", "value": "gemini-2.5-flash"}]}]
+                            },
+                        }
+                    ]
+                },
+            )
+
+        if "container.googleapis.com/v1/" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "clusters": [
+                        {
+                            "name": "gke-zonal-gpu",
+                            "location": "us-central1-a",
+                            "nodePools": [
+                                {
+                                    "name": "gpu-pool",
+                                    "config": {"accelerators": [{"acceleratorType": "nvidia-h100", "acceleratorCount": "2"}]},
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+
+        return httpx.Response(200, json={})
+
+    cfg = GCPConnectorConfig(
+        project_id="proj-a",
+        locations=("global", "us-central1", "europe-west4"),
+        access_token="tok",
+    )
+    with GCPHttpClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        cp = discover_gcp_control_plane(cfg, client=client)
+
+    # Regional endpoints never called with global/us/eu; Discovery Engine uses global, us, eu only
+    de_urls = [u for _, u, _, _ in seen_urls if "discoveryengine.googleapis.com" in u]
+    assert any("https://us-discoveryengine.googleapis.com/v1/projects/proj-a/locations/us/" in u for u in de_urls)
+    assert any("https://eu-discoveryengine.googleapis.com/v1/projects/proj-a/locations/eu/" in u for u in de_urls)
+    assert not any("us-central1" in u for u in de_urls)
+    assert not any("global-aiplatform.googleapis.com" in u for _, u, _, _ in seen_urls)
+    assert not any("modelarmor.global.rep.googleapis.com" in u for _, u, _, _ in seen_urls)
+    assert any("modelarmor.googleapis.com/v1/projects/proj-a/locations/global/floorSetting" in u for _, u, _, _ in seen_urls)
+    assert any("/locations/-/clusters" in u for _, u, _, _ in seen_urls)
+
+    workloads = correlate_gcp_inventory(cp, {}, {})
+    by_name = {w.name: w for w in workloads}
+
+    # Discovery Engine with empty dataStoreIds must attach 0 DataStores
+    assert by_name["de-empty-ds"].raw_evidence["gcp_resource"]["data_stores"] == []
+    # Model Armor disabled floorSetting & unbound -> NOT credited on ep-ded or cr-public-unauth
+    assert by_name["ep-ded"].raw_evidence["gcp_resource"]["model_armor_templates"] == []
+    assert by_name["cr-public-unauth"].raw_evidence["gcp_resource"]["model_armor_templates"] == []
+    # Explicit template binding -> credited on re-shared-sa
+    assert by_name["re-shared-sa"].raw_evidence["gcp_resource"]["model_armor_templates"] == ["ma-bound"]
+    # ReasoningEngine without traces/audit is NOT masked by `or True`
+    assert by_name["re-shared-sa"].app_insights_enabled is False
+    # Vertex Endpoint dedicated DNS & top-level enablePrivateServiceConnect
+    assert by_name["ep-ded"].raw_evidence["gcp_resource"]["psc_enabled"] is True
+    assert "prediction.vertexai.goog" in by_name["ep-ded"].raw_evidence["gcp_resource"]["dedicated_endpoint_dns"]
+    # CAI resources consumed and plain VM excluded
+    assert "job-rag-ingest" in by_name
+    assert "fn-llm-hook" in by_name
+    assert "cj-finetune" in by_name
+    assert "vm-gpu-vllm" in by_name
+    assert "ep-out-of-region" in by_name
+    assert "vm-plain-bastion" not in by_name
+    assert "gke-zonal-gpu" in by_name
+
+    # Benchmark Engine & Copilot emit gcloud CLI + GCP findings (zero az CLI)
+    ident = verify_gcp_readonly_access(cfg, client=GCPHttpClient(cfg, transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"permissions": list(GCP_REQUIRED_READ_PERMISSIONS)}))))
+    summary = build_posture_summary(cfg, ident, workloads, arm_data=cp)
+    sum_by_name = {w.name: w for w in summary.workloads}
+
+    re_rules = {f.rule_id: f for f in sum_by_name["re-shared-sa"].findings}
+    assert "R4-SHARED-SERVICE-AGENT" in re_rules
+    assert "R9-DARK-AI-BLINDSPOT" in re_rules
+    assert re_rules["R4-SHARED-SERVICE-AGENT"].remediation_kind == "GCLOUD_CLI"
+    assert "gcloud " in re_rules["R4-SHARED-SERVICE-AGENT"].remediation_cli
+
+    cr_rules = {f.rule_id: f for f in sum_by_name["cr-public-unauth"].findings}
+    assert "R4-DEFAULT-SERVICE-ACCOUNT" in cr_rules
+    assert "R4-UNAUTHENTICATED-INGRESS" in cr_rules
+    assert not any("az " in f.remediation_cli for w in summary.workloads for f in w.findings)
+
+    copilot_resp = synthesize_assisted_remediation(summary, AssistedRemediationRequest(workload_id=sum_by_name["cr-public-unauth"].id))
+    assert "gcloud " in copilot_resp.azure_cli
+    assert "resource " in copilot_resp.bicep_patch
+
+    assets = normalize_posture(summary, arm_data=cp, platform="gcp")
+    assets_by_name = {a.name: a for a in assets}
+    assert "C06" in assets_by_name["re-shared-sa"].collected_by
+    assert "R02" in assets_by_name["re-shared-sa"].collected_by
+    assert "O07" in assets_by_name["ep-ded"].collected_by
+    assert assets_by_name["ep-ded"].field_evidence["models"].confidence == "high"
+    assert "C06" not in assets_by_name["ep-ded"].collected_by
+    assert assets_by_name["cr-public-unauth"].exposure == "public_endpoint"
+
+
+def test_gcp_adc_no_false_iam_match_and_tf_id_precedence(tmp_path):
+    # NEW-2: ADC with quota_project_id must NOT match project service account bindings
+    adc_file = tmp_path / "adc.json"
+    adc_file.write_text(
+        json.dumps(
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+                "quota_project_id": FAKE_GCP_PROJECT,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, credentials_path=str(adc_file))
+    transport, _ = _build_gcp_mock_transport()
+    with GCPHttpClient(cfg, transport=transport) as client:
+        ident = verify_gcp_readonly_access(cfg, client=client)
+    assert ident.client_id == "authorized-user-adc"
+    assert not any(r.get("role_name") == "roles/aiplatform.admin" for r in ident.assigned_roles)
+
+    # NEW-5: Terraform ID precedence over display_name & expanded resource aliases
+    infra = tmp_path / "infra"
+    infra.mkdir()
+    (infra / "gcp.tf").write_text(
+        "\n".join(
+            [
+                'resource "google_discovery_engine_chat_engine" "chat" {',
+                '  display_name = "Support Bot"',
+                '  engine_id    = "de-support-assistant"',
+                "}",
+                'resource "google_cloud_run_v2_job" "ingest" {',
+                '  name = "job-rag-ingest"',
+                '  template {',
+                '    template {',
+                '      containers { name = "worker-ctr" }',
+                "    }",
+                "  }",
+                "}",
+                'resource "google_cloudfunctions2_function" "fn" {',
+                '  name = "fn-llm-hook"',
+                "}",
+                'resource "google_compute_instance" "gpu_vm" {',
+                '  name = "vm-gpu-vllm"',
+                "}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    decls = discover_iac_declarations(root_dir=tmp_path)
+    assert "de-support-assistant" in decls
+    assert decls["de-support-assistant"]["resource_type"] == "discoveryengine.googleapis.com/engine"
+    assert "job-rag-ingest" in decls
+    assert decls["job-rag-ingest"]["resource_type"] == "run.googleapis.com/job"
+    assert "fn-llm-hook" in decls
+    assert "vm-gpu-vllm" in decls
+
+
+def test_gcp_fastapi_endpoints_and_500_workload_scale_benchmark(tmp_path, monkeypatch):
+    import time
+    from fastapi.testclient import TestClient
+    import main as main_mod
+    from analyzer.gcp_correlator import correlate_gcp_inventory
+    from analyzer.benchmark_engine import build_posture_summary
+    from history_store import ScanHistoryStore
+    from normalizer import normalize_posture
+
+    transport, _ = _build_gcp_mock_transport()
+    monkeypatch.setenv("AISPM_PLATFORM", "gcp")
+    monkeypatch.setenv("GCP_PROJECT_ID", FAKE_GCP_PROJECT)
+    monkeypatch.setenv("GCP_ACCESS_TOKEN", "mock-api-token")
+
+    orig_http_init = GCPHttpClient.__init__
+
+    def _patched_http_init(self, cfg, **kwargs):
+        kwargs.setdefault("transport", transport)
+        orig_http_init(self, cfg, **kwargs)
+
+    monkeypatch.setattr(GCPHttpClient, "__init__", _patched_http_init)
+    monkeypatch.setattr(main_mod, "_live_posture", None)
+    monkeypatch.setattr(main_mod, "_last_arm_data", None)
+    monkeypatch.setattr(main_mod, "_last_platform", None)
+
+    hist = ScanHistoryStore(db_path=tmp_path / "gcp_api_hist.sqlite3", max_history=10)
+    reg = AIRegistryStore(db_path=tmp_path / "gcp_api_reg.sqlite3")
+    main_mod.app.state.history_store = hist
+    main_mod.app.state.registry_store = reg
+    try:
+        with TestClient(main_mod.app) as client:
+            h = client.get("/api/health")
+            assert h.status_code == 200
+            assert h.json() == {"status": "ok", "scanned": False, "platform": "gcp"}
+
+            ident = client.get("/api/identity")
+            assert ident.status_code == 200
+            assert ident.json()["is_least_privilege_reader"] is True
+
+            scan = client.post("/api/scan")
+            assert scan.status_code == 200
+            assert scan.json()["subscription_id"] == FAKE_GCP_PROJECT
+
+            assets = client.get("/api/assets")
+            assert assets.status_code == 200
+            assert all(a["platform"] == "gcp" for a in assets.json())
+
+            passports = client.get("/api/passports")
+            assert passports.status_code == 200
+            assert len(passports.json()) >= 5
+
+            aibom = client.get("/api/aibom")
+            assert aibom.status_code == 200
+            assert aibom.json()["specVersion"] == "1.7"
+
+            reg_res = client.get("/api/registry")
+            assert reg_res.status_code == 200
+            assert reg_res.json()["summary"]["total"] >= 5
+
+            caps = client.get("/api/capabilities")
+            assert caps.status_code == 200
+            assert caps.json()["platform"] == "gcp"
+    finally:
+        main_mod.app.state.history_store = None
+        main_mod.app.state.registry_store = None
+
+    # 500-workload scale benchmark
+    n = 500
+    cp_scale = {
+        "platform": "gcp",
+        "project_id": FAKE_GCP_PROJECT,
+        "cloud_run_services": [
+            {
+                "id": f"projects/{FAKE_GCP_PROJECT}/locations/us-central1/services/svc-{i:03d}",
+                "name": f"svc-{i:03d}",
+                "project_id": FAKE_GCP_PROJECT,
+                "location": "us-central1",
+                "resource_type": "run.googleapis.com/Service",
+                "uri": f"https://svc-{i:03d}.a.run.app",
+                "ingress": "INGRESS_TRAFFIC_ALL",
+                "env_var_names": ["VERTEX_MODEL"],
+                "has_otel_env": True,
+                "labels": {"ai-workload": "true"},
+            }
+            for i in range(n)
+        ],
+    }
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, access_token="tok")
+    ident_scale = verify_gcp_readonly_access(cfg, client=GCPHttpClient(cfg, transport=transport))
+
+    t0 = time.perf_counter()
+    wls = correlate_gcp_inventory(cp_scale, {}, {})
+    assert len(wls) == n
+    summary_scale = build_posture_summary(cfg, ident_scale, wls, arm_data=cp_scale)
+    assets_scale = normalize_posture(summary_scale, arm_data=cp_scale, platform="gcp", root_dir=tmp_path)
+    passports_scale = build_passports(summary_scale, assets_scale)
+    bom_scale = build_cyclonedx_aibom(summary_scale, assets_scale, passports_scale)
+    elapsed = time.perf_counter() - t0
+
+    assert len(assets_scale) == n
+    assert len(passports_scale) == n
+    assert len(bom_scale["dependencies"]) == n + 1
+    CommonAssetRecord.model_validate(assets_scale[0].model_dump())
+    CommonAssetRecord.model_validate(assets_scale[-1].model_dump())
+    assert elapsed < 5.0

@@ -34,19 +34,39 @@ _BICEP_NAME_RE = re.compile(r"^\s*name\s*:\s*'([^']+)'")
 _TF_RESOURCE_HEADER_RE = re.compile(
     r'^\s*resource\s+"([^"]+)"\s+"([A-Za-z_][A-Za-z0-9_-]*)"\s*\{'
 )
-_TF_NAME_RE = re.compile(
-    r'^\s*(?:name|display_name|service_id|engine_id|data_store_id|template_id|cluster_id)\s*=\s*"([^"]+)"'
+_TF_ATTR_NAME_RE = re.compile(
+    r'^\s*(name|display_name|service_id|engine_id|data_store_id|template_id|cluster_id|gateway_id|instance_id|function_id)\s*=\s*"([^"]+)"'
+)
+_TF_ID_PREFERENCE: tuple[str, ...] = (
+    "name",
+    "service_id",
+    "engine_id",
+    "data_store_id",
+    "template_id",
+    "cluster_id",
+    "gateway_id",
+    "instance_id",
+    "function_id",
+    "display_name",
 )
 _TF_TYPE_ALIASES: dict[str, str] = {
     "google_cloud_run_v2_service": "run.googleapis.com/service",
     "google_cloud_run_service": "run.googleapis.com/service",
+    "google_cloud_run_v2_job": "run.googleapis.com/job",
+    "google_cloudfunctions2_function": "cloudfunctions.googleapis.com/function",
+    "google_cloudfunctions_function": "cloudfunctions.googleapis.com/cloudfunction",
     "google_vertex_ai_reasoning_engine": "aiplatform.googleapis.com/reasoningengine",
     "google_vertex_ai_endpoint": "aiplatform.googleapis.com/endpoint",
+    "google_vertex_ai_index_endpoint": "aiplatform.googleapis.com/indexendpoint",
     "google_container_cluster": "container.googleapis.com/cluster",
+    "google_compute_instance": "compute.googleapis.com/instance",
     "google_discovery_engine_search_engine": "discoveryengine.googleapis.com/engine",
     "google_discovery_engine_chat_engine": "discoveryengine.googleapis.com/engine",
     "google_discovery_engine_data_store": "discoveryengine.googleapis.com/datastore",
     "google_model_armor_template": "modelarmor.googleapis.com/template",
+    "google_apigateway_gateway": "apigateway.googleapis.com/gateway",
+    "google_apigateway_api": "apigateway.googleapis.com/api",
+    "google_apigee_organization": "apigee.googleapis.com/organization",
 }
 
 _FALLBACK_OWNER_TAG_KEYS = ("owner", "Owner", "contact", "createdBy", "maintainer")
@@ -184,24 +204,26 @@ def _parse_tf_file(tf_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
         start_line = i + 1
 
         brace_depth = line.count("{") - line.count("}")
-        block_lines = [line]
+        attrs_found: dict[str, str] = {}
         j = i + 1
         while j < len(lines) and brace_depth > 0:
             nxt = lines[j]
-            block_lines.append(nxt)
+            if brace_depth == 1:
+                nm = _TF_ATTR_NAME_RE.match(nxt)
+                if nm:
+                    attrs_found[nm.group(1)] = nm.group(2)
             brace_depth += nxt.count("{") - nxt.count("}")
             j += 1
 
         template_name = ""
-        for blk_line in block_lines[1:]:
-            nm = _TF_NAME_RE.match(blk_line)
-            if nm:
-                template_name = nm.group(1)
+        for pref_key in _TF_ID_PREFERENCE:
+            if attrs_found.get(pref_key):
+                template_name = attrs_found[pref_key]
                 break
 
         if template_name:
             canonical_rt = _TF_TYPE_ALIASES.get(tf_type.lower(), tf_type.lower())
-            declarations[template_name] = {
+            decl_entry = {
                 "symbol": symbol,
                 "resource_type": canonical_rt,
                 "tf_type": tf_type.lower(),
@@ -210,6 +232,10 @@ def _parse_tf_file(tf_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
                 "source": f"{rel_path}:{start_line}",
                 "bicep_file": rel_path,
             }
+            declarations[template_name] = decl_entry
+            disp = attrs_found.get("display_name")
+            if disp and disp != template_name and disp not in declarations:
+                declarations[disp] = decl_entry
 
         i = max(j, i + 1)
 

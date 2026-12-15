@@ -275,6 +275,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     _apply_env_file(args.env_file)
+    platform = getattr(args, "platform", "azure")
+    os.environ["AISPM_PLATFORM"] = "gcp" if platform == "gcp" else "azure"
     import uvicorn
 
     if args.open_browser:
@@ -421,10 +423,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print package version and exit",
     )
+    default_platform = "gcp" if os.getenv("AISPM_PLATFORM", "").strip().lower() == "gcp" else "azure"
     parser.add_argument(
         "--platform",
         choices=["azure", "gcp"],
-        default="azure",
+        default=default_platform,
         help="Target cloud provider adapter (default: azure)",
     )
 
@@ -470,6 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
         "serve",
         help="Start the FastAPI connector & bundled Governance Studio UI",
     )
+    p_serve.add_argument("--platform", choices=["azure", "gcp"], default=argparse.SUPPRESS)
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     p_serve.add_argument("--env-file", default=None, help="Optional .env file path")

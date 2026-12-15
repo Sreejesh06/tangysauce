@@ -71,6 +71,18 @@ _FRAMEWORK_PIECES: list[dict[str, str]] = [
     {"id": "P9", "name": "posture_drift_and_advisory_remediation", "description": "Scan-to-scan drift detection and advisory CLI/Bicep/guardrail synthesis"},
 ]
 
+_GCP_FRAMEWORK_PIECES: list[dict[str, str]] = [
+    {"id": "P1", "name": "auth_and_least_privilege_identity", "description": "Read-only GCP identity verification via projects.testIamPermissions with data_actions=[]"},
+    {"id": "P2", "name": "asset_and_workload_discovery", "description": "Cloud Asset Inventory plus direct Vertex AI, Discovery Engine, Model Armor, Cloud Run, and GKE discovery"},
+    {"id": "P3", "name": "runtime_telemetry_and_otel_tracing", "description": "Cloud Logging v2 OpenTelemetry GenAI span and multi-agent handoff reconstruction"},
+    {"id": "P4", "name": "network_and_shadow_egress_detection", "description": "Cloud DNS query logs, VPC Flow Logs, and NETFLOW_EGRESS shadow AI correlation"},
+    {"id": "P5", "name": "iac_and_registry_validation", "description": "Terraform HCL/manifest IaC validation and 72-hour ownership SLA registry"},
+    {"id": "P6", "name": "common_asset_normalization_and_redaction", "description": "34-field Common Asset Model normalization with central secret/prompt redaction"},
+    {"id": "P7", "name": "ai_passport_and_aibom_generation", "description": "11-section AI Passport classification and CycloneDX 1.7 AI-BOM export"},
+    {"id": "P8", "name": "policy_as_code_and_behavioral_baselines", "description": "Learned scan baselines and Default/Client/Merged runtime policy evaluation"},
+    {"id": "P9", "name": "posture_drift_and_advisory_remediation", "description": "Scan-to-scan drift detection and advisory gcloud/Terraform/guardrail synthesis"},
+]
+
 
 class FieldProvenance(BaseModel):
     collected_by: list[str]
@@ -427,11 +439,27 @@ def _map_methods(
     has_model_armor: bool = False,
 ) -> list[str]:
     methods: list[str] = ["R01"]
-    if iac_matched or arm_meta.get("env_var_names") or w.is_native_azure_ai or (is_gcp and (w.workload_kind == "NATIVE_MODEL_SERVICE" or arm_meta.get("agent_framework"))):
+    if (
+        iac_matched
+        or arm_meta.get("env_var_names")
+        or w.is_native_azure_ai
+        or (is_gcp and (w.workload_kind == "NATIVE_MODEL_SERVICE" or arm_meta.get("agent_framework") or arm_meta.get("git_repository_link")))
+    ):
         methods.append("R02")
     if matched_acr or arm_meta.get("container_images"):
         methods.append("R03")
-    if w.managed_identity_roles or w.local_auth_enabled is not None or (is_gcp and arm_meta.get("service_account")):
+    if (
+        w.managed_identity_roles
+        or w.local_auth_enabled is not None
+        or (
+            is_gcp
+            and (
+                arm_meta.get("service_account")
+                or arm_meta.get("default_compute_sa_risk")
+                or arm_meta.get("shared_default_service_agent_risk")
+            )
+        )
+    ):
         methods.append("R04")
     if (w.raw_evidence or {}).get("activity_audit") or any(
         "activity" in s.lower() or "audit" in s.lower() for s in w.discovery_sources
@@ -465,7 +493,7 @@ def _map_methods(
         methods.append("R14")
     if w.is_agent or w.tools_observed:
         methods.append("O02")
-    if matched_apim:
+    if matched_apim or arm_meta.get("api_gateways"):
         methods.append("O07")
     if w.is_shadow_ai or w.network_egress_hosts:
         methods.append("O08")
@@ -489,8 +517,10 @@ def _map_methods(
 
 def _confidence_for_workload(w: DiscoveredWorkload) -> Literal["high", "medium", "low"]:
     has_otel = any("app insights" in s.lower() or "otel" in s.lower() for s in w.discovery_sources)
-    has_diag = any("diagnostics" in s.lower() for s in w.discovery_sources)
-    if has_otel or (w.is_native_azure_ai and has_diag):
+    has_diag = any(
+        k in s.lower() for s in w.discovery_sources for k in ("diagnostics", "requestresponse", "audit")
+    )
+    if has_otel or ((w.is_native_azure_ai or w.workload_kind == "NATIVE_MODEL_SERVICE") and has_diag):
         return "high"
     if len(w.discovery_sources) >= 2:
         return "medium"
@@ -610,6 +640,8 @@ def _compute_exposure(
         if pub_net == "enabled" or not pub_net:
             return "public_endpoint"
         return "managed_service"
+    if arm_meta.get("public_unauthenticated_exposure"):
+        return "public_endpoint"
     if ingress_ext is False or (arm_meta.get("vnet_subnet_id") and not arm_meta.get("fqdn")):
         return "internal_vnet"
     if matched_private_endpoints and not arm_meta.get("fqdn"):
@@ -791,6 +823,14 @@ def normalize_posture(
                     env_name=str(sref),
                 )
             )
+        if is_gcp and arm_meta.get("shared_default_service_agent_risk"):
+            credential_refs.append(
+                CredentialRefAsset(kind="gcp_shared_default_service_agent", is_privileged=True, enabled=True)
+            )
+        if is_gcp and arm_meta.get("default_compute_sa_risk"):
+            credential_refs.append(
+                CredentialRefAsset(kind="gcp_default_compute_sa", is_privileged=True, enabled=True)
+            )
 
         secret_locations: list[str] = []
         inline_envs = list(arm_meta.get("inline_secret_env_names") or [])
@@ -829,6 +869,9 @@ def normalize_posture(
             guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
         for tpl in arm_meta.get("model_armor_templates") or []:
             guardrails.append({"type": "gcp_model_armor", "name": str(tpl)})
+        for fs in arm_meta.get("model_armor_floor_settings") or []:
+            if not any(g["name"] == str(fs) for g in guardrails):
+                guardrails.append({"type": "gcp_model_armor", "name": str(fs)})
         for dep in arm_meta.get("deployments") or []:
             pol = dep.get("rai_policy")
             if pol and not any(g["name"] == pol for g in guardrails):
@@ -861,7 +904,7 @@ def normalize_posture(
             defender_pricings=defender_pricings,
             wl_sub=wl_sub,
             is_gcp=is_gcp,
-            has_model_armor=bool(arm_meta.get("model_armor_templates")),
+            has_model_armor=bool(arm_meta.get("model_armor_templates") or arm_meta.get("model_armor_floor_settings")),
         )
         confidence = _confidence_for_workload(w)
         ownership_sources = ["R01"]
@@ -1170,19 +1213,38 @@ def build_capabilities_report(
                 or bool((arm_data or {}).get("discovery_engines") or (arm_data or {}).get("data_stores")),
             },
             {
-                "surface": "Model Armor Guardrail Templates",
+                "surface": "Model Armor Guardrail Policies & Templates",
                 "resource_type": "modelarmor.googleapis.com/Template",
-                "active_in_scan": bool((arm_data or {}).get("model_armor_templates")),
+                "active_in_scan": bool(
+                    (arm_data or {}).get("model_armor_templates")
+                    or (arm_data or {}).get("model_armor_floor_settings")
+                ),
             },
             {
-                "surface": "Cloud Run v2 Services",
+                "surface": "Cloud Run v2 Services & Jobs",
                 "resource_type": "run.googleapis.com/Service",
-                "active_in_scan": "run.googleapis.com/service" in discovered_types,
+                "active_in_scan": "run.googleapis.com/service" in discovered_types
+                or "run.googleapis.com/job" in discovered_types,
             },
             {
-                "surface": "GKE Clusters & GPU Node Pools",
+                "surface": "Cloud Run Functions & Vertex Jobs / Notebooks",
+                "resource_type": "cloudfunctions.googleapis.com/Function",
+                "active_in_scan": any(
+                    rt in discovered_types
+                    for rt in (
+                        "cloudfunctions.googleapis.com/function",
+                        "cloudfunctions.googleapis.com/cloudfunction",
+                        "aiplatform.googleapis.com/customjob",
+                        "aiplatform.googleapis.com/pipelinejob",
+                        "aiplatform.googleapis.com/notebookruntime",
+                    )
+                ),
+            },
+            {
+                "surface": "GKE Clusters & GPU Node Pools / GCE GPUs",
                 "resource_type": "container.googleapis.com/Cluster",
                 "active_in_scan": "container.googleapis.com/cluster" in discovered_types
+                or "compute.googleapis.com/instance" in discovered_types
                 or bool((arm_data or {}).get("gke_clusters")),
             },
             {
@@ -1213,7 +1275,7 @@ def build_capabilities_report(
             identity_posture=identity_posture,
             supported_methods=supported_methods,
             azure_surfaces_covered=surfaces,
-            framework_pieces=_FRAMEWORK_PIECES,
+            framework_pieces=_GCP_FRAMEWORK_PIECES,
         )
 
     surfaces = [

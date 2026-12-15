@@ -27,6 +27,10 @@ from models import (
 from registry import DEFAULT_COPILOT_ENDPOINT, DEFAULT_COPILOT_MODEL
 
 
+def _is_gcp_workload(workload: DiscoveredWorkload) -> bool:
+    return "gcp_resource" in (workload.raw_evidence or {}) or "googleapis.com/" in workload.resource_type.lower()
+
+
 def build_security_graph_context(
     summary: PostureSummary,
     workload: DiscoveredWorkload,
@@ -34,9 +38,11 @@ def build_security_graph_context(
     control_id: str = "",
 ) -> dict[str, Any]:
     """Assemble grounded, secret-free Security Graph context for Tier 2 synthesis."""
+    is_gcp = _is_gcp_workload(workload)
+    gcp_res = workload.raw_evidence.get("gcp_resource") or {}
     arm_compute = workload.raw_evidence.get("arm_compute") or {}
     arm_account = workload.raw_evidence.get("arm_account") or {}
-    env_names = list(arm_compute.get("env_var_names") or [])
+    env_names = list((gcp_res if is_gcp else arm_compute).get("env_var_names") or [])
     ext_flows = [
         {
             "dst_ip": fl.dst_ip,
@@ -47,6 +53,7 @@ def build_security_graph_context(
         for fl in workload.network_flows[:5]
     ]
     return {
+        "platform": "gcp" if is_gcp else "azure",
         "subscription_id": summary.subscription_id,
         "resource_group": summary.resource_group,
         "location": summary.location,
@@ -64,9 +71,9 @@ def build_security_graph_context(
             "network_egress_hosts": workload.network_egress_hosts,
             "app_insights_enabled": workload.app_insights_enabled,
             "local_auth_enabled": workload.local_auth_enabled,
-            "principal_id": arm_compute.get("principal_id") or "",
+            "principal_id": gcp_res.get("service_account") if is_gcp else (arm_compute.get("principal_id") or ""),
             "env_var_names": env_names,
-            "endpoint": arm_account.get("endpoint") or "",
+            "endpoint": gcp_res.get("endpoint") or gcp_res.get("uri") or "" if is_gcp else (arm_account.get("endpoint") or ""),
             "managed_identity_roles": [r.model_dump() for r in workload.managed_identity_roles],
         },
         "network_flows_sample": ext_flows,
@@ -98,6 +105,150 @@ def _select_finding(
     return workload.findings[0] if workload.findings else None
 
 
+def _build_gcp_structured_fallback(
+    summary: PostureSummary,
+    workload: DiscoveredWorkload,
+    finding: BenchmarkFinding | None,
+    control_id: str,
+    context_keys: list[str],
+    note: str = "",
+) -> AssistedRemediationResponse:
+    """Return GCP-native gcloud + Terraform HCL + Python guardrail fallback artifacts."""
+    gcp_res = workload.raw_evidence.get("gcp_resource") or {}
+    project_id = str(gcp_res.get("project_id") or summary.subscription_id)
+    loc = workload.location or str(gcp_res.get("location") or "us-central1")
+    rid = finding.rule_id if finding else ""
+    tier1_cli = (finding.remediation_cli if finding else "") or (
+        f"gcloud asset search-all-resources --scope=projects/{project_id} --query='name:{workload.name}'"
+    )
+    gcloud_cli = (
+        tier1_cli
+        if (finding and finding.remediation_kind in ("GCLOUD_CLI", "AZURE_CLI"))
+        else (
+            f"# App/code guardrail primary; inspect Cloud Run / Vertex config:\n"
+            f"gcloud run services describe {workload.name} --region={loc} --project={project_id}"
+        )
+    )
+
+    if workload.workload_kind == "NATIVE_MODEL_SERVICE":
+        hcl_patch = (
+            f'resource "google_vertex_ai_endpoint" "{workload.name.replace("-", "_")}" {{\n'
+            f'  name         = "{workload.name}"\n'
+            f'  display_name = "{workload.name}"\n'
+            f'  location     = "{loc}"\n'
+            f"  predict_request_response_logging_config {{\n"
+            f"    enabled       = true\n"
+            f"    sampling_rate = 1.0\n"
+            f"  }}\n"
+            f"}}"
+        )
+        code_guardrail = (
+            "from google import genai\n"
+            "client = genai.Client(vertexai=True, project='"
+            + project_id
+            + "', location='"
+            + loc
+            + "')"
+        )
+    elif rid == "R8-SHADOW-EGRESS":
+        hcl_patch = (
+            f'resource "google_compute_firewall" "deny_external_ai" {{\n'
+            f'  name               = "deny-external-ai"\n'
+            f'  network            = "default"\n'
+            f'  direction          = "EGRESS"\n'
+            f'  destination_ranges = ["0.0.0.0/0"]\n'
+            f"  deny {{ protocol = \"tcp\"; ports = [\"443\"] }}\n"
+            f"}}"
+        )
+        code_guardrail = (
+            "# Replace external LLM URL with IAM-authenticated Vertex AI\n"
+            "ALLOWED_HOSTS = {'" + loc + "-aiplatform.googleapis.com'}\n"
+            "if parsed_host not in ALLOWED_HOSTS:\n"
+            "    raise PermissionError(f'Blocked unapproved external LLM egress: {parsed_host}')"
+        )
+    elif rid == "R9-DARK-AI-BLINDSPOT":
+        hcl_patch = (
+            f"// Remove DISABLE_TELEMETRY on {workload.name} and bind OTel Collector endpoint\n"
+            f'env {{ name = "OTEL_EXPORTER_OTLP_ENDPOINT"; value = "https://telemetry.googleapis.com" }}'
+        )
+        code_guardrail = (
+            "from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter\n"
+            "provider.add_span_processor(SimpleSpanProcessor(OTLPSpanExporter()))"
+        )
+    elif rid in ("R4-DEFAULT-SERVICE-ACCOUNT", "R4-UNAUTHENTICATED-INGRESS"):
+        hcl_patch = (
+            f'resource "google_cloud_run_v2_service" "{workload.name.replace("-", "_")}" {{\n'
+            f'  name                 = "{workload.name}"\n'
+            f'  location             = "{loc}"\n'
+            f'  ingress              = "INGRESS_TRAFFIC_INTERNAL_ONLY"\n'
+            f"  invoker_iam_disabled = false\n"
+            f'  template {{ service_account = "<dedicated-sa>@{project_id}.iam.gserviceaccount.com" }}\n'
+            f"}}"
+        )
+        code_guardrail = (
+            "# Verify caller identity token in Cloud Run handler\n"
+            "from google.oauth2 import id_token\n"
+            "from google.auth.transport import requests as grequests\n"
+            "claims = id_token.verify_oauth2_token(bearer_tok, grequests.Request())"
+        )
+    elif rid == "R4-SHARED-SERVICE-AGENT":
+        hcl_patch = (
+            f'resource "google_vertex_ai_reasoning_engine" "{workload.name.replace("-", "_")}" {{\n'
+            f'  display_name = "{workload.name}"\n'
+            f'  region       = "{loc}"\n'
+            f'  spec {{ identity_type = "AGENT_IDENTITY" }}\n'
+            f"}}"
+        )
+        code_guardrail = (
+            "# Isolate agent identity per ReasoningEngine (avoid shared service agent)\n"
+            "# Configure identityType='AGENT_IDENTITY' or dedicated spec.serviceAccount"
+        )
+    else:
+        hcl_patch = (
+            f"// Enforce guardrail env vars & dedicated Service Account on {workload.name}\n"
+            f'env {{ name = "ALLOW_SHELL_TOOLS"; value = "false" }}\n'
+            f'env {{ name = "MAX_AGENT_ITERATIONS"; value = "4" }}'
+        )
+        code_guardrail = (
+            "# Guardrail pattern for GCP agent runtime & tool calls\n"
+            "MAX_STEPS = 4\n"
+            "def invoke_tool_guarded(tool_name: str, args: dict, hitl_approved: bool) -> dict:\n"
+            "    if tool_name in {'issue_instant_refund', 'send_external_email'} and not hitl_approved:\n"
+            "        raise PermissionError('Human-in-the-loop webhook approval required')\n"
+            "    if any(k in tool_name for k in ('shell', 'exec', 'sql')):\n"
+            "        raise PermissionError('Host/SQL execution tools disabled by policy')\n"
+            "    return dispatch(tool_name, args)"
+        )
+
+    rationale = (
+        f"Advisory remediation tailored to {workload.name} ({workload.workload_kind}, "
+        f"{workload.risk_level} {workload.risk_score}/100)"
+        + (f" for {finding.rule_id}" if finding else "")
+        + ". Suggestions are generated offline from live GCP control-plane/telemetry context and require human review before running."
+    )
+    if note:
+        rationale = f"{rationale} ({note})"
+
+    return AssistedRemediationResponse(
+        workload_id=workload.id,
+        workload_name=workload.name,
+        rule_id=rid,
+        control_id=control_id,
+        tier="TIER_1_STRUCTURED_FALLBACK",
+        model="deterministic-template",
+        advisory_only=True,
+        requires_human_review=True,
+        rationale=rationale,
+        azure_cli=gcloud_cli,
+        bicep_patch=hcl_patch,
+        code_guardrail=code_guardrail,
+        verification_step=(
+            f"After applying and reviewing changes, run `aispm --platform gcp scan` to confirm {workload.name} risk drops."
+        ),
+        context_keys_used=context_keys,
+    )
+
+
 def _build_structured_fallback(
     summary: PostureSummary,
     workload: DiscoveredWorkload,
@@ -107,6 +258,15 @@ def _build_structured_fallback(
     note: str = "",
 ) -> AssistedRemediationResponse:
     """Return resource-grounded Tier 1/2 fallback artifacts when LLM synthesis is unavailable."""
+    if _is_gcp_workload(workload):
+        return _build_gcp_structured_fallback(
+            summary,
+            workload,
+            finding,
+            control_id,
+            context_keys,
+            note=note,
+        )
     rg = summary.resource_group
     rid = finding.rule_id if finding else ""
     tier1_cli = (finding.remediation_cli if finding else "") or (
@@ -263,13 +423,16 @@ def synthesize_assisted_remediation(
     endpoint = os.getenv("REMEDIATION_LLM_ENDPOINT", DEFAULT_COPILOT_ENDPOINT).strip()
     model = os.getenv("REMEDIATION_LLM_MODEL", DEFAULT_COPILOT_MODEL).strip()
 
+    is_gcp = _is_gcp_workload(workload)
+    cloud_label = "GCP" if is_gcp else "Azure"
+    iac_label = "Terraform HCL" if is_gcp else "Bicep"
     system_prompt = (
-        "You are an Azure AI Security Posture Copilot generating Tier 2 advisory remediations "
-        "for Azure AI workloads. "
+        f"You are a {cloud_label} AI Security Posture Copilot generating Tier 2 advisory remediations "
+        f"for {cloud_label} AI workloads. "
         "CRITICAL: Commands are advisory only for a human engineer to review and are NEVER auto-executed. "
-        "Return ONLY valid JSON with exact concise string keys (`<= 6` lines per snippet): "
-        "`rationale`, `azure_cli`, `bicep_patch`, `code_guardrail`, `verification_step`. "
-        "Ground every resource name, resource group, principal_id, tool name, and external host strictly in the JSON context."
+        f"Return ONLY valid JSON with exact concise string keys (`<= 6` lines per snippet): "
+        f"`rationale`, `azure_cli` (use `{ 'gcloud' if is_gcp else 'az' }` CLI), `bicep_patch` (use {iac_label}), `code_guardrail`, `verification_step`. "
+        "Ground every resource name, project/resource group, principal_id, tool name, and external host strictly in the JSON context."
     )
 
     try:

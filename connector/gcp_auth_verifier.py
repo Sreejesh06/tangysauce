@@ -54,9 +54,16 @@ def verify_gcp_readonly_access(
 
         # Optional IAM policy lookup to list matching roles when permitted
         policy_url = f"{CRM_V3_BASE}/projects/{cfg.project_id}:getIamPolicy"
-        policy_resp = http.request("POST", policy_url, json_body={})
+        policy_resp = http.request("POST", policy_url, json_body={"options": {"requestedPolicyVersion": 3}})
         assigned_roles: list[dict[str, Any]] = []
         caller_hint = http.principal_hint
+        placeholder_hints = {"authorized-user-adc", "explicit-access-token", "gcp-connector-caller", "gcloud-cli"}
+        caller_low = caller_hint.strip().lower()
+        exact_principals = (
+            {f"serviceaccount:{caller_low}", f"user:{caller_low}"}
+            if caller_low and caller_low not in placeholder_hints
+            else set()
+        )
         for binding in policy_resp.get("bindings") or []:
             if not isinstance(binding, dict):
                 continue
@@ -64,8 +71,8 @@ def verify_gcp_readonly_access(
             members = [str(m) for m in (binding.get("members") or []) if m]
             if not role:
                 continue
-            matched_members = [m for m in members if caller_hint and caller_hint in m]
-            if matched_members or (not caller_hint and role in {"roles/viewer", "roles/cloudasset.viewer"}):
+            matched_members = [m for m in members if m.lower() in exact_principals]
+            if matched_members or (not exact_principals and role in {"roles/viewer", "roles/cloudasset.viewer"}):
                 assigned_roles.append(
                     {
                         "role_name": role,

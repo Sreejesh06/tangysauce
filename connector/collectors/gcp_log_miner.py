@@ -95,11 +95,44 @@ def _extract_workload_from_entry(entry: dict[str, Any], payload: dict[str, Any])
     return "unknown-gcp-workload"
 
 
+def _flatten_nested_dict(obj: dict[str, Any], prefix: str = "", depth: int = 0) -> dict[str, Any]:
+    """Flatten nested JSON dicts (e.g. `gen_ai.operation.name`) to dotted keys."""
+    out: dict[str, Any] = {}
+    if depth > 6 or not isinstance(obj, dict):
+        return out
+    for k, v in obj.items():
+        key_str = str(k)
+        full_key = f"{prefix}.{key_str}" if prefix else key_str
+        out[full_key] = v
+        if isinstance(v, dict):
+            out.update(_flatten_nested_dict(v, full_key, depth + 1))
+    return out
+
+
+def _entry_dedupe_key(entry: dict[str, Any]) -> tuple[str, ...]:
+    """Deduplicate merged Cloud Logging entries by `(insertId, timestamp, logName)`."""
+    insert_id = str(entry.get("insertId") or "").strip()
+    ts = str(entry.get("timestamp") or entry.get("receiveTimestamp") or "").strip()
+    log_name = str(entry.get("logName") or "").strip()
+    if insert_id:
+        return ("id", insert_id, ts, log_name)
+    return (
+        "fallback",
+        ts,
+        log_name,
+        str(entry.get("spanId") or ""),
+        str(entry.get("trace") or ""),
+        str(entry.get("textPayload") or "")[:80],
+    )
+
+
 def _flatten_otel_fields(payload: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
-    """Read OTel GenAI fields supporting flat payloads or nested `attributes` dict."""
+    """Read OTel GenAI fields supporting flat dotted keys, nested `attributes`, and nested dicts."""
     attrs = payload.get("attributes") if isinstance(payload.get("attributes"), dict) else {}
     merged: dict[str, Any] = {}
+    merged.update(_flatten_nested_dict(attrs))
     merged.update(attrs)
+    merged.update(_flatten_nested_dict(payload))
     merged.update(payload)
 
     def _pick(*keys: str) -> Any:
@@ -126,11 +159,14 @@ def _flatten_otel_fields(payload: dict[str, Any], entry: dict[str, Any]) -> dict
     duration_ms = _pick("duration_ms", "latency_ms")
     hitl_raw = _pick("ai.hitl.required", "hitl_required")
 
-    trace_raw = str(entry.get("trace") or payload.get("trace_id") or payload.get("operation_id") or "").strip()
+    trace_raw = str(entry.get("trace") or merged.get("trace_id") or merged.get("operation_id") or "").strip()
     op_id = trace_raw.rsplit("/", 1)[-1] if trace_raw else ""
-    span_id = str(entry.get("spanId") or payload.get("span_id") or payload.get("spanId") or "").strip()
+    span_id = str(entry.get("spanId") or merged.get("span_id") or merged.get("spanId") or "").strip()
     parent_span_id = str(
-        payload.get("parent_span_id") or payload.get("parentSpanId") or attrs.get("parent_span_id") or ""
+        entry.get("parentSpanId")
+        or merged.get("parent_span_id")
+        or merged.get("parentSpanId")
+        or ""
     ).strip()
 
     return {
@@ -168,8 +204,7 @@ def mine_gcp_logs(
     own_client = client is None
     http = client or GCPHttpClient(cfg)
     try:
-        projects = cfg.effective_projects()
-        resource_names = [f"projects/{pid}" for pid in projects]
+        resource_names = list(cfg.logging_resource_names())
         since_iso = (datetime.now(timezone.utc) - timedelta(hours=max(1, int(hours)))).strftime("%Y-%m-%dT%H:%M:%SZ")
         audit_since_iso = (datetime.now(timezone.utc) - timedelta(hours=max(168, int(hours)))).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -219,13 +254,16 @@ def mine_gcp_logs(
             if short:
                 _merge_activity_entry(activity_by_resource, short, ts, caller, ops, is_data_access=is_data_access)
 
-        # 2. OTel GenAI Traces & Application Logs (R09 / O02)
+        # 2a. Structured OTel GenAI Traces (flat dotted keys + nested dicts)
         otel_filter = (
             f'timestamp >= "{since_iso}" '
-            'AND (jsonPayload."gen_ai.operation.name":* OR jsonPayload.attributes."gen_ai.operation.name":* '
-            'OR jsonPayload.operation:* OR textPayload:*)'
+            'AND (jsonPayload."gen_ai.operation.name":* '
+            'OR jsonPayload.attributes."gen_ai.operation.name":* '
+            'OR jsonPayload.gen_ai.operation.name:* '
+            'OR jsonPayload.attributes.gen_ai.operation.name:* '
+            'OR jsonPayload.operation:*)'
         )
-        app_entries = http.paginate(
+        otel_entries = http.paginate(
             "POST",
             LOGGING_V2_ENTRIES_LIST_URL,
             "entries",
@@ -238,18 +276,51 @@ def mine_gcp_logs(
             page_token_in_body=True,
         )
 
+        # 2b. Targeted AI domain/marker textPayload, jsonPayload.message, and httpRequest.requestUrl query
+        target_terms = list(dict.fromkeys([*ext_domains, "aiplatform.googleapis.com", *CONSOLE_LOG_EXTRA_MARKERS]))
+        text_clauses = " OR ".join(f'textPayload:"{t}"' for t in target_terms)
+        url_clauses = " OR ".join(f'httpRequest.requestUrl:"{t}"' for t in target_terms)
+        msg_clauses = " OR ".join(f'jsonPayload.message:"{t}"' for t in target_terms)
+        console_filter = (
+            f'timestamp >= "{since_iso}" '
+            f'AND ({text_clauses} OR {url_clauses} OR {msg_clauses})'
+        )
+        console_entries = http.paginate(
+            "POST",
+            LOGGING_V2_ENTRIES_LIST_URL,
+            "entries",
+            json_body={
+                "resourceNames": resource_names,
+                "filter": console_filter,
+                "orderBy": "timestamp asc",
+                "pageSize": 500,
+            },
+            page_token_in_body=True,
+        )
+
+        app_entries: list[dict[str, Any]] = []
+        seen_entry_keys: set[tuple[str, ...]] = set()
+        for entry in [*otel_entries, *console_entries]:
+            ekey = _entry_dedupe_key(entry)
+            if ekey in seen_entry_keys:
+                continue
+            seen_entry_keys.add(ekey)
+            app_entries.append(entry)
+
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
         markers = (*ext_domains, "aiplatform.googleapis.com", *CONSOLE_LOG_EXTRA_MARKERS)
 
         for entry in app_entries:
             payload = entry.get("jsonPayload") if isinstance(entry.get("jsonPayload"), dict) else {}
+            http_req = entry.get("httpRequest") if isinstance(entry.get("httpRequest"), dict) else {}
+            req_url = str(http_req.get("requestUrl") or "")
             text_line = str(entry.get("textPayload") or "")
             wl = _extract_workload_from_entry(entry, payload)
             parsed = _flatten_otel_fields(payload, entry) if payload else {}
 
             if parsed and parsed.get("op_name"):
                 grouped.setdefault((wl, parsed["operation_id"]), []).append(parsed)
-                target_blob = f"{parsed.get('target_host') or ''} {payload.get('url', '')}"
+                target_blob = f"{parsed.get('target_host') or ''} {payload.get('url', '')} {req_url}".lower()
                 for dom in ext_domains:
                     if dom in target_blob:
                         shadow_http_hits.setdefault(wl, []).append(
@@ -263,8 +334,8 @@ def mine_gcp_logs(
                         )
                 continue
 
-            # Check console / stdout textPayload or unstructured jsonPayload message for AI hits
-            raw_line = text_line or str(payload.get("message") or payload.get("log") or "")
+            # Check console / stdout textPayload, jsonPayload.message, or httpRequest.requestUrl
+            raw_line = text_line or str(payload.get("message") or payload.get("log") or "") or req_url
             if not raw_line or raw_line.startswith("NETFLOW_EGRESS"):
                 continue
             low_line = raw_line.lower()

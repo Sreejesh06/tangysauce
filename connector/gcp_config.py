@@ -114,6 +114,10 @@ class GCPConnectorConfig:
             return (f"folders/{self.folder_id.removeprefix('folders/')}",)
         return tuple(f"projects/{pid.removeprefix('projects/')}" for pid in self.effective_projects())
 
+    def logging_resource_names(self) -> tuple[str, ...]:
+        """Return Cloud Logging v2 `entries:list` resourceNames matching active scope."""
+        return self.cai_scopes()
+
     @classmethod
     def from_env(cls) -> "GCPConnectorConfig":
         """Build `GCPConnectorConfig` from environment variables and optional `.env`."""
@@ -303,7 +307,7 @@ class GCPHttpClient:
                     },
                 )
             if cred_type == "authorized_user":
-                self._principal_hint = str(raw.get("quota_project_id") or "authorized-user-adc")
+                self._principal_hint = "authorized-user-adc"
                 token_uri = str(raw.get("token_uri") or GOOGLE_OAUTH_TOKEN_URL).strip()
                 return self._exchange_oauth_token(
                     token_uri,
@@ -320,13 +324,16 @@ class GCPHttpClient:
             cmd = ["gcloud", "auth", "print-access-token"]
             if self.cfg.gcloud_account:
                 cmd.append(f"--account={self.cfg.gcloud_account}")
-            proc = subprocess.run(
-                cmd,
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(f"gcloud auth print-access-token failed: {exc}") from exc
             token = proc.stdout.strip()
             if not token:
                 raise RuntimeError("gcloud auth print-access-token returned empty output")
@@ -391,6 +398,7 @@ class GCPHttpClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         page_token_param: str = "pageToken",
         page_token_in_body: bool = False,
         max_pages: int = 20,
@@ -407,7 +415,13 @@ class GCPHttpClient:
                 else:
                     req_params[page_token_param] = page_token
 
-            payload = self.request(method, url, params=req_params or None, json_body=req_body)
+            payload = self.request(
+                method,
+                url,
+                params=req_params or None,
+                json_body=req_body,
+                headers=headers,
+            )
             if not payload:
                 break
             items = payload.get(items_key) or []

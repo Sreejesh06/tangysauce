@@ -31,6 +31,8 @@ from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import discover_control_plane
 from collectors.network_flow_miner import mine_network_flows
 from config import ConnectorConfig, ROOT_DIR
+from gcp_auth_verifier import verify_gcp_readonly_access
+from gcp_config import GCPConnectorConfig
 from history_store import ScanHistoryStore
 from models import AssistedRemediationRequest, PostureDriftReport, PostureSummary
 from normalizer import (
@@ -40,6 +42,7 @@ from normalizer import (
     build_passports,
     normalize_posture,
 )
+from provider_contract import GCPProviderAdapter
 from registry import WORKLOAD_ENV_HINTS
 from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest
 
@@ -56,6 +59,7 @@ WORKLOAD_HINTS = WORKLOAD_ENV_HINTS
 _scan_lock = threading.Lock()
 _live_posture: PostureSummary | None = None
 _last_arm_data: dict[str, Any] | None = None
+_last_platform: Literal["azure", "gcp"] | None = None
 _history_store = ScanHistoryStore()
 _registry_store = AIRegistryStore()
 _context_cache_lock = threading.Lock()
@@ -86,23 +90,39 @@ def get_registry_store() -> AIRegistryStore:
     return getattr(app.state, "registry_store", None) or _registry_store
 
 
-def _execute_live_scan_unlocked() -> PostureSummary:
-    """Run full 3-stage crawl using ONLY the Reader Service Principal."""
-    global _live_posture, _last_arm_data
-    cfg = ConnectorConfig.from_env()
-    identity = verify_reader_only_access(cfg)
-    arm_data = discover_control_plane(cfg)
-    _last_arm_data = arm_data
-    ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
-    aoai_hosts = [
-        acct.get("endpoint", "").replace("https://", "").rstrip("/")
-        for acct in arm_data.get("ai_accounts", [])
-    ]
+def _active_platform() -> Literal["azure", "gcp"]:
+    return "gcp" if os.getenv("AISPM_PLATFORM", "azure").strip().lower() == "gcp" else "azure"
 
-    app_logs = mine_application_logs(cfg, ws_ids)
-    net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
-    correlated = correlate_ai_inventory(arm_data, app_logs, net_flows)
-    summary = build_posture_summary(cfg, identity, correlated, arm_data=arm_data)
+
+def _execute_live_scan_unlocked() -> PostureSummary:
+    """Run full 3-stage crawl using ONLY the configured read-only identity."""
+    global _live_posture, _last_arm_data, _last_platform
+    platform = _active_platform()
+    if platform == "gcp":
+        cfg = GCPConnectorConfig.from_env()
+        adapter = GCPProviderAdapter()
+        identity = adapter.verify_identity(cfg)
+        cp_data, app_logs, net_flows = adapter.collect(cfg)
+        _last_arm_data = cp_data
+        _last_platform = "gcp"
+        correlated = adapter.correlate(cp_data, app_logs, net_flows)
+        summary = adapter.build_summary(cfg, identity, correlated, arm_data=cp_data)
+    else:
+        cfg = ConnectorConfig.from_env()
+        identity = verify_reader_only_access(cfg)
+        arm_data = discover_control_plane(cfg)
+        _last_arm_data = arm_data
+        _last_platform = "azure"
+        ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
+        aoai_hosts = [
+            acct.get("endpoint", "").replace("https://", "").rstrip("/")
+            for acct in arm_data.get("ai_accounts", [])
+        ]
+
+        app_logs = mine_application_logs(cfg, ws_ids)
+        net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
+        correlated = correlate_ai_inventory(arm_data, app_logs, net_flows)
+        summary = build_posture_summary(cfg, identity, correlated, arm_data=arm_data)
     _live_posture = summary
     get_history_store().record_scan(summary)
     _invalidate_normalized_cache()
@@ -110,17 +130,18 @@ def _execute_live_scan_unlocked() -> PostureSummary:
 
 
 def execute_live_scan() -> PostureSummary:
-    """Always perform a fresh live Azure scan and update in-memory posture."""
+    """Always perform a fresh live scan and update in-memory posture."""
     with _scan_lock:
         return _execute_live_scan_unlocked()
 
 
 def load_or_scan() -> PostureSummary:
-    """Return in-memory live posture if present, else execute a live Azure scan."""
-    if _live_posture is not None:
+    """Return in-memory live posture if present for active platform, else execute a live scan."""
+    active_plat = _active_platform()
+    if _live_posture is not None and (_last_platform is None or _last_platform == active_plat):
         return _live_posture
     with _scan_lock:
-        if _live_posture is not None:
+        if _live_posture is not None and (_last_platform is None or _last_platform == active_plat):
             return _live_posture
         return _execute_live_scan_unlocked()
 
@@ -136,11 +157,18 @@ def _import_run_testcases():
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "ok", "scanned": _live_posture is not None}
+    platform = _active_platform()
+    payload: dict[str, Any] = {"status": "ok", "scanned": _live_posture is not None}
+    if platform == "gcp":
+        payload["platform"] = "gcp"
+    return payload
 
 
 @app.get("/api/identity")
 def get_identity() -> dict:
+    if _active_platform() == "gcp":
+        cfg = GCPConnectorConfig.from_env()
+        return verify_gcp_readonly_access(cfg).model_dump()
     cfg = ConnectorConfig.from_env()
     return verify_reader_only_access(cfg).model_dump()
 
@@ -281,6 +309,8 @@ def _build_normalized_context(
     global _context_cache_key, _context_cache_val
     hist_store = get_history_store()
     reg_store = get_registry_store()
+    active_plat = _active_platform()
+    explicit_plat = "gcp" if active_plat == "gcp" else None
     cache_key = (
         id(summary),
         summary.scanned_at,
@@ -290,6 +320,7 @@ def _build_normalized_context(
         id(reg_store),
         _registry_revision,
         id(_last_arm_data),
+        active_plat,
     )
     with _context_cache_lock:
         if _context_cache_key == cache_key and _context_cache_val is not None:
@@ -302,6 +333,7 @@ def _build_normalized_context(
         drift=drift,
         registry_records=registry_records,
         arm_data=_last_arm_data,
+        platform=explicit_plat,
     )
     passports = build_passports(summary, assets, registry_records=registry_records)
     result = (drift, registry_records, assets, passports)
@@ -422,7 +454,8 @@ def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) ->
 @app.get("/api/capabilities")
 def get_connector_capabilities() -> dict:
     summary = load_or_scan()
-    return build_capabilities_report(summary, arm_data=_last_arm_data).model_dump()
+    explicit_plat = "gcp" if _active_platform() == "gcp" else None
+    return build_capabilities_report(summary, arm_data=_last_arm_data, platform=explicit_plat).model_dump()
 
 
 @app.get("/api/policies/evaluate")

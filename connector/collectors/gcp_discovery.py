@@ -2,13 +2,15 @@
 Stage 1 Collector: GCP Control-Plane & IAM Discovery (`connector/collectors/gcp_discovery.py`).
 
 Uses pure REST via `GCPHttpClient` (no `google-cloud-*` SDKs) across:
-1. Cloud Asset Inventory v1 `searchAllResources` (project / folder / org scope).
+1. Cloud Asset Inventory v1 `POST {scope}:searchAllResources` with
+   `X-HTTP-Method-Override: GET` (project / folder / org scope).
 2. Direct Vertex AI regional REST APIs (`reasoningEngines`, `endpoints`) to avoid
    CAI's ~7-hour Vertex AI indexing sync lag and inspect `predictRequestResponseLoggingConfig`
-   (R14) and Private Service Connect configuration (C03).
-3. Discovery Engine (`engines`, `dataStores`), Model Armor (`templates`, C06),
-   Cloud Run v2 (`services`, plaintext env vs Secret Manager `secretKeyRef` C04),
-   GKE (`clusters` GPU node pools), and Resource Manager `getIamPolicy` (R04).
+   (R14), PSC / `dedicatedEndpointDns` (C03), `identityType` / `sourceCodeSpec` (R02/R04).
+3. Discovery Engine multi-region endpoints (`global`, `us`, `eu`), Model Armor
+   (`floorSetting` global + regional `templates`, C06), Cloud Run v2 (`services`,
+   `invokerIamDisabled`, `template.serviceAccount`, `secretKeyRef` vs plaintext env C04),
+   GKE (`locations/-/clusters` GPU `accelerators`), and Resource Manager `getIamPolicy` (R04).
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from registry import (
 )
 
 CAI_V1_BASE = "https://cloudasset.googleapis.com/v1"
-DISCOVERY_V1_BASE = "https://discoveryengine.googleapis.com/v1"
+MODEL_ARMOR_GLOBAL_BASE = "https://modelarmor.googleapis.com/v1"
 RUN_V2_BASE = "https://run.googleapis.com/v2"
 CONTAINER_V1_BASE = "https://container.googleapis.com/v1"
 CRM_V3_BASE = "https://cloudresourcemanager.googleapis.com/v3"
@@ -35,6 +37,8 @@ CAI_VERTEX_SYNC_LAG_NOTE = (
     "Vertex AI resources; direct regional Vertex AI APIs (reasoningEngines, endpoints) "
     "are queried in parallel for real-time posture."
 )
+
+_MULTI_REGION_ONLY = {"global", "us", "eu"}
 
 
 def _short_name(resource_name: str) -> str:
@@ -63,6 +67,52 @@ def _unique_strs(values: list[str]) -> list[str]:
             seen.add(clean)
             out.append(clean)
     return out
+
+
+def _discovery_engine_endpoints(locations: tuple[str, ...] | list[str]) -> list[tuple[str, str]]:
+    """Map configured locations to Discovery Engine multi-regions (`global`, `us`, `eu`)."""
+    endpoints: list[tuple[str, str]] = [("global", "https://discoveryengine.googleapis.com/v1")]
+    seen = {"global"}
+    for loc in locations:
+        low = str(loc or "").strip().lower()
+        if not low:
+            continue
+        if (low == "us" or low.startswith("us-")) and "us" not in seen:
+            seen.add("us")
+            endpoints.append(("us", "https://us-discoveryengine.googleapis.com/v1"))
+        elif (low == "eu" or low.startswith("eu-") or low.startswith("europe-")) and "eu" not in seen:
+            seen.add("eu")
+            endpoints.append(("eu", "https://eu-discoveryengine.googleapis.com/v1"))
+    return endpoints
+
+
+def _extract_model_armor_refs(
+    labels: dict[str, Any] | None = None,
+    annotations: dict[str, Any] | None = None,
+    env_list: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Extract non-secret explicit Model Armor template references from metadata/env."""
+    refs: list[str] = []
+    for mapping in (labels or {}, annotations or {}):
+        if not isinstance(mapping, dict):
+            continue
+        for k, v in mapping.items():
+            kl = str(k or "").strip().lower()
+            if "model_armor" in kl or "model-armor" in kl or "modelarmor" in kl:
+                val = str(v or "").strip()
+                if val:
+                    refs.append(val)
+    for entry in env_list or []:
+        if not isinstance(entry, dict):
+            continue
+        ename = str(entry.get("name") or "").strip()
+        if not ename or SECRET_ENV_NAME_PATTERN.search(ename):
+            continue
+        if "MODEL_ARMOR" in ename.upper() or "MODELARMOR" in ename.upper():
+            val = str(entry.get("value") or "").strip()
+            if val:
+                refs.append(val)
+    return _unique_strs(refs)
 
 
 def _inspect_env_entries(env_list: list[dict[str, Any]] | None) -> tuple[list[str], list[str], list[str]]:
@@ -99,7 +149,11 @@ def _fetch_iam_roles_by_sa(
     by_sa: dict[str, list[RoleAssignmentInfo]] = {}
     seen_edges: set[tuple[str, str, str]] = set()
     for pid in project_ids:
-        policy = http.request("POST", f"{CRM_V3_BASE}/projects/{pid}:getIamPolicy", json_body={})
+        policy = http.request(
+            "POST",
+            f"{CRM_V3_BASE}/projects/{pid}:getIamPolicy",
+            json_body={"options": {"requestedPolicyVersion": 3}},
+        )
         scope = f"projects/{pid}"
         for binding in policy.get("bindings") or []:
             if not isinstance(binding, dict):
@@ -128,6 +182,51 @@ def _fetch_iam_roles_by_sa(
     return by_sa
 
 
+def _fetch_model_armor_floor_settings(
+    http: GCPHttpClient,
+    cfg: GCPConnectorConfig,
+    project_ids: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Query Model Armor global `floorSetting` across project, folder, and org scopes."""
+    scopes: list[tuple[str, str]] = [(f"projects/{pid}", pid) for pid in project_ids]
+    if cfg.folder_id:
+        fid = cfg.folder_id.removeprefix("folders/")
+        scopes.append((f"folders/{fid}", ""))
+    if cfg.organization_id:
+        oid = cfg.organization_id.removeprefix("organizations/")
+        scopes.append((f"organizations/{oid}", ""))
+
+    floor_settings: list[dict[str, Any]] = []
+    seen_scopes: set[str] = set()
+    for scope, pid in scopes:
+        if scope in seen_scopes:
+            continue
+        seen_scopes.add(scope)
+        url = f"{MODEL_ARMOR_GLOBAL_BASE}/{scope}/locations/global/floorSetting"
+        fs = http.request("GET", url)
+        if not fs:
+            continue
+        ai_plat_cfg = fs.get("aiPlatformFloorSetting") if isinstance(fs.get("aiPlatformFloorSetting"), dict) else {}
+        enforcement_enabled = bool(fs.get("enableFloorSettingEnforcement", False))
+        inspect_and_block = bool(ai_plat_cfg.get("inspectAndBlock", False))
+        filter_cfg = fs.get("filterConfig") if isinstance(fs.get("filterConfig"), dict) else {}
+        active_enforcement = bool(enforcement_enabled or inspect_and_block)
+        floor_settings.append(
+            {
+                "name": str(fs.get("name") or f"{scope}/locations/global/floorSetting"),
+                "scope": scope,
+                "project_id": pid,
+                "enforcement_enabled": enforcement_enabled,
+                "ai_platform_inspect_and_block": inspect_and_block,
+                "ai_platform_logging_enabled": bool(ai_plat_cfg.get("enableCloudLogging", False)),
+                "integrated_services": list(fs.get("integratedServices") or []),
+                "filter_config": filter_cfg,
+                "active_enforcement": active_enforcement,
+            }
+        )
+    return floor_settings
+
+
 def discover_gcp_control_plane(
     cfg: GCPConnectorConfig,
     client: GCPHttpClient | None = None,
@@ -138,24 +237,35 @@ def discover_gcp_control_plane(
     try:
         projects = cfg.effective_projects()
         locations = cfg.locations or ("us-central1",)
+        regional_locations = [
+            loc for loc in locations if str(loc or "").strip().lower() not in _MULTI_REGION_ONLY
+        ]
 
-        # 1. Cloud Asset Inventory v1 searchAllResources
+        # 1. Cloud Asset Inventory v1 searchAllResources (POST + X-HTTP-Method-Override: GET)
         cai_resources: list[dict[str, Any]] = []
         for scope in cfg.cai_scopes():
             cai_url = f"{CAI_V1_BASE}/{scope}:searchAllResources"
             rows = http.paginate(
-                "GET",
+                "POST",
                 cai_url,
                 "results",
-                params={
+                json_body={
                     "assetTypes": list(GCP_DISCOVERED_ASSET_TYPES),
                     "pageSize": 500,
                 },
+                headers={"X-HTTP-Method-Override": "GET"},
+                page_token_in_body=True,
             )
-            cai_resources.extend(rows)
+            for row in rows:
+                if "project" in row and isinstance(row.get("project"), str):
+                    row.setdefault("project_number", row["project"].removeprefix("projects/"))
+                cai_resources.append(row)
 
         # 2. Project IAM Policy bindings for Service Accounts (R04)
         sa_roles = _fetch_iam_roles_by_sa(http, projects)
+
+        # 3. Model Armor global floorSetting (project / folder / org)
+        model_armor_floor_settings = _fetch_model_armor_floor_settings(http, cfg, projects)
 
         vertex_reasoning_engines: list[dict[str, Any]] = []
         vertex_endpoints: list[dict[str, Any]] = []
@@ -167,12 +277,13 @@ def discover_gcp_control_plane(
 
         seen_de_engines: set[str] = set()
         seen_de_stores: set[str] = set()
+        seen_gke_clusters: set[str] = set()
+        seen_ma_templates: set[str] = set()
 
         for pid in projects:
-            # Discovery Engine (global + regional)
-            de_locs = _unique_strs(["global", *locations])
-            for de_loc in de_locs:
-                de_base = f"{DISCOVERY_V1_BASE}/projects/{pid}/locations/{de_loc}/collections/default_collection"
+            # Discovery Engine (`global`, `us`, `eu` multi-regions only)
+            for de_loc, de_base_host in _discovery_engine_endpoints(locations):
+                de_base = f"{de_base_host}/projects/{pid}/locations/{de_loc}/collections/default_collection"
                 for eng in http.paginate("GET", f"{de_base}/engines", "engines"):
                     ename = str(eng.get("name") or "")
                     if ename and ename in seen_de_engines:
@@ -215,18 +326,87 @@ def discover_gcp_control_plane(
                         }
                     )
 
-            for loc in locations:
+            # GKE Clusters & GPU Node Pools (`locations/-` captures both regional & zonal clusters)
+            gke_url = f"{CONTAINER_V1_BASE}/projects/{pid}/locations/-/clusters"
+            gke_resp = http.request("GET", gke_url)
+            for cl in gke_resp.get("clusters") or []:
+                if not isinstance(cl, dict):
+                    continue
+                cname = str(cl.get("name") or "")
+                cl_loc = str(cl.get("location") or cl.get("zone") or (regional_locations[0] if regional_locations else "us-central1"))
+                self_link = str(cl.get("selfLink") or f"projects/{pid}/locations/{cl_loc}/clusters/{cname}")
+                if self_link in seen_gke_clusters:
+                    continue
+                seen_gke_clusters.add(self_link)
+                gpu_pools: list[dict[str, Any]] = []
+                for np in cl.get("nodePools") or []:
+                    if not isinstance(np, dict):
+                        continue
+                    ncfg = np.get("config") if isinstance(np.get("config"), dict) else {}
+                    accs = [
+                        *(ncfg.get("accelerators") or []),
+                        *(ncfg.get("acceleratorConfig") or []),
+                    ]
+                    if accs:
+                        gpu_pools.append(
+                            {
+                                "node_pool": str(np.get("name") or ""),
+                                "accelerators": [
+                                    {
+                                        "type": str(a.get("acceleratorType") or ""),
+                                        "count": str(a.get("acceleratorCount") or ""),
+                                        "sharing_strategy": str(
+                                            ((a.get("gpuSharingConfig") or {}).get("gpuSharingStrategy") or "")
+                                        ),
+                                    }
+                                    for a in accs
+                                    if isinstance(a, dict)
+                                ],
+                            }
+                        )
+                priv_cfg = cl.get("privateClusterConfig") if isinstance(cl.get("privateClusterConfig"), dict) else {}
+                wi_cfg = cl.get("workloadIdentityConfig") if isinstance(cl.get("workloadIdentityConfig"), dict) else {}
+                gke_clusters.append(
+                    {
+                        "id": self_link,
+                        "name": cname,
+                        "project_id": pid,
+                        "location": cl_loc,
+                        "resource_type": "container.googleapis.com/Cluster",
+                        "endpoint": str(cl.get("endpoint") or ""),
+                        "subnetwork": str(cl.get("subnetwork") or ""),
+                        "private_cluster": bool(priv_cfg.get("enablePrivateNodes", False)),
+                        "workload_identity_pool": str(wi_cfg.get("workloadPool") or ""),
+                        "has_gpu_node_pools": bool(gpu_pools),
+                        "gpu_node_pools": gpu_pools,
+                        "labels": cl.get("resourceLabels") if isinstance(cl.get("resourceLabels"), dict) else {},
+                        "created_at": str(cl.get("createTime") or ""),
+                    }
+                )
+
+            for loc in regional_locations:
                 ai_base = f"https://{loc}-aiplatform.googleapis.com/v1/projects/{pid}/locations/{loc}"
 
-                # 3. Direct Vertex AI Reasoning Engines (Agent Engine)
+                # 4. Direct Vertex AI Reasoning Engines (Agent Engine)
                 for re_obj in http.paginate("GET", f"{ai_base}/reasoningEngines", "reasoningEngines"):
                     rname = str(re_obj.get("name") or "")
                     spec = re_obj.get("spec") if isinstance(re_obj.get("spec"), dict) else {}
                     dep_spec = spec.get("deploymentSpec") if isinstance(spec.get("deploymentSpec"), dict) else {}
                     pkg_spec = spec.get("packageSpec") if isinstance(spec.get("packageSpec"), dict) else {}
+                    src_spec = spec.get("sourceCodeSpec") if isinstance(spec.get("sourceCodeSpec"), dict) else {}
+                    dev_conn = src_spec.get("developerConnectSource") if isinstance(src_spec.get("developerConnectSource"), dict) else {}
+                    dev_cfg = dev_conn.get("config") if isinstance(dev_conn.get("config"), dict) else {}
+                    agent_cfg_src = src_spec.get("agentConfigSource") if isinstance(src_spec.get("agentConfigSource"), dict) else {}
+                    py_spec = src_spec.get("pythonSpec") if isinstance(src_spec.get("pythonSpec"), dict) else {}
+                    ctr_spec = spec.get("containerSpec") if isinstance(spec.get("containerSpec"), dict) else {}
                     psc_iface = dep_spec.get("pscInterfaceConfig") if isinstance(dep_spec.get("pscInterfaceConfig"), dict) else {}
+
+                    identity_type = str(spec.get("identityType") or "").strip()
                     sa_email = str(spec.get("serviceAccount") or "").strip().lower()
-                    env_names, secret_refs, inline_secrets = _inspect_env_entries(dep_spec.get("env"))
+                    shared_default_re_sa_risk = (identity_type != "AGENT_IDENTITY") and (not sa_email)
+
+                    env_list = dep_spec.get("env")
+                    env_names, secret_refs, inline_secrets = _inspect_env_entries(env_list)
                     secret_env_entries = dep_spec.get("secretEnv") or []
                     for se in secret_env_entries:
                         if isinstance(se, dict) and se.get("name"):
@@ -235,6 +415,10 @@ def discover_gcp_control_plane(
                                 env_names.append(se_name)
                             if se_name not in secret_refs:
                                 secret_refs.append(se_name)
+
+                    labels = re_obj.get("labels") if isinstance(re_obj.get("labels"), dict) else {}
+                    ma_refs = _extract_model_armor_refs(labels=labels, env_list=env_list)
+                    ctr_image = str(ctr_spec.get("imageUri") or "").strip()
 
                     vertex_reasoning_engines.append(
                         {
@@ -246,7 +430,16 @@ def discover_gcp_control_plane(
                             "resource_type": "aiplatform.googleapis.com/ReasoningEngine",
                             "description": str(re_obj.get("description") or ""),
                             "agent_framework": str(spec.get("agentFramework") or ""),
-                            "python_version": str(pkg_spec.get("pythonVersion") or ""),
+                            "identity_type": identity_type,
+                            "shared_default_service_agent_risk": shared_default_re_sa_risk,
+                            "python_version": str(py_spec.get("version") or pkg_spec.get("pythonVersion") or ""),
+                            "entrypoint_module": str(py_spec.get("entrypointModule") or ""),
+                            "entrypoint_object": str(py_spec.get("entrypointObject") or ""),
+                            "git_repository_link": str(dev_cfg.get("gitRepositoryLink") or ""),
+                            "git_revision": str(dev_cfg.get("revision") or ""),
+                            "git_dir": str(dev_cfg.get("dir") or ""),
+                            "adk_config_present": isinstance(agent_cfg_src.get("adkConfig"), dict) and bool(agent_cfg_src.get("adkConfig")),
+                            "container_images": [ctr_image] if ctr_image else [],
                             "service_account": sa_email,
                             "roles": sa_roles.get(sa_email, []),
                             "psc_interface_config": psc_iface,
@@ -254,18 +447,19 @@ def discover_gcp_control_plane(
                             "env_var_names": env_names,
                             "secret_ref_env_names": secret_refs,
                             "inline_secret_env_names": inline_secrets,
+                            "referenced_model_armor_templates": ma_refs,
                             "class_methods": [
                                 str(cm.get("name") or "")
                                 for cm in (spec.get("classMethods") or [])
                                 if isinstance(cm, dict) and cm.get("name")
                             ],
-                            "labels": re_obj.get("labels") if isinstance(re_obj.get("labels"), dict) else {},
+                            "labels": labels,
                             "created_at": str(re_obj.get("createTime") or ""),
                             "updated_at": str(re_obj.get("updateTime") or ""),
                         }
                     )
 
-                # 4. Direct Vertex AI Endpoints (logging R14 + PSC exposure)
+                # 5. Direct Vertex AI Endpoints (logging R14 + PSC exposure)
                 for ep in http.paginate("GET", f"{ai_base}/endpoints", "endpoints"):
                     ep_name = str(ep.get("name") or "")
                     log_cfg = ep.get("predictRequestResponseLoggingConfig")
@@ -274,17 +468,45 @@ def discover_gcp_control_plane(
                     psc_cfg = ep.get("privateServiceConnectConfig")
                     if not isinstance(psc_cfg, dict):
                         psc_cfg = {}
-                    deployed_models = [
-                        {
-                            "id": str(dm.get("id") or ""),
-                            "display_name": str(dm.get("displayName") or ""),
-                            "model": str(dm.get("model") or ""),
-                        }
-                        for dm in (ep.get("deployedModels") or [])
-                        if isinstance(dm, dict)
-                    ]
+                    psc_enabled = bool(
+                        ep.get("enablePrivateServiceConnect", False)
+                        or psc_cfg.get("enablePrivateServiceConnect", False)
+                    )
+                    dedicated_enabled = bool(ep.get("dedicatedEndpointEnabled", False))
+                    dedicated_dns = str(ep.get("dedicatedEndpointDns") or "").strip()
+                    gen_ai_adv = ep.get("genAiAdvancedFeaturesConfig")
+                    if not isinstance(gen_ai_adv, dict):
+                        gen_ai_adv = {}
+
+                    deployed_models: list[dict[str, Any]] = []
+                    dm_roles: list[RoleAssignmentInfo] = []
+                    for dm in ep.get("deployedModels") or []:
+                        if not isinstance(dm, dict):
+                            continue
+                        dm_sa = str(dm.get("serviceAccount") or "").strip().lower()
+                        if dm_sa and dm_sa in sa_roles:
+                            dm_roles.extend(sa_roles[dm_sa])
+                        deployed_models.append(
+                            {
+                                "id": str(dm.get("id") or ""),
+                                "display_name": str(dm.get("displayName") or ""),
+                                "model": str(dm.get("model") or ""),
+                                "model_version_id": str(dm.get("modelVersionId") or ""),
+                                "service_account": dm_sa,
+                                "disable_container_logging": bool(dm.get("disableContainerLogging", False)),
+                                "enable_access_logging": bool(dm.get("enableAccessLogging", False)),
+                                "private_endpoints": dm.get("privateEndpoints") if isinstance(dm.get("privateEndpoints"), dict) else {},
+                            }
+                        )
                     bq_dest = log_cfg.get("bigqueryDestination")
                     bq_uri = str(bq_dest.get("outputUri") or "") if isinstance(bq_dest, dict) else ""
+                    labels = ep.get("labels") if isinstance(ep.get("labels"), dict) else {}
+                    ma_refs = _extract_model_armor_refs(labels=labels)
+                    endpoint_uri = (
+                        dedicated_dns
+                        if (dedicated_enabled and dedicated_dns)
+                        else f"https://{loc}-aiplatform.googleapis.com/v1/{ep_name}:predict"
+                    )
                     vertex_endpoints.append(
                         {
                             "id": ep_name,
@@ -293,25 +515,33 @@ def discover_gcp_control_plane(
                             "project_id": pid,
                             "location": loc,
                             "resource_type": "aiplatform.googleapis.com/Endpoint",
-                            "endpoint": f"https://{loc}-aiplatform.googleapis.com/v1/{ep_name}:predict",
+                            "endpoint": endpoint_uri,
+                            "dedicated_endpoint_enabled": dedicated_enabled,
+                            "dedicated_endpoint_dns": dedicated_dns,
                             "deployed_models": deployed_models,
+                            "roles": dm_roles,
                             "logging_enabled": bool(log_cfg.get("enabled", False)),
-                            "otel_logging_enabled": bool(log_cfg.get("enableOtelLogging", False)),
                             "logging_sampling_rate": log_cfg.get("samplingRate"),
                             "logging_bigquery_uri": bq_uri,
-                            "psc_enabled": bool(psc_cfg.get("enablePrivateServiceConnect", False)),
+                            "psc_enabled": psc_enabled,
                             "psc_project_allowlist": list(psc_cfg.get("projectAllowlist") or []),
+                            "gen_ai_advanced_features_config": gen_ai_adv,
+                            "referenced_model_armor_templates": ma_refs,
                             "network": str(ep.get("network") or ""),
-                            "labels": ep.get("labels") if isinstance(ep.get("labels"), dict) else {},
+                            "labels": labels,
                             "created_at": str(ep.get("createTime") or ""),
                             "updated_at": str(ep.get("updateTime") or ""),
                         }
                     )
 
-                # 5. Model Armor Templates (C06)
+                # 6. Model Armor Templates (C06)
                 ma_url = f"https://modelarmor.{loc}.rep.googleapis.com/v1/projects/{pid}/locations/{loc}/templates"
                 for tpl in http.paginate("GET", ma_url, "templates"):
                     tname = str(tpl.get("name") or "")
+                    if tname and tname in seen_ma_templates:
+                        continue
+                    if tname:
+                        seen_ma_templates.add(tname)
                     fcfg = tpl.get("filterConfig") if isinstance(tpl.get("filterConfig"), dict) else {}
                     tmeta = tpl.get("templateMetadata") if isinstance(tpl.get("templateMetadata"), dict) else {}
                     model_armor_templates.append(
@@ -336,13 +566,14 @@ def discover_gcp_control_plane(
                         }
                     )
 
-                # 6. Cloud Run v2 Services
+                # 7. Cloud Run v2 Services
                 run_url = f"{RUN_V2_BASE}/projects/{pid}/locations/{loc}/services"
                 for svc in http.paginate("GET", run_url, "services"):
                     sname = str(svc.get("name") or "")
                     short = _short_name(sname)
                     tmpl = svc.get("template") if isinstance(svc.get("template"), dict) else {}
                     sa_email = str(tmpl.get("serviceAccount") or "").strip().lower()
+                    default_compute_sa_risk = not sa_email
                     vpc_access = tmpl.get("vpcAccess") if isinstance(tmpl.get("vpcAccess"), dict) else {}
                     vpc_connector = str(vpc_access.get("connector") or "")
                     net_ifaces = vpc_access.get("networkInterfaces") or []
@@ -354,17 +585,28 @@ def discover_gcp_control_plane(
                     all_srefs: list[str] = []
                     all_inlines: list[str] = []
                     images: list[str] = []
+                    all_ma_refs: list[str] = []
                     for c in tmpl.get("containers") or []:
                         if not isinstance(c, dict):
                             continue
                         if c.get("image"):
                             images.append(str(c["image"]))
-                        envs, srefs, inls = _inspect_env_entries(c.get("env"))
+                        c_env = c.get("env")
+                        envs, srefs, inls = _inspect_env_entries(c_env)
                         all_envs.extend(envs)
                         all_srefs.extend(srefs)
                         all_inlines.extend(inls)
+                        all_ma_refs.extend(_extract_model_armor_refs(env_list=c_env))
+
+                    labels = svc.get("labels") if isinstance(svc.get("labels"), dict) else {}
+                    annotations = svc.get("annotations") if isinstance(svc.get("annotations"), dict) else {}
+                    all_ma_refs.extend(_extract_model_armor_refs(labels=labels, annotations=annotations))
 
                     ingress = str(svc.get("ingress") or "INGRESS_TRAFFIC_ALL")
+                    ingress_external = ingress in {"INGRESS_TRAFFIC_ALL", "INGRESS_TRAFFIC_UNSPECIFIED", ""}
+                    invoker_iam_disabled = bool(svc.get("invokerIamDisabled", False))
+                    urls = _unique_strs([*(svc.get("urls") or []), str(svc.get("uri") or "")])
+                    primary_uri = str(svc.get("uri") or (urls[0] if urls else ""))
                     env_names = _unique_strs(all_envs)
                     has_otel_env = any(
                         "OTEL_" in e.upper() or "GOOGLE_CLOUD_PROJECT" in e.upper() or "CLOUD_LOGGING" in e.upper()
@@ -378,75 +620,25 @@ def discover_gcp_control_plane(
                             "project_id": pid,
                             "location": loc,
                             "resource_type": "run.googleapis.com/Service",
-                            "uri": str(svc.get("uri") or ""),
+                            "uri": primary_uri,
+                            "urls": urls,
                             "ingress": ingress,
-                            "ingress_external": ingress == "INGRESS_TRAFFIC_ALL",
+                            "ingress_external": ingress_external,
+                            "invoker_iam_disabled": invoker_iam_disabled,
+                            "public_unauthenticated_exposure": ingress_external and invoker_iam_disabled,
                             "service_account": sa_email,
+                            "default_compute_sa_risk": default_compute_sa_risk,
                             "roles": sa_roles.get(sa_email, []),
                             "vpc_subnet_id": subnet_ref or vpc_connector,
                             "container_images": _unique_strs(images),
                             "env_var_names": env_names,
                             "secret_ref_env_names": _unique_strs(all_srefs),
                             "inline_secret_env_names": _unique_strs(all_inlines),
+                            "referenced_model_armor_templates": _unique_strs(all_ma_refs),
                             "has_otel_env": has_otel_env,
-                            "labels": svc.get("labels") if isinstance(svc.get("labels"), dict) else {},
+                            "labels": labels,
                             "created_at": str(svc.get("createTime") or ""),
                             "updated_at": str(svc.get("updateTime") or ""),
-                        }
-                    )
-
-                # 7. GKE Clusters & GPU Node Pools
-                gke_url = f"{CONTAINER_V1_BASE}/projects/{pid}/locations/{loc}/clusters"
-                gke_resp = http.request("GET", gke_url)
-                for cl in gke_resp.get("clusters") or []:
-                    if not isinstance(cl, dict):
-                        continue
-                    cname = str(cl.get("name") or "")
-                    cl_loc = str(cl.get("location") or loc)
-                    self_link = str(cl.get("selfLink") or f"projects/{pid}/locations/{cl_loc}/clusters/{cname}")
-                    gpu_pools: list[dict[str, Any]] = []
-                    for np in cl.get("nodePools") or []:
-                        if not isinstance(np, dict):
-                            continue
-                        ncfg = np.get("config") if isinstance(np.get("config"), dict) else {}
-                        accs = [
-                            *(ncfg.get("accelerators") or []),
-                            *(ncfg.get("acceleratorConfig") or []),
-                        ]
-                        if accs:
-                            gpu_pools.append(
-                                {
-                                    "node_pool": str(np.get("name") or ""),
-                                    "accelerators": [
-                                        {
-                                            "type": str(a.get("acceleratorType") or ""),
-                                            "count": str(a.get("acceleratorCount") or ""),
-                                            "sharing_strategy": str(
-                                                ((a.get("gpuSharingConfig") or {}).get("gpuSharingStrategy") or "")
-                                            ),
-                                        }
-                                        for a in accs
-                                        if isinstance(a, dict)
-                                    ],
-                                }
-                            )
-                    priv_cfg = cl.get("privateClusterConfig") if isinstance(cl.get("privateClusterConfig"), dict) else {}
-                    wi_cfg = cl.get("workloadIdentityConfig") if isinstance(cl.get("workloadIdentityConfig"), dict) else {}
-                    gke_clusters.append(
-                        {
-                            "id": self_link,
-                            "name": cname,
-                            "project_id": pid,
-                            "location": cl_loc,
-                            "resource_type": "container.googleapis.com/Cluster",
-                            "endpoint": str(cl.get("endpoint") or ""),
-                            "subnetwork": str(cl.get("subnetwork") or ""),
-                            "private_cluster": bool(priv_cfg.get("enablePrivateNodes", False)),
-                            "workload_identity_pool": str(wi_cfg.get("workloadPool") or ""),
-                            "has_gpu_node_pools": bool(gpu_pools),
-                            "gpu_node_pools": gpu_pools,
-                            "labels": cl.get("resourceLabels") if isinstance(cl.get("resourceLabels"), dict) else {},
-                            "created_at": str(cl.get("createTime") or ""),
                         }
                     )
 
@@ -463,6 +655,7 @@ def discover_gcp_control_plane(
             "discovery_engines": discovery_engines,
             "data_stores": data_stores,
             "model_armor_templates": model_armor_templates,
+            "model_armor_floor_settings": model_armor_floor_settings,
             "cloud_run_services": cloud_run_services,
             "gke_clusters": gke_clusters,
             "sa_roles": {k: [r.model_dump() for r in v] for k, v in sa_roles.items()},

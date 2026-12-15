@@ -446,6 +446,7 @@ NATIVE_GCP_AI_HOST_SUFFIXES: tuple[str, ...] = (
     "discoveryengine.googleapis.com",
     "modelarmor.googleapis.com",
     ".rep.googleapis.com",
+    ".prediction.vertexai.goog",
     ".run.app",
 )
 
@@ -453,13 +454,20 @@ GCP_DISCOVERED_ASSET_TYPES: tuple[str, ...] = (
     "aiplatform.googleapis.com/Endpoint",
     "aiplatform.googleapis.com/Model",
     "aiplatform.googleapis.com/ReasoningEngine",
+    "aiplatform.googleapis.com/CustomJob",
+    "aiplatform.googleapis.com/PipelineJob",
+    "aiplatform.googleapis.com/NotebookRuntime",
     "discoveryengine.googleapis.com/Engine",
     "discoveryengine.googleapis.com/DataStore",
-    "modelarmor.googleapis.com/Template",
     "run.googleapis.com/Service",
+    "run.googleapis.com/Job",
+    "cloudfunctions.googleapis.com/CloudFunction",
+    "cloudfunctions.googleapis.com/Function",
     "container.googleapis.com/Cluster",
     "compute.googleapis.com/Instance",
     "compute.googleapis.com/Subnetwork",
+    "apigateway.googleapis.com/Gateway",
+    "apigee.googleapis.com/ApiProxy",
 )
 
 GCP_REQUIRED_READ_PERMISSIONS: tuple[str, ...] = (
@@ -471,10 +479,13 @@ GCP_OPTIONAL_READ_PERMISSIONS: tuple[str, ...] = (
     "aiplatform.endpoints.list",
     "aiplatform.reasoningEngines.list",
     "run.services.list",
+    "cloudfunctions.functions.list",
     "container.clusters.list",
+    "compute.instances.list",
     "discoveryengine.engines.list",
     "discoveryengine.dataStores.list",
     "modelarmor.templates.list",
+    "modelarmor.floorSettings.get",
     "logging.logEntries.list",
     "resourcemanager.projects.getIamPolicy",
     "serviceusage.services.list",
@@ -485,10 +496,13 @@ GCP_WRITE_OR_ESCALATION_PERMISSIONS: tuple[str, ...] = (
     "iam.serviceAccounts.actAs",
     "aiplatform.endpoints.deploy",
     "aiplatform.endpoints.update",
+    "aiplatform.endpoints.predict",
     "aiplatform.reasoningEngines.create",
+    "aiplatform.reasoningEngines.update",
     "run.services.update",
     "container.clusters.update",
     "compute.instances.setIamPolicy",
+    "secretmanager.versions.access",
 )
 
 GCP_PRIVILEGED_ROLES: set[str] = {
