@@ -16,6 +16,7 @@ from typing import Any
 from models import PostureSummary
 from normalizer import AIPassport, CONNECTOR_VERSION, CommonAssetRecord
 from redactor import redact_sensitive_text
+from registry import NATIVE_GCP_AI_HOST_SUFFIXES
 
 
 _NATIVE_AZURE_AI_HOST_SUFFIXES: tuple[str, ...] = (
@@ -29,6 +30,11 @@ _NATIVE_AZURE_AI_HOST_SUFFIXES: tuple[str, ...] = (
 def _is_native_azure_host(host: str) -> bool:
     low = host.strip().lower()
     return any(low.endswith(suffix) for suffix in _NATIVE_AZURE_AI_HOST_SUFFIXES)
+
+
+def _is_native_gcp_host(host: str) -> bool:
+    low = host.strip().lower()
+    return any(low.endswith(suffix) or low == suffix.lstrip(".") for suffix in NATIVE_GCP_AI_HOST_SUFFIXES)
 
 
 def _slug(value: str) -> str:
@@ -78,9 +84,16 @@ def build_cyclonedx_aibom(
     passports: list[AIPassport] | None = None,
 ) -> dict[str, Any]:
     """Build a CycloneDX 1.7 AI-BOM JSON payload from normalized assets & posture."""
+    platform = (
+        assets[0].platform
+        if assets
+        else ("gcp" if any("googleapis.com" in w.resource_type.lower() or "gcp_resource" in (w.raw_evidence or {}) for w in summary.workloads) else "azure")
+    )
+    is_gcp = platform == "gcp"
+    serial_prefix = "gcp-aispm" if is_gcp else "azure-aispm"
     serial_uuid = uuid.uuid5(
         uuid.NAMESPACE_URL,
-        f"azure-aispm:{summary.subscription_id}:{summary.scanned_at}",
+        f"{serial_prefix}:{summary.subscription_id}:{summary.scanned_at}",
     )
     passport_by_asset = {p.asset_id: p for p in (passports or [])}
 
@@ -103,7 +116,8 @@ def build_cyclonedx_aibom(
             seen_service_refs.add(ref)
             services.append(svc)
 
-    root_ref = f"azure-sub:{summary.subscription_id}"
+    root_ref = f"gcp-project:{summary.subscription_id}" if is_gcp else f"azure-sub:{summary.subscription_id}"
+    native_trust_zone = "gcp-project" if is_gcp else "azure-subscription"
     root_deps: list[str] = []
     asset_by_wid: dict[str, CommonAssetRecord] = {}
 
@@ -225,7 +239,7 @@ def build_cyclonedx_aibom(
                 }
             )
 
-        # Services (Azure OpenAI & external endpoints)
+        # Services (Native cloud AI & external endpoints)
         fqdn = str(asset.network_placement.fqdn or "").strip()
         if asset.asset_type == "model_service" and fqdn:
             sref = f"service:{asset_slug}"
@@ -237,8 +251,13 @@ def build_cyclonedx_aibom(
                     "endpoints": [fqdn if fqdn.startswith("http") else f"https://{fqdn}"],
                     "authenticated": True,
                     "x-trust-boundary": False,
-                    "trustZone": "azure-subscription",
-                    "properties": [{"name": "classification", "value": "native_azure_ai"}],
+                    "trustZone": native_trust_zone,
+                    "properties": [
+                        {
+                            "name": "classification",
+                            "value": "native_gcp_ai" if is_gcp else "native_azure_ai",
+                        }
+                    ],
                 }
             )
 
@@ -249,7 +268,7 @@ def build_cyclonedx_aibom(
                     continue
                 sref = f"service:ext:{_slug(host_str)}"
                 depends_on.append(sref)
-                is_native = _is_native_azure_host(host_str)
+                is_native = _is_native_gcp_host(host_str) if is_gcp else _is_native_azure_host(host_str)
                 _add_service(
                     {
                         "bom-ref": sref,
@@ -257,11 +276,15 @@ def build_cyclonedx_aibom(
                         "endpoints": [f"https://{host_str}"],
                         "authenticated": True,
                         "x-trust-boundary": not is_native,
-                        "trustZone": "azure-subscription" if is_native else "external-public",
+                        "trustZone": native_trust_zone if is_native else "external-public",
                         "properties": [
                             {
                                 "name": "classification",
-                                "value": "native_azure_ai" if is_native else "external_shadow_ai",
+                                "value": (
+                                    ("native_gcp_ai" if is_gcp else "native_azure_ai")
+                                    if is_native
+                                    else "external_shadow_ai"
+                                ),
                             }
                         ],
                     }
@@ -283,7 +306,8 @@ def build_cyclonedx_aibom(
     seen_vuln_refs: set[str] = set()
     for w in summary.workloads:
         matched_asset = asset_by_wid.get(w.id)
-        asset_ref = matched_asset.asset_id if matched_asset is not None else f"azure:{summary.subscription_id}:{w.id}"
+        default_ref = f"{platform}:{summary.subscription_id}:{w.id}"
+        asset_ref = matched_asset.asset_id if matched_asset is not None else default_ref
         for f in w.findings:
             if f.passed:
                 continue
@@ -301,7 +325,9 @@ def build_cyclonedx_aibom(
                 {
                     "bom-ref": vuln_ref,
                     "id": f.rule_id,
-                    "source": {"name": "Azure AI-SPM Benchmark Engine"},
+                    "source": {
+                        "name": "GCP AI-SPM Benchmark Engine" if is_gcp else "Azure AI-SPM Benchmark Engine"
+                    },
                     "ratings": [
                         {
                             "severity": _CDX_SEVERITY_MAP.get(f.severity.upper(), "unknown"),
@@ -327,7 +353,7 @@ def build_cyclonedx_aibom(
                 "components": [
                     {
                         "type": "application",
-                        "name": "azure-aispm-connector",
+                        "name": "gcp-aispm-connector" if is_gcp else "azure-aispm-connector",
                         "version": CONNECTOR_VERSION,
                     }
                 ]
@@ -335,7 +361,7 @@ def build_cyclonedx_aibom(
             "component": {
                 "type": "platform",
                 "bom-ref": root_ref,
-                "name": f"azure-subscription:{summary.subscription_id}",
+                "name": root_ref if is_gcp else f"azure-subscription:{summary.subscription_id}",
                 "group": summary.resource_group,
             },
             "properties": [

@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Iterable, Literal
 
 from pydantic import BaseModel, Field
 
 import registry
+from config import ROOT_DIR
 from models import DiscoveredWorkload, PostureDriftReport, PostureSummary
 from redactor import hash_ref, sanitize_evidence_payload
 from registry_store import RegistryRecord, discover_iac_declarations, match_iac_declaration
@@ -299,6 +301,30 @@ def _sub_and_rg_from_rid(
     )
 
 
+def _project_from_rid(resource_id: str, fallback_project: str = "") -> str:
+    m = re.search(r"projects/([^/]+)", str(resource_id or ""))
+    return m.group(1) if m else fallback_project
+
+
+def _infer_platform(
+    summary: PostureSummary,
+    arm_data: dict[str, Any] | None = None,
+    explicit_platform: str | None = None,
+) -> Literal["azure", "gcp"]:
+    if explicit_platform:
+        low = str(explicit_platform).strip().lower()
+        if low == "gcp":
+            return "gcp"
+        if low == "azure":
+            return "azure"
+    if str((arm_data or {}).get("platform") or "").strip().lower() == "gcp":
+        return "gcp"
+    for w in summary.workloads:
+        if "gcp_resource" in (w.raw_evidence or {}) or "googleapis.com/" in w.resource_type.lower():
+            return "gcp"
+    return "azure"
+
+
 def _match_apim_gateways(
     w: DiscoveredWorkload,
     arm_meta: dict[str, Any],
@@ -397,15 +423,19 @@ def _map_methods(
     matched_acr: bool = False,
     defender_pricings: list[dict[str, Any]] | None = None,
     wl_sub: str = "",
+    is_gcp: bool = False,
+    has_model_armor: bool = False,
 ) -> list[str]:
     methods: list[str] = ["R01"]
-    if iac_matched or arm_meta.get("env_var_names") or w.is_native_azure_ai:
+    if iac_matched or arm_meta.get("env_var_names") or w.is_native_azure_ai or (is_gcp and (w.workload_kind == "NATIVE_MODEL_SERVICE" or arm_meta.get("agent_framework"))):
         methods.append("R02")
     if matched_acr or arm_meta.get("container_images"):
         methods.append("R03")
-    if w.managed_identity_roles or w.local_auth_enabled is not None:
+    if w.managed_identity_roles or w.local_auth_enabled is not None or (is_gcp and arm_meta.get("service_account")):
         methods.append("R04")
-    if (w.raw_evidence or {}).get("activity_audit") or any("activity" in s.lower() for s in w.discovery_sources):
+    if (w.raw_evidence or {}).get("activity_audit") or any(
+        "activity" in s.lower() or "audit" in s.lower() for s in w.discovery_sources
+    ):
         methods.append("R05")
 
     has_azfw = any(nf.source_table == "AZFWApplicationRule" for nf in w.network_flows)
@@ -420,16 +450,16 @@ def _map_methods(
             has_defender_std = True
             break
 
-    if matched_apim or has_defender_std or has_azfw:
+    if matched_apim or has_defender_std or has_azfw or has_model_armor:
         methods.append("R08")
     if any("app insights" in s.lower() or "otel" in s.lower() for s in w.discovery_sources):
         methods.append("R09")
-    if any("network" in s.lower() or "vnet" in s.lower() for s in w.discovery_sources):
+    if any("network" in s.lower() or "vnet" in s.lower() or "dns" in s.lower() or "vpc" in s.lower() for s in w.discovery_sources):
         methods.append("R10")
     if has_mcp:
         methods.append("R12")
-    if w.app_insights_enabled or any(
-        any(k in s.lower() for k in ("diagnostics", "console", "metrics"))
+    if w.app_insights_enabled or arm_meta.get("logging_enabled") or any(
+        any(k in s.lower() for k in ("diagnostics", "console", "metrics", "requestresponse"))
         for s in w.discovery_sources
     ):
         methods.append("R14")
@@ -441,11 +471,18 @@ def _map_methods(
         methods.append("O08")
     if iac_matched:
         methods.append("C01")
-    if matched_private_endpoints or arm_meta.get("private_endpoint_connections"):
+    if (
+        matched_private_endpoints
+        or arm_meta.get("private_endpoint_connections")
+        or arm_meta.get("psc_enabled")
+        or arm_meta.get("private_access_enabled")
+        or arm_meta.get("private_cluster")
+        or arm_meta.get("ingress_external") is False
+    ):
         methods.append("C03")
     if has_secret_checks or arm_meta.get("secret_ref_env_names") or arm_meta.get("inline_secret_env_names"):
         methods.append("C04")
-    if has_defender_std:
+    if has_defender_std or has_model_armor:
         methods.append("C06")
     return list(dict.fromkeys(methods))
 
@@ -517,15 +554,32 @@ def _extract_mcp_and_knowledge(
     knowledge: list[KnowledgeSourceAsset] = []
     seen_ks: set[str] = set()
     for role in w.managed_identity_roles:
-        if "storage" in role.role_name.lower() and role.scope not in seen_ks:
+        rlow = role.role_name.lower()
+        if "storage" in rlow and role.scope not in seen_ks:
             seen_ks.add(role.scope)
+            is_gcs = rlow.startswith("roles/storage")
             knowledge.append(
                 KnowledgeSourceAsset(
-                    name=role.scope.rsplit("/", 1)[-1] or "azure-storage",
-                    kind="azure_blob_storage",
+                    name=role.scope.rsplit("/", 1)[-1] or ("gcs-storage" if is_gcs else "azure-storage"),
+                    kind="gcs_bucket" if is_gcs else "azure_blob_storage",
                     role=role.role_name,
                 )
             )
+        elif "bigquery" in rlow and role.scope not in seen_ks:
+            seen_ks.add(role.scope)
+            knowledge.append(
+                KnowledgeSourceAsset(
+                    name=role.scope.rsplit("/", 1)[-1] or "bigquery",
+                    kind="bigquery_dataset",
+                    role=role.role_name,
+                )
+            )
+    for ds in ((w.raw_evidence or {}).get("gcp_resource") or {}).get("data_stores") or []:
+        if isinstance(ds, dict):
+            ds_name = str(ds.get("name") or ds.get("display_name") or "")
+            if ds_name and ds_name not in seen_ks:
+                seen_ks.add(ds_name)
+                knowledge.append(KnowledgeSourceAsset(name=ds_name, kind="gcp_discovery_datastore"))
     for tool in w.tools_observed:
         if any(k in tool.lower() for k in ("sql", "search", "rag", "vector", "lookup", "db")) and tool not in seen_ks:
             seen_ks.add(tool)
@@ -546,6 +600,10 @@ def _compute_exposure(
     pe_conns = arm_meta.get("private_endpoint_connections") or []
     ingress_ext = arm_meta.get("ingress_external")
     pub_net = str(arm_meta.get("public_network_access") or "").strip().lower()
+    if arm_meta.get("psc_enabled"):
+        return "managed_service"
+    if arm_meta.get("private_access_enabled") or arm_meta.get("private_cluster"):
+        return "internal_vnet"
     if w.workload_kind == "NATIVE_MODEL_SERVICE":
         if pub_net == "disabled" or pe_conns or matched_private_endpoints:
             return "managed_service"
@@ -564,10 +622,15 @@ def normalize_posture(
     drift: PostureDriftReport | None = None,
     registry_records: list[RegistryRecord] | None = None,
     arm_data: dict[str, Any] | None = None,
+    *,
+    platform: str | None = None,
+    root_dir: Path | None = None,
 ) -> list[CommonAssetRecord]:
     """Normalize `PostureSummary` workloads into 34-field `CommonAssetRecord` entries."""
+    resolved_platform = _infer_platform(summary, arm_data, platform)
+    is_gcp = resolved_platform == "gcp"
     reg_by_id = {r.workload_id: r for r in (registry_records or [])}
-    iac_decls = discover_iac_declarations()
+    iac_decls = discover_iac_declarations(root_dir=root_dir) if root_dir is not None else discover_iac_declarations()
     secret_env_re = getattr(registry, "SECRET_ENV_NAME_PATTERN", _FALLBACK_SECRET_ENV_RE)
     high_risk_keywords = getattr(registry, "HIGH_RISK_TOOL_KEYWORDS", ("shell", "exec", "sql", "refund", "delete"))
 
@@ -593,18 +656,25 @@ def normalize_posture(
     assets: list[CommonAssetRecord] = []
     for w in summary.workloads:
         reg = reg_by_id.get(w.id)
-        wl_sub, wl_rg = _sub_and_rg_from_rid(w.resource_id, summary.subscription_id, summary.resource_group)
-        asset_id = f"azure:{wl_sub}:{w.id}"
+        if is_gcp:
+            wl_sub = _project_from_rid(w.resource_id, summary.subscription_id)
+            wl_rg = summary.resource_group
+            asset_id = f"gcp:{wl_sub}:{w.id}"
+        else:
+            wl_sub, wl_rg = _sub_and_rg_from_rid(w.resource_id, summary.subscription_id, summary.resource_group)
+            asset_id = f"azure:{wl_sub}:{w.id}"
 
         raw = w.raw_evidence or {}
         arm_meta = (
-            raw.get("arm_account")
+            raw.get("gcp_resource")
+            or raw.get("arm_account")
             or raw.get("arm_compute")
             or raw.get("arm_ml_workspace")
             or raw.get("arm_ml_endpoint")
             or {}
         )
-        tags = arm_meta.get("tags") if isinstance(arm_meta.get("tags"), dict) else {}
+        raw_tags = arm_meta.get("labels") if isinstance(arm_meta.get("labels"), dict) else arm_meta.get("tags")
+        tags = raw_tags if isinstance(raw_tags, dict) else {}
 
         # Sanitize all raw evidence and trace payloads via Central Redactor
         trace_payload = [
@@ -619,7 +689,7 @@ def normalize_posture(
         ]
         _, raw_redact_count = sanitize_evidence_payload(raw)
         sanitized_traces, trace_redact_count = sanitize_evidence_payload(trace_payload)
-        redacted_count = raw_redact_count + trace_redact_count
+        redacted_count = raw_redact_count + trace_redact_count + int(raw.get("collector_redacted_count") or 0)
 
         prompts_seed = "|".join(
             [
@@ -659,11 +729,21 @@ def normalize_posture(
         last_activity = _compute_last_activity(w, summary.scanned_at)
 
         # AI Content
+        default_provider = (
+            "gcp.vertex.ai"
+            if (is_gcp and w.workload_kind == "NATIVE_MODEL_SERVICE")
+            else ("azure.ai.openai" if w.is_native_azure_ai else "external")
+        )
+        default_dep_source = (
+            "gcp_api_discovery"
+            if (is_gcp and w.workload_kind == "NATIVE_MODEL_SERVICE")
+            else ("arm_deployment" if w.is_native_azure_ai else "runtime_telemetry")
+        )
         models_list = [
             ModelAsset(
                 name=m,
-                provider=w.providers[0] if w.providers else ("azure.ai.openai" if w.is_native_azure_ai else "external"),
-                deployment_source="arm_deployment" if w.is_native_azure_ai else "runtime_telemetry",
+                provider=w.providers[0] if w.providers else default_provider,
+                deployment_source=default_dep_source,
             )
             for m in w.models
         ]
@@ -695,7 +775,7 @@ def normalize_posture(
         for role in w.managed_identity_roles:
             credential_refs.append(
                 CredentialRefAsset(
-                    kind="managed_identity_role",
+                    kind="gcp_iam_role" if is_gcp else "managed_identity_role",
                     role_name=role.role_name,
                     role_guid=role.role_guid,
                     scope=role.scope,
@@ -705,12 +785,18 @@ def normalize_posture(
         if w.local_auth_enabled:
             credential_refs.append(CredentialRefAsset(kind="azure_local_api_key", enabled=True))
         for sref in arm_meta.get("secret_ref_env_names") or []:
-            credential_refs.append(CredentialRefAsset(kind="container_secret_ref", env_name=str(sref)))
+            credential_refs.append(
+                CredentialRefAsset(
+                    kind="gcp_secret_manager_ref" if is_gcp else "container_secret_ref",
+                    env_name=str(sref),
+                )
+            )
 
         secret_locations: list[str] = []
         inline_envs = list(arm_meta.get("inline_secret_env_names") or [])
+        env_prefix = "gcp_env" if is_gcp else "arm_env"
         for env_name in inline_envs:
-            secret_locations.append(f"arm_env:{env_name}")
+            secret_locations.append(f"{env_prefix}:{env_name}")
         if not inline_envs and w.resource_type.lower() == "microsoft.web/sites":
             secret_refs_set = set(arm_meta.get("secret_ref_env_names") or [])
             for env_name in arm_meta.get("env_var_names") or []:
@@ -732,8 +818,8 @@ def normalize_posture(
         # Cloud placement & guardrails
         ext_bytes = sum(f.bytes_tx + f.bytes_rx for f in w.network_flows if f.is_external_ai)
         network_placement = NetworkPlacement(
-            fqdn=str(arm_meta.get("fqdn") or arm_meta.get("endpoint") or arm_meta.get("scoring_uri") or ""),
-            vnet_subnet_id=str(arm_meta.get("vnet_subnet_id") or ""),
+            fqdn=str(arm_meta.get("fqdn") or arm_meta.get("endpoint") or arm_meta.get("uri") or arm_meta.get("scoring_uri") or ""),
+            vnet_subnet_id=str(arm_meta.get("vnet_subnet_id") or arm_meta.get("subnetwork") or arm_meta.get("network") or ""),
             private_endpoints=list(arm_meta.get("private_endpoint_connections") or matched_pes or []),
             egress_hosts=list(w.network_egress_hosts),
             external_egress_bytes_24h=ext_bytes,
@@ -741,6 +827,8 @@ def normalize_posture(
         guardrails: list[dict[str, str]] = []
         for pol in arm_meta.get("rai_policies") or []:
             guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
+        for tpl in arm_meta.get("model_armor_templates") or []:
+            guardrails.append({"type": "gcp_model_armor", "name": str(tpl)})
         for dep in arm_meta.get("deployments") or []:
             pol = dep.get("rai_policy")
             if pol and not any(g["name"] == pol for g in guardrails):
@@ -772,6 +860,8 @@ def normalize_posture(
             matched_acr=matched_acr,
             defender_pricings=defender_pricings,
             wl_sub=wl_sub,
+            is_gcp=is_gcp,
+            has_model_armor=bool(arm_meta.get("model_armor_templates")),
         )
         confidence = _confidence_for_workload(w)
         ownership_sources = ["R01"]
@@ -817,7 +907,7 @@ def normalize_posture(
             CommonAssetRecord(
                 asset_id=asset_id,
                 asset_type=safe_asset_type,
-                platform="azure",
+                platform=resolved_platform,
                 tenant_ref=wl_sub,
                 name=w.name,
                 owner=owner,
@@ -1047,8 +1137,11 @@ def build_passports(
 def build_capabilities_report(
     summary: PostureSummary,
     arm_data: dict[str, Any] | None = None,
+    *,
+    platform: str | None = None,
 ) -> CapabilitiesReport:
-    """Summarize connector identity posture, supported discovery methods, Azure surfaces, and 9 framework pieces."""
+    """Summarize connector identity posture, supported discovery methods, cloud surfaces, and 9 framework pieces."""
+    resolved_platform = _infer_platform(summary, arm_data, platform)
     catalog = getattr(registry, "DISCOVERY_METHOD_CATALOG", _FALLBACK_METHOD_CATALOG)
     supported_methods = [
         {"code": code, "name": meta.get("name", code), "surface": meta.get("surface", "")}
@@ -1056,6 +1149,73 @@ def build_capabilities_report(
     ]
 
     discovered_types = sorted({w.resource_type.lower() for w in summary.workloads})
+    if resolved_platform == "gcp":
+        surfaces = [
+            {
+                "surface": "Vertex AI Agent Engine (Reasoning Engines)",
+                "resource_type": "aiplatform.googleapis.com/ReasoningEngine",
+                "active_in_scan": "aiplatform.googleapis.com/reasoningengine" in discovered_types
+                or bool((arm_data or {}).get("vertex_reasoning_engines")),
+            },
+            {
+                "surface": "Vertex AI Prediction Endpoints",
+                "resource_type": "aiplatform.googleapis.com/Endpoint",
+                "active_in_scan": "aiplatform.googleapis.com/endpoint" in discovered_types
+                or bool((arm_data or {}).get("vertex_endpoints")),
+            },
+            {
+                "surface": "Discovery Engine (Vertex AI Search & Chat)",
+                "resource_type": "discoveryengine.googleapis.com/Engine",
+                "active_in_scan": "discoveryengine.googleapis.com/engine" in discovered_types
+                or bool((arm_data or {}).get("discovery_engines") or (arm_data or {}).get("data_stores")),
+            },
+            {
+                "surface": "Model Armor Guardrail Templates",
+                "resource_type": "modelarmor.googleapis.com/Template",
+                "active_in_scan": bool((arm_data or {}).get("model_armor_templates")),
+            },
+            {
+                "surface": "Cloud Run v2 Services",
+                "resource_type": "run.googleapis.com/Service",
+                "active_in_scan": "run.googleapis.com/service" in discovered_types,
+            },
+            {
+                "surface": "GKE Clusters & GPU Node Pools",
+                "resource_type": "container.googleapis.com/Cluster",
+                "active_in_scan": "container.googleapis.com/cluster" in discovered_types
+                or bool((arm_data or {}).get("gke_clusters")),
+            },
+            {
+                "surface": "Cloud Logging v2 OTel & Audit Logs",
+                "resource_type": "logging.googleapis.com/LogEntry",
+                "active_in_scan": any(
+                    any("cloud logging" in s.lower() or "audit" in s.lower() for s in w.discovery_sources)
+                    for w in summary.workloads
+                ),
+            },
+            {
+                "surface": "Cloud DNS & VPC Flow Logs",
+                "resource_type": "compute.googleapis.com/Subnetwork",
+                "active_in_scan": any(bool(w.network_flows) for w in summary.workloads),
+            },
+        ]
+        identity_posture = {
+            "client_id": summary.identity.client_id,
+            "project_id": summary.subscription_id,
+            "is_least_privilege_reader": summary.identity.is_least_privilege_reader,
+            "actions": summary.identity.actions,
+            "data_actions": summary.identity.data_actions,
+            "note": summary.identity.control_vs_data_plane_note,
+        }
+        return CapabilitiesReport(
+            connector_version=CONNECTOR_VERSION,
+            platform="gcp",
+            identity_posture=identity_posture,
+            supported_methods=supported_methods,
+            azure_surfaces_covered=surfaces,
+            framework_pieces=_FRAMEWORK_PIECES,
+        )
+
     surfaces = [
         {
             "surface": "Azure OpenAI & Cognitive Services",

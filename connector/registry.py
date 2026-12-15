@@ -435,3 +435,74 @@ WORKLOAD_ENV_HINTS: dict[str, tuple[str, str]] = {
     "UC4_OPS_CREW_URL": ("ca-ops-triage-crew", "Multi-Agent Crew"),
     "UC5_STEALTH_BOT_URL": ("ca-stealth-shadow-bot", "Stealth Shadow LLM"),
 }
+
+
+# ---------------------------------------------------------------------------
+# 7. GCP Read-Only Discovery Constants & IAM Policy Catalog
+# ---------------------------------------------------------------------------
+
+NATIVE_GCP_AI_HOST_SUFFIXES: tuple[str, ...] = (
+    "aiplatform.googleapis.com",
+    "discoveryengine.googleapis.com",
+    "modelarmor.googleapis.com",
+    ".rep.googleapis.com",
+    ".run.app",
+)
+
+GCP_DISCOVERED_ASSET_TYPES: tuple[str, ...] = (
+    "aiplatform.googleapis.com/Endpoint",
+    "aiplatform.googleapis.com/Model",
+    "aiplatform.googleapis.com/ReasoningEngine",
+    "discoveryengine.googleapis.com/Engine",
+    "discoveryengine.googleapis.com/DataStore",
+    "modelarmor.googleapis.com/Template",
+    "run.googleapis.com/Service",
+    "container.googleapis.com/Cluster",
+    "compute.googleapis.com/Instance",
+    "compute.googleapis.com/Subnetwork",
+)
+
+GCP_REQUIRED_READ_PERMISSIONS: tuple[str, ...] = (
+    "resourcemanager.projects.get",
+    "cloudasset.assets.searchAllResources",
+)
+
+GCP_OPTIONAL_READ_PERMISSIONS: tuple[str, ...] = (
+    "aiplatform.endpoints.list",
+    "aiplatform.reasoningEngines.list",
+    "run.services.list",
+    "container.clusters.list",
+    "discoveryengine.engines.list",
+    "discoveryengine.dataStores.list",
+    "modelarmor.templates.list",
+    "logging.logEntries.list",
+    "resourcemanager.projects.getIamPolicy",
+    "serviceusage.services.list",
+)
+
+GCP_WRITE_OR_ESCALATION_PERMISSIONS: tuple[str, ...] = (
+    "resourcemanager.projects.setIamPolicy",
+    "iam.serviceAccounts.actAs",
+    "aiplatform.endpoints.deploy",
+    "aiplatform.endpoints.update",
+    "aiplatform.reasoningEngines.create",
+    "run.services.update",
+    "container.clusters.update",
+    "compute.instances.setIamPolicy",
+)
+
+GCP_PRIVILEGED_ROLES: set[str] = {
+    "roles/owner",
+    "roles/editor",
+    "roles/iam.securityAdmin",
+    "roles/iam.serviceAccountAdmin",
+    "roles/iam.serviceAccountTokenCreator",
+    "roles/aiplatform.admin",
+    "roles/run.admin",
+    "roles/container.admin",
+    "roles/secretmanager.admin",
+    "roles/secretmanager.secretAccessor",
+    "roles/storage.admin",
+    "roles/bigquery.admin",
+    "roles/resourcemanager.projectIamAdmin",
+}

@@ -523,17 +523,19 @@ def _assess_sub_agent(
 
 
 def _build_topology_graph(
-    cfg: ConnectorConfig,
+    cfg: Any,
     scored: list[DiscoveredWorkload],
     *,
     ext_domains: tuple[str, ...] | None = None,
 ) -> tuple[list[GraphNode], list[GraphEdge]]:
     """Build causal AI blast-radius topology strictly from live traces, flows, and RBAC."""
     ext_domains = ext_domains if ext_domains is not None else get_external_ai_domains()
+    platform = str(getattr(cfg, "platform", "azure") or "azure").lower()
+    root_label = f"GCP Project ({cfg.location})" if platform == "gcp" else f"Azure Sub ({cfg.location})"
     nodes: list[GraphNode] = [
         GraphNode(
             id="sub-root",
-            label=f"Azure Sub ({cfg.location})",
+            label=root_label,
             category="subscription",
             risk_level="SAFE",
             subtitle=cfg.resource_group,
@@ -570,7 +572,12 @@ def _build_topology_graph(
                 subtitle=w.workload_kind.replace("_", " "),
             )
         )
-        add_edge("sub-root", w.id, "ARM" if w.is_native_azure_ai else "VNet / App", w.risk_score >= 70)
+        add_edge(
+            "sub-root",
+            w.id,
+            ("GCP API" if platform == "gcp" else "ARM") if (w.is_native_azure_ai or w.workload_kind == "NATIVE_MODEL_SERVICE") else ("VPC / App" if platform == "gcp" else "VNet / App"),
+            w.risk_score >= 70,
+        )
 
         ordered_agents = _order_sub_agents(w)
         sub_agent_set = set(ordered_agents)
@@ -680,7 +687,7 @@ def _build_topology_graph(
 
 
 def build_posture_summary(
-    cfg: ConnectorConfig,
+    cfg: Any,
     identity: IdentityVerification,
     workloads: list[DiscoveredWorkload],
     arm_data: dict[str, Any] | None = None,

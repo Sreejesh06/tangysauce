@@ -31,6 +31,24 @@ _BICEP_RESOURCE_HEADER_RE = re.compile(
 )
 _BICEP_NAME_RE = re.compile(r"^\s*name\s*:\s*'([^']+)'")
 
+_TF_RESOURCE_HEADER_RE = re.compile(
+    r'^\s*resource\s+"([^"]+)"\s+"([A-Za-z_][A-Za-z0-9_-]*)"\s*\{'
+)
+_TF_NAME_RE = re.compile(
+    r'^\s*(?:name|display_name|service_id|engine_id|data_store_id|template_id|cluster_id)\s*=\s*"([^"]+)"'
+)
+_TF_TYPE_ALIASES: dict[str, str] = {
+    "google_cloud_run_v2_service": "run.googleapis.com/service",
+    "google_cloud_run_service": "run.googleapis.com/service",
+    "google_vertex_ai_reasoning_engine": "aiplatform.googleapis.com/reasoningengine",
+    "google_vertex_ai_endpoint": "aiplatform.googleapis.com/endpoint",
+    "google_container_cluster": "container.googleapis.com/cluster",
+    "google_discovery_engine_search_engine": "discoveryengine.googleapis.com/engine",
+    "google_discovery_engine_chat_engine": "discoveryengine.googleapis.com/engine",
+    "google_discovery_engine_data_store": "discoveryengine.googleapis.com/datastore",
+    "google_model_armor_template": "modelarmor.googleapis.com/template",
+}
+
 _FALLBACK_OWNER_TAG_KEYS = ("owner", "Owner", "contact", "createdBy", "maintainer")
 _FALLBACK_TEAM_TAG_KEYS = ("team", "Team", "project", "costCenter", "workload")
 
@@ -145,12 +163,85 @@ def _parse_bicep_file(bicep_path: Path, root_dir: Path) -> dict[str, dict[str, s
     return declarations
 
 
+def _parse_tf_file(tf_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
+    declarations: dict[str, dict[str, str]] = {}
+    try:
+        rel_path = str(tf_path.relative_to(root_dir))
+    except ValueError:
+        rel_path = str(tf_path)
+
+    lines = tf_path.read_text(encoding="utf-8").splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _TF_RESOURCE_HEADER_RE.match(line)
+        if not m:
+            i += 1
+            continue
+
+        tf_type = m.group(1)
+        symbol = m.group(2)
+        start_line = i + 1
+
+        brace_depth = line.count("{") - line.count("}")
+        block_lines = [line]
+        j = i + 1
+        while j < len(lines) and brace_depth > 0:
+            nxt = lines[j]
+            block_lines.append(nxt)
+            brace_depth += nxt.count("{") - nxt.count("}")
+            j += 1
+
+        template_name = ""
+        for blk_line in block_lines[1:]:
+            nm = _TF_NAME_RE.match(blk_line)
+            if nm:
+                template_name = nm.group(1)
+                break
+
+        if template_name:
+            canonical_rt = _TF_TYPE_ALIASES.get(tf_type.lower(), tf_type.lower())
+            declarations[template_name] = {
+                "symbol": symbol,
+                "resource_type": canonical_rt,
+                "tf_type": tf_type.lower(),
+                "template_name": template_name,
+                "name_pattern": _build_bicep_name_pattern(template_name),
+                "source": f"{rel_path}:{start_line}",
+                "bicep_file": rel_path,
+            }
+
+        i = max(j, i + 1)
+
+    return declarations
+
+
 _IAC_DECL_CACHE: dict[tuple[Any, ...], dict[str, dict[str, str]]] = {}
 
 
 def _extract_sub_from_rid(resource_id: str, fallback: str) -> str:
     m = re.search(r"/subscriptions/([^/]+)", str(resource_id or ""), re.IGNORECASE)
     return m.group(1) if m else fallback
+
+
+def _is_gcp_workload(w: DiscoveredWorkload) -> bool:
+    raw = w.raw_evidence or {}
+    if "gcp_resource" in raw:
+        return True
+    rt = str(w.resource_type or "").lower()
+    if "googleapis.com/" in rt:
+        return True
+    rid = str(w.resource_id or "")
+    return rid.startswith("projects/") and "/subscriptions/" not in rid.lower()
+
+
+def _extract_asset_id(w: DiscoveredWorkload, fallback_tenant: str) -> str:
+    if _is_gcp_workload(w):
+        m = re.search(r"projects/([^/]+)", str(w.resource_id or ""))
+        pid = m.group(1) if m else fallback_tenant
+        return f"gcp:{pid}:{w.id}"
+    sub_id = _extract_sub_from_rid(w.resource_id, fallback_tenant)
+    return f"azure:{sub_id}:{w.id}"
 
 
 def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
@@ -223,14 +314,17 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
         return {}
 
     bicep_files = sorted(infra_dir.glob("*.bicep"))
-    bicep_sig = tuple((str(p), p.stat().st_mtime_ns) for p in bicep_files)
-    cache_key = ("bicep", str(Path(root_dir).resolve()), bicep_sig)
+    tf_files = sorted(infra_dir.rglob("*.tf"))
+    iac_sig = tuple((str(p), p.stat().st_mtime_ns) for p in [*bicep_files, *tf_files])
+    cache_key = ("iac", str(Path(root_dir).resolve()), iac_sig)
     if cache_key in _IAC_DECL_CACHE:
         return _IAC_DECL_CACHE[cache_key]
 
     declarations: dict[str, dict[str, str]] = {}
     for bicep_file in bicep_files:
         declarations.update(_parse_bicep_file(bicep_file, Path(root_dir)))
+    for tf_file in tf_files:
+        declarations.update(_parse_tf_file(tf_file, Path(root_dir)))
     _IAC_DECL_CACHE[cache_key] = declarations
     return declarations
 
@@ -263,13 +357,14 @@ def match_iac_declaration(
 def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | None]:
     raw = w.raw_evidence or {}
     arm_meta = (
-        raw.get("arm_account")
+        raw.get("gcp_resource")
+        or raw.get("arm_account")
         or raw.get("arm_compute")
         or raw.get("arm_ml_workspace")
         or raw.get("arm_ml_endpoint")
         or {}
     )
-    tags = arm_meta.get("tags") or {}
+    tags = arm_meta.get("labels") or arm_meta.get("tags") or {}
     if not isinstance(tags, dict):
         tags = {}
 
@@ -430,8 +525,7 @@ class AIRegistryStore:
             existing_by_id = {str(r["workload_id"]): r for r in existing_rows}
 
             for w in summary.workloads:
-                sub_id = _extract_sub_from_rid(w.resource_id, summary.subscription_id)
-                asset_id = f"azure:{sub_id}:{w.id}"
+                asset_id = _extract_asset_id(w, summary.subscription_id)
                 decl = match_iac_declaration(w.name, w.resource_type, declarations)
                 iac_matched = decl is not None
                 iac_source = decl["source"] if decl is not None else ""
