@@ -128,6 +128,8 @@ def mine_gcp_network_flows(
 
         dns_flows: list[NetworkFlowRecord] = []
         vpc_flows: list[NetworkFlowRecord] = []
+        nat_flows: list[NetworkFlowRecord] = []
+        firewall_flows: list[NetworkFlowRecord] = []
         egress_by_workload: dict[str, list[NetworkFlowRecord]] = {}
         dns_ip_to_domain: dict[str, str] = {}
 
@@ -274,6 +276,124 @@ def mine_gcp_network_flows(
             for wk in workload_keys:
                 egress_by_workload.setdefault(wk, []).append(rec)
 
+        # 2b. Cloud NAT Logs (`resource.type="nat_gateway"`, `dest_port=443`) & VPC Firewall Logs (`compute.googleapis.com%2Ffirewall`)
+        nat_filter = (
+            f'timestamp >= "{since_iso}" '
+            'AND resource.type="nat_gateway" '
+            'AND jsonPayload.connection.dest_port=443'
+        )
+        nat_entries = http.paginate(
+            "POST",
+            LOGGING_V2_ENTRIES_LIST_URL,
+            "entries",
+            json_body={
+                "resourceNames": resource_names,
+                "filter": nat_filter,
+                "orderBy": "timestamp desc",
+                "pageSize": 250,
+            },
+            page_token_in_body=True,
+        )
+        for entry in nat_entries:
+            jp = entry.get("jsonPayload") if isinstance(entry.get("jsonPayload"), dict) else {}
+            conn = jp.get("connection") if isinstance(jp.get("connection"), dict) else {}
+            dest_port = int(conn.get("dest_port") or 443)
+            if dest_port != 443:
+                continue
+            src_ip = str(conn.get("src_ip") or "")
+            dst_ip = str(conn.get("dest_ip") or "")
+            endpoint = jp.get("endpoint") if isinstance(jp.get("endpoint"), dict) else {}
+            vpc_obj = jp.get("vpc") if isinstance(jp.get("vpc"), dict) else {}
+            vm_name = str(endpoint.get("vm_name") or "").strip()
+            subnet_name = str(vpc_obj.get("subnetwork_name") or "")
+            vpc_network = str(vpc_obj.get("vpc_name") or "")
+
+            matched_domain = dns_ip_to_domain.get(dst_ip, "")
+            if not matched_domain and dst_ip in edge_ip_map:
+                matched_domain = edge_ip_map[dst_ip][0]
+            sni = matched_domain.lower()
+            is_ext = bool(sni and any(dom in sni for dom in ext_domains) and not _is_native_gcp_host(sni))
+            is_nat_ai = is_ext or (bool(sni) and _is_native_gcp_host(sni))
+            if not is_nat_ai:
+                continue
+
+            rec = NetworkFlowRecord(
+                timestamp=str(entry.get("timestamp") or ""),
+                src_ip=src_ip,
+                src_subnet=subnet_name,
+                vpc_network=vpc_network,
+                dst_ip=dst_ip,
+                dst_port=dest_port,
+                tls_sni=sni,
+                flow_count=1,
+                source_table="CloudNAT:nat_gateway",
+                workload_hint=vm_name,
+                is_external_ai=is_ext,
+            )
+            nat_flows.append(rec)
+            if vm_name:
+                egress_by_workload.setdefault(vm_name, []).append(rec)
+
+        fw_filter = (
+            f'timestamp >= "{since_iso}" '
+            'AND logName:"compute.googleapis.com%2Ffirewall" '
+            'AND jsonPayload.connection.dest_port=443'
+        )
+        fw_entries = http.paginate(
+            "POST",
+            LOGGING_V2_ENTRIES_LIST_URL,
+            "entries",
+            json_body={
+                "resourceNames": resource_names,
+                "filter": fw_filter,
+                "orderBy": "timestamp desc",
+                "pageSize": 250,
+            },
+            page_token_in_body=True,
+        )
+        for entry in fw_entries:
+            jp = entry.get("jsonPayload") if isinstance(entry.get("jsonPayload"), dict) else {}
+            if jp.get("reporter"):
+                # VPC Flow logs carry `reporter`; ignore if not a Firewall Rules log entry
+                continue
+            conn = jp.get("connection") if isinstance(jp.get("connection"), dict) else {}
+            dest_port = int(conn.get("dest_port") or 443)
+            if dest_port != 443:
+                continue
+            src_ip = str(conn.get("src_ip") or "")
+            dst_ip = str(conn.get("dest_ip") or "")
+            inst = jp.get("instance") if isinstance(jp.get("instance"), dict) else {}
+            vpc_obj = jp.get("vpc") if isinstance(jp.get("vpc"), dict) else {}
+            res_labels = (entry.get("resource") or {}).get("labels") or {}
+            vm_name = str(inst.get("vm_name") or "").strip()
+            subnet_name = str(vpc_obj.get("subnetwork_name") or res_labels.get("subnetwork_name") or "")
+            vpc_network = str(vpc_obj.get("vpc_name") or "")
+
+            matched_domain = dns_ip_to_domain.get(dst_ip, "")
+            if not matched_domain and dst_ip in edge_ip_map:
+                matched_domain = edge_ip_map[dst_ip][0]
+            sni = matched_domain.lower()
+            is_ext = bool(sni and any(dom in sni for dom in ext_domains) and not _is_native_gcp_host(sni))
+            if not (is_ext or (sni and _is_native_gcp_host(sni))):
+                continue
+
+            rec = NetworkFlowRecord(
+                timestamp=str(entry.get("timestamp") or ""),
+                src_ip=src_ip,
+                src_subnet=subnet_name,
+                vpc_network=vpc_network,
+                dst_ip=dst_ip,
+                dst_port=dest_port,
+                tls_sni=sni,
+                flow_count=1,
+                source_table="VPCFirewall:compute.googleapis.com/firewall",
+                workload_hint=vm_name,
+                is_external_ai=is_ext,
+            )
+            firewall_flows.append(rec)
+            if vm_name:
+                egress_by_workload.setdefault(vm_name, []).append(rec)
+
         # 3. Structured NETFLOW_EGRESS log entries (Cloud Run / GKE socket telemetry)
         netflow_filter = f'timestamp >= "{since_iso}" AND textPayload:"NETFLOW_EGRESS"'
         nf_entries = http.paginate(
@@ -324,6 +444,8 @@ def mine_gcp_network_flows(
             "resolved_ai_edge_ips": edge_ip_map,
             "dns_flows": dns_flows,
             "vpc_flows": vpc_flows,
+            "nat_flows": nat_flows,
+            "firewall_flows": firewall_flows,
             "egress_by_workload": egress_by_workload,
             "permission_warnings": list(http.permission_warnings),
         }

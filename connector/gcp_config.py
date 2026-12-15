@@ -355,8 +355,9 @@ class GCPHttpClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        ignore_statuses: tuple[int, ...] = (403, 404),
     ) -> dict[str, Any]:
-        """Execute an authenticated Google REST call, recording graceful warnings on 403/404."""
+        """Execute an authenticated Google REST call, recording graceful warnings on expected status codes."""
         token = self.get_access_token()
         req_headers: dict[str, str] = {
             "Authorization": f"Bearer {token}",
@@ -375,14 +376,15 @@ class GCPHttpClient:
             json=json_body,
             headers=req_headers,
         )
-        if resp.status_code in (403, 404):
-            detail = ""
-            try:
-                err_obj = resp.json().get("error") or {}
-                detail = str(err_obj.get("message") or "")[:180]
-            except Exception:
-                detail = resp.text[:180]
-            self._warn(f"HTTP {resp.status_code} on {url}: {detail or 'access denied or API disabled'}")
+        if resp.status_code in ignore_statuses:
+            if resp.status_code in (403, 404):
+                detail = ""
+                try:
+                    err_obj = resp.json().get("error") or {}
+                    detail = str(err_obj.get("message") or "")[:180]
+                except Exception:
+                    detail = resp.text[:180]
+                self._warn(f"HTTP {resp.status_code} on {url}: {detail or 'access denied or API disabled'}")
             return {}
         resp.raise_for_status()
         if not resp.content:

@@ -1491,3 +1491,558 @@ def test_gcp_fastapi_endpoints_and_500_workload_scale_benchmark(tmp_path, monkey
     CommonAssetRecord.model_validate(assets_scale[0].model_dump())
     CommonAssetRecord.model_validate(assets_scale[-1].model_dump())
     assert elapsed < 5.0
+
+
+def test_gemini_and_claude_token_pricing_estimation() -> None:
+    from normalizer import _estimate_cost_usd
+
+    cost_pro, _ = _estimate_cost_usd(["gemini-2.5-pro"], 1_000_000, 1_000_000)
+    cost_flash, _ = _estimate_cost_usd(["gemini-2.5-flash"], 1_000_000, 1_000_000)
+    cost_claude, _ = _estimate_cost_usd(["claude-3-7-sonnet"], 1_000_000, 1_000_000)
+    assert cost_pro == pytest.approx(11.25, rel=1e-3)
+    assert cost_flash > 0.0
+    assert cost_claude == pytest.approx(18.0, rel=1e-3)
+
+
+def test_discovery_engine_observability_gateway_and_v1alpha_agents(tmp_path: Path) -> None:
+    from analyzer.benchmark_engine import build_posture_summary, evaluate_workload
+    from analyzer.gcp_correlator import correlate_gcp_inventory
+    from collectors.gcp_discovery import discover_gcp_control_plane
+    from normalizer import normalize_posture
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if ":getIamPolicy" in url:
+            return httpx.Response(200, json={"bindings": [], "auditConfigs": []})
+        if "/discoveryengine.googleapis.com/v1/" in url and url.endswith("/engines"):
+            return httpx.Response(
+                200,
+                json={
+                    "engines": [
+                        {
+                            "name": f"projects/{FAKE_GCP_PROJECT}/locations/global/collections/default_collection/engines/eng-sensitive",
+                            "displayName": "eng-sensitive",
+                            "solutionType": "SOLUTION_TYPE_CHAT",
+                            "chatEngineConfig": {"agentCreationConfig": {}},
+                            "dataStoreIds": ["ds-corp"],
+                            "observabilityConfig": {
+                                "observabilityEnabled": False,
+                                "sensitiveLoggingEnabled": True,
+                            },
+                            "agentGatewaySetting": {
+                                "defaultEgressAgentGateway": {
+                                    "name": f"projects/{FAKE_GCP_PROJECT}/locations/global/agentGateways/mcp-egress-gw"
+                                }
+                            },
+                        },
+                        {
+                            "name": f"projects/{FAKE_GCP_PROJECT}/locations/global/collections/default_collection/engines/eng-healthy",
+                            "displayName": "eng-healthy",
+                            "solutionType": "SOLUTION_TYPE_CHAT",
+                            "chatEngineConfig": {},
+                            "observabilityConfig": {
+                                "observabilityEnabled": True,
+                                "sensitiveLoggingEnabled": False,
+                            },
+                        },
+                    ]
+                },
+            )
+        if url.endswith("/engines/eng-sensitive/assistants"):
+            return httpx.Response(
+                200,
+                json={
+                    "assistants": [
+                        {
+                            "name": f"projects/{FAKE_GCP_PROJECT}/locations/global/collections/default_collection/engines/eng-sensitive/assistants/default_assistant",
+                            "displayName": "default_assistant",
+                        }
+                    ]
+                },
+            )
+        if "/v1alpha/" in url and url.endswith("/assistants/default_assistant/agents"):
+            return httpx.Response(
+                200,
+                json={
+                    "agents": [
+                        {
+                            "name": f"projects/{FAKE_GCP_PROJECT}/locations/global/collections/default_collection/engines/eng-sensitive/assistants/default_assistant/agents/ge-agent-1",
+                            "displayName": "ge-agent-1",
+                            "state": "ENABLED",
+                        }
+                    ]
+                },
+            )
+        if url.endswith("/dataStores"):
+            return httpx.Response(
+                200,
+                json={"dataStores": [{"name": f"projects/{FAKE_GCP_PROJECT}/locations/global/collections/default_collection/dataStores/ds-corp", "displayName": "ds-corp"}]},
+            )
+        if "testIamPermissions" in url:
+            return httpx.Response(200, json={"permissions": list(GCP_REQUIRED_READ_PERMISSIONS)})
+        return httpx.Response(200, json={})
+
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, locations=["us-central1"], access_token="tok")
+    transport = httpx.MockTransport(handler)
+    client = GCPHttpClient(cfg, transport=transport)
+    ident = verify_gcp_readonly_access(cfg, client=client)
+    cp = discover_gcp_control_plane(cfg, client=client)
+    workloads = correlate_gcp_inventory(cp, {}, {})
+
+    by_name = {w.name: w for w in workloads}
+    assert by_name["eng-sensitive"].app_insights_enabled is False
+    assert by_name["eng-healthy"].app_insights_enabled is True
+    assert "ge-agent-1" in by_name
+    assert by_name["ge-agent-1"].resource_type == "discoveryengine.googleapis.com/Agent"
+    assert by_name["ge-agent-1"].is_agent is True
+
+    findings_sens = evaluate_workload(by_name["eng-sensitive"], FAKE_GCP_PROJECT).findings
+    assert any(f.rule_id == "R7B-SENSITIVE-OBSERVABILITY-LOGGING" for f in findings_sens)
+    findings_healthy = evaluate_workload(by_name["eng-healthy"], FAKE_GCP_PROJECT).findings
+    assert not any(f.rule_id == "R7B-SENSITIVE-OBSERVABILITY-LOGGING" for f in findings_healthy)
+
+    summary = build_posture_summary(cfg, ident, workloads, arm_data=cp)
+    assets = normalize_posture(summary, arm_data=cp, platform="gcp", root_dir=tmp_path)
+    sens_asset = next(a for a in assets if a.name == "eng-sensitive")
+    assert any(m.transport == "agent_gateway" for m in sens_asset.mcp_servers)
+
+
+def test_cloud_functions_v2_execution_role_and_default_sa() -> None:
+    from analyzer.benchmark_engine import evaluate_workload
+    from analyzer.gcp_correlator import correlate_gcp_inventory
+    from collectors.gcp_discovery import discover_gcp_control_plane
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if ":getIamPolicy" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "bindings": [
+                        {
+                            "role": "roles/aiplatform.user",
+                            "members": [f"serviceAccount:fn-role-sa@{FAKE_GCP_PROJECT}.iam.gserviceaccount.com"],
+                        }
+                    ]
+                },
+            )
+        if "cloudfunctions.googleapis.com/v2/" in url and url.endswith("/functions"):
+            return httpx.Response(
+                200,
+                json={
+                    "functions": [
+                        {
+                            "name": f"projects/{FAKE_GCP_PROJECT}/locations/us-central1/functions/fn-role-based",
+                            "serviceConfig": {
+                                "uri": "https://fn-role-based-abc.a.run.app",
+                                "serviceAccountEmail": f"fn-role-sa@{FAKE_GCP_PROJECT}.iam.gserviceaccount.com",
+                                "ingressSettings": "ALLOW_INTERNAL_ONLY",
+                                "environmentVariables": {"ENV": "prod", "OTEL_EXPORTER_OTLP_ENDPOINT": "https://telemetry.googleapis.com"},
+                            },
+                            "buildConfig": {"runtime": "python312"},
+                        },
+                        {
+                            "name": f"projects/{FAKE_GCP_PROJECT}/locations/us-central1/functions/fn-default-sa",
+                            "serviceConfig": {
+                                "uri": "https://fn-default-sa-abc.a.run.app",
+                                "serviceAccountEmail": "",
+                                "ingressSettings": "ALLOW_ALL",
+                                "environmentVariables": {"VERTEX_PROJECT": FAKE_GCP_PROJECT},
+                            },
+                            "buildConfig": {"runtime": "python312"},
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(200, json={})
+
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, locations=["us-central1"], access_token="tok")
+    client = GCPHttpClient(cfg, transport=httpx.MockTransport(handler))
+    cp = discover_gcp_control_plane(cfg, client=client)
+    workloads = correlate_gcp_inventory(cp, {}, {})
+    by_name = {w.name: w for w in workloads}
+
+    assert "fn-role-based" in by_name
+    assert by_name["fn-role-based"].raw_evidence["gcp_resource"]["has_ai_execution_role"] is True
+    assert "fn-default-sa" in by_name
+
+    f_default = evaluate_workload(by_name["fn-default-sa"], FAKE_GCP_PROJECT).findings
+    r4 = next(f for f in f_default if f.rule_id == "R4-DEFAULT-SERVICE-ACCOUNT")
+    assert "gcloud functions deploy fn-default-sa --gen2" in (r4.remediation_cli or "")
+
+
+def test_cloud_nat_firewall_egress_and_orphan_shadow_vm_detection() -> None:
+    from analyzer.gcp_correlator import correlate_gcp_inventory
+    from collectors.gcp_network_miner import mine_gcp_network_flows
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("entries:list"):
+            body = json.loads(request.content.decode("utf-8"))
+            flt = body.get("filter", "")
+            if 'resource.type="dns_query"' in flt:
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "timestamp": "2026-12-15T09:00:00Z",
+                                "resource": {"labels": {"source_type": "gce_vm"}},
+                                "jsonPayload": {
+                                    "queryName": "generativelanguage.googleapis.com.",
+                                    "sourceIP": "10.128.0.15",
+                                    "vmInstanceName": "123456.rogue-gemini-vm",
+                                    "rdata": "",
+                                    "structuredRdata": [{"rvalue": "172.217.16.10", "rtype": "A"}],
+                                },
+                            }
+                        ]
+                    },
+                )
+            if 'resource.type="nat_gateway"' in flt:
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "timestamp": "2026-12-15T09:01:00Z",
+                                "jsonPayload": {
+                                    "allocation": {"source_ip": "10.128.0.15"},
+                                    "connection": {"dest_ip": "172.217.16.10", "dest_port": 443},
+                                    "endpoint": {"vm_name": "rogue-gemini-vm"},
+                                },
+                            }
+                        ]
+                    },
+                )
+            if "compute.googleapis.com%2Ffirewall" in flt:
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "timestamp": "2026-12-15T09:02:00Z",
+                                "logName": f"projects/{FAKE_GCP_PROJECT}/logs/compute.googleapis.com%2Ffirewall",
+                                "jsonPayload": {
+                                    "disposition": "ALLOWED",
+                                    "instance": {"vm_name": "rogue-gemini-vm"},
+                                    "connection": {"src_ip": "10.128.0.15", "dest_ip": "172.217.16.10", "dest_port": 443},
+                                },
+                            }
+                        ]
+                    },
+                )
+        return httpx.Response(200, json={})
+
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, access_token="tok")
+    client = GCPHttpClient(cfg, transport=httpx.MockTransport(handler))
+    net = mine_gcp_network_flows(cfg, client=client, hours=24)
+
+    assert len(net["nat_flows"]) == 1
+    assert len(net["firewall_flows"]) == 1
+
+    workloads = correlate_gcp_inventory({"project_id": FAKE_GCP_PROJECT}, {}, net)
+    rogue = next(w for w in workloads if w.name == "rogue-gemini-vm")
+    assert rogue.is_shadow_ai is True
+    assert rogue.workload_kind == "STEALTH_SHADOW_LLM"
+    assert "generativelanguage.googleapis.com" in rogue.network_egress_hosts
+    assert "gemini-developer-api" in rogue.models
+
+
+def test_cloud_monitoring_time_series_and_http_400_ignore(tmp_path: Path) -> None:
+    from analyzer.benchmark_engine import build_posture_summary
+    from analyzer.gcp_correlator import correlate_gcp_inventory
+    from collectors.gcp_log_miner import mine_gcp_logs
+    from normalizer import normalize_posture
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/timeSeries" in url:
+            if "prediction_count" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "timeSeries": [
+                            {
+                                "resource": {"type": "aiplatform.googleapis.com/Endpoint", "labels": {"endpoint_id": "ep-monitored"}},
+                                "points": [
+                                    {"interval": {"endTime": "2026-12-15T10:00:00Z"}, "value": {"int64Value": "42"}}
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(400, json={"error": {"code": 400, "message": "Metric descriptor not found"}})
+        if "testIamPermissions" in url:
+            return httpx.Response(200, json={"permissions": list(GCP_REQUIRED_READ_PERMISSIONS)})
+        return httpx.Response(200, json={})
+
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, access_token="tok")
+    client = GCPHttpClient(cfg, transport=httpx.MockTransport(handler))
+    ident = verify_gcp_readonly_access(cfg, client=client)
+    app_logs = mine_gcp_logs(cfg, client=client, hours=24)
+
+    assert app_logs["metrics_by_resource"]["ep-monitored"]["call_count_24h"] == 42
+    # HTTP 400 with ignore_statuses=(400, 403, 404) must not leave a noisy 400 crash
+    assert not any("HTTP 400" in w for w in app_logs["permission_warnings"])
+
+    cp = {
+        "platform": "gcp",
+        "project_id": FAKE_GCP_PROJECT,
+        "vertex_endpoints": [
+            {
+                "id": f"projects/{FAKE_GCP_PROJECT}/locations/us-central1/endpoints/ep-monitored",
+                "name": "ep-monitored",
+                "resource_short_name": "ep-monitored",
+                "project_id": FAKE_GCP_PROJECT,
+                "location": "us-central1",
+                "logging_enabled": False,
+                "deployed_models": [{"display_name": "gemini-2.5-flash"}],
+            }
+        ],
+    }
+    workloads = correlate_gcp_inventory(cp, app_logs, {})
+    ep_wl = workloads[0]
+    assert ep_wl.call_count_24h == 42
+    assert "Cloud Monitoring" in ep_wl.discovery_sources
+
+    summary = build_posture_summary(cfg, ident, workloads, arm_data=cp)
+    assets = normalize_posture(summary, arm_data=cp, platform="gcp", root_dir=tmp_path)
+    assert "R14" in assets[0].collected_by
+    assert assets[0].last_activity == "2026-12-15T10:00:00Z"
+
+
+def test_vpc_sc_org_policy_scc_v2_cai_feeds_and_audit_configs(tmp_path: Path) -> None:
+    from analyzer.benchmark_engine import build_posture_summary
+    from analyzer.gcp_correlator import correlate_gcp_inventory
+    from collectors.gcp_discovery import discover_gcp_control_plane
+    from normalizer import build_capabilities_report, normalize_posture
+
+    ep_rid = f"projects/{FAKE_GCP_PROJECT}/locations/us-central1/endpoints/ep-gov"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "testIamPermissions" in url:
+            return httpx.Response(200, json={"permissions": [*GCP_REQUIRED_READ_PERMISSIONS, *GCP_OPTIONAL_READ_PERMISSIONS]})
+        if ":getIamPolicy" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "bindings": [],
+                    "auditConfigs": [{"service": "aiplatform.googleapis.com", "auditLogConfigs": [{"logType": "DATA_READ"}]}],
+                },
+            )
+        if "cloudasset.googleapis.com/v1/" in url and url.endswith("/feeds"):
+            return httpx.Response(200, json={"feeds": [{"name": f"projects/{FAKE_GCP_PROJECT}/feeds/ai-feed"}]})
+        if "accesscontextmanager.googleapis.com/v1/" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "name": "accessPolicies/123/servicePerimeters/ai_perimeter",
+                    "status": {"restrictedServices": ["aiplatform.googleapis.com"]},
+                },
+            )
+        if "orgpolicy.googleapis.com/v2/" in url and url.endswith("/policies"):
+            return httpx.Response(
+                200,
+                json={
+                    "policies": [
+                        {
+                            "name": f"projects/{FAKE_GCP_PROJECT}/policies/constraints/gcp.restrictServiceUsage",
+                            "spec": {"rules": [{"denyAll": True}]},
+                        }
+                    ]
+                },
+            )
+        if "securitycenter.googleapis.com/v2/" in url and "/findings" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "listFindingsResults": [
+                        {
+                            "finding": {
+                                "name": f"projects/{FAKE_GCP_PROJECT}/sources/s1/locations/global/findings/f1",
+                                "category": "PUBLIC_VERTEX_ENDPOINT",
+                                "severity": "HIGH",
+                                "state": "ACTIVE",
+                                "resourceName": f"//aiplatform.googleapis.com/{ep_rid}",
+                            }
+                        }
+                    ]
+                },
+            )
+        if "aiplatform.googleapis.com/v1/" in url and url.endswith("/endpoints"):
+            return httpx.Response(
+                200,
+                json={
+                    "endpoints": [
+                        {
+                            "name": ep_rid,
+                            "displayName": "ep-gov",
+                            "deployedModels": [{"displayName": "gemini-2.5-pro"}],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={})
+
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, locations=["us-central1"], access_token="tok")
+    client = GCPHttpClient(cfg, transport=httpx.MockTransport(handler))
+    ident = verify_gcp_readonly_access(cfg, client=client)
+    cp = discover_gcp_control_plane(cfg, client=client)
+
+    assert cp["vpc_sc_perimeters"][FAKE_GCP_PROJECT]["protected"] is True
+    assert len(cp["cai_feeds"]) == 1
+    assert cp["project_audit_configs"][FAKE_GCP_PROJECT]["aiplatform_data_access"] is True
+    assert len(cp["org_policies"]) == 1
+    assert len(cp["scc_findings"]) == 1
+
+    workloads = correlate_gcp_inventory(cp, {}, {})
+    summary = build_posture_summary(cfg, ident, workloads, arm_data=cp)
+    assets = normalize_posture(summary, arm_data=cp, platform="gcp", root_dir=tmp_path)
+    gov_asset = next(a for a in assets if a.name == "ep-gov")
+
+    assert gov_asset.exposure == "managed_service"
+    for mid in ("C01", "C03", "R08", "R14"):
+        assert mid in gov_asset.collected_by
+    assert any(f.rule_id == "R11-SCC-ACTIVE-FINDING" for f in workloads[0].findings)
+
+    caps = build_capabilities_report(summary, arm_data=cp, platform="gcp")
+    surface_map = {s["surface"]: s["active_in_scan"] for s in caps.azure_surfaces_covered}
+    assert surface_map["VPC Service Controls, Org Policy & SCC Posture"] is True
+
+
+def test_extended_cai_bigquery_ml_artifact_image_managed_ai_and_created_by(tmp_path: Path) -> None:
+    from analyzer.benchmark_engine import build_posture_summary
+    from analyzer.gcp_correlator import correlate_gcp_inventory
+    from collectors.gcp_log_miner import mine_gcp_logs
+    from normalizer import normalize_posture
+
+    infra_dir = tmp_path / "infra"
+    infra_dir.mkdir(parents=True, exist_ok=True)
+    tf_file = infra_dir / "main.tf"
+    tf_file.write_text(
+        'resource "google_dialogflow_cx_agent" "support_cx" {\n  display_name = "support-cx"\n}\n',
+        encoding="utf-8",
+    )
+    decls = discover_iac_declarations(tmp_path)
+    assert any(d["resource_type"] == "dialogflow.googleapis.com/agent" for d in decls.values())
+
+    ep_id = f"projects/{FAKE_GCP_PROJECT}/locations/us-central1/endpoints/ep-owner"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("entries:list"):
+            body = json.loads(request.content.decode("utf-8"))
+            flt = body.get("filter", "")
+            if "cloudaudit.googleapis.com" in flt:
+                return httpx.Response(
+                    200,
+                    json={
+                        "entries": [
+                            {
+                                "timestamp": "2026-12-10T08:00:00Z",
+                                "logName": f"projects/{FAKE_GCP_PROJECT}/logs/cloudaudit.googleapis.com%2Factivity",
+                                "protoPayload": {
+                                    "serviceName": "aiplatform.googleapis.com",
+                                    "methodName": "google.cloud.aiplatform.v1.EndpointService.CreateEndpoint",
+                                    "resourceName": ep_id,
+                                    "authenticationInfo": {"principalEmail": "creator@corp.com"},
+                                },
+                            },
+                            {
+                                "timestamp": "2026-12-15T08:00:00Z",
+                                "logName": f"projects/{FAKE_GCP_PROJECT}/logs/cloudaudit.googleapis.com%2Factivity",
+                                "protoPayload": {
+                                    "serviceName": "aiplatform.googleapis.com",
+                                    "methodName": "google.cloud.aiplatform.v1.EndpointService.UpdateEndpoint",
+                                    "resourceName": ep_id,
+                                    "authenticationInfo": {"principalEmail": "updater@corp.com"},
+                                },
+                            },
+                            {
+                                "timestamp": "2026-12-15T08:30:00Z",
+                                "logName": f"projects/{FAKE_GCP_PROJECT}/logs/cloudaudit.googleapis.com%2Fdata_access",
+                                "protoPayload": {
+                                    "serviceName": "vision.googleapis.com",
+                                    "methodName": "google.cloud.vision.v1.ImageAnnotator.BatchAnnotateImages",
+                                    "resourceName": f"projects/{FAKE_GCP_PROJECT}",
+                                    "authenticationInfo": {"principalEmail": "ocr-worker@corp.com"},
+                                },
+                            },
+                        ]
+                    },
+                )
+        if "testIamPermissions" in url:
+            return httpx.Response(200, json={"permissions": list(GCP_REQUIRED_READ_PERMISSIONS)})
+        return httpx.Response(200, json={})
+
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, access_token="tok")
+    client = GCPHttpClient(cfg, transport=httpx.MockTransport(handler))
+    ident = verify_gcp_readonly_access(cfg, client=client)
+    app_logs = mine_gcp_logs(cfg, client=client, hours=24)
+
+    cp = {
+        "platform": "gcp",
+        "project_id": FAKE_GCP_PROJECT,
+        "vertex_endpoints": [
+            {
+                "id": ep_id,
+                "name": "ep-owner",
+                "resource_short_name": "ep-owner",
+                "project_id": FAKE_GCP_PROJECT,
+                "location": "us-central1",
+                "logging_enabled": True,
+                "deployed_models": [{"display_name": "gemini-2.5-flash"}],
+            }
+        ],
+        "cai_resources": [
+            {
+                "name": f"//bigquery.googleapis.com/projects/{FAKE_GCP_PROJECT}/datasets/ds1/models/churn-bqml",
+                "assetType": "bigquery.googleapis.com/Model",
+                "displayName": "churn-bqml",
+                "location": "us",
+            },
+            {
+                "name": f"//dialogflow.googleapis.com/projects/{FAKE_GCP_PROJECT}/locations/global/agents/support-cx",
+                "assetType": "dialogflow.googleapis.com/Agent",
+                "displayName": "support-cx",
+                "location": "global",
+            },
+            {
+                "name": f"//documentai.googleapis.com/projects/{FAKE_GCP_PROJECT}/locations/us/processors/invoice-ocr",
+                "assetType": "documentai.googleapis.com/Processor",
+                "displayName": "invoice-ocr",
+                "location": "us",
+            },
+            {
+                "name": f"//artifactregistry.googleapis.com/projects/{FAKE_GCP_PROJECT}/locations/us-central1/repositories/ml/dockerImages/vllm-server@sha256:abc",
+                "assetType": "artifactregistry.googleapis.com/DockerImage",
+                "displayName": "vllm-server",
+                "location": "us-central1",
+            },
+            {
+                "name": f"//aiplatform.googleapis.com/projects/{FAKE_GCP_PROJECT}/locations/us-central1/indexes/kb-index",
+                "assetType": "aiplatform.googleapis.com/Index",
+                "displayName": "kb-index",
+                "location": "us-central1",
+            },
+        ],
+    }
+
+    workloads = correlate_gcp_inventory(cp, app_logs, {})
+    summary = build_posture_summary(cfg, ident, workloads, arm_data=cp)
+    assets = normalize_posture(summary, arm_data=cp, platform="gcp", root_dir=tmp_path)
+    by_name = {a.name: a for a in assets}
+
+    assert by_name["ep-owner"].owner == "creator@corp.com"
+    assert any(ks.name == "kb-index" and ks.kind == "vertex_knowledge_asset" for ks in by_name["ep-owner"].knowledge_sources)
+    assert "churn-bqml" in by_name
+    assert any(ks.name == "churn-bqml" and ks.kind == "bigquery_ml_model" for ks in by_name["churn-bqml"].knowledge_sources)
+    assert "support-cx" in by_name
+    assert by_name["support-cx"].iac_source.iac_matched is True
+    assert "invoice-ocr" in by_name
+    assert "vllm-server" in by_name
+    assert "R03" in by_name["vllm-server"].collected_by
+    assert "managed-vision-api" in by_name
+

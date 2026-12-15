@@ -13,14 +13,32 @@ import re
 from typing import Any
 
 from models import DiscoveredWorkload, NetworkFlowRecord, RoleAssignmentInfo, TraceExecution
-from registry import DEFAULT_EXTERNAL_SHADOW_MODEL, get_external_ai_domains
+from registry import (
+    DEFAULT_EXTERNAL_SHADOW_MODEL,
+    GCP_AI_INVOCATION_ROLES,
+    ML_CONTAINER_IMAGE_MARKERS,
+    get_external_ai_domains,
+)
 
 _AI_ENV_HINT_RE = re.compile(
-    r"(OPENAI|GROQ|ANTHROPIC|GEMINI|VERTEX|MODEL_ARMOR|LLM|AI_)",
+    r"(OPENAI|GROQ|ANTHROPIC|GEMINI|VERTEX|MODEL_ARMOR|LLM|AI_|MCP_)",
     re.IGNORECASE,
 )
 _GPU_HINT_RE = re.compile(r"(nvidia|tesla|a100|h100|l4|t4|v100|gpu|accelerator)", re.IGNORECASE)
 _SYNTHETIC_UNRESOLVED_HOSTS = {"external-443", "unresolved-443"}
+
+
+def _has_ai_execution_role(raw_roles: list[Any]) -> bool:
+    for r in raw_roles or []:
+        rname = r.role_name if isinstance(r, RoleAssignmentInfo) else str((r or {}).get("role_name") or "")
+        if rname.strip().lower() in GCP_AI_INVOCATION_ROLES:
+            return True
+    return False
+
+
+def _has_ml_image(images: list[str] | None) -> bool:
+    blob = " ".join(str(img or "") for img in (images or [])).lower()
+    return any(marker in blob for marker in ML_CONTAINER_IMAGE_MARKERS)
 
 
 def _normalize_match_token(value: str) -> str:
@@ -245,6 +263,42 @@ def _clean_egress_hosts(flows: list[NetworkFlowRecord], shadow_hits: list[dict[s
     return sorted(h for h in hosts if h)
 
 
+def _match_scc_findings(
+    rid: str,
+    short_name: str,
+    scc_findings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not scc_findings:
+        return []
+    r_norm = _norm_cai_id(rid)
+    s_low = str(short_name or "").strip().lower()
+    matched: list[dict[str, Any]] = []
+    for f in scc_findings:
+        res_name = _norm_cai_id(str(f.get("resource_name") or ""))
+        if not res_name:
+            continue
+        if (r_norm and (r_norm == res_name or res_name.endswith(f"/{s_low}"))) or (s_low and _terminal_segment(res_name) == s_low):
+            matched.append(f)
+    return matched
+
+
+def _match_metric_entry(
+    rid: str,
+    short_name: str,
+    metrics_by_resource: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    if not metrics_by_resource:
+        return {}
+    s_low = str(short_name or "").strip().lower()
+    r_term = _terminal_segment(rid)
+    return (
+        metrics_by_resource.get(s_low)
+        or metrics_by_resource.get(r_term)
+        or metrics_by_resource.get(_normalize_match_token(rid))
+        or {}
+    )
+
+
 def correlate_gcp_inventory(
     control_plane: dict[str, Any],
     app_logs: dict[str, Any],
@@ -257,12 +311,16 @@ def correlate_gcp_inventory(
     shadow_idx = _build_lookup_index(app_logs.get("shadow_http_hits", {}))
     console_idx = _build_lookup_index(app_logs.get("console_ai_hits", {}))
     activity_map: dict[str, dict[str, Any]] = app_logs.get("activity_by_resource", {})
+    managed_ai_usage: dict[str, dict[str, Any]] = app_logs.get("managed_ai_usage", {})
+    metrics_map: dict[str, dict[str, Any]] = app_logs.get("metrics_by_resource", {})
     redacted_map: dict[str, int] = app_logs.get("collector_redacted_counts", {})
 
     egress_idx = _build_lookup_index(net_flows.get("egress_by_workload", {}))
     dns_flows: list[NetworkFlowRecord] = net_flows.get("dns_flows", [])
     vpc_flows: list[NetworkFlowRecord] = net_flows.get("vpc_flows", [])
-    all_net_flows = [*dns_flows, *vpc_flows]
+    nat_flows: list[NetworkFlowRecord] = net_flows.get("nat_flows", [])
+    fw_flows: list[NetworkFlowRecord] = net_flows.get("firewall_flows", [])
+    all_net_flows = [*dns_flows, *vpc_flows, *nat_flows, *fw_flows]
     flows_by_subnet: dict[str, list[NetworkFlowRecord]] = {}
     for nf in all_net_flows:
         if nf.src_subnet:
@@ -275,8 +333,16 @@ def correlate_gcp_inventory(
     for ds in data_stores:
         ds_by_project.setdefault(str(ds.get("project_id") or ""), []).append(ds)
 
+    vpc_sc_perimeters: dict[str, dict[str, Any]] = dict(control_plane.get("vpc_sc_perimeters") or {})
+    org_policies = list(control_plane.get("org_policies") or [])
+    enforced_org_policies = [p for p in org_policies if p.get("enforced")]
+    scc_findings = list(control_plane.get("scc_findings") or [])
+    cai_feeds = list(control_plane.get("cai_feeds") or [])
+    project_audit_configs: dict[str, dict[str, Any]] = dict(control_plane.get("project_audit_configs") or {})
+
     cai_resources = list(control_plane.get("cai_resources") or [])
     api_gateways: list[dict[str, Any]] = []
+    vertex_knowledge_by_proj: dict[str, list[dict[str, Any]]] = {}
     for item in cai_resources:
         atype = str(item.get("assetType") or "")
         if atype.startswith(("apigateway.googleapis.com/", "apigee.googleapis.com/")):
@@ -287,6 +353,20 @@ def correlate_gcp_inventory(
                     "asset_type": atype,
                     "project_id": _extract_cai_project(item, str(control_plane.get("project_id") or "")),
                     "location": _extract_cai_location(item),
+                }
+            )
+        elif atype in (
+            "aiplatform.googleapis.com/Index",
+            "aiplatform.googleapis.com/Dataset",
+            "aiplatform.googleapis.com/Featurestore",
+            "aiplatform.googleapis.com/FeatureOnlineStore",
+        ):
+            k_pid = _extract_cai_project(item, str(control_plane.get("project_id") or ""))
+            vertex_knowledge_by_proj.setdefault(k_pid, []).append(
+                {
+                    "name": str(item.get("displayName") or _terminal_segment(str(item.get("name") or ""))),
+                    "asset_type": atype,
+                    "id": str(item.get("name") or ""),
                 }
             )
 
@@ -300,7 +380,9 @@ def correlate_gcp_inventory(
         ("vertex_reasoning_engines", "aiplatform.googleapis.com/ReasoningEngine"),
         ("vertex_endpoints", "aiplatform.googleapis.com/Endpoint"),
         ("discovery_engines", "discoveryengine.googleapis.com/Engine"),
+        ("discovery_agents", "discoveryengine.googleapis.com/Agent"),
         ("cloud_run_services", "run.googleapis.com/Service"),
+        ("cloud_functions", "cloudfunctions.googleapis.com/Function"),
         ("gke_clusters", "container.googleapis.com/Cluster"),
     ):
         for item in control_plane.get(group_key, []):
@@ -320,9 +402,20 @@ def correlate_gcp_inventory(
         atype = str(item.get("assetType") or "").strip()
         if not raw_name or not atype:
             continue
-        if atype.startswith(("apigateway.googleapis.com/", "apigee.googleapis.com/")):
+        if atype.startswith(("apigateway.googleapis.com/", "apigee.googleapis.com/", "dns.googleapis.com/")):
             continue
-        if atype in ("compute.googleapis.com/Subnetwork", "discoveryengine.googleapis.com/DataStore"):
+        if atype in (
+            "compute.googleapis.com/Subnetwork",
+            "compute.googleapis.com/Network",
+            "compute.googleapis.com/Firewall",
+            "compute.googleapis.com/FirewallPolicy",
+            "compute.googleapis.com/Router",
+            "compute.googleapis.com/ForwardingRule",
+            "compute.googleapis.com/NetworkAttachment",
+            "compute.googleapis.com/ServiceAttachment",
+            "discoveryengine.googleapis.com/DataStore",
+            "artifactregistry.googleapis.com/Repository",
+        ):
             continue
         norm = _norm_cai_id(raw_name)
         loc = _extract_cai_location(item, "global").lower()
@@ -339,13 +432,32 @@ def correlate_gcp_inventory(
 
     seen_norm_ids: set[str] = set()
     seen_type_loc_short: set[tuple[str, str, str]] = set()
+    claimed_telemetry_keys: set[str] = set()
 
-    def _register_direct(rid: str, rtype: str, loc: str, short_name: str) -> None:
+    def _register_direct(rid: str, rtype: str, loc: str, short_name: str, *, display_name: str = "") -> None:
         norm = _norm_cai_id(rid)
         if norm:
             seen_norm_ids.add(norm)
         if rtype and short_name:
             seen_type_loc_short.add((rtype.lower(), loc.lower(), short_name.lower()))
+        for tok in (short_name, display_name, _terminal_segment(rid)):
+            clean_tok = _normalize_match_token(tok)
+            if clean_tok:
+                claimed_telemetry_keys.add(clean_tok)
+
+    def _governance_meta(pid: str, rid: str, short_name: str) -> dict[str, Any]:
+        peri = vpc_sc_perimeters.get(pid) or {}
+        metric = _match_metric_entry(rid, short_name, metrics_map)
+        return {
+            "vpc_sc_protected": bool(peri.get("protected", False)),
+            "vpc_sc_perimeter": str(peri.get("name") or ""),
+            "org_policies": [p["constraint"] for p in enforced_org_policies if not p.get("scope", "").startswith("projects/") or p["scope"] == f"projects/{pid}"][:10],
+            "cai_feeds_count": len(cai_feeds),
+            "scc_findings": _match_scc_findings(rid, short_name, scc_findings),
+            "audit_config_data_access": bool(project_audit_configs.get(pid, {}).get("aiplatform_data_access", False)),
+            "monitoring_call_count_24h": int(metric.get("call_count_24h") or 0),
+            "last_metric_ts": str(metric.get("last_metric_ts") or ""),
+        }
 
     # 1. Vertex AI Endpoints (Managed Model Service)
     for ep in control_plane.get("vertex_endpoints", []):
@@ -353,9 +465,16 @@ def correlate_gcp_inventory(
         loc = str(ep.get("location") or "us-central1")
         ep_id_low = str(ep.get("id") or "").lower()
         short = str(ep.get("resource_short_name") or ep["name"]).lower()
-        _register_direct(str(ep.get("id") or ""), "aiplatform.googleapis.com/Endpoint", loc, short)
+        _register_direct(
+            str(ep.get("id") or ""),
+            "aiplatform.googleapis.com/Endpoint",
+            loc,
+            short,
+            display_name=str(ep.get("name") or ""),
+        )
 
         audit = activity_map.get(ep_id_low) or activity_map.get(short)
+        gov = _governance_meta(pid, str(ep.get("id") or ""), short)
         matched_tpls, active_floors = _match_model_armor(
             pid,
             loc,
@@ -370,6 +489,8 @@ def correlate_gcp_inventory(
         sources = ["Vertex AI Regional API"]
         if ep.get("logging_enabled") or (audit and audit.get("data_access_observed")):
             sources.append("Vertex RequestResponse Logging")
+        if gov["monitoring_call_count_24h"] > 0:
+            sources.append("Cloud Monitoring")
         if audit:
             sources.append("Cloud Audit Log")
         if matched_tpls or active_floors:
@@ -402,6 +523,7 @@ def correlate_gcp_inventory(
                 managed_identity_roles=_coerce_roles(ep.get("roles") or []),
                 app_insights_enabled=bool(ep.get("logging_enabled")),
                 local_auth_enabled=False,
+                call_count_24h=int(gov.get("monitoring_call_count_24h") or 0),
                 raw_evidence={
                     "gcp_resource": {
                         **ep,
@@ -410,6 +532,8 @@ def correlate_gcp_inventory(
                         "model_armor_templates": [g["name"] for g in matched_tpls],
                         "model_armor_floor_settings": [fs["name"] for fs in active_floors],
                         "api_gateways": matched_gws,
+                        "vertex_knowledge_assets": vertex_knowledge_by_proj.get(pid, []),
+                        **gov,
                     },
                     **({"activity_audit": audit} if audit else {}),
                 },
@@ -422,13 +546,20 @@ def correlate_gcp_inventory(
         loc = str(re_item.get("location") or "us-central1")
         re_name = str(re_item["name"])
         short = str(re_item.get("resource_short_name") or re_name).lower()
-        _register_direct(str(re_item.get("id") or ""), "aiplatform.googleapis.com/ReasoningEngine", loc, short)
+        _register_direct(
+            str(re_item.get("id") or ""),
+            "aiplatform.googleapis.com/ReasoningEngine",
+            loc,
+            short,
+            display_name=re_name,
+        )
 
         traces = _lookup_indexed(re_name, traces_idx) or _lookup_indexed(short, traces_idx)
         shadow_hits = _lookup_indexed(re_name, shadow_idx) or _lookup_indexed(short, shadow_idx)
         console_hits = _lookup_indexed(re_name, console_idx) or _lookup_indexed(short, console_idx)
         flows = _lookup_indexed(re_name, egress_idx) or _lookup_indexed(short, egress_idx)
         audit = activity_map.get(str(re_item.get("id") or "").lower()) or activity_map.get(short)
+        gov = _governance_meta(pid, str(re_item.get("id") or ""), short)
         hints_blob = " ".join(
             [
                 str(re_item.get("labels") or ""),
@@ -468,6 +599,8 @@ def correlate_gcp_inventory(
             sources.append("Cloud Logging (Console)")
         if flows:
             sources.append("Cloud DNS / VPC Flow Logs")
+        if gov["monitoring_call_count_24h"] > 0:
+            sources.append("Cloud Monitoring")
         if audit:
             sources.append("Cloud Audit Log")
         if matched_tpls or active_floors:
@@ -503,7 +636,7 @@ def correlate_gcp_inventory(
                 network_egress_hosts=egress_hosts,
                 tokens_in_24h=tok_in,
                 tokens_out_24h=tok_out,
-                call_count_24h=max(len(traces), len(flows), len(console_hits)),
+                call_count_24h=max(len(traces), len(flows), len(console_hits), int(gov.get("monitoring_call_count_24h") or 0)),
                 traces=traces,
                 network_flows=flows,
                 raw_evidence={
@@ -514,6 +647,8 @@ def correlate_gcp_inventory(
                         "model_armor_templates": [g["name"] for g in matched_tpls],
                         "model_armor_floor_settings": [fs["name"] for fs in active_floors],
                         "api_gateways": matched_gws,
+                        "vertex_knowledge_assets": vertex_knowledge_by_proj.get(pid, []),
+                        **gov,
                     },
                     "shadow_http_hits": shadow_hits[:10],
                     "console_ai_hits": console_hits[:10],
@@ -528,9 +663,16 @@ def correlate_gcp_inventory(
         pid = str(eng.get("project_id") or control_plane.get("project_id") or "")
         loc = str(eng.get("location") or "global")
         ename = str(eng["name"])
-        _register_direct(str(eng.get("id") or ""), "discoveryengine.googleapis.com/Engine", loc, ename)
+        _register_direct(
+            str(eng.get("id") or ""),
+            "discoveryengine.googleapis.com/Engine",
+            loc,
+            ename,
+            display_name=str(eng.get("display_name") or ename),
+        )
 
         audit = activity_map.get(str(eng.get("id") or "").lower()) or activity_map.get(ename.lower())
+        gov = _governance_meta(pid, str(eng.get("id") or ""), ename)
         matched_tpls, active_floors = _match_model_armor(
             pid,
             loc,
@@ -549,13 +691,20 @@ def correlate_gcp_inventory(
         ]
         sol = str(eng.get("solution_type") or "").upper()
         is_chat = "CHAT" in sol or bool(eng.get("chat_engine_config"))
+        de_telemetry_ok = (
+            bool(eng.get("observability_enabled"))
+            or bool(audit and audit.get("data_access_observed"))
+            or bool(project_audit_configs.get(pid, {}).get("discoveryengine_data_access", False))
+        )
 
         sources = ["Discovery Engine API"]
+        if eng.get("observability_enabled"):
+            sources.append("Discovery Engine ObservabilityConfig")
         if audit:
             sources.append("Cloud Audit Log")
         if matched_tpls or active_floors:
             sources.append("Model Armor")
-        if matched_gws:
+        if matched_gws or eng.get("agent_gateway"):
             sources.append("API Gateway / Apigee")
 
         wl_id = _unique_workload_id(ename, pid, name_counts, used_ids)
@@ -575,16 +724,131 @@ def correlate_gcp_inventory(
                 models=["gemini-2.5-flash"],
                 providers=["gcp.discovery_engine"],
                 tools_observed=["discovery_datastore_search"] if linked_ds else [],
-                app_insights_enabled=True,
+                app_insights_enabled=de_telemetry_ok,
                 raw_evidence={
                     "gcp_resource": {
                         **eng,
-                        "diagnostic_settings_enabled": True,
+                        "diagnostic_settings_enabled": de_telemetry_ok,
                         "data_stores": linked_ds,
                         "model_armor_templates": [g["name"] for g in matched_tpls],
                         "model_armor_floor_settings": [fs["name"] for fs in active_floors],
                         "api_gateways": matched_gws,
+                        "vertex_knowledge_assets": vertex_knowledge_by_proj.get(pid, []),
+                        **gov,
                     },
+                    **({"activity_audit": audit} if audit else {}),
+                },
+            )
+        )
+
+    # 3b. Gemini Enterprise Published Agents (Discovery Engine v1alpha)
+    for ag in control_plane.get("discovery_agents", []):
+        pid = str(ag.get("project_id") or control_plane.get("project_id") or "")
+        loc = str(ag.get("location") or "global")
+        ag_name = str(ag["name"])
+        ag_short = str(ag.get("resource_short_name") or ag_name).lower()
+        _register_direct(
+            str(ag.get("id") or ""),
+            "discoveryengine.googleapis.com/Agent",
+            loc,
+            ag_short,
+            display_name=ag_name,
+        )
+
+        traces = _lookup_indexed(ag_name, traces_idx) or _lookup_indexed(ag_short, traces_idx)
+        shadow_hits = _lookup_indexed(ag_name, shadow_idx) or _lookup_indexed(ag_short, shadow_idx)
+        console_hits = _lookup_indexed(ag_name, console_idx) or _lookup_indexed(ag_short, console_idx)
+        flows = _lookup_indexed(ag_name, egress_idx) or _lookup_indexed(ag_short, egress_idx)
+        audit = activity_map.get(str(ag.get("id") or "").lower()) or activity_map.get(ag_short)
+        gov = _governance_meta(pid, str(ag.get("id") or ""), ag_short)
+        matched_tpls, active_floors = _match_model_armor(
+            pid,
+            loc,
+            model_armor_templates,
+            model_armor_floors,
+            is_vertex_native=True,
+        )
+        matched_gws = _match_api_gateways(pid, api_gateways)
+
+        ag_ds_ids = {str(x) for x in (ag.get("data_store_ids") or []) if x}
+        linked_ds = [
+            ds
+            for ds in ds_by_project.get(pid, [])
+            if ds.get("name") in ag_ds_ids or ds.get("id") in ag_ds_ids
+        ]
+        models_set, providers_set, tools_set, agents_set, tok_in, tok_out, _, is_multi = _summarize_traces(traces)
+        providers_set.add("gcp.gemini_enterprise")
+        if linked_ds:
+            tools_set.add("discovery_datastore_search")
+        if not models_set:
+            models_set.add("gemini-2.5-flash")
+
+        egress_hosts = _clean_egress_hosts(flows, shadow_hits)
+        has_external_ai = any(any(dom in host for dom in ext_domains) for host in egress_hosts)
+        if has_external_ai:
+            providers_set.add("external.ai")
+
+        de_telemetry_ok = (
+            bool(traces)
+            or bool(ag.get("observability_enabled"))
+            or bool(audit and audit.get("data_access_observed"))
+            or bool(project_audit_configs.get(pid, {}).get("discoveryengine_data_access", False))
+        )
+        sources = ["Discovery Engine v1alpha API"]
+        if ag.get("observability_enabled"):
+            sources.append("Discovery Engine ObservabilityConfig")
+        if traces:
+            sources.append("Cloud Logging (OTel)")
+        if console_hits:
+            sources.append("Cloud Logging (Console)")
+        if flows:
+            sources.append("Cloud DNS / VPC Flow Logs")
+        if audit:
+            sources.append("Cloud Audit Log")
+        if matched_tpls or active_floors:
+            sources.append("Model Armor")
+        if matched_gws or ag.get("agent_gateway"):
+            sources.append("API Gateway / Apigee")
+
+        wl_id = _unique_workload_id(ag_name, pid, name_counts, used_ids)
+        red_cnt = redacted_map.get(ag_name, 0) + redacted_map.get(ag_short, 0)
+        workloads.append(
+            DiscoveredWorkload(
+                id=wl_id,
+                name=ag_name,
+                resource_id=ag["id"],
+                resource_type=ag.get("resource_type", "discoveryengine.googleapis.com/Agent"),
+                location=loc,
+                workload_kind="MULTI_AGENT_SYSTEM" if is_multi else "SINGLE_AGENT",
+                is_agent=True,
+                is_multi_agent=is_multi,
+                is_native_azure_ai=False,
+                is_shadow_ai=has_external_ai,
+                discovery_sources=sources,
+                models=sorted(models_set),
+                providers=sorted(providers_set),
+                tools_observed=sorted(tools_set),
+                sub_agents=sorted(agents_set),
+                app_insights_enabled=de_telemetry_ok,
+                network_egress_hosts=egress_hosts,
+                tokens_in_24h=tok_in,
+                tokens_out_24h=tok_out,
+                call_count_24h=max(len(traces), len(flows), len(console_hits), int(gov.get("monitoring_call_count_24h") or 0)),
+                traces=traces,
+                network_flows=flows,
+                raw_evidence={
+                    "gcp_resource": {
+                        **ag,
+                        "diagnostic_settings_enabled": de_telemetry_ok,
+                        "data_stores": linked_ds,
+                        "model_armor_templates": [g["name"] for g in matched_tpls],
+                        "model_armor_floor_settings": [fs["name"] for fs in active_floors],
+                        "api_gateways": matched_gws,
+                        **gov,
+                    },
+                    "shadow_http_hits": shadow_hits[:10],
+                    "console_ai_hits": console_hits[:10],
+                    "collector_redacted_count": red_cnt,
                     **({"activity_audit": audit} if audit else {}),
                 },
             )
@@ -595,7 +859,7 @@ def correlate_gcp_inventory(
         pid = str(svc.get("project_id") or control_plane.get("project_id") or "")
         loc = str(svc.get("location") or "us-central1")
         sname = str(svc["name"])
-        _register_direct(str(svc.get("id") or ""), "run.googleapis.com/Service", loc, sname)
+        _register_direct(str(svc.get("id") or ""), "run.googleapis.com/Service", loc, sname, display_name=sname)
 
         svc_labels = {str(k).lower(): str(v).lower() for k, v in (svc.get("labels") or {}).items()}
         if svc_labels.get("aispm-role") == "scanner":
@@ -612,11 +876,14 @@ def correlate_gcp_inventory(
         env_names = [str(e) for e in (svc.get("env_var_names") or [])]
         has_ai_env = any(_AI_ENV_HINT_RE.search(e) for e in env_names)
         has_ai_label = "workload" in svc_labels or "ai-workload" in svc_labels
+        has_ai_role = _has_ai_execution_role(svc.get("roles") or [])
+        has_ml_img = _has_ml_image(svc.get("container_images"))
 
-        if not (traces or shadow_hits or console_hits or flows or has_ai_env or has_ai_label):
+        if not (traces or shadow_hits or console_hits or flows or has_ai_env or has_ai_label or has_ai_role or has_ml_img):
             continue
 
         audit = activity_map.get(str(svc.get("id") or "").lower()) or activity_map.get(sname.lower())
+        gov = _governance_meta(pid, str(svc.get("id") or ""), sname)
         hints_blob = " ".join(
             [
                 str(svc.get("labels") or ""),
@@ -656,6 +923,8 @@ def correlate_gcp_inventory(
                 models_set.add(DEFAULT_EXTERNAL_SHADOW_MODEL)
         if not providers_set:
             providers_set.add("gcp.cloud_run")
+        if has_ml_img and not models_set:
+            models_set.add("self-hosted-container-inference")
 
         telemetry_ok = bool(traces) or bool(svc.get("has_otel_env", False))
         if any(f.is_uninstrumented_shadow for f in combined_flows):
@@ -679,6 +948,8 @@ def correlate_gcp_inventory(
             sources.append("Cloud Logging (Console)")
         if combined_flows:
             sources.append("Cloud DNS / VPC Flow Logs")
+        if gov["monitoring_call_count_24h"] > 0:
+            sources.append("Cloud Monitoring")
         if audit:
             sources.append("Cloud Audit Log")
         if matched_tpls or active_floors:
@@ -711,7 +982,7 @@ def correlate_gcp_inventory(
                 network_egress_hosts=egress_hosts,
                 tokens_in_24h=tok_in,
                 tokens_out_24h=tok_out,
-                call_count_24h=max(len(traces), len(combined_flows), len(console_hits)),
+                call_count_24h=max(len(traces), len(combined_flows), len(console_hits), int(gov.get("monitoring_call_count_24h") or 0)),
                 traces=traces,
                 network_flows=combined_flows,
                 raw_evidence={
@@ -723,10 +994,147 @@ def correlate_gcp_inventory(
                         "model_armor_templates": [g["name"] for g in matched_tpls],
                         "model_armor_floor_settings": [fs["name"] for fs in active_floors],
                         "api_gateways": matched_gws,
+                        "has_ai_execution_role": has_ai_role,
+                        **gov,
                     },
                     "shadow_http_hits": shadow_hits[:10],
                     "console_ai_hits": console_hits[:10],
                     "network_flows": [f.model_dump() for f in combined_flows[:10]],
+                    "collector_redacted_count": red_cnt,
+                    **({"activity_audit": audit} if audit else {}),
+                },
+            )
+        )
+
+    # 4b. Cloud Functions v2 (Direct API)
+    for fn in control_plane.get("cloud_functions", []):
+        pid = str(fn.get("project_id") or control_plane.get("project_id") or "")
+        loc = str(fn.get("location") or "us-central1")
+        fname = str(fn["name"])
+        _register_direct(
+            str(fn.get("id") or ""),
+            "cloudfunctions.googleapis.com/Function",
+            loc,
+            fname,
+            display_name=fname,
+        )
+
+        fn_labels = {str(k).lower(): str(v).lower() for k, v in (fn.get("labels") or {}).items()}
+        traces = _lookup_indexed(fname, traces_idx)
+        shadow_hits = _lookup_indexed(fname, shadow_idx)
+        console_hits = _lookup_indexed(fname, console_idx)
+        flows = _lookup_indexed(fname, egress_idx)
+        env_names = [str(e) for e in (fn.get("env_var_names") or [])]
+        has_ai_env = any(_AI_ENV_HINT_RE.search(e) for e in env_names)
+        has_ai_label = "workload" in fn_labels or "ai-workload" in fn_labels
+        has_ai_role = _has_ai_execution_role(fn.get("roles") or [])
+        has_ml_img = _has_ml_image(fn.get("container_images"))
+
+        if not (traces or shadow_hits or console_hits or flows or has_ai_env or has_ai_label or has_ai_role or has_ml_img):
+            continue
+
+        audit = activity_map.get(str(fn.get("id") or "").lower()) or activity_map.get(fname.lower())
+        gov = _governance_meta(pid, str(fn.get("id") or ""), fname)
+        matched_tpls, active_floors = _match_model_armor(
+            pid,
+            loc,
+            model_armor_templates,
+            model_armor_floors,
+            is_vertex_native=False,
+            explicit_refs=fn.get("referenced_model_armor_templates") or [],
+            text_hints=str(fn.get("labels") or ""),
+        )
+        matched_gws = _match_api_gateways(pid, api_gateways)
+        models_set, providers_set, tools_set, agents_set, tok_in, tok_out, is_agent, is_multi = _summarize_traces(traces)
+
+        subnet_name = _extract_subnet_name(str(fn.get("vpc_subnet_id") or ""))
+        combined_flows = list(flows)
+        if subnet_name and subnet_name in flows_by_subnet:
+            seen_flow_keys = {(f.timestamp, f.dst_ip, f.tls_sni) for f in combined_flows}
+            for nf in flows_by_subnet[subnet_name][:6]:
+                fk = (nf.timestamp, nf.dst_ip, nf.tls_sni)
+                if fk not in seen_flow_keys:
+                    seen_flow_keys.add(fk)
+                    combined_flows.append(nf)
+
+        egress_hosts = _clean_egress_hosts(combined_flows, shadow_hits)
+        has_external_ai = any(any(dom in host for dom in ext_domains) for host in egress_hosts)
+        if has_external_ai:
+            providers_set.add("external.ai")
+            if not models_set:
+                models_set.add(DEFAULT_EXTERNAL_SHADOW_MODEL)
+        if not providers_set:
+            providers_set.add("gcp.cloud_functions")
+
+        telemetry_ok = bool(traces) or bool(fn.get("has_otel_env", False))
+        if any(f.is_uninstrumented_shadow for f in combined_flows):
+            telemetry_ok = False
+
+        if is_multi:
+            kind = "MULTI_AGENT_SYSTEM"
+        elif is_agent:
+            kind = "SINGLE_AGENT"
+        elif not telemetry_ok and has_external_ai:
+            kind = "STEALTH_SHADOW_LLM"
+        else:
+            kind = "NON_AGENT_LLM_APP"
+
+        sources = ["Cloud Functions v2 API"]
+        if traces:
+            sources.append("Cloud Logging (OTel)")
+        if console_hits:
+            sources.append("Cloud Logging (Console)")
+        if combined_flows:
+            sources.append("Cloud DNS / VPC Flow Logs")
+        if audit:
+            sources.append("Cloud Audit Log")
+        if matched_tpls or active_floors:
+            sources.append("Model Armor")
+        if matched_gws:
+            sources.append("API Gateway / Apigee")
+
+        wl_id = _unique_workload_id(fname, pid, name_counts, used_ids)
+        red_cnt = redacted_map.get(fname, 0)
+        fqdn = str(fn.get("uri") or "").replace("https://", "").rstrip("/")
+        workloads.append(
+            DiscoveredWorkload(
+                id=wl_id,
+                name=fname,
+                resource_id=fn["id"],
+                resource_type=fn.get("resource_type", "cloudfunctions.googleapis.com/Function"),
+                location=loc,
+                workload_kind=kind,
+                is_agent=is_agent,
+                is_multi_agent=is_multi,
+                is_native_azure_ai=False,
+                is_shadow_ai=has_external_ai or (not telemetry_ok),
+                discovery_sources=sources,
+                models=sorted(models_set),
+                providers=sorted(providers_set),
+                tools_observed=sorted(tools_set),
+                sub_agents=sorted(agents_set),
+                managed_identity_roles=_coerce_roles(fn.get("roles") or []),
+                app_insights_enabled=telemetry_ok,
+                network_egress_hosts=egress_hosts,
+                tokens_in_24h=tok_in,
+                tokens_out_24h=tok_out,
+                call_count_24h=max(len(traces), len(combined_flows), len(console_hits), int(gov.get("monitoring_call_count_24h") or 0)),
+                traces=traces,
+                network_flows=combined_flows,
+                raw_evidence={
+                    "gcp_resource": {
+                        **fn,
+                        "roles": [r.model_dump() for r in _coerce_roles(fn.get("roles") or [])],
+                        "fqdn": fqdn,
+                        "diagnostic_settings_enabled": telemetry_ok,
+                        "model_armor_templates": [g["name"] for g in matched_tpls],
+                        "model_armor_floor_settings": [fs["name"] for fs in active_floors],
+                        "api_gateways": matched_gws,
+                        "has_ai_execution_role": has_ai_role,
+                        **gov,
+                    },
+                    "shadow_http_hits": shadow_hits[:10],
+                    "console_ai_hits": console_hits[:10],
                     "collector_redacted_count": red_cnt,
                     **({"activity_audit": audit} if audit else {}),
                 },
@@ -738,7 +1146,7 @@ def correlate_gcp_inventory(
         pid = str(cl.get("project_id") or control_plane.get("project_id") or "")
         loc = str(cl.get("location") or "us-central1")
         cname = str(cl["name"])
-        _register_direct(str(cl.get("id") or ""), "container.googleapis.com/Cluster", loc, cname)
+        _register_direct(str(cl.get("id") or ""), "container.googleapis.com/Cluster", loc, cname, display_name=cname)
 
         traces = _lookup_indexed(cname, traces_idx)
         flows = _lookup_indexed(cname, egress_idx)
@@ -747,6 +1155,15 @@ def correlate_gcp_inventory(
             continue
 
         audit = activity_map.get(str(cl.get("id") or "").lower()) or activity_map.get(cname.lower())
+        gov = _governance_meta(pid, str(cl.get("id") or ""), cname)
+        matched_tpls, active_floors = _match_model_armor(
+            pid,
+            loc,
+            model_armor_templates,
+            model_armor_floors,
+            is_vertex_native=False,
+        )
+        matched_gws = _match_api_gateways(pid, api_gateways)
         models_set, providers_set, tools_set, agents_set, tok_in, tok_out, is_agent, is_multi = _summarize_traces(traces)
         providers_set.add("gcp.gke")
         if not models_set and has_gpu:
@@ -759,6 +1176,10 @@ def correlate_gcp_inventory(
             sources.append("Cloud DNS / VPC Flow Logs")
         if audit:
             sources.append("Cloud Audit Log")
+        if matched_tpls or active_floors:
+            sources.append("Model Armor")
+        if matched_gws:
+            sources.append("API Gateway / Apigee")
 
         egress_hosts = _clean_egress_hosts(flows, [])
         has_external_ai = any(any(dom in host for dom in ext_domains) for host in egress_hosts)
@@ -794,22 +1215,37 @@ def correlate_gcp_inventory(
                         "fqdn": cl.get("endpoint", ""),
                         "vnet_subnet_id": cl.get("subnetwork", ""),
                         "diagnostic_settings_enabled": bool(traces),
+                        "model_armor_templates": [g["name"] for g in matched_tpls],
+                        "model_armor_floor_settings": [fs["name"] for fs in active_floors],
+                        "api_gateways": matched_gws,
+                        **gov,
                     },
                     **({"activity_audit": audit} if audit else {}),
                 },
             )
         )
 
-    # 6. Cloud Asset Inventory (CAI) catch-all for Cloud Functions, Cloud Run Jobs,
-    # Vertex CustomJob/PipelineJob/NotebookRuntime, GCE GPU VMs, and out-of-region assets
+    # 6. Cloud Asset Inventory (CAI) catch-all for extended Vertex, Dialogflow, DocumentAI,
+    # Speech, BigQuery ML, Artifact Registry ML images, Cloud Functions, Run Jobs, and GPU VMs
     for item in cai_resources:
         raw_name = str(item.get("name") or "").strip()
         atype = str(item.get("assetType") or "").strip()
         if not raw_name or not atype:
             continue
-        if atype.startswith(("apigateway.googleapis.com/", "apigee.googleapis.com/")):
+        if atype.startswith(("apigateway.googleapis.com/", "apigee.googleapis.com/", "dns.googleapis.com/")):
             continue
-        if atype in ("compute.googleapis.com/Subnetwork", "discoveryengine.googleapis.com/DataStore"):
+        if atype in (
+            "compute.googleapis.com/Subnetwork",
+            "compute.googleapis.com/Network",
+            "compute.googleapis.com/Firewall",
+            "compute.googleapis.com/FirewallPolicy",
+            "compute.googleapis.com/Router",
+            "compute.googleapis.com/ForwardingRule",
+            "compute.googleapis.com/NetworkAttachment",
+            "compute.googleapis.com/ServiceAttachment",
+            "discoveryengine.googleapis.com/DataStore",
+            "artifactregistry.googleapis.com/Repository",
+        ):
             continue
 
         norm_id = _norm_cai_id(raw_name)
@@ -828,23 +1264,43 @@ def correlate_gcp_inventory(
         labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
         low_labels = {str(k).lower(): str(v).lower() for k, v in labels.items()}
         add_attrs = item.get("additionalAttributes") if isinstance(item.get("additionalAttributes"), dict) else {}
-        attrs_blob = f"{add_attrs} {item.get('description') or ''} {labels}"
+        attrs_blob = f"{add_attrs} {item.get('description') or ''} {labels} {raw_name}"
 
         traces = _lookup_indexed(display_name, traces_idx) or _lookup_indexed(short, traces_idx)
         shadow_hits = _lookup_indexed(display_name, shadow_idx) or _lookup_indexed(short, shadow_idx)
         console_hits = _lookup_indexed(display_name, console_idx) or _lookup_indexed(short, console_idx)
         flows = _lookup_indexed(display_name, egress_idx) or _lookup_indexed(short, egress_idx)
         audit = activity_map.get(norm_id) or activity_map.get(short)
+        gov = _governance_meta(pid, raw_name, short)
 
         is_vertex_job = atype in {
             "aiplatform.googleapis.com/CustomJob",
             "aiplatform.googleapis.com/PipelineJob",
+            "aiplatform.googleapis.com/TrainingPipeline",
+            "aiplatform.googleapis.com/BatchPredictionJob",
+            "aiplatform.googleapis.com/TuningJob",
             "aiplatform.googleapis.com/NotebookRuntime",
+            "aiplatform.googleapis.com/IndexEndpoint",
+            "aiplatform.googleapis.com/Featurestore",
+            "aiplatform.googleapis.com/FeatureOnlineStore",
             "aiplatform.googleapis.com/Model",
             "aiplatform.googleapis.com/Endpoint",
             "aiplatform.googleapis.com/ReasoningEngine",
+            "notebooks.googleapis.com/Instance",
             "discoveryengine.googleapis.com/Engine",
+            "discoveryengine.googleapis.com/Assistant",
+            "discoveryengine.googleapis.com/Agent",
         }
+        is_managed_ai_resource = atype in {
+            "dialogflow.googleapis.com/Agent",
+            "dialogflow.googleapis.com/KnowledgeBase",
+            "documentai.googleapis.com/Processor",
+            "speech.googleapis.com/Recognizer",
+            "bigquery.googleapis.com/Model",
+        }
+        is_ml_artifact_image = atype == "artifactregistry.googleapis.com/DockerImage" and any(
+            marker in attrs_blob.lower() for marker in ML_CONTAINER_IMAGE_MARKERS
+        )
         is_serverless_fn_or_job = atype in {
             "cloudfunctions.googleapis.com/Function",
             "cloudfunctions.googleapis.com/CloudFunction",
@@ -866,6 +1322,7 @@ def correlate_gcp_inventory(
             or "workload" in low_labels
             or "ai-workload" in low_labels
             or _AI_ENV_HINT_RE.search(attrs_blob)
+            or any(marker in attrs_blob.lower() for marker in ML_CONTAINER_IMAGE_MARKERS)
         )
 
         if is_compute_vm and not (has_gpu_attr or has_ai_signal):
@@ -874,8 +1331,13 @@ def correlate_gcp_inventory(
             continue
         if is_serverless_fn_or_job and not has_ai_signal:
             continue
-        if not (is_vertex_job or is_serverless_fn_or_job or is_compute_vm or is_gke_cluster):
+        if not (is_vertex_job or is_managed_ai_resource or is_ml_artifact_image or is_serverless_fn_or_job or is_compute_vm or is_gke_cluster):
             continue
+
+        for tok in (short, display_name, _terminal_segment(raw_name)):
+            clean_tok = _normalize_match_token(tok)
+            if clean_tok:
+                claimed_telemetry_keys.add(clean_tok)
 
         models_set, providers_set, tools_set, agents_set, tok_in, tok_out, is_agent, is_multi = _summarize_traces(traces)
         egress_hosts = _clean_egress_hosts(flows, shadow_hits)
@@ -883,7 +1345,7 @@ def correlate_gcp_inventory(
         if has_external_ai:
             providers_set.add("external.ai")
 
-        is_vertex_native = atype.startswith(("aiplatform.googleapis.com/", "discoveryengine.googleapis.com/"))
+        is_vertex_native = atype.startswith(("aiplatform.googleapis.com/", "discoveryengine.googleapis.com/", "notebooks.googleapis.com/"))
         matched_tpls, active_floors = _match_model_armor(
             pid,
             loc,
@@ -894,22 +1356,28 @@ def correlate_gcp_inventory(
         )
         matched_gws = _match_api_gateways(pid, api_gateways)
 
-        if atype in ("aiplatform.googleapis.com/Endpoint", "aiplatform.googleapis.com/Model"):
+        if atype in ("aiplatform.googleapis.com/Endpoint", "aiplatform.googleapis.com/Model", "aiplatform.googleapis.com/IndexEndpoint"):
             wk_kind = "NATIVE_MODEL_SERVICE"
             providers_set.add("gcp.vertex.ai")
             if not models_set:
                 models_set.add(display_name)
-        elif atype == "aiplatform.googleapis.com/ReasoningEngine":
+        elif atype in ("aiplatform.googleapis.com/ReasoningEngine", "discoveryengine.googleapis.com/Agent", "dialogflow.googleapis.com/Agent"):
             wk_kind = "MULTI_AGENT_SYSTEM" if is_multi else "SINGLE_AGENT"
             is_agent = True
-            providers_set.add("gcp.vertex.agent_engine")
+            providers_set.add("gcp.dialogflow" if atype.startswith("dialogflow.") else ("gcp.gemini_enterprise" if atype.startswith("discoveryengine.") else "gcp.vertex.agent_engine"))
             if not models_set:
                 models_set.add("gemini-2.5-flash")
-        elif atype in (
-            "aiplatform.googleapis.com/CustomJob",
-            "aiplatform.googleapis.com/PipelineJob",
-            "aiplatform.googleapis.com/NotebookRuntime",
-        ):
+        elif atype in ("documentai.googleapis.com/Processor", "speech.googleapis.com/Recognizer", "bigquery.googleapis.com/Model"):
+            wk_kind = "NATIVE_MODEL_SERVICE"
+            providers_set.add(f"gcp.{atype.split('.')[0]}")
+            if not models_set:
+                models_set.add(display_name if atype == "bigquery.googleapis.com/Model" else f"gcp-{atype.split('.')[0]}-{short or 'model'}")
+        elif is_ml_artifact_image:
+            wk_kind = "NON_AGENT_LLM_APP"
+            providers_set.add("gcp.artifact_registry")
+            if not models_set:
+                models_set.add(f"container-{short or 'ml-image'}")
+        elif is_vertex_job:
             wk_kind = "MULTI_AGENT_SYSTEM" if is_multi else ("SINGLE_AGENT" if is_agent else "NON_AGENT_LLM_APP")
             providers_set.add("gcp.vertex.ai")
             if not models_set:
@@ -976,7 +1444,7 @@ def correlate_gcp_inventory(
                 network_egress_hosts=egress_hosts,
                 tokens_in_24h=tok_in,
                 tokens_out_24h=tok_out,
-                call_count_24h=max(len(traces), len(flows), len(console_hits)),
+                call_count_24h=max(len(traces), len(flows), len(console_hits), int(gov.get("monitoring_call_count_24h") or 0)),
                 traces=traces,
                 network_flows=flows,
                 raw_evidence={
@@ -988,15 +1456,158 @@ def correlate_gcp_inventory(
                         "resource_type": atype,
                         "labels": labels,
                         "additional_attributes": add_attrs,
+                        "bigquery_ml_model": display_name if atype == "bigquery.googleapis.com/Model" else "",
+                        "ml_image": display_name if is_ml_artifact_image else "",
                         "diagnostic_settings_enabled": telemetry_ok,
                         "model_armor_templates": [g["name"] for g in matched_tpls],
                         "model_armor_floor_settings": [fs["name"] for fs in active_floors],
                         "api_gateways": matched_gws,
+                        **gov,
                     },
                     "shadow_http_hits": shadow_hits[:10],
                     "console_ai_hits": console_hits[:10],
                     "collector_redacted_count": red_cnt,
                     **({"activity_audit": audit} if audit else {}),
+                },
+            )
+        )
+
+    # 7. Stateless Managed AI API usage from Cloud Audit Logs (Vision, Language, Translate, etc.)
+    emitted_prefixes = {w.resource_type.split("/", 1)[0].lower() for w in workloads if w.resource_type}
+    base_pid = str(control_plane.get("project_id") or "")
+    for svc_name, usage in sorted(managed_ai_usage.items()):
+        svc_prefix = str(svc_name or "").strip().lower()
+        if not svc_prefix or svc_prefix in emitted_prefixes:
+            continue
+        svc_short = svc_prefix.split(".", 1)[0]
+        callers = list(usage.get("callers") or [])
+        telemetry_ok = bool(usage.get("data_access_observed"))
+        gov = _governance_meta(base_pid, f"managed-ai/{svc_prefix}", svc_short)
+        wl_id = _unique_workload_id(f"managed-{svc_short}-api", base_pid, name_counts, used_ids)
+        workloads.append(
+            DiscoveredWorkload(
+                id=wl_id,
+                name=f"managed-{svc_short}-api",
+                resource_id=f"projects/{base_pid or 'default'}/services/{svc_prefix}",
+                resource_type=f"{svc_prefix}/ManagedService",
+                location="global",
+                workload_kind="NATIVE_MODEL_SERVICE",
+                is_agent=False,
+                is_multi_agent=False,
+                is_native_azure_ai=False,
+                is_shadow_ai=not telemetry_ok,
+                discovery_sources=["Cloud Audit Log"],
+                models=[f"gcp-{svc_short}-api"],
+                providers=[f"gcp.{svc_short}"],
+                app_insights_enabled=telemetry_ok,
+                call_count_24h=int(usage.get("event_count") or 0),
+                raw_evidence={
+                    "gcp_resource": {
+                        "id": f"projects/{base_pid or 'default'}/services/{svc_prefix}",
+                        "name": f"managed-{svc_short}-api",
+                        "project_id": base_pid,
+                        "location": "global",
+                        "resource_type": f"{svc_prefix}/ManagedService",
+                        "diagnostic_settings_enabled": telemetry_ok,
+                        **gov,
+                    },
+                    "activity_audit": {
+                        "caller": callers[0] if callers else "",
+                        "callers": callers,
+                        "operations": list(usage.get("operations") or []),
+                        "last_event": str(usage.get("last_event") or ""),
+                        "data_access_observed": telemetry_ok,
+                    },
+                },
+            )
+        )
+
+    # 8. Orphan AI Egress / Trace Detection (Shadow VMs/NAT/Firewall sources with no CAI AI resource)
+    raw_egress_map: dict[str, list[NetworkFlowRecord]] = net_flows.get("egress_by_workload", {})
+    raw_traces_map: dict[str, list[TraceExecution]] = app_logs.get("traces_by_workload", {})
+    raw_shadow_map: dict[str, list[dict[str, Any]]] = app_logs.get("shadow_http_hits", {})
+    orphan_candidates: dict[str, str] = {}
+    for src_map in (raw_egress_map, raw_traces_map, raw_shadow_map):
+        for raw_k in src_map:
+            norm_k = _normalize_match_token(raw_k)
+            term_k = _terminal_segment(raw_k)
+            if not norm_k or norm_k in ("unknown-gcp-workload", "unknown"):
+                continue
+            if norm_k in claimed_telemetry_keys or (term_k and term_k in claimed_telemetry_keys):
+                continue
+            orphan_candidates.setdefault(norm_k, str(raw_k))
+
+    for norm_k, display_k in sorted(orphan_candidates.items()):
+        flows = _lookup_indexed(display_k, egress_idx)
+        traces = _lookup_indexed(display_k, traces_idx)
+        shadow_hits = _lookup_indexed(display_k, shadow_idx)
+        console_hits = _lookup_indexed(display_k, console_idx)
+        egress_hosts = _clean_egress_hosts(flows, shadow_hits)
+        has_ai_egress = any(
+            any(dom in host for dom in ext_domains)
+            or "generativelanguage.googleapis.com" in host
+            for host in egress_hosts
+        )
+        if not (has_ai_egress or traces or shadow_hits):
+            continue
+
+        models_set, providers_set, tools_set, agents_set, tok_in, tok_out, is_agent, is_multi = _summarize_traces(traces)
+        if not providers_set:
+            providers_set.add("external.ai" if has_ai_egress else "gcp.compute")
+        if not models_set:
+            models_set.add("gemini-developer-api" if any("generativelanguage.googleapis.com" in h for h in egress_hosts) else DEFAULT_EXTERNAL_SHADOW_MODEL)
+
+        sources: list[str] = []
+        if traces:
+            sources.append("Cloud Logging (OTel)")
+        if flows:
+            sources.append("Cloud DNS / VPC Flow Logs")
+        if shadow_hits and "Cloud Logging (OTel)" not in sources:
+            sources.append("Cloud Logging (Console)")
+
+        kind = (
+            "MULTI_AGENT_SYSTEM"
+            if is_multi
+            else ("SINGLE_AGENT" if is_agent else ("STEALTH_SHADOW_LLM" if not traces else "NON_AGENT_LLM_APP"))
+        )
+        wl_id = _unique_workload_id(display_k, base_pid, name_counts, used_ids)
+        gov = _governance_meta(base_pid, display_k, display_k)
+        workloads.append(
+            DiscoveredWorkload(
+                id=wl_id,
+                name=display_k,
+                resource_id=f"projects/{base_pid or 'default'}/shadowSources/{display_k}",
+                resource_type="compute.googleapis.com/ObservedEgressSource",
+                location="global",
+                workload_kind=kind,
+                is_agent=is_agent,
+                is_multi_agent=is_multi,
+                is_native_azure_ai=False,
+                is_shadow_ai=True,
+                discovery_sources=sources or ["Cloud DNS / VPC Flow Logs"],
+                models=sorted(models_set),
+                providers=sorted(providers_set),
+                tools_observed=sorted(tools_set),
+                sub_agents=sorted(agents_set),
+                app_insights_enabled=bool(traces),
+                network_egress_hosts=egress_hosts,
+                tokens_in_24h=tok_in,
+                tokens_out_24h=tok_out,
+                call_count_24h=max(len(traces), len(flows), len(console_hits)),
+                traces=traces,
+                network_flows=flows,
+                raw_evidence={
+                    "gcp_resource": {
+                        "id": display_k,
+                        "name": display_k,
+                        "project_id": base_pid,
+                        "location": "global",
+                        "resource_type": "compute.googleapis.com/ObservedEgressSource",
+                        "diagnostic_settings_enabled": bool(traces),
+                        **gov,
+                    },
+                    "shadow_http_hits": shadow_hits[:10],
+                    "console_ai_hits": console_hits[:10],
                 },
             )
         )

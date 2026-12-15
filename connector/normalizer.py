@@ -446,7 +446,14 @@ def _map_methods(
         or (is_gcp and (w.workload_kind == "NATIVE_MODEL_SERVICE" or arm_meta.get("agent_framework") or arm_meta.get("git_repository_link")))
     ):
         methods.append("R02")
-    if matched_acr or arm_meta.get("container_images"):
+    ml_markers = getattr(registry, "ML_CONTAINER_IMAGE_MARKERS", ())
+    img_blob = " ".join(str(img or "") for img in (arm_meta.get("container_images") or [])).lower()
+    has_ml_img = (
+        bool(arm_meta.get("ml_image"))
+        or w.resource_type == "artifactregistry.googleapis.com/DockerImage"
+        or any(marker in img_blob for marker in ml_markers)
+    )
+    if matched_acr or arm_meta.get("container_images") or has_ml_img:
         methods.append("R03")
     if (
         w.managed_identity_roles
@@ -478,7 +485,7 @@ def _map_methods(
             has_defender_std = True
             break
 
-    if matched_apim or has_defender_std or has_azfw or has_model_armor:
+    if matched_apim or has_defender_std or has_azfw or has_model_armor or arm_meta.get("scc_findings"):
         methods.append("R08")
     if any("app insights" in s.lower() or "otel" in s.lower() for s in w.discovery_sources):
         methods.append("R09")
@@ -486,9 +493,15 @@ def _map_methods(
         methods.append("R10")
     if has_mcp:
         methods.append("R12")
-    if w.app_insights_enabled or arm_meta.get("logging_enabled") or any(
-        any(k in s.lower() for k in ("diagnostics", "console", "metrics", "requestresponse"))
-        for s in w.discovery_sources
+    if (
+        w.app_insights_enabled
+        or arm_meta.get("logging_enabled")
+        or arm_meta.get("monitoring_call_count_24h")
+        or arm_meta.get("audit_config_data_access")
+        or any(
+            any(k in s.lower() for k in ("diagnostics", "console", "metrics", "monitoring", "requestresponse"))
+            for s in w.discovery_sources
+        )
     ):
         methods.append("R14")
     if w.is_agent or w.tools_observed:
@@ -497,7 +510,7 @@ def _map_methods(
         methods.append("O07")
     if w.is_shadow_ai or w.network_egress_hosts:
         methods.append("O08")
-    if iac_matched:
+    if iac_matched or arm_meta.get("org_policies"):
         methods.append("C01")
     if (
         matched_private_endpoints
@@ -505,6 +518,7 @@ def _map_methods(
         or arm_meta.get("psc_enabled")
         or arm_meta.get("private_access_enabled")
         or arm_meta.get("private_cluster")
+        or arm_meta.get("vpc_sc_protected")
         or arm_meta.get("ingress_external") is False
     ):
         methods.append("C03")
@@ -551,6 +565,9 @@ def _compute_last_activity(w: DiscoveredWorkload, fallback: str) -> str:
     audit = (w.raw_evidence or {}).get("activity_audit") or {}
     if audit.get("last_event"):
         timestamps.append(str(audit["last_event"]))
+    gcp_res = (w.raw_evidence or {}).get("gcp_resource") or {}
+    if gcp_res.get("last_metric_ts"):
+        timestamps.append(str(gcp_res["last_metric_ts"]))
     return max(timestamps) if timestamps else fallback
 
 
@@ -580,6 +597,16 @@ def _extract_mcp_and_knowledge(
         if gw_url and ("mcp" in gw_url.lower() or "/sse" in gw_url.lower()) and gw_url not in seen_mcp:
             seen_mcp.add(gw_url)
             mcp_servers.append(McpServerAsset(name=gw_url, transport="apim_gateway", verified=True))
+    gcp_res = (w.raw_evidence or {}).get("gcp_resource") or {}
+    agw = str(gcp_res.get("agent_gateway") or "").strip()
+    if agw and agw not in seen_mcp:
+        seen_mcp.add(agw)
+        mcp_servers.append(McpServerAsset(name=agw, transport="agent_gateway", verified=True))
+    for env_name in gcp_res.get("env_var_names") or []:
+        ev = str(env_name or "").strip()
+        if ev and "mcp" in ev.lower() and ev not in seen_mcp:
+            seen_mcp.add(ev)
+            mcp_servers.append(McpServerAsset(name=ev, transport="env_binding", verified=False))
 
     knowledge: list[KnowledgeSourceAsset] = []
     seen_ks: set[str] = set()
@@ -610,6 +637,16 @@ def _extract_mcp_and_knowledge(
             if ds_name and ds_name not in seen_ks:
                 seen_ks.add(ds_name)
                 knowledge.append(KnowledgeSourceAsset(name=ds_name, kind="gcp_discovery_datastore"))
+    for vk in gcp_res.get("vertex_knowledge_assets") or []:
+        if isinstance(vk, dict):
+            vk_name = str(vk.get("name") or "")
+            if vk_name and vk_name not in seen_ks:
+                seen_ks.add(vk_name)
+                knowledge.append(KnowledgeSourceAsset(name=vk_name, kind="vertex_knowledge_asset"))
+    bq_model = str(gcp_res.get("bigquery_ml_model") or "").strip()
+    if bq_model and bq_model not in seen_ks:
+        seen_ks.add(bq_model)
+        knowledge.append(KnowledgeSourceAsset(name=bq_model, kind="bigquery_ml_model"))
     for tool in w.tools_observed:
         if any(k in tool.lower() for k in ("sql", "search", "rag", "vector", "lookup", "db")) and tool not in seen_ks:
             seen_ks.add(tool)
@@ -634,6 +671,11 @@ def _compute_exposure(
         return "managed_service"
     if arm_meta.get("private_access_enabled") or arm_meta.get("private_cluster"):
         return "internal_vnet"
+    if arm_meta.get("vpc_sc_protected") and not arm_meta.get("public_unauthenticated_exposure"):
+        if w.workload_kind == "NATIVE_MODEL_SERVICE":
+            return "managed_service"
+        if ingress_ext is False:
+            return "internal_vnet"
     if w.workload_kind == "NATIVE_MODEL_SERVICE":
         if pub_net == "disabled" or pe_conns or matched_private_endpoints:
             return "managed_service"
@@ -736,6 +778,10 @@ def normalize_posture(
         decl = match_iac_declaration(w.name, w.resource_type, iac_decls)
         iac_matched = reg.iac_matched if reg is not None else (decl is not None)
         iac_source_path = reg.iac_source if reg is not None else (decl["source"] if decl is not None else "")
+        if not iac_source_path and not iac_matched:
+            remote_repo = str(arm_meta.get("git_repository_link") or tags.get("repo") or "").strip()
+            if remote_repo:
+                iac_source_path = remote_repo
         if reg is not None:
             validation_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"] = reg.validation_status
         elif iac_matched and (not w.is_shadow_ai) and w.app_insights_enabled:
@@ -744,11 +790,13 @@ def normalize_posture(
             validation_status = "SHADOW_AI"
 
         # Ownership & Lifecycle
-        audit_caller = str((raw.get("activity_audit") or {}).get("caller") or "").strip() or None
+        audit_obj = raw.get("activity_audit") or {}
+        audit_created_by = str(audit_obj.get("created_by") or "").strip() or None
+        audit_caller = str(audit_obj.get("caller") or "").strip() or None
         owner = (
             reg.owner
             if (reg and reg.owner)
-            else (tags.get("owner") or tags.get("Owner") or arm_meta.get("created_by") or audit_caller)
+            else (tags.get("owner") or tags.get("Owner") or arm_meta.get("created_by") or audit_created_by or audit_caller)
         )
         team = (
             reg.team
@@ -1207,10 +1255,16 @@ def build_capabilities_report(
                 or bool((arm_data or {}).get("vertex_endpoints")),
             },
             {
-                "surface": "Discovery Engine (Vertex AI Search & Chat)",
+                "surface": "Discovery Engine & Gemini Enterprise Agents",
                 "resource_type": "discoveryengine.googleapis.com/Engine",
                 "active_in_scan": "discoveryengine.googleapis.com/engine" in discovered_types
-                or bool((arm_data or {}).get("discovery_engines") or (arm_data or {}).get("data_stores")),
+                or "discoveryengine.googleapis.com/agent" in discovered_types
+                or bool(
+                    (arm_data or {}).get("discovery_engines")
+                    or (arm_data or {}).get("discovery_assistants")
+                    or (arm_data or {}).get("discovery_agents")
+                    or (arm_data or {}).get("data_stores")
+                ),
             },
             {
                 "surface": "Model Armor Guardrail Policies & Templates",
@@ -1256,9 +1310,41 @@ def build_capabilities_report(
                 ),
             },
             {
-                "surface": "Cloud DNS & VPC Flow Logs",
+                "surface": "Cloud DNS & VPC Flow / NAT / Firewall Logs",
                 "resource_type": "compute.googleapis.com/Subnetwork",
                 "active_in_scan": any(bool(w.network_flows) for w in summary.workloads),
+            },
+            {
+                "surface": "Managed AI APIs & BigQuery ML",
+                "resource_type": "bigquery.googleapis.com/Model",
+                "active_in_scan": any(
+                    rt in discovered_types or rt.endswith("/managedservice")
+                    for rt in (
+                        "bigquery.googleapis.com/model",
+                        "dialogflow.googleapis.com/agent",
+                        "documentai.googleapis.com/processor",
+                        "speech.googleapis.com/recognizer",
+                    )
+                )
+                or any(rt.endswith("/managedservice") for rt in discovered_types),
+            },
+            {
+                "surface": "VPC Service Controls, Org Policy & SCC Posture",
+                "resource_type": "accesscontextmanager.googleapis.com/ServicePerimeter",
+                "active_in_scan": bool(
+                    (arm_data or {}).get("vpc_sc_perimeters")
+                    or (arm_data or {}).get("org_policies")
+                    or (arm_data or {}).get("scc_findings")
+                ),
+            },
+            {
+                "surface": "Cloud Monitoring v3 & Artifact Registry ML Images",
+                "resource_type": "monitoring.googleapis.com/TimeSeries",
+                "active_in_scan": bool((arm_data or {}).get("artifact_images"))
+                or any(
+                    any("cloud monitoring" in s.lower() for s in w.discovery_sources)
+                    for w in summary.workloads
+                ),
             },
         ]
         identity_posture = {

@@ -30,13 +30,41 @@ from registry import (
 )
 
 LOGGING_V2_ENTRIES_LIST_URL = "https://logging.googleapis.com/v2/entries:list"
+MONITORING_V3_BASE = "https://monitoring.googleapis.com/v3"
 
 _AUDITED_GCP_SERVICES = (
     "aiplatform.googleapis.com",
     "run.googleapis.com",
+    "cloudfunctions.googleapis.com",
     "discoveryengine.googleapis.com",
     "modelarmor.googleapis.com",
     "container.googleapis.com",
+    "compute.googleapis.com",
+    "dns.googleapis.com",
+    "bigquery.googleapis.com",
+    "documentai.googleapis.com",
+    "dialogflow.googleapis.com",
+    "vision.googleapis.com",
+    "language.googleapis.com",
+    "speech.googleapis.com",
+    "texttospeech.googleapis.com",
+    "translate.googleapis.com",
+)
+
+_MANAGED_AI_USAGE_SERVICES = {
+    "documentai.googleapis.com",
+    "dialogflow.googleapis.com",
+    "vision.googleapis.com",
+    "language.googleapis.com",
+    "speech.googleapis.com",
+    "texttospeech.googleapis.com",
+    "translate.googleapis.com",
+}
+
+_CREATION_METHOD_RE = re.compile(r"(?:^|\.)(create|insert|deploy)", re.IGNORECASE)
+_NETWORK_POLICY_METHOD_RE = re.compile(
+    r"(firewall|securitypolic|router|forwardingrule|networkattachment|responsepolic|policies\.)",
+    re.IGNORECASE,
 )
 
 
@@ -53,11 +81,14 @@ def _merge_activity_entry(
     if not clean_key:
         return
     clean_ops = list(dict.fromkeys(str(o) for o in ops if o))
+    is_create = any(_CREATION_METHOD_RE.search(op) for op in clean_ops)
+    created_by = caller if (is_create and caller) else ""
     existing = activity_by_resource.get(clean_key)
     if existing is None:
         activity_by_resource[clean_key] = {
             "last_event": str(last_event or ""),
             "caller": str(caller or ""),
+            "created_by": created_by,
             "operations": clean_ops,
             "data_access_observed": is_data_access,
         }
@@ -68,9 +99,76 @@ def _merge_activity_entry(
             existing["caller"] = caller
     elif not existing["caller"] and caller:
         existing["caller"] = caller
+    if created_by and not existing.get("created_by"):
+        existing["created_by"] = created_by
     existing["operations"] = list(dict.fromkeys([*existing["operations"], *clean_ops]))
     if is_data_access:
         existing["data_access_observed"] = True
+
+
+def _mine_gcp_monitoring_metrics(
+    http: GCPHttpClient,
+    project_ids: tuple[str, ...],
+    since_iso: str,
+    end_iso: str,
+) -> dict[str, dict[str, Any]]:
+    """Query Cloud Monitoring v3 `timeSeries` for Vertex Endpoint & Cloud Run usage metrics."""
+    metrics_by_resource: dict[str, dict[str, Any]] = {}
+    metric_specs = (
+        ("aiplatform.googleapis.com/prediction/online/prediction_count", "endpoint_id"),
+        ("run.googleapis.com/request_count", "service_name"),
+    )
+    for pid in project_ids:
+        ts_url = f"{MONITORING_V3_BASE}/projects/{pid}/timeSeries"
+        for mtype, label_key in metric_specs:
+            resp = http.request(
+                "GET",
+                ts_url,
+                params={
+                    "filter": f'metric.type = "{mtype}"',
+                    "interval.startTime": since_iso,
+                    "interval.endTime": end_iso,
+                    "view": "FULL",
+                    "pageSize": 200,
+                },
+                ignore_statuses=(400, 403, 404),
+            )
+            for series in resp.get("timeSeries") or []:
+                if not isinstance(series, dict):
+                    continue
+                res_labels = ((series.get("resource") or {}).get("labels") or {})
+                target_id = str(res_labels.get(label_key) or "").strip()
+                if not target_id:
+                    continue
+                total_count = 0
+                latest_ts = ""
+                for pt in series.get("points") or []:
+                    if not isinstance(pt, dict):
+                        continue
+                    val_obj = pt.get("value") if isinstance(pt.get("value"), dict) else {}
+                    raw_val = val_obj.get("int64Value")
+                    if raw_val is None:
+                        raw_val = val_obj.get("doubleValue")
+                    try:
+                        total_count += int(float(raw_val or 0))
+                    except (TypeError, ValueError):
+                        pass
+                    end_t = str(((pt.get("interval") or {}).get("endTime") or ""))
+                    if end_t and end_t > latest_ts:
+                        latest_ts = end_t
+                key = target_id.lower()
+                existing = metrics_by_resource.get(key)
+                if existing is None:
+                    metrics_by_resource[key] = {
+                        "metric_type": mtype,
+                        "call_count_24h": total_count,
+                        "last_metric_ts": latest_ts,
+                    }
+                else:
+                    existing["call_count_24h"] += total_count
+                    if latest_ts and latest_ts > existing["last_metric_ts"]:
+                        existing["last_metric_ts"] = latest_ts
+    return metrics_by_resource
 
 
 def _extract_workload_from_entry(entry: dict[str, Any], payload: dict[str, Any]) -> str:
@@ -205,18 +303,22 @@ def mine_gcp_logs(
     http = client or GCPHttpClient(cfg)
     try:
         resource_names = list(cfg.logging_resource_names())
-        since_iso = (datetime.now(timezone.utc) - timedelta(hours=max(1, int(hours)))).strftime("%Y-%m-%dT%H:%M:%SZ")
-        audit_since_iso = (datetime.now(timezone.utc) - timedelta(hours=max(168, int(hours)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_utc = datetime.now(timezone.utc)
+        end_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        since_iso = (now_utc - timedelta(hours=max(1, int(hours)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        audit_since_iso = (now_utc - timedelta(hours=max(168, int(hours)))).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         ext_domains = get_external_ai_domains()
         activity_by_resource: dict[str, dict[str, Any]] = {}
+        managed_ai_usage: dict[str, dict[str, Any]] = {}
+        network_policy_changes: list[dict[str, Any]] = []
         traces_by_workload: dict[str, list[TraceExecution]] = {}
         shadow_http_hits: dict[str, list[dict[str, Any]]] = {}
         console_ai_hits: dict[str, list[dict[str, Any]]] = {}
         collector_redacted_counts: dict[str, int] = {}
         data_access_events_count = 0
 
-        # 1. Admin Activity & Data Access Audit Logs (R05 / R14)
+        # 1. Admin Activity & Data Access Audit Logs (R05 / R14 / R37)
         service_filter = " OR ".join(f'protoPayload.serviceName="{svc}"' for svc in _AUDITED_GCP_SERVICES)
         audit_filter = (
             f'timestamp >= "{audit_since_iso}" '
@@ -237,9 +339,8 @@ def mine_gcp_logs(
         )
         for entry in audit_entries:
             proto = entry.get("protoPayload") if isinstance(entry.get("protoPayload"), dict) else {}
+            svc_name = str(proto.get("serviceName") or "").strip().lower()
             rname = str(proto.get("resourceName") or "").strip()
-            if not rname:
-                continue
             log_name = str(entry.get("logName") or "")
             is_data_access = "data_access" in log_name
             if is_data_access:
@@ -249,10 +350,50 @@ def mine_gcp_logs(
             method_name = str(proto.get("methodName") or "")
             ts = str(entry.get("timestamp") or "")
             ops = [method_name] if method_name else []
+
+            if svc_name in _MANAGED_AI_USAGE_SERVICES:
+                usage = managed_ai_usage.setdefault(
+                    svc_name,
+                    {
+                        "service": svc_name,
+                        "callers": [],
+                        "operations": [],
+                        "last_event": ts,
+                        "event_count": 0,
+                        "data_access_observed": False,
+                    },
+                )
+                usage["event_count"] += 1
+                if caller and caller not in usage["callers"]:
+                    usage["callers"].append(caller)
+                if method_name and method_name not in usage["operations"]:
+                    usage["operations"].append(method_name)
+                if ts and ts > usage["last_event"]:
+                    usage["last_event"] = ts
+                if is_data_access:
+                    usage["data_access_observed"] = True
+
+            if svc_name in ("compute.googleapis.com", "dns.googleapis.com") and _NETWORK_POLICY_METHOD_RE.search(method_name):
+                network_policy_changes.append(
+                    {
+                        "timestamp": ts,
+                        "service": svc_name,
+                        "method": method_name,
+                        "resource_name": rname,
+                        "caller": caller,
+                    }
+                )
+                continue
+
+            if not rname:
+                continue
             _merge_activity_entry(activity_by_resource, rname, ts, caller, ops, is_data_access=is_data_access)
             short = rname.rsplit("/", 1)[-1]
             if short:
                 _merge_activity_entry(activity_by_resource, short, ts, caller, ops, is_data_access=is_data_access)
+
+        # 1b. Cloud Monitoring v3 metrics (R30 / R14)
+        metrics_by_resource = _mine_gcp_monitoring_metrics(http, cfg.effective_projects(), since_iso, end_iso)
 
         # 2a. Structured OTel GenAI Traces (flat dotted keys + nested dicts)
         otel_filter = (
@@ -467,6 +608,9 @@ def mine_gcp_logs(
             "shadow_http_hits": shadow_http_hits,
             "console_ai_hits": console_ai_hits,
             "activity_by_resource": activity_by_resource,
+            "managed_ai_usage": managed_ai_usage,
+            "network_policy_changes": network_policy_changes,
+            "metrics_by_resource": metrics_by_resource,
             "data_access_events_count": data_access_events_count,
             "collector_redacted_counts": collector_redacted_counts,
             "permission_warnings": list(http.permission_warnings),

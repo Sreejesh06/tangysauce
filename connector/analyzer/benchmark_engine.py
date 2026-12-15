@@ -287,22 +287,40 @@ def evaluate_workload(
         )
     elif is_gcp and gcp_res.get("default_compute_sa_risk"):
         score += 20
+        is_fn = w.resource_type.startswith("cloudfunctions.googleapis.com/")
+        fn_title = "Cloud Functions v2 Uses Default Compute Engine Service Account"
+        fn_evidence = (
+            "Cloud Functions v2 `serviceConfig.serviceAccountEmail` is empty, falling back to the default "
+            "Compute Engine service account which commonly holds broad `roles/editor` permissions."
+        )
+        fn_cli = (
+            f"gcloud functions deploy {w.name} --gen2 --region={gcp_loc} --project={gcp_project} "
+            f"--run-service-account=<dedicated-sa>@{gcp_project}.iam.gserviceaccount.com"
+        )
         findings.append(
             BenchmarkFinding(
                 rule_id="R4-DEFAULT-SERVICE-ACCOUNT",
-                title="Cloud Run Service Uses Default Compute Engine Service Account",
+                title=fn_title if is_fn else "Cloud Run Service Uses Default Compute Engine Service Account",
                 severity="HIGH",
                 passed=False,
                 owasp_llm=["LLM03"],
                 owasp_agentic=["ASI03"],
                 mitre_atlas=["AML.T0012"],
                 evidence=(
-                    "Cloud Run v2 `template.serviceAccount` is empty, falling back to the default Compute "
-                    "Engine service account which commonly holds broad `roles/editor` permissions."
+                    fn_evidence
+                    if is_fn
+                    else (
+                        "Cloud Run v2 `template.serviceAccount` is empty, falling back to the default Compute "
+                        "Engine service account which commonly holds broad `roles/editor` permissions."
+                    )
                 ),
                 remediation_cli=(
-                    f"gcloud run services update {w.name} --region={gcp_loc} --project={gcp_project} "
-                    f"--service-account=<dedicated-sa>@{gcp_project}.iam.gserviceaccount.com"
+                    fn_cli
+                    if is_fn
+                    else (
+                        f"gcloud run services update {w.name} --region={gcp_loc} --project={gcp_project} "
+                        f"--service-account=<dedicated-sa>@{gcp_project}.iam.gserviceaccount.com"
+                    )
                 ),
                 finding_type="VERIFIED_MISCONFIG",
                 remediation_kind="GCLOUD_CLI",
@@ -437,6 +455,32 @@ def evaluate_workload(
             )
         )
 
+    # R7B: Discovery Engine ObservabilityConfig Sensitive Logging Enabled
+    if is_gcp and gcp_res.get("sensitive_logging_enabled"):
+        score += 12
+        findings.append(
+            BenchmarkFinding(
+                rule_id="R7B-SENSITIVE-OBSERVABILITY-LOGGING",
+                title="Discovery Engine Observability Logs Raw Prompts & Responses",
+                severity="MEDIUM",
+                passed=False,
+                owasp_llm=["LLM02"],
+                owasp_agentic=["ASI06"],
+                mitre_atlas=["AML.T0057"],
+                evidence=(
+                    "Discovery Engine `observabilityConfig.sensitiveLoggingEnabled=true` persists unmasked "
+                    "prompts, retrieved chunks, and model responses into Cloud Logging."
+                ),
+                remediation_cli=(
+                    f"Disable `observabilityConfig.sensitiveLoggingEnabled` on engine `{w.name}` in project "
+                    f"`{gcp_project}` via Discovery Engine REST `PATCH` unless sanitized by Cloud DLP."
+                ),
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="GCLOUD_CLI",
+                advisory_only=True,
+            )
+        )
+
     # R8: External AI Egress Indicator (Port 443 Flows & HTTP Dependency Targets)
     ext_hosts = [h for h in w.network_egress_hosts if any(d in h for d in ext_domains)]
     if ext_hosts:
@@ -564,6 +608,34 @@ def evaluate_workload(
                 remediation_cli=r9_cli,
                 finding_type="VERIFIED_MISCONFIG",
                 remediation_kind="GCLOUD_CLI" if is_gcp else "AZURE_CLI",
+                advisory_only=True,
+            )
+        )
+
+    # R11: Active Security Command Center (SCC v2) Findings
+    scc_findings = [f for f in (gcp_res.get("scc_findings") or []) if isinstance(f, dict)]
+    if is_gcp and scc_findings:
+        score += 18
+        cats = ", ".join(str(f.get("category") or "FINDING") for f in scc_findings[:4])
+        findings.append(
+            BenchmarkFinding(
+                rule_id="R11-SCC-ACTIVE-FINDING",
+                title=f"Active Security Command Center Findings ({len(scc_findings)})",
+                severity="HIGH",
+                passed=False,
+                owasp_llm=["LLM03"],
+                owasp_agentic=["ASI03", "ASI05"],
+                mitre_atlas=["AML.T0012"],
+                evidence=(
+                    f"Security Command Center v2 reported {len(scc_findings)} active finding(s) matching "
+                    f"this workload ({cats})."
+                ),
+                remediation_cli=(
+                    f"gcloud scc findings list projects/{gcp_project} "
+                    f"--filter='state=\"ACTIVE\" AND mute!=\"MUTED\"'"
+                ),
+                finding_type="OBSERVED_EVENT",
+                remediation_kind="GCLOUD_CLI",
                 advisory_only=True,
             )
         )

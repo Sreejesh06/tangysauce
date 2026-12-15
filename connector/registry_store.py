@@ -35,7 +35,7 @@ _TF_RESOURCE_HEADER_RE = re.compile(
     r'^\s*resource\s+"([^"]+)"\s+"([A-Za-z_][A-Za-z0-9_-]*)"\s*\{'
 )
 _TF_ATTR_NAME_RE = re.compile(
-    r'^\s*(name|display_name|service_id|engine_id|data_store_id|template_id|cluster_id|gateway_id|instance_id|function_id)\s*=\s*"([^"]+)"'
+    r'^\s*(name|display_name|service_id|engine_id|data_store_id|template_id|cluster_id|gateway_id|instance_id|function_id|processor_id|dataset_id|model_id|repository_id)\s*=\s*"([^"]+)"'
 )
 _TF_ID_PREFERENCE: tuple[str, ...] = (
     "name",
@@ -47,6 +47,10 @@ _TF_ID_PREFERENCE: tuple[str, ...] = (
     "gateway_id",
     "instance_id",
     "function_id",
+    "processor_id",
+    "dataset_id",
+    "model_id",
+    "repository_id",
     "display_name",
 )
 _TF_TYPE_ALIASES: dict[str, str] = {
@@ -58,6 +62,16 @@ _TF_TYPE_ALIASES: dict[str, str] = {
     "google_vertex_ai_reasoning_engine": "aiplatform.googleapis.com/reasoningengine",
     "google_vertex_ai_endpoint": "aiplatform.googleapis.com/endpoint",
     "google_vertex_ai_index_endpoint": "aiplatform.googleapis.com/indexendpoint",
+    "google_vertex_ai_index": "aiplatform.googleapis.com/index",
+    "google_vertex_ai_dataset": "aiplatform.googleapis.com/dataset",
+    "google_vertex_ai_featurestore": "aiplatform.googleapis.com/featurestore",
+    "google_vertex_ai_feature_online_store": "aiplatform.googleapis.com/featureonlinestore",
+    "google_notebooks_instance": "notebooks.googleapis.com/instance",
+    "google_workbench_instance": "notebooks.googleapis.com/instance",
+    "google_dialogflow_cx_agent": "dialogflow.googleapis.com/agent",
+    "google_document_ai_processor": "documentai.googleapis.com/processor",
+    "google_bigquery_table": "bigquery.googleapis.com/model",
+    "google_artifact_registry_repository": "artifactregistry.googleapis.com/repository",
     "google_container_cluster": "container.googleapis.com/cluster",
     "google_compute_instance": "compute.googleapis.com/instance",
     "google_discovery_engine_search_engine": "discoveryengine.googleapis.com/engine",
