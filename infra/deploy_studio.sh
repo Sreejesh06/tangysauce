@@ -3,7 +3,7 @@
 # onto the existing Azure Container Apps Consumption environment (`cae-aispm-*`).
 # - Builds `aispm-studio:<timestamp>` remotely in ACR (excludes `.env` via `.dockerignore`)
 # - Stores `CONNECTOR_CLIENT_SECRET` as an encrypted Container App secret (`secretref`)
-# - Configures scale-to-zero (`minReplicas: 0`, `maxReplicas: 1`) inside free grant
+# - Configures scale-to-zero (`minReplicas: 0`, `maxReplicas: 1`)
 # - Tags the app `aispm-role=scanner` so it never inventories itself as a workload
 set -euo pipefail
 
@@ -26,7 +26,10 @@ set +a
 : "${CONNECTOR_SUBSCRIPTION_ID:?ERROR: Set CONNECTOR_SUBSCRIPTION_ID in .env}"
 
 RG="${AZURE_RESOURCE_GROUP:-rg-aispm-demo}"
-LOC="${AZURE_LOCATION:-uaenorth}"
+LOC="${AZURE_LOCATION:?ERROR: Set AZURE_LOCATION in .env}"
+OWNER_TAG="${AZURE_OWNER_TAG:-sreejesh}"
+ENV_TAG="${AZURE_ENV_TAG:-test}"
+PROJECT_TAG="${AZURE_PROJECT_TAG:-aispm-demo}"
 SUFFIX="$(printf '%s' "$AZURE_SUBSCRIPTION_ID" | tr -d '-' | cut -c1-6)"
 ACR_NAME="acraispm${SUFFIX}"
 CAE_NAME="cae-aispm-${SUFFIX}"
@@ -37,12 +40,18 @@ IMAGE_TAG="${ACR_NAME}.azurecr.io/aispm-studio:${BUILD_TAG}"
 echo "[1/3] Setting Azure subscription $AZURE_SUBSCRIPTION_ID..."
 az account set --subscription "$AZURE_SUBSCRIPTION_ID"
 
-echo "[2/3] Building unified studio image ($IMAGE_TAG) remotely in ACR ($ACR_NAME)..."
-az acr build --registry "$ACR_NAME" --image "aispm-studio:${BUILD_TAG}" --image "aispm-studio:latest" "$ROOT_DIR" --no-logs || \
-  az acr build --registry "$ACR_NAME" --image "aispm-studio:${BUILD_TAG}" --image "aispm-studio:latest" "$ROOT_DIR"
-
+echo "[2/3] Building unified studio image ($IMAGE_TAG) in ACR ($ACR_NAME)..."
 ACR_USER="$(az acr credential show --name "$ACR_NAME" --query "username" -o tsv)"
 ACR_PASS="$(az acr credential show --name "$ACR_NAME" --query "passwords[0].value" -o tsv)"
+if ! az acr build --registry "$ACR_NAME" --image "aispm-studio:${BUILD_TAG}" --image "aispm-studio:latest" "$ROOT_DIR" --no-logs 2>/dev/null; then
+  echo "INFO: ACR Tasks unavailable (e.g. FreeTrial restriction); falling back to local docker buildx push..."
+  echo "$ACR_PASS" | docker login "${ACR_NAME}.azurecr.io" -u "$ACR_USER" --password-stdin
+  docker buildx build \
+    --platform linux/amd64 \
+    -t "${IMAGE_TAG}" \
+    --push \
+    "$ROOT_DIR"
+fi
 
 COPILOT_KEY="${REMEDIATION_LLM_API_KEY:-${GROQ_API_KEY:-}}"
 
@@ -56,11 +65,18 @@ ENV_ARGS=(
   "AZURE_LOCATION=${LOC}"
   "AISPM_DATA_DIR=/tmp/aispm-data"
   "AISPM_SELF_APP_NAME=${APP_NAME}"
+  "CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=${CONNECTOR_ENABLE_FOUNDRY_DATAPLANE:-false}"
+  "AOAI_ENDPOINT=${AOAI_ENDPOINT:-}"
+  "FOUNDRY_PROJECT_ENDPOINT=${FOUNDRY_PROJECT_ENDPOINT:-}"
+  "FOUNDRY_AGENT_NAME=${FOUNDRY_AGENT_NAME:-aispm-policy-assistant}"
+  "FOUNDRY_AGENT_ID=${FOUNDRY_AGENT_ID:-}"
+  "LAW_WORKSPACE_ID=${LAW_WORKSPACE_ID:-}"
   "UC1_HR_CHAT_URL=${UC1_HR_CHAT_URL:-}"
   "UC2_REFUND_AGENT_URL=${UC2_REFUND_AGENT_URL:-}"
   "UC3_CONTRACT_SHADOW_URL=${UC3_CONTRACT_SHADOW_URL:-}"
   "UC4_OPS_CREW_URL=${UC4_OPS_CREW_URL:-}"
   "UC5_STEALTH_BOT_URL=${UC5_STEALTH_BOT_URL:-}"
+  "UC6_FOUNDRY_AGENT_URL=${UC6_FOUNDRY_AGENT_URL:-}"
 )
 if [[ -n "$COPILOT_KEY" ]]; then
   SECRET_ARGS+=("remediation-llm-key=${COPILOT_KEY}")
@@ -82,7 +98,7 @@ if az containerapp show --name "$APP_NAME" --resource-group "$RG" -o none 2>/dev
     --memory 1.0Gi \
     --min-replicas 0 \
     --max-replicas 1 \
-    --tags project=aispm-demo aispm-role=scanner \
+    --tags "project=${PROJECT_TAG}" "owner=${OWNER_TAG}" "env=${ENV_TAG}" "aispm-role=scanner" \
     --set-env-vars "${ENV_ARGS[@]}" \
     -o none
 else
@@ -101,7 +117,7 @@ else
     --memory 1.0Gi \
     --min-replicas 0 \
     --max-replicas 1 \
-    --tags project=aispm-demo aispm-role=scanner \
+    --tags "project=${PROJECT_TAG}" "owner=${OWNER_TAG}" "env=${ENV_TAG}" "aispm-role=scanner" \
     --secrets "${SECRET_ARGS[@]}" \
     --env-vars "${ENV_ARGS[@]}" \
     -o none
