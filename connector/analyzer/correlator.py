@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from models import DiscoveredWorkload, NetworkFlowRecord, TraceExecution
+from models import AgentSpanNode, DiscoveredWorkload, NetworkFlowRecord, RoleAssignmentInfo, TraceExecution
 from registry import (
     AGENT_TAG_KEYS,
     AI_ENV_HINT_PATTERN,
@@ -476,3 +476,437 @@ def correlate_ai_inventory(
         )
 
     return workloads
+
+
+def _coerce_trace(item: Any) -> TraceExecution | None:
+    if isinstance(item, TraceExecution):
+        return item
+    if isinstance(item, dict):
+        try:
+            return TraceExecution.model_validate(item)
+        except Exception:
+            spans_raw = item.get("spans") or []
+            spans = [AgentSpanNode.model_validate(s) for s in spans_raw if isinstance(s, dict)]
+            return TraceExecution(
+                operation_id=str(item.get("operation_id") or "gcp-op"),
+                conversation_id=str(item.get("conversation_id") or "gcp-conv"),
+                span_count=int(item.get("span_count") or len(spans)),
+                is_runaway_loop=bool(item.get("is_runaway_loop", False)),
+                spans=spans,
+            )
+    return None
+
+
+def _coerce_flow(item: Any) -> NetworkFlowRecord | None:
+    if isinstance(item, NetworkFlowRecord):
+        return item
+    if isinstance(item, dict):
+        try:
+            return NetworkFlowRecord.model_validate(item)
+        except Exception:
+            return None
+    return None
+
+
+def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload]:
+    """Correlate GCP CAI, Vertex, Discovery Engine, Serverless, API Keys, and Logs into DiscoveredWorkload."""
+    if not gcp_data:
+        return []
+
+    workloads: list[DiscoveredWorkload] = []
+    project_ids = list(gcp_data.get("project_ids") or [])
+    default_pid = project_ids[0] if project_ids else ""
+
+    logs = gcp_data.get("logs") or {}
+    traces_raw: dict[str, list[Any]] = logs.get("otel_traces_by_workload") or {}
+    egress_raw: dict[str, list[Any]] = logs.get("egress_by_workload") or {}
+    console_map: dict[str, list[dict[str, Any]]] = logs.get("console_ai_hits") or {}
+    data_access_map: dict[str, bool] = logs.get("data_access_logging_enabled") or {}
+
+    ext_domains = get_external_ai_domains()
+
+    # 1. Vertex AI Endpoints & Models & Reasoning Engines
+    vertex = gcp_data.get("vertex") or {}
+    for ep in vertex.get("endpoints") or []:
+        name = str(ep.get("name") or "")
+        if not name:
+            continue
+        pid = str(ep.get("project_id") or default_pid)
+        rid = str(ep.get("id") or f"projects/{pid}/locations/{ep.get('location', 'global')}/endpoints/{name}")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(ep.get("labels"), has_explicit_tags_field=True)
+        req_log = bool(ep.get("request_response_logging_enabled", False))
+        ep_models = [str(m) for m in (ep.get("deployed_models") or []) if m]
+        roles: list[RoleAssignmentInfo] = []
+        sa = str(ep.get("service_account") or "")
+        if sa and "-compute@developer.gserviceaccount.com" in sa:
+            roles.append(RoleAssignmentInfo(role_name="Editor (Default Compute SA)", role_guid="roles/editor", scope=pid, is_privileged=True))
+
+        workloads.append(
+            DiscoveredWorkload(
+                id=f"gcp-{name}",
+                name=name,
+                resource_id=rid,
+                resource_type="aiplatform.googleapis.com/Endpoint",
+                location=str(ep.get("location") or "us-central1"),
+                workload_kind="NATIVE_MODEL_SERVICE",
+                cloud="gcp",
+                is_agent=False,
+                is_multi_agent=False,
+                is_native_azure_ai=False,
+                is_shadow_ai=is_untagged,
+                discovery_sources=["Cloud Asset Inventory", "Vertex AI API"],
+                models=ep_models,
+                providers=["gcp.vertex_ai"],
+                managed_identity_roles=roles,
+                app_insights_enabled=req_log,
+                diagnostic_settings_enabled=req_log,
+                service_kind="VertexEndpoint",
+                service_category="vertex_endpoint",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                raw_evidence={"project_id": pid, "gcp_resource": ep, "data_access_logging_enabled": data_access_map},
+            )
+        )
+
+    for mod in vertex.get("models") or []:
+        name = str(mod.get("name") or "")
+        if not name:
+            continue
+        pid = str(mod.get("project_id") or default_pid)
+        rid = str(mod.get("id") or f"projects/{pid}/locations/{mod.get('location', 'global')}/models/{name}")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(mod.get("labels"), has_explicit_tags_field=True)
+        workloads.append(
+            DiscoveredWorkload(
+                id=f"gcp-model-{name}",
+                name=name,
+                resource_id=rid,
+                resource_type="aiplatform.googleapis.com/Model",
+                location=str(mod.get("location") or "us-central1"),
+                workload_kind="NATIVE_MODEL_SERVICE",
+                cloud="gcp",
+                is_shadow_ai=is_untagged,
+                discovery_sources=["Cloud Asset Inventory", "Vertex AI API"],
+                models=[name],
+                providers=["gcp.vertex_ai"],
+                app_insights_enabled=bool(data_access_map.get("aiplatform.googleapis.com", False)),
+                service_kind="VertexModel",
+                service_category="vertex_model",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                raw_evidence={"project_id": pid, "gcp_resource": mod, "data_access_logging_enabled": data_access_map},
+            )
+        )
+
+    for re_item in vertex.get("reasoning_engines") or []:
+        name = str(re_item.get("name") or "")
+        if not name:
+            continue
+        pid = str(re_item.get("project_id") or default_pid)
+        rid = str(re_item.get("id") or f"projects/{pid}/locations/{re_item.get('location', 'global')}/reasoningEngines/{name}")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(re_item.get("labels"), has_explicit_tags_field=True)
+        workloads.append(
+            DiscoveredWorkload(
+                id=f"gcp-agent-{name}",
+                name=name,
+                resource_id=rid,
+                resource_type="aiplatform.googleapis.com/ReasoningEngine",
+                location=str(re_item.get("location") or "us-central1"),
+                workload_kind="SINGLE_AGENT",
+                cloud="gcp",
+                is_agent=True,
+                is_shadow_ai=is_untagged,
+                discovery_sources=["Vertex AI ReasoningEngines API"],
+                models=[str(re_item.get("model") or "gemini-2.5-flash")],
+                providers=["gcp.vertex_ai"],
+                app_insights_enabled=bool(data_access_map.get("aiplatform.googleapis.com", False)),
+                service_kind="ReasoningEngine",
+                service_category="vertex_agent_engine",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                raw_evidence={"project_id": pid, "gcp_resource": re_item, "data_access_logging_enabled": data_access_map},
+            )
+        )
+
+    # 2. Discovery Engine / Gemini Enterprise
+    de = gcp_data.get("discovery_engine") or {}
+    de_agents = list(de.get("agents") or [])
+    for eng in de.get("engines") or []:
+        name = str(eng.get("name") or "")
+        if not name:
+            continue
+        pid = str(eng.get("project_id") or default_pid)
+        rid = str(eng.get("id") or f"projects/{pid}/locations/global/engines/{name}")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(eng.get("labels"), has_explicit_tags_field=True)
+        linked_agents = [str(a.get("name") or a.get("id") or "") for a in de_agents if a.get("engine_name") in (None, "", name)]
+        usage_log_on = bool(de.get("usage_audit_logging_enabled", False))
+        workloads.append(
+            DiscoveredWorkload(
+                id=f"gcp-de-{name}",
+                name=name,
+                resource_id=rid,
+                resource_type="discoveryengine.googleapis.com/Engine",
+                location=str(eng.get("location") or "global"),
+                workload_kind="SINGLE_AGENT" if linked_agents else "NATIVE_MODEL_SERVICE",
+                cloud="gcp",
+                is_agent=bool(linked_agents),
+                sub_agents=sorted(set(a for a in linked_agents if a)),
+                is_shadow_ai=is_untagged,
+                discovery_sources=["Discovery Engine API"],
+                providers=["gcp.discovery_engine"],
+                app_insights_enabled=usage_log_on,
+                diagnostic_settings_enabled=usage_log_on,
+                service_kind="DiscoveryEngine",
+                service_category="discovery_engine",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                raw_evidence={"project_id": pid, "gcp_resource": eng, "data_access_logging_enabled": data_access_map},
+            )
+        )
+
+    # 3. Cloud Run Services & Cloud Functions (merge Gen2 backing Cloud Run services into Functions)
+    serverless = gcp_data.get("serverless") or {}
+    raw_run_services = [dict(s) for s in (serverless.get("cloud_run_services") or []) if isinstance(s, dict)]
+    raw_functions = [dict(f) for f in (serverless.get("cloud_functions") or []) if isinstance(f, dict)]
+
+    fn_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    fn_by_name: dict[str, dict[str, Any]] = {}
+    for fn in raw_functions:
+        fname = str(fn.get("name") or "")
+        if not fname:
+            continue
+        fpid = str(fn.get("project_id") or default_pid)
+        floc = str(fn.get("location") or "")
+        fn_by_key[(fpid, floc, fname)] = fn
+        fn_by_name.setdefault(fname, fn)
+
+    deduped_run_services: list[dict[str, Any]] = []
+    for svc in raw_run_services:
+        sname = str(svc.get("name") or "")
+        spid = str(svc.get("project_id") or default_pid)
+        sloc = str(svc.get("location") or "")
+        svc_labels = svc.get("labels") if isinstance(svc.get("labels"), dict) else {}
+        matched_fn = fn_by_key.get((spid, sloc, sname))
+        if matched_fn is None and str(svc_labels.get("goog-managed-by") or "").lower() == "cloudfunctions":
+            matched_fn = fn_by_name.get(sname)
+
+        if matched_fn is not None:
+            # Merge backing Cloud Run metadata into the Gen2 Cloud Function instead of emitting a duplicate
+            matched_fn["backing_cloud_run_id"] = str(svc.get("id") or "")
+            if not matched_fn.get("uri") and svc.get("uri"):
+                matched_fn["uri"] = svc.get("uri")
+            if not matched_fn.get("vpc_egress") and svc.get("vpc_egress"):
+                matched_fn["vpc_egress"] = svc.get("vpc_egress")
+            if not matched_fn.get("vpc_connector") and svc.get("vpc_connector"):
+                matched_fn["vpc_connector"] = svc.get("vpc_connector")
+            if svc.get("allow_unauthenticated"):
+                matched_fn["allow_unauthenticated"] = True
+            if svc.get("has_cloud_trace_env"):
+                matched_fn["has_cloud_trace_env"] = True
+            for list_key in (
+                "env_var_names",
+                "secret_ref_env_names",
+                "inline_secret_env_names",
+                "ai_env_hints",
+                "container_images",
+            ):
+                merged_vals = list(dict.fromkeys([*(matched_fn.get(list_key) or []), *(svc.get(list_key) or [])]))
+                matched_fn[list_key] = merged_vals
+            if not matched_fn.get("labels") and svc_labels:
+                matched_fn["labels"] = dict(svc_labels)
+            continue
+
+        deduped_run_services.append(svc)
+
+    for svc, rtype, svc_cat in [
+        *[(s, "run.googleapis.com/Service", "cloud_run") for s in deduped_run_services],
+        *[(f, "cloudfunctions.googleapis.com/Function", "cloud_function") for f in raw_functions],
+    ]:
+        name = str(svc.get("name") or "")
+        if not name:
+            continue
+        pid = str(svc.get("project_id") or default_pid)
+        traces = [t for raw_t in _match_key(name, traces_raw) if (t := _coerce_trace(raw_t)) is not None]
+        flows = [f for raw_f in _match_key(name, egress_raw) if (f := _coerce_flow(raw_f)) is not None]
+        console_hits = _match_key(name, console_map)
+        ai_hints = list(svc.get("ai_env_hints") or [])
+        labels_dict, missing_tags, is_untagged = evaluate_tag_hygiene(svc.get("labels"), has_explicit_tags_field=True)
+
+        if not (traces or flows or console_hits or ai_hints or svc.get("has_ai_package_hint") or "agent" in labels_dict or "workload" in labels_dict):
+            continue
+
+        models_set: set[str] = set()
+        providers_set: set[str] = set()
+        tools_set: set[str] = set()
+        agents_set: set[str] = set()
+        tokens_in = 0
+        tokens_out = 0
+        is_agent = False
+
+        for tr in traces:
+            for sp in tr.spans:
+                if sp.model:
+                    models_set.add(sp.model)
+                if sp.provider:
+                    providers_set.add(sp.provider)
+                if sp.tool_name:
+                    tools_set.add(sp.tool_name)
+                if sp.operation in ("invoke_agent", "execute_tool"):
+                    is_agent = True
+                if sp.agent_name and sp.operation == "invoke_agent":
+                    agents_set.add(sp.agent_name)
+                tokens_in += sp.tokens_in
+                tokens_out += sp.tokens_out
+
+        sub_agents = sorted(agents_set)
+        is_multi = len(sub_agents) >= 2
+        egress_hosts = sorted({f.tls_sni for f in flows if f.tls_sni})
+        has_external_ai = any(any(d in h for d in ext_domains) for h in egress_hosts) or any(
+            "groq" in str(h).lower() or "openai_api_key" in str(h).lower() for h in ai_hints
+        )
+        if has_external_ai:
+            providers_set.add("groq.external")
+            if not models_set:
+                models_set.add(DEFAULT_EXTERNAL_SHADOW_MODEL)
+        elif not providers_set:
+            providers_set.add("gcp.vertex_ai")
+
+        trace_ok = bool(traces) or bool(svc.get("has_cloud_trace_env", False))
+        if any(f.is_uninstrumented_shadow for f in flows):
+            trace_ok = False
+
+        if is_multi:
+            wkind = "MULTI_AGENT_SYSTEM"
+        elif is_agent:
+            wkind = "SINGLE_AGENT"
+        elif (not trace_ok and has_external_ai) or is_untagged:
+            wkind = "STEALTH_SHADOW_LLM"
+        else:
+            wkind = "NON_AGENT_LLM_APP"
+
+        roles: list[RoleAssignmentInfo] = []
+        sa = str(svc.get("service_account") or "")
+        if svc.get("is_default_compute_sa") or ("-compute@developer.gserviceaccount.com" in sa):
+            roles.append(RoleAssignmentInfo(role_name="Editor (Default Compute SA)", role_guid="roles/editor", scope=pid, is_privileged=True))
+        elif sa:
+            roles.append(RoleAssignmentInfo(role_name=f"SA: {sa}", role_guid="serviceAccount", scope=pid, is_privileged=False))
+
+        sources = ["Cloud Asset Inventory"]
+        if traces:
+            sources.append("Cloud Trace (OTel)")
+        if console_hits:
+            sources.append("Cloud Logging")
+        if flows:
+            sources.append("VPC / Egress Logs")
+
+        workloads.append(
+            DiscoveredWorkload(
+                id=name,
+                name=name,
+                resource_id=str(svc.get("id") or f"projects/{pid}/locations/{svc.get('location', 'asia-south1')}/{name}"),
+                resource_type=rtype,
+                location=str(svc.get("location") or "asia-south1"),
+                workload_kind=wkind,
+                cloud="gcp",
+                is_agent=is_agent,
+                is_multi_agent=is_multi,
+                is_native_azure_ai=False,
+                is_shadow_ai=has_external_ai or (not trace_ok) or is_untagged,
+                discovery_sources=sources,
+                models=sorted(models_set),
+                providers=sorted(providers_set),
+                tools_observed=sorted(tools_set),
+                sub_agents=sub_agents,
+                managed_identity_roles=roles,
+                app_insights_enabled=trace_ok,
+                network_egress_hosts=egress_hosts,
+                tokens_in_24h=tokens_in,
+                tokens_out_24h=tokens_out,
+                call_count_24h=max(len(traces), len(flows), len(console_hits)),
+                traces=traces,
+                network_flows=flows,
+                service_kind=svc_cat,
+                service_category=svc_cat,
+                tags=labels_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                raw_evidence={
+                    "project_id": pid,
+                    "gcp_resource": svc,
+                    "console_ai_hits": console_hits[:10],
+                    "network_flows": [f.model_dump() for f in flows[:10]],
+                    "data_access_logging_enabled": data_access_map,
+                },
+            )
+        )
+
+    # 4. Managed AI Services (Document AI, Vision, Speech, Language)
+    for ai_svc in gcp_data.get("ai_services") or []:
+        name = str(ai_svc.get("name") or "")
+        if not name:
+            continue
+        pid = str(ai_svc.get("project_id") or default_pid)
+        kind = str(ai_svc.get("kind") or "DocumentAI")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(ai_svc.get("labels"), has_explicit_tags_field=True)
+        workloads.append(
+            DiscoveredWorkload(
+                id=f"gcp-svc-{name}",
+                name=name,
+                resource_id=str(ai_svc.get("id") or f"projects/{pid}/locations/{ai_svc.get('location', 'us')}/{name}"),
+                resource_type=str(ai_svc.get("asset_type") or "documentai.googleapis.com/Processor"),
+                location=str(ai_svc.get("location") or "us"),
+                workload_kind="NATIVE_MODEL_SERVICE",
+                cloud="gcp",
+                is_shadow_ai=is_untagged,
+                discovery_sources=["Cloud Asset Inventory"],
+                models=[f"{kind.lower()}-service"],
+                providers=[f"gcp.{kind.lower()}"],
+                app_insights_enabled=True,
+                service_kind=kind,
+                service_category="gcp_managed_ai",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                raw_evidence={"project_id": pid, "gcp_resource": ai_svc},
+            )
+        )
+
+    # 5. Unrestricted / Generative Language API Keys
+    for key in gcp_data.get("api_keys") or []:
+        if not (key.get("unrestricted") or key.get("allows_generative_language")):
+            continue
+        kname = str(key.get("display_name") or key.get("uid") or key.get("name") or "gcp-api-key")
+        pid = str(key.get("project_id") or default_pid)
+        workloads.append(
+            DiscoveredWorkload(
+                id=f"gcp-key-{str(key.get('uid') or kname)[:16]}",
+                name=kname,
+                resource_id=str(key.get("name") or f"projects/{pid}/locations/global/keys/{kname}"),
+                resource_type="apikeys.googleapis.com/Key",
+                location="global",
+                workload_kind="NATIVE_MODEL_SERVICE",
+                cloud="gcp",
+                is_shadow_ai=bool(key.get("unrestricted")),
+                discovery_sources=["API Keys API"],
+                providers=["gcp.generativelanguage"],
+                local_auth_enabled=True,
+                app_insights_enabled=True,
+                service_kind="APIKey",
+                service_category="gcp_api_key",
+                raw_evidence={"project_id": pid, "gcp_resource": key},
+            )
+        )
+
+    # Ensure unique DiscoveredWorkload.id across all GCP resources
+    unique_workloads: list[DiscoveredWorkload] = []
+    seen_ids: set[str] = set()
+    for w in workloads:
+        if w.id in seen_ids:
+            continue
+        seen_ids.add(w.id)
+        unique_workloads.append(w)
+
+    return unique_workloads

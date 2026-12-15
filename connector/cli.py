@@ -59,8 +59,9 @@ def _failing_framework_ids(workload) -> str:
 
 
 def _format_scan_table(summary) -> str:
+    clouds_label = ",".join(getattr(summary, "clouds_scanned", None) or ["azure"])
     lines = [
-        f"Azure AI-SPM Posture Scan — {summary.resource_group} ({summary.location})",
+        f"Multi-Cloud AI-SPM Posture Scan [{clouds_label}] — {summary.resource_group} ({summary.location})",
         (
             f"Org Risk Score: {summary.org_risk_score}/100 | "
             f"Workloads: {summary.total_workloads} | "
@@ -76,9 +77,10 @@ def _format_scan_table(summary) -> str:
         "",
     ]
 
-    headers = ("Workload", "Risk", "Score", "Kind", "Discovery Sources", "Failing OWASP / MITRE")
+    headers = ("Cloud", "Workload", "Risk", "Score", "Kind", "Discovery Sources", "Failing OWASP / MITRE")
     rows = [
         (
+            getattr(w, "cloud", "azure"),
             w.name,
             w.risk_level,
             str(w.risk_score),
@@ -137,9 +139,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_verify_identity(args: argparse.Namespace) -> int:
     _apply_cli_runtime_flags(args)
+    cloud = getattr(args, "cloud", "azure") or "azure"
     if demo_replay.is_demo_mode():
         identity = demo_replay.get_demo_identity()
-    else:
+        if args.json:
+            print(identity.model_dump_json(indent=2))
+        else:
+            print(f"Client ID               : {identity.client_id}")
+            print(f"Least-Privilege Reader  : {identity.is_least_privilege_reader}")
+        return 0 if identity.is_least_privilege_reader else 1
+
+    az_identity = None
+    gcp_identity = None
+
+    if cloud in ("azure", "all"):
         try:
             cfg = config.ConnectorConfig.from_env()
         except KeyError as exc:
@@ -148,31 +161,87 @@ def _cmd_verify_identity(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+        az_identity = auth_verifier.verify_reader_only_access(cfg)
 
-        identity = auth_verifier.verify_reader_only_access(cfg)
+    if cloud in ("gcp", "all"):
+        try:
+            gcp_cfg = config.GCPConfig.from_env()
+        except KeyError as exc:
+            print(
+                f"Error: Missing required GCP environment variable {exc}. Set GCP_PROJECT_IDS.",
+                file=sys.stderr,
+            )
+            return 1
+        gcp_mod = main_mod._load_gcp_collector()
+        gcp_identity = gcp_mod.verify_gcp_reader_access(gcp_cfg)
+
     if args.json:
-        print(identity.model_dump_json(indent=2))
+        if cloud == "azure" and az_identity is not None:
+            print(az_identity.model_dump_json(indent=2))
+        elif cloud == "gcp" and gcp_identity is not None:
+            print(json.dumps(gcp_identity, indent=2))
+        else:
+            print(
+                json.dumps(
+                    {
+                        "azure": az_identity.model_dump() if az_identity else None,
+                        "gcp": gcp_identity,
+                    },
+                    indent=2,
+                )
+            )
     else:
-        roles = ", ".join(r.get("role_name", "") for r in identity.assigned_roles) or "none"
-        print(f"Client ID               : {identity.client_id}")
-        print(f"Principal Object ID     : {identity.principal_object_id}")
-        print(f"Subscription ID         : {identity.subscription_id}")
-        print(f"Assigned Roles          : {roles}")
-        print(f"Actions                 : {', '.join(identity.actions) or 'none'}")
-        print(f"DataActions             : {', '.join(identity.data_actions) or '[]'}")
-        print(f"Least-Privilege Reader  : {identity.is_least_privilege_reader}")
-        if identity.control_vs_data_plane_note:
-            print(f"Note                    : {identity.control_vs_data_plane_note}")
-    return 0 if identity.is_least_privilege_reader else 1
+        if az_identity is not None:
+            roles = ", ".join(r.get("role_name", "") for r in az_identity.assigned_roles) or "none"
+            print(f"[Azure] Client ID               : {az_identity.client_id}")
+            print(f"[Azure] Principal Object ID     : {az_identity.principal_object_id}")
+            print(f"[Azure] Subscription ID         : {az_identity.subscription_id}")
+            print(f"[Azure] Credential Type         : {az_identity.credential_type}")
+            if az_identity.secret_expires_at:
+                rem = (
+                    f" ({az_identity.secret_days_remaining}d remaining)"
+                    if az_identity.secret_days_remaining is not None
+                    else ""
+                )
+                print(f"[Azure] Secret Expires          : {az_identity.secret_expires_at}{rem}")
+            print(f"[Azure] Assigned Roles          : {roles}")
+            print(f"[Azure] Actions                 : {', '.join(az_identity.actions) or 'none'}")
+            print(f"[Azure] DataActions             : {', '.join(az_identity.data_actions) or '[]'}")
+            print(f"[Azure] Least-Privilege Reader  : {az_identity.is_least_privilege_reader}")
+            if az_identity.control_vs_data_plane_note:
+                print(f"[Azure] Note                    : {az_identity.control_vs_data_plane_note}")
+            print(f"[Azure] Recommendation          : {az_identity.recommended_auth_note}")
+
+        if gcp_identity is not None:
+            print(f"[GCP]   Auth Mode               : {gcp_identity.get('auth_mode', '')}")
+            print(f"[GCP]   Reader SA               : {gcp_identity.get('reader_sa', '')}")
+            print(f"[GCP]   WIF Audience            : {gcp_identity.get('wif_audience', '')}")
+            print(f"[GCP]   Assigned Roles          : {', '.join(gcp_identity.get('assigned_roles') or []) or 'none'}")
+            print(f"[GCP]   Zero Write Verified     : {gcp_identity.get('zero_write_permissions_verified')}")
+            print(f"[GCP]   User-Managed SA Keys    : {gcp_identity.get('user_managed_sa_keys_count')}")
+            print(f"[GCP]   Least-Privilege Reader  : {gcp_identity.get('is_least_privilege_reader')}")
+            if gcp_identity.get("warning"):
+                print(f"[GCP]   Warning                 : {gcp_identity['warning']}")
+            if gcp_identity.get("note"):
+                print(f"[GCP]   Note                    : {gcp_identity['note']}")
+
+    az_ok = az_identity.is_least_privilege_reader if az_identity is not None else True
+    gcp_ok = bool(gcp_identity.get("is_least_privilege_reader")) if gcp_identity is not None else True
+    return 0 if (az_ok and gcp_ok) else 1
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     _apply_cli_runtime_flags(args)
+    cloud_arg = getattr(args, "cloud", None)
     try:
-        summary = main_mod.execute_live_scan()
+        summary = (
+            main_mod.execute_live_scan(cloud=cloud_arg)
+            if cloud_arg is not None
+            else main_mod.execute_live_scan()
+        )
     except KeyError as exc:
         print(
-            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
+            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_* / GCP_*.",
             file=sys.stderr,
         )
         return 1
@@ -310,10 +379,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
     )
     p_verify.add_argument("--json", action="store_true", help="Print JSON output")
+    p_verify.add_argument(
+        "--cloud",
+        choices=["azure", "gcp", "all"],
+        default="azure",
+        help="Cloud identity posture to verify (default: azure)",
+    )
 
     p_scan = subparsers.add_parser(
         "scan",
-        help="Run the 3-stage Azure AI-SPM crawl and MITRE ATLAS / OWASP benchmark",
+        help="Run the multi-cloud AI-SPM crawl and MITRE ATLAS / OWASP benchmark",
+    )
+    p_scan.add_argument(
+        "--cloud",
+        choices=["azure", "gcp", "all"],
+        default=None,
+        help="Target cloud(s) to scan (default: all if GCP_PROJECT_IDS is set, else azure)",
     )
     p_scan.add_argument("--env-file", default=None, help="Optional .env file path")
     p_scan.add_argument(

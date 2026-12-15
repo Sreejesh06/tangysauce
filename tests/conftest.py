@@ -28,6 +28,24 @@ FAKE_OBJECT_ID = "a1b2c3d4-0000-4000-8000-000000000004"
 READER_ROLE_GUID = "acdd72a7-3385-48ef-bd42-f606fba81ae7"
 
 
+@pytest.fixture(autouse=True)
+def isolate_workspace_dotenv(tmp_path, monkeypatch):
+    """Prevent offline unit tests from loading live credentials/GCP config from workspace .env."""
+    empty_env = tmp_path / ".test-empty.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("AISPM_ENV_FILE", str(empty_env))
+    for var in (
+        "GCP_PROJECT_IDS",
+        "GCP_ORG_ID",
+        "GCP_WIF_AUDIENCE",
+        "GCP_READER_SA",
+        "GCP_REGIONS",
+        "GCP_ENTRA_TOKEN_SCOPE",
+        "CONNECTOR_CLIENT_SECRET_EXPIRES",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture
 def sample_config() -> ConnectorConfig:
     return ConnectorConfig(

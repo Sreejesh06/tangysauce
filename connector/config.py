@@ -65,6 +65,58 @@ def is_foundry_dataplane_enabled() -> bool:
     )
 
 
+def is_gcp_configured() -> bool:
+    """Return True only when GCP_PROJECT_IDS is configured in env (loads .env first if needed)."""
+    load_env()
+    return bool(os.getenv("GCP_PROJECT_IDS", "").strip())
+
+
+@dataclass(frozen=True)
+class GCPConfig:
+    project_ids: tuple[str, ...]
+    org_id: str = ""
+    wif_audience: str = ""
+    reader_sa: str = ""
+    auth_mode: str = "wif_entra"  # wif_entra | impersonate | adc
+    tenant_id: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    regions: tuple[str, ...] = ()
+    entra_token_scope: str = ""
+
+    @classmethod
+    def from_env(cls) -> "GCPConfig":
+        load_env()
+        raw_projects = os.getenv("GCP_PROJECT_IDS", "")
+        projects = tuple(p.strip() for p in raw_projects.split(",") if p.strip())
+        if not projects:
+            raise KeyError("GCP_PROJECT_IDS")
+        raw_regions = os.getenv("GCP_REGIONS", "")
+        regions = tuple(r.strip() for r in raw_regions.split(",") if r.strip())
+        return cls(
+            project_ids=projects,
+            org_id=os.getenv("GCP_ORG_ID", "").strip(),
+            wif_audience=os.getenv("GCP_WIF_AUDIENCE", "").strip(),
+            reader_sa=os.getenv("GCP_READER_SA", "").strip(),
+            auth_mode=(os.getenv("GCP_AUTH_MODE", "wif_entra").strip().lower() or "wif_entra"),
+            tenant_id=os.getenv("CONNECTOR_TENANT_ID", "").strip(),
+            client_id=os.getenv("CONNECTOR_CLIENT_ID", "").strip(),
+            client_secret=os.getenv("CONNECTOR_CLIENT_SECRET", "").strip(),
+            regions=regions,
+            entra_token_scope=os.getenv("GCP_ENTRA_TOKEN_SCOPE", "").strip(),
+        )
+
+    def build_entra_credential(self) -> ClientSecretCredential | None:
+        """Build explicit Entra ClientSecretCredential for WIF subject token exchange."""
+        if not (self.tenant_id and self.client_id and self.client_secret):
+            return None
+        return ClientSecretCredential(
+            tenant_id=self.tenant_id,
+            client_id=self.client_id,
+            client_secret=self.client_secret,
+        )
+
+
 @dataclass(frozen=True)
 class ConnectorConfig:
     tenant_id: str

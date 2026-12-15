@@ -68,6 +68,7 @@ def isolated_api_client(
     monkeypatch.setattr(connector_main, "discover_control_plane", fake_discover_control_plane)
     monkeypatch.setattr(connector_main, "mine_application_logs", lambda _cfg, _ws: deepcopy(logs_base))
     monkeypatch.setattr(connector_main, "mine_network_flows", fake_mine_network_flows)
+    monkeypatch.setattr(connector_main, "is_gcp_configured", lambda: False)
     monkeypatch.setattr(connector_main, "_live_posture", None)
 
     test_store = ScanHistoryStore(db_path=tmp_path / "api_history.sqlite3", max_history=20)

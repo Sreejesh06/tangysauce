@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 
 class IdentityVerification(BaseModel):
+    cloud: str = "azure"
     client_id: str
     principal_object_id: str
     subscription_id: str
@@ -17,6 +18,13 @@ class IdentityVerification(BaseModel):
     data_actions: list[str] = Field(default_factory=list)
     is_least_privilege_reader: bool = False
     control_vs_data_plane_note: str = ""
+    credential_type: str = "client_secret"
+    secret_expires_at: str | None = None
+    secret_days_remaining: int | None = None
+    recommended_auth_note: str = (
+        "Prefer Managed Identity, Entra Workload Identity Federation, or certificate credentials "
+        "over long-lived client secrets in production."
+    )
 
 
 class RoleAssignmentInfo(BaseModel):
@@ -90,6 +98,7 @@ class DiscoveredWorkload(BaseModel):
     resource_type: str
     location: str
     workload_kind: str  # NATIVE_MODEL_SERVICE | NON_AGENT_LLM_APP | SINGLE_AGENT | MULTI_AGENT_SYSTEM | STEALTH_SHADOW_LLM
+    cloud: str = "azure"
     is_agent: bool = False
     is_multi_agent: bool = False
     is_native_azure_ai: bool = False
@@ -225,6 +234,84 @@ class GatewayAndRegistryPosture(BaseModel):
     function_apps_count: int = 0
 
 
+class GCPVertexPosture(BaseModel):
+    models_count: int = 0
+    endpoints_count: int = 0
+    endpoints_with_logging_count: int = 0
+    deployments_count: int = 0
+    jobs_and_pipelines_count: int = 0
+    reasoning_engines_count: int = 0
+    models: list[dict[str, Any]] = Field(default_factory=list)
+    endpoints: list[dict[str, Any]] = Field(default_factory=list)
+    deployments: list[dict[str, Any]] = Field(default_factory=list)
+    jobs_and_pipelines: list[dict[str, Any]] = Field(default_factory=list)
+    reasoning_engines: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GCPDiscoveryEnginePosture(BaseModel):
+    engines_count: int = 0
+    assistants_count: int = 0
+    agents_count: int = 0
+    data_stores_count: int = 0
+    usage_audit_logging_enabled: bool = False
+    engines: list[dict[str, Any]] = Field(default_factory=list)
+    assistants: list[dict[str, Any]] = Field(default_factory=list)
+    agents: list[dict[str, Any]] = Field(default_factory=list)
+    data_stores: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GCPServerlessPosture(BaseModel):
+    cloud_run_count: int = 0
+    cloud_functions_count: int = 0
+    artifact_registries_count: int = 0
+    cloud_run_services: list[dict[str, Any]] = Field(default_factory=list)
+    cloud_functions: list[dict[str, Any]] = Field(default_factory=list)
+    artifact_registries: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GCPNetworkComponentState(BaseModel):
+    state: Literal["active", "configured", "deployed_no_telemetry", "not_deployed", "not_accessible"] = "not_deployed"
+    deployed_count: int = 0
+    telemetry_events_24h: int = 0
+    resources: list[dict[str, Any]] = Field(default_factory=list)
+    note: str = ""
+
+
+class GCPRuntimeNetworkPosture(BaseModel):
+    vpcs_count: int = 0
+    firewall_rules_count: int = 0
+    cloud_nats: GCPNetworkComponentState = Field(default_factory=GCPNetworkComponentState)
+    psc_endpoints: GCPNetworkComponentState = Field(default_factory=GCPNetworkComponentState)
+    vpc_flow_logs: GCPNetworkComponentState = Field(default_factory=GCPNetworkComponentState)
+    cloud_dns_logs: GCPNetworkComponentState = Field(default_factory=GCPNetworkComponentState)
+    firewall_rules: GCPNetworkComponentState = Field(default_factory=GCPNetworkComponentState)
+    dns_policies: GCPNetworkComponentState = Field(default_factory=GCPNetworkComponentState)
+
+
+class GCPPosture(BaseModel):
+    enabled: bool = False
+    project_ids: list[str] = Field(default_factory=list)
+    org_id: str = ""
+    auth: dict[str, Any] = Field(default_factory=dict)
+    vertex: GCPVertexPosture = Field(default_factory=GCPVertexPosture)
+    discovery_engine: GCPDiscoveryEnginePosture = Field(default_factory=GCPDiscoveryEnginePosture)
+    serverless: GCPServerlessPosture = Field(default_factory=GCPServerlessPosture)
+    ai_services: list[dict[str, Any]] = Field(default_factory=list)
+    api_keys: list[dict[str, Any]] = Field(default_factory=list)
+    tag_governance: TagGovernanceSummary = Field(default_factory=TagGovernanceSummary)
+    runtime_network: GCPRuntimeNetworkPosture = Field(default_factory=GCPRuntimeNetworkPosture)
+    audit_feed: list[dict[str, Any]] = Field(default_factory=list)
+    data_access_logging_enabled: dict[str, bool] = Field(default_factory=dict)
+    org_policy: dict[str, Any] = Field(default_factory=dict)
+    scc_status: dict[str, Any] = Field(default_factory=lambda: {
+        "status": "not_accessible",
+        "scope": "project",
+        "note": "Security Command Center requires organization-level IAM permissions.",
+        "findings": [],
+    })
+    collector_errors: list[dict[str, str]] = Field(default_factory=list)
+
+
 class GraphNode(BaseModel):
     id: str
     label: str
@@ -280,6 +367,9 @@ class PostureSummary(BaseModel):
     runtime_network_posture: RuntimeNetworkPosture = Field(default_factory=RuntimeNetworkPosture)
     apim_and_acr_posture: GatewayAndRegistryPosture = Field(default_factory=GatewayAndRegistryPosture)
     collector_errors: list[dict[str, str]] = Field(default_factory=list)
+    clouds_scanned: list[str] = Field(default_factory=lambda: ["azure"])
+    gcp_identity: dict[str, Any] | None = None
+    gcp_posture: GCPPosture = Field(default_factory=GCPPosture)
 
 
 class ScanSnapshotMeta(BaseModel):

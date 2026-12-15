@@ -10,3 +10,4 @@ azure-monitor-query==1.4.1
 httpx==0.28.1
 six==1.17.0
 pytest==8.3.4
+google-auth>=2.35.0

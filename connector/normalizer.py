@@ -81,6 +81,7 @@ class CommonAssetRecord(BaseModel):
     # Identity
     asset_id: str
     asset_type: str
+    cloud: str = "azure"
     platform: str = "azure"
     tenant_ref: str
     name: str
@@ -162,9 +163,12 @@ class AIPassport(BaseModel):
 class ConnectorCapabilitiesReport(BaseModel):
     connector_version: str = CONNECTOR_VERSION
     platform: str = "azure"
+    clouds_supported: list[str] = Field(default_factory=lambda: ["azure", "gcp"])
     identity_posture: dict[str, Any]
+    gcp_identity_posture: dict[str, Any] | None = None
     supported_methods: list[dict[str, str]]
     azure_surfaces_covered: list[dict[str, Any]]
+    gcp_surfaces_covered: list[dict[str, Any]] = Field(default_factory=list)
     framework_pieces: list[dict[str, str]]
     optional_dataplanes: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -348,10 +352,16 @@ def normalize_posture(
     assets: list[CommonAssetRecord] = []
     for w in summary.workloads:
         reg = reg_by_id.get(w.id)
-        asset_id = f"azure:{summary.subscription_id}:{w.id}"
-
+        cloud_name = str(w.cloud or "azure").lower()
         raw = w.raw_evidence or {}
-        arm_meta = raw.get("arm_account") or raw.get("arm_compute") or {}
+        tenant_ref = (
+            str(raw.get("project_id") or "")
+            if cloud_name == "gcp"
+            else summary.subscription_id
+        ) or summary.subscription_id
+        asset_id = f"{cloud_name}:{tenant_ref}:{w.id}"
+
+        arm_meta = raw.get("arm_account") or raw.get("arm_compute") or raw.get("gcp_resource") or {}
         tags = arm_meta.get("tags") if isinstance(arm_meta.get("tags"), dict) else {}
 
         # Sanitize all raw evidence and trace payloads via Central Redactor
@@ -523,8 +533,9 @@ def normalize_posture(
             CommonAssetRecord(
                 asset_id=asset_id,
                 asset_type=_asset_type_from_workload(w),
-                platform="azure",
-                tenant_ref=summary.subscription_id,
+                cloud=cloud_name,
+                platform=cloud_name,
+                tenant_ref=tenant_ref,
                 name=w.name,
                 owner=owner,
                 team_or_project=team,
@@ -854,19 +865,72 @@ def build_capabilities_report(
         }
     ]
 
+    gcp_posture = summary.gcp_posture
+    gcp_surfaces = [
+        {
+            "surface": "Vertex AI (Models, Endpoints, Jobs & Agent Engine)",
+            "resource_type": "aiplatform.googleapis.com/Endpoint",
+            "active_in_scan": (
+                gcp_posture.vertex.models_count > 0
+                or gcp_posture.vertex.endpoints_count > 0
+                or gcp_posture.vertex.reasoning_engines_count > 0
+            ),
+        },
+        {
+            "surface": "Gemini Enterprise / Discovery Engine",
+            "resource_type": "discoveryengine.googleapis.com/Engine",
+            "active_in_scan": (
+                gcp_posture.discovery_engine.engines_count > 0
+                or gcp_posture.discovery_engine.agents_count > 0
+                or gcp_posture.discovery_engine.data_stores_count > 0
+            ),
+        },
+        {
+            "surface": "Cloud Run, Cloud Functions & Artifact Registry",
+            "resource_type": "run.googleapis.com/Service",
+            "active_in_scan": (
+                gcp_posture.serverless.cloud_run_count > 0
+                or gcp_posture.serverless.cloud_functions_count > 0
+                or gcp_posture.serverless.artifact_registries_count > 0
+            ),
+        },
+        {
+            "surface": "Document AI, Managed AI Services & API Keys",
+            "resource_type": "documentai.googleapis.com/Processor",
+            "active_in_scan": len(gcp_posture.ai_services) > 0 or len(gcp_posture.api_keys) > 0,
+        },
+        {
+            "surface": "GCP Runtime Network, Cloud Audit Logs & Org Policies",
+            "resource_type": "compute.googleapis.com/Network",
+            "active_in_scan": gcp_posture.enabled and (
+                gcp_posture.runtime_network.vpcs_count > 0 or len(gcp_posture.audit_feed) > 0
+            ),
+        },
+    ]
+
+    gcp_id = summary.gcp_identity or (gcp_posture.auth if gcp_posture.auth else None)
+
     return ConnectorCapabilitiesReport(
         connector_version=CONNECTOR_VERSION,
-        platform="azure",
+        platform="multi-cloud" if gcp_posture.enabled else "azure",
+        clouds_supported=["azure", "gcp"],
         identity_posture={
+            "cloud": summary.identity.cloud,
             "client_id": summary.identity.client_id,
             "subscription_id": summary.identity.subscription_id,
             "is_least_privilege_reader": summary.identity.is_least_privilege_reader,
             "actions": summary.identity.actions,
             "data_actions": summary.identity.data_actions,
+            "credential_type": summary.identity.credential_type,
+            "secret_expires_at": summary.identity.secret_expires_at,
+            "secret_days_remaining": summary.identity.secret_days_remaining,
+            "recommended_auth_note": summary.identity.recommended_auth_note,
             "note": summary.identity.control_vs_data_plane_note,
         },
+        gcp_identity_posture=gcp_id,
         supported_methods=supported_methods,
         azure_surfaces_covered=surfaces,
+        gcp_surfaces_covered=gcp_surfaces,
         framework_pieces=_FRAMEWORK_PIECES,
         optional_dataplanes=optional_dataplanes,
     )

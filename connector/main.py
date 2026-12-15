@@ -22,7 +22,7 @@ from pydantic import BaseModel
 
 from aibom import build_cyclonedx_aibom
 from analyzer.benchmark_engine import build_posture_summary
-from analyzer.correlator import correlate_ai_inventory
+from analyzer.correlator import correlate_ai_inventory, correlate_gcp_inventory
 from analyzer.drift_tracker import compare_posture_snapshots
 from analyzer.policy_engine import PolicyMode, evaluate_runtime_policies
 from analyzer.remediation_copilot import synthesize_assisted_remediation
@@ -30,11 +30,12 @@ from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import discover_control_plane
 from collectors.network_flow_miner import mine_network_flows
-from config import ConnectorConfig, DEFAULT_DATA_DIR, ROOT_DIR
+from config import ConnectorConfig, DEFAULT_DATA_DIR, GCPConfig, ROOT_DIR, is_gcp_configured
 import demo_replay
 from history_store import ScanHistoryStore
 from models import (
     AssistedRemediationRequest,
+    IdentityVerification,
     ModeSwitchRequest,
     PostureDriftReport,
     PostureSummary,
@@ -90,8 +91,38 @@ def get_registry_store(demo: bool | None = None) -> AIRegistryStore:
     return getattr(app.state, "registry_store", None) or _registry_store
 
 
-def _execute_live_scan_unlocked() -> PostureSummary:
-    """Run full 3-stage crawl using ONLY the Reader Service Principal."""
+CloudTarget = Literal["azure", "gcp", "all"]
+
+
+def _load_gcp_collector():
+    from collectors import gcp as gcp_mod
+
+    return gcp_mod
+
+
+def _resolve_cloud_target(cloud: CloudTarget | None) -> CloudTarget:
+    if cloud in ("azure", "gcp", "all"):
+        return cloud
+    return "all" if is_gcp_configured() else "azure"
+
+
+def _gcp_identity_placeholder(gcp_cfg: GCPConfig, gcp_auth: dict[str, Any]) -> IdentityVerification:
+    return IdentityVerification(
+        cloud="gcp",
+        client_id=str(gcp_auth.get("reader_sa") or gcp_cfg.reader_sa or ""),
+        principal_object_id=str(gcp_auth.get("wif_audience") or gcp_cfg.wif_audience or ""),
+        subscription_id=",".join(gcp_cfg.project_ids),
+        assigned_roles=[{"role_name": str(r), "scope": ",".join(gcp_cfg.project_ids)} for r in (gcp_auth.get("assigned_roles") or [])],
+        actions=["*/read"],
+        data_actions=[],
+        is_least_privilege_reader=bool(gcp_auth.get("is_least_privilege_reader", False)),
+        control_vs_data_plane_note=str(gcp_auth.get("note") or ""),
+        credential_type=str(gcp_auth.get("credential_type") or gcp_cfg.auth_mode or "workload_identity_federation"),
+    )
+
+
+def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSummary:
+    """Run full crawl across Azure and/or GCP using Reader-only credentials."""
     global _live_posture, _demo_posture, _last_arm_data
     if demo_replay.is_demo_mode():
         summary = demo_replay.execute_demo_scan(get_history_store(demo=True))
@@ -99,19 +130,54 @@ def _execute_live_scan_unlocked() -> PostureSummary:
         _last_arm_data = None
         return summary
 
-    cfg = ConnectorConfig.from_env()
-    identity = verify_reader_only_access(cfg)
-    arm_data = discover_control_plane(cfg)
-    _last_arm_data = arm_data
-    ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
-    aoai_hosts = [
-        acct.get("endpoint", "").replace("https://", "").rstrip("/")
-        for acct in arm_data.get("ai_accounts", [])
-    ]
+    target = _resolve_cloud_target(cloud)
+    run_azure = target in ("azure", "all")
+    run_gcp = target in ("gcp", "all")
 
-    app_logs = mine_application_logs(cfg, ws_ids)
-    net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
-    correlated = correlate_ai_inventory(arm_data, app_logs, net_flows)
+    cfg: ConnectorConfig | None = None
+    identity: IdentityVerification | None = None
+    arm_data: dict[str, Any] | None = None
+    app_logs: dict[str, Any] | None = None
+    net_flows: dict[str, Any] | None = None
+    correlated = []
+
+    if run_azure:
+        cfg = ConnectorConfig.from_env()
+        identity = verify_reader_only_access(cfg)
+        arm_data = discover_control_plane(cfg)
+        _last_arm_data = arm_data
+        ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
+        aoai_hosts = [
+            acct.get("endpoint", "").replace("https://", "").rstrip("/")
+            for acct in arm_data.get("ai_accounts", [])
+        ]
+        app_logs = mine_application_logs(cfg, ws_ids)
+        net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
+        correlated.extend(correlate_ai_inventory(arm_data, app_logs, net_flows))
+    else:
+        _last_arm_data = None
+
+    gcp_data: dict[str, Any] | None = None
+    gcp_identity: dict[str, Any] | None = None
+    if run_gcp:
+        gcp_cfg = GCPConfig.from_env()
+        gcp_mod = _load_gcp_collector()
+        gcp_data = gcp_mod.discover_gcp(gcp_cfg)
+        gcp_identity = dict(gcp_data.get("auth") or {})
+        correlated.extend(correlate_gcp_inventory(gcp_data))
+        if cfg is None:
+            cfg = ConnectorConfig(
+                tenant_id=gcp_cfg.tenant_id,
+                client_id=gcp_cfg.client_id,
+                client_secret="",
+                subscription_id=",".join(gcp_cfg.project_ids),
+                resource_group=gcp_cfg.project_ids[0],
+                location=(gcp_cfg.regions[0] if gcp_cfg.regions else "global"),
+            )
+        if identity is None:
+            identity = _gcp_identity_placeholder(gcp_cfg, gcp_identity)
+
+    assert cfg is not None and identity is not None
     summary = build_posture_summary(
         cfg,
         identity,
@@ -119,20 +185,22 @@ def _execute_live_scan_unlocked() -> PostureSummary:
         arm_data=arm_data,
         app_logs=app_logs,
         net_flows=net_flows,
+        gcp_data=gcp_data,
+        gcp_identity=gcp_identity,
     )
     _live_posture = summary
     get_history_store(demo=False).record_scan(summary)
     return summary
 
 
-def execute_live_scan() -> PostureSummary:
-    """Always perform a fresh scan (live Azure or Demo Replay) and update posture."""
+def execute_live_scan(cloud: CloudTarget | None = None) -> PostureSummary:
+    """Always perform a fresh scan (live Azure/GCP or Demo Replay) and update posture."""
     with _scan_lock:
-        return _execute_live_scan_unlocked()
+        return _execute_live_scan_unlocked(cloud=cloud)
 
 
-def load_or_scan() -> PostureSummary:
-    """Return in-memory posture for active mode, else seed demo or run live Azure scan."""
+def load_or_scan(cloud: CloudTarget | None = None) -> PostureSummary:
+    """Return in-memory posture for active mode, else seed demo or run live scan."""
     if demo_replay.is_demo_mode():
         global _demo_posture
         if _demo_posture is not None:
@@ -143,12 +211,16 @@ def load_or_scan() -> PostureSummary:
             _demo_posture = demo_replay.ensure_demo_history_seeded(get_history_store(demo=True))
             return _demo_posture
 
-    if _live_posture is not None:
+    if _live_posture is not None and (
+        cloud is None
+        or (cloud == "all" and set(_live_posture.clouds_scanned) == {"azure", "gcp"})
+        or (cloud in ("azure", "gcp") and _live_posture.clouds_scanned == [cloud])
+    ):
         return _live_posture
     with _scan_lock:
-        if _live_posture is not None:
+        if _live_posture is not None and cloud is None:
             return _live_posture
-        return _execute_live_scan_unlocked()
+        return _execute_live_scan_unlocked(cloud=cloud)
 
 
 def _import_run_testcases():
@@ -188,21 +260,40 @@ def set_runtime_mode(req: ModeSwitchRequest) -> dict:
 
 
 @app.get("/api/identity")
-def get_identity() -> dict:
+def get_identity(cloud: CloudTarget = "azure") -> dict:
     if demo_replay.is_demo_mode():
-        return demo_replay.get_demo_identity().model_dump()
+        if cloud == "azure":
+            return demo_replay.get_demo_identity().model_dump()
+        if cloud == "gcp":
+            return {"cloud": "gcp", "auth_mode": "demo", "is_least_privilege_reader": True}
+        return {
+            "azure": demo_replay.get_demo_identity().model_dump(),
+            "gcp": {"cloud": "gcp", "auth_mode": "demo", "is_least_privilege_reader": True},
+        }
+
+    if cloud == "azure":
+        cfg = ConnectorConfig.from_env()
+        return verify_reader_only_access(cfg).model_dump()
+
+    gcp_cfg = GCPConfig.from_env()
+    gcp_mod = _load_gcp_collector()
+    gcp_res = gcp_mod.verify_gcp_reader_access(gcp_cfg)
+    if cloud == "gcp":
+        return gcp_res
+
     cfg = ConnectorConfig.from_env()
-    return verify_reader_only_access(cfg).model_dump()
+    az_res = verify_reader_only_access(cfg).model_dump()
+    return {"azure": az_res, "gcp": gcp_res}
 
 
 @app.post("/api/scan")
-def run_scan() -> dict:
-    return execute_live_scan().model_dump()
+def run_scan(cloud: CloudTarget | None = None) -> dict:
+    return execute_live_scan(cloud=cloud).model_dump()
 
 
 @app.get("/api/posture")
-def get_posture() -> dict:
-    return load_or_scan().model_dump()
+def get_posture(cloud: CloudTarget | None = None) -> dict:
+    return load_or_scan(cloud=cloud).model_dump()
 
 
 @app.get("/api/workloads")
@@ -470,6 +561,18 @@ def get_azure_surface_posture() -> dict:
         "runtime_network_posture": summary.runtime_network_posture.model_dump(),
         "apim_and_acr_posture": summary.apim_and_acr_posture.model_dump(),
         "collector_errors": summary.collector_errors,
+    }
+
+
+@app.get("/api/gcp-surface")
+def get_gcp_surface_posture() -> dict:
+    """Return GCP AI-SPM surface posture, WIF auth status, network, audit feed, and org policies."""
+    summary = load_or_scan()
+    return {
+        "scanned_at": summary.scanned_at,
+        "clouds_scanned": summary.clouds_scanned,
+        "gcp_identity": summary.gcp_identity,
+        "gcp_posture": summary.gcp_posture.model_dump(),
     }
 
 

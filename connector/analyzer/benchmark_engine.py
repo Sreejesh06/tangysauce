@@ -24,6 +24,12 @@ from models import (
     FoundryProjectSummary,
     FrameworkControlStatus,
     GatewayAndRegistryPosture,
+    GCPDiscoveryEnginePosture,
+    GCPNetworkComponentState,
+    GCPPosture,
+    GCPRuntimeNetworkPosture,
+    GCPServerlessPosture,
+    GCPVertexPosture,
     GraphEdge,
     GraphNode,
     IdentityVerification,
@@ -215,10 +221,10 @@ def evaluate_workload(
             )
         )
 
-    # R4: Over-Privileged Managed Identity or Local Auth Keys (Verified ARM Config)
+    # R4: Over-Privileged Managed Identity or Local Auth Keys (Azure ARM Config)
     priv_role_objs = [r for r in w.managed_identity_roles if r.is_privileged]
     priv_roles = [r.role_name for r in priv_role_objs]
-    if priv_roles:
+    if priv_roles and w.cloud == "azure":
         score += 22
         first_role = priv_role_objs[0]
         target_scope = first_role.scope or w.resource_id
@@ -239,7 +245,7 @@ def evaluate_workload(
                 advisory_only=True,
             )
         )
-    elif w.local_auth_enabled:
+    elif w.local_auth_enabled and w.cloud == "azure":
         score += 28
         findings.append(
             BenchmarkFinding(
@@ -461,8 +467,8 @@ def evaluate_workload(
             )
         )
 
-    # R12: Tag-Based Shadow AI Detection (Untagged AI Resource)
-    if w.is_tag_shadow:
+    # R12: Tag-Based Shadow AI Detection (Untagged Azure AI Resource)
+    if w.is_tag_shadow and w.cloud == "azure":
         score += 20
         missing_str = ", ".join(w.missing_governance_tags or ["owner", "agent", "repo"])
         findings.append(
@@ -529,6 +535,151 @@ def evaluate_workload(
                         "deployment `dataCollector.collections` configured; inference payloads cannot be audited for drift."
                     ),
                     remediation_cli=f"az ml online-deployment update -n <deployment> -e {eps_no_dc[0]} -w {w.name} -g {rg} --set data_collector.collections.request.enabled=true",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
+    # GCP Rules G1–G6
+    if w.cloud == "gcp":
+        gcp_res = w.raw_evidence.get("gcp_resource") or {}
+        data_access_map = w.raw_evidence.get("data_access_logging_enabled") or {}
+        project_id = str(w.raw_evidence.get("project_id") or gcp_res.get("project_id") or "<gcp-project>")
+
+        # G1: Vertex AI Endpoint Request-Response Logging Off
+        if w.resource_type == "aiplatform.googleapis.com/Endpoint" and not gcp_res.get("request_response_logging_enabled", False):
+            score += 16
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="G1-VERTEX-LOGGING-OFF",
+                    title="Vertex AI Endpoint Request-Response Logging Disabled",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM02", "LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Vertex AI endpoint `{w.name}` has no `predictRequestResponseLoggingConfig` enabled; "
+                        "inference requests and responses are not logged to BigQuery."
+                    ),
+                    remediation_cli=f"gcloud ai endpoints update {w.name} --region={w.location} --project={project_id} --enable-request-response-logging",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
+        # G2: Unlabelled GCP Shadow AI Asset
+        if w.is_tag_shadow:
+            score += 20
+            missing_str = ", ".join(w.missing_governance_tags or ["owner", "agent", "repo"])
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="G2-UNLABELLED-SHADOW-AI",
+                    title="Unlabelled GCP AI Asset (Missing Governance Labels)",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM03"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=f"GCP resource `{w.name}` has zero governance labels (missing: {missing_str}).",
+                    remediation_cli=f"gcloud run services update {w.name} --region={w.location} --project={project_id} --update-labels owner=<owner>,agent={w.name},repo=<repo>",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
+        # G3: Default Compute Service Account or Basic Editor/Owner Role on AI Workload
+        sa_email = str(gcp_res.get("service_account") or "")
+        if gcp_res.get("is_default_compute_sa") or "-compute@developer.gserviceaccount.com" in sa_email:
+            score += 22
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="G3-DEFAULT-COMPUTE-SA",
+                    title="AI Workload Running as Default Compute Service Account",
+                    severity="HIGH",
+                    passed=False,
+                    owasp_llm=["LLM03"],
+                    owasp_agentic=["ASI03"],
+                    mitre_atlas=["AML.T0012"],
+                    evidence=(
+                        f"GCP AI resource `{w.name}` uses default Compute Engine SA `{sa_email or 'default-compute-sa'}` "
+                        "which typically holds broad project Editor permissions instead of a dedicated least-privilege SA."
+                    ),
+                    remediation_cli=f"gcloud run services update {w.name} --region={w.location} --project={project_id} --service-account=<dedicated-sa>@{project_id}.iam.gserviceaccount.com",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
+        # G4: Unrestricted GCP API Key (or unrestricted Generative Language API access)
+        if w.resource_type == "apikeys.googleapis.com/Key" and (
+            gcp_res.get("unrestricted") or gcp_res.get("allows_generative_language")
+        ):
+            score += 28
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="G4-UNRESTRICTED-API-KEY",
+                    title="Unrestricted GCP API Key / Generative Language Key Exposed",
+                    severity="HIGH",
+                    passed=False,
+                    owasp_llm=["LLM03"],
+                    owasp_agentic=["ASI03"],
+                    mitre_atlas=["AML.T0012", "AML.T0040"],
+                    evidence=(
+                        f"API key `{w.name}` in project `{project_id}` lacks strict API/origin restrictions "
+                        "(unrestricted or targets `generativelanguage.googleapis.com`)."
+                    ),
+                    remediation_cli=f"gcloud services api-keys update {w.resource_id} --api-target=service=generativelanguage.googleapis.com --allowed-ips=<egress-ip>",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
+        # G5: Public Unauthenticated Invoker (`allUsers` / `allAuthenticatedUsers`) on AI Cloud Run / Function
+        if gcp_res.get("allow_unauthenticated"):
+            score += 24
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="G5-PUBLIC-INVOKER-ALLUSERS",
+                    title="Public Unauthenticated Invoker (`allUsers`) on AI Endpoint",
+                    severity="HIGH",
+                    passed=False,
+                    owasp_llm=["LLM01", "LLM03"],
+                    owasp_agentic=["ASI01"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=f"IAM policy on `{w.name}` grants `roles/run.invoker` or `roles/cloudfunctions.invoker` to `allUsers`/`allAuthenticatedUsers`.",
+                    remediation_cli=f"gcloud run services remove-iam-policy-binding {w.name} --region={w.location} --project={project_id} --member=allUsers --role=roles/run.invoker",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
+        # G6: Missing Data Access Audit Logs for Vertex AI / Discovery Engine
+        svc_key = "discoveryengine.googleapis.com" if "discoveryengine" in w.resource_type else "aiplatform.googleapis.com"
+        if w.resource_type in (
+            "aiplatform.googleapis.com/Endpoint",
+            "aiplatform.googleapis.com/Model",
+            "aiplatform.googleapis.com/ReasoningEngine",
+            "discoveryengine.googleapis.com/Engine",
+        ) and data_access_map.get(svc_key) is False:
+            score += 14
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="G6-MISSING-DATA-ACCESS-LOGS",
+                    title=f"Cloud Data Access Audit Logs Off for `{svc_key}`",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=f"Project IAM `auditConfigs` shows `DATA_READ`/`DATA_WRITE` logging is disabled for `{svc_key}`.",
+                    remediation_cli=f"Enable DATA_READ and DATA_WRITE audit log configs for {svc_key} on project {project_id}.",
                     finding_type="VERIFIED_MISCONFIG",
                     remediation_kind="AZURE_CLI",
                     advisory_only=True,
@@ -657,6 +808,18 @@ def _build_topology_graph(
         edge_map[key] = GraphEdge(source=source, target=target, label=label, risky=risky)
 
     for w in scored:
+        root_id = "gcp-root" if w.cloud == "gcp" else "sub-root"
+        if root_id == "gcp-root" and "gcp-root" not in seen_nodes:
+            gcp_proj = str((w.raw_evidence or {}).get("project_id") or "gcp-project")
+            add_node(
+                GraphNode(
+                    id="gcp-root",
+                    label="GCP Project",
+                    category="subscription",
+                    risk_level="SAFE",
+                    subtitle=gcp_proj,
+                )
+            )
         cat = "native_ai" if w.workload_kind == "NATIVE_MODEL_SERVICE" else "compute"
         add_node(
             GraphNode(
@@ -668,7 +831,12 @@ def _build_topology_graph(
                 subtitle=w.workload_kind.replace("_", " "),
             )
         )
-        add_edge("sub-root", w.id, "ARM" if w.is_native_azure_ai else "VNet / App", w.risk_score >= 70)
+        root_edge_label = (
+            ("GCP AI" if w.workload_kind == "NATIVE_MODEL_SERVICE" else "VPC / Cloud Run")
+            if w.cloud == "gcp"
+            else ("ARM" if w.is_native_azure_ai else "VNet / App")
+        )
+        add_edge(root_id, w.id, root_edge_label, w.risk_score >= 70)
 
         ordered_agents = _order_sub_agents(w)
         sub_agent_set = set(ordered_agents)
@@ -1156,6 +1324,230 @@ def _build_gateway_and_registry_posture(arm_data: dict[str, Any]) -> GatewayAndR
     )
 
 
+def _gcp_component_state(
+    resources: list[dict[str, Any]],
+    telemetry_count: int,
+    *,
+    not_deployed_note: str,
+    no_telemetry_note: str,
+    active_note: str,
+    accessible: bool = True,
+) -> GCPNetworkComponentState:
+    if not accessible:
+        return GCPNetworkComponentState(
+            state="not_accessible",
+            deployed_count=0,
+            telemetry_events_24h=0,
+            resources=[],
+            note=no_telemetry_note,
+        )
+    if not resources:
+        return GCPNetworkComponentState(
+            state="not_deployed",
+            deployed_count=0,
+            telemetry_events_24h=0,
+            resources=[],
+            note=not_deployed_note,
+        )
+    if telemetry_count > 0:
+        return GCPNetworkComponentState(
+            state="active",
+            deployed_count=len(resources),
+            telemetry_events_24h=telemetry_count,
+            resources=resources,
+            note=active_note,
+        )
+    return GCPNetworkComponentState(
+        state="deployed_no_telemetry",
+        deployed_count=len(resources),
+        telemetry_events_24h=0,
+        resources=resources,
+        note=no_telemetry_note,
+    )
+
+
+def _build_gcp_posture(
+    gcp_data: dict[str, Any] | None,
+    scored_gcp: list[DiscoveredWorkload],
+) -> GCPPosture:
+    if not gcp_data:
+        return GCPPosture(enabled=False)
+
+    vertex = gcp_data.get("vertex") or {}
+    endpoints = list(vertex.get("endpoints") or [])
+    de = gcp_data.get("discovery_engine") or {}
+    sv = gcp_data.get("serverless") or {}
+    net = gcp_data.get("network") or {}
+    logs = gcp_data.get("logs") or {}
+
+    vpcs = list(net.get("vpcs") or [])
+    fws = list(net.get("firewall_rules") or [])
+    nats = list(net.get("cloud_nats") or [])
+    pscs = list(net.get("psc_endpoints") or [])
+    flow_subnets = list(net.get("flow_logs_enabled_subnets") or [])
+    dns_policies = list(net.get("dns_policies") or [])
+    vpc_flows = list(net.get("vpc_flow_events") or [])
+    dns_events = list(net.get("dns_query_events") or [])
+    comp_states = net.get("component_states") or {}
+
+    def _from_comp_state(comp_key: str, fallback: GCPNetworkComponentState) -> GCPNetworkComponentState:
+        raw = comp_states.get(comp_key)
+        if not isinstance(raw, dict) or "state" not in raw:
+            return fallback
+        state_val = str(raw.get("state") or "not_deployed")
+        if state_val not in ("active", "configured", "deployed_no_telemetry", "not_deployed", "not_accessible"):
+            state_val = "not_deployed"
+        return GCPNetworkComponentState(
+            state=state_val,  # type: ignore[arg-type]
+            deployed_count=int(raw.get("deployed_count") or 0),
+            telemetry_events_24h=int(raw.get("telemetry_events_24h") or 0),
+            resources=list(raw.get("resources") or []),
+            note=str(raw.get("note") or ""),
+        )
+
+    logged_fw_count = sum(1 for fw in fws if fw.get("log_enabled"))
+    fw_state = GCPNetworkComponentState(
+        state="configured" if fws else "not_deployed",
+        deployed_count=len(fws),
+        telemetry_events_24h=0,
+        resources=fws,
+        note=(
+            f"{len(fws)} VPC firewall rule(s) deployed ({logged_fw_count} with logging enabled)."
+            if fws
+            else "No VPC firewall rules discovered."
+        ),
+    )
+
+    logged_dns_count = sum(1 for p in dns_policies if p.get("enable_logging"))
+    if not dns_policies:
+        dns_policy_state = GCPNetworkComponentState(
+            state="not_deployed",
+            deployed_count=0,
+            telemetry_events_24h=0,
+            resources=[],
+            note="No Cloud DNS policies deployed.",
+        )
+    elif dns_events:
+        dns_policy_state = GCPNetworkComponentState(
+            state="active",
+            deployed_count=len(dns_policies),
+            telemetry_events_24h=len(dns_events),
+            resources=dns_policies,
+            note=f"{len(dns_policies)} Cloud DNS policy active with {len(dns_events)} query log event(s) in 24h.",
+        )
+    else:
+        dns_policy_state = GCPNetworkComponentState(
+            state="configured",
+            deployed_count=len(dns_policies),
+            telemetry_events_24h=0,
+            resources=dns_policies,
+            note=f"{len(dns_policies)} Cloud DNS policy configured ({logged_dns_count} with query logging enabled).",
+        )
+
+    runtime_net = GCPRuntimeNetworkPosture(
+        vpcs_count=len(vpcs),
+        firewall_rules_count=len(fws),
+        cloud_nats=_from_comp_state(
+            "cloud_nat",
+            _gcp_component_state(
+                nats,
+                0,
+                not_deployed_note="Cloud NAT not deployed (cost-guarded).",
+                no_telemetry_note="Cloud NAT deployed; no NAT log events observed in 24h.",
+                active_note="Cloud NAT active.",
+            ),
+        ),
+        psc_endpoints=_from_comp_state(
+            "private_service_connect",
+            _gcp_component_state(
+                pscs,
+                0,
+                not_deployed_note="No Private Service Connect endpoints deployed.",
+                no_telemetry_note="PSC endpoint(s) deployed; no private-link telemetry observed in 24h.",
+                active_note="PSC endpoints active.",
+            ),
+        ),
+        vpc_flow_logs=_from_comp_state(
+            "vpc_flow_logs",
+            _gcp_component_state(
+                flow_subnets,
+                len(vpc_flows),
+                not_deployed_note="VPC Flow Logs not enabled on subnets.",
+                no_telemetry_note="VPC Flow Logs enabled on subnet(s); no flow entries in 24h.",
+                active_note=f"VPC Flow Logs active ({len(vpc_flows)} entries in 24h).",
+            ),
+        ),
+        cloud_dns_logs=_from_comp_state(
+            "cloud_dns_logs",
+            _gcp_component_state(
+                dns_policies,
+                len(dns_events),
+                not_deployed_note="No Cloud DNS logging policy configured.",
+                no_telemetry_note="Cloud DNS policy configured; no DNS query log entries in 24h.",
+                active_note=f"Cloud DNS logging active ({len(dns_events)} queries in 24h).",
+            ),
+        ),
+        firewall_rules=fw_state,
+        dns_policies=dns_policy_state,
+    )
+
+    return GCPPosture(
+        enabled=True,
+        project_ids=list(gcp_data.get("project_ids") or []),
+        org_id=str(gcp_data.get("org_id") or ""),
+        auth=dict(gcp_data.get("auth") or {}),
+        vertex=GCPVertexPosture(
+            models_count=len(vertex.get("models") or []),
+            endpoints_count=len(endpoints),
+            endpoints_with_logging_count=sum(1 for e in endpoints if e.get("request_response_logging_enabled")),
+            deployments_count=len(vertex.get("deployments") or []),
+            jobs_and_pipelines_count=len(vertex.get("jobs_and_pipelines") or []),
+            reasoning_engines_count=len(vertex.get("reasoning_engines") or []),
+            models=list(vertex.get("models") or []),
+            endpoints=endpoints,
+            deployments=list(vertex.get("deployments") or []),
+            jobs_and_pipelines=list(vertex.get("jobs_and_pipelines") or []),
+            reasoning_engines=list(vertex.get("reasoning_engines") or []),
+        ),
+        discovery_engine=GCPDiscoveryEnginePosture(
+            engines_count=len(de.get("engines") or []),
+            assistants_count=len(de.get("assistants") or []),
+            agents_count=len(de.get("agents") or []),
+            data_stores_count=len(de.get("data_stores") or []),
+            usage_audit_logging_enabled=bool(de.get("usage_audit_logging_enabled", False)),
+            engines=list(de.get("engines") or []),
+            assistants=list(de.get("assistants") or []),
+            agents=list(de.get("agents") or []),
+            data_stores=list(de.get("data_stores") or []),
+        ),
+        serverless=GCPServerlessPosture(
+            cloud_run_count=len(sv.get("cloud_run_services") or []),
+            cloud_functions_count=len(sv.get("cloud_functions") or []),
+            artifact_registries_count=len(sv.get("artifact_registries") or []),
+            cloud_run_services=list(sv.get("cloud_run_services") or []),
+            cloud_functions=list(sv.get("cloud_functions") or []),
+            artifact_registries=list(sv.get("artifact_registries") or []),
+        ),
+        ai_services=list(gcp_data.get("ai_services") or []),
+        api_keys=list(gcp_data.get("api_keys") or []),
+        tag_governance=_build_tag_governance_summary(scored_gcp),
+        runtime_network=runtime_net,
+        audit_feed=list(logs.get("audit_events") or [])[:100],
+        data_access_logging_enabled=dict(logs.get("data_access_logging_enabled") or {}),
+        org_policy=dict(gcp_data.get("org_policies") or {}),
+        scc_status=dict(
+            gcp_data.get("scc_status")
+            or {
+                "status": "not_accessible",
+                "scope": "project",
+                "note": "Security Command Center requires organization-level IAM permissions.",
+                "findings": [],
+            }
+        ),
+        collector_errors=list(gcp_data.get("collector_errors") or []),
+    )
+
+
 def build_posture_summary(
     cfg: ConnectorConfig,
     identity: IdentityVerification,
@@ -1163,6 +1555,8 @@ def build_posture_summary(
     arm_data: dict[str, Any] | None = None,
     app_logs: dict[str, Any] | None = None,
     net_flows: dict[str, Any] | None = None,
+    gcp_data: dict[str, Any] | None = None,
+    gcp_identity: dict[str, Any] | None = None,
 ) -> PostureSummary:
     """Score all workloads and assemble executive KPIs, framework matrix, and blast-radius graph."""
     ai_accounts = (arm_data or {}).get("ai_accounts") or []
@@ -1218,6 +1612,14 @@ def build_posture_summary(
 
     arm_dict = arm_data or {}
     activity_feed, activity_source = _build_activity_feed(arm_dict, app_logs)
+    azure_scored = [w for w in scored if w.cloud == "azure"]
+    gcp_scored = [w for w in scored if w.cloud == "gcp"]
+    gcp_posture = _build_gcp_posture(gcp_data, gcp_scored)
+    clouds_scanned = []
+    if arm_data is not None or azure_scored or not gcp_data:
+        clouds_scanned.append("azure")
+    if gcp_data is not None:
+        clouds_scanned.append("gcp")
 
     return PostureSummary(
         scanned_at=datetime.now(timezone.utc).isoformat(),
@@ -1245,8 +1647,11 @@ def build_posture_summary(
         policy_compliance=_build_policy_compliance_summary(arm_dict),
         activity_feed=activity_feed,
         activity_feed_source=activity_source,
-        tag_governance=_build_tag_governance_summary(scored),
+        tag_governance=_build_tag_governance_summary(azure_scored),
         runtime_network_posture=_build_runtime_network_posture(arm_dict, net_flows),
         apim_and_acr_posture=_build_gateway_and_registry_posture(arm_dict),
         collector_errors=list(arm_dict.get("collector_errors") or []),
+        clouds_scanned=clouds_scanned,
+        gcp_identity=gcp_identity or (gcp_posture.auth if gcp_posture.auth else None),
+        gcp_posture=gcp_posture,
     )
