@@ -69,21 +69,28 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
     )
 
     aoai_diag_summary: list[dict[str, Any]] = []
-    aoai_metrics: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+    aoai_metrics: dict[str, Any] = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "by_resource": {},
+    }
     traces_by_workload: dict[str, list[TraceExecution]] = {}
     shadow_http_hits: dict[str, list[dict[str, Any]]] = {}
     console_ai_hits: dict[str, list[dict[str, Any]]] = {}
+    activity_by_resource: dict[str, dict[str, Any]] = {}
 
     for ws_id in workspace_ids:
         if not ws_id:
             continue
 
-        # 1. Native Azure OpenAI diagnostics + token metrics
+        # 1. Native Azure OpenAI / Cognitive Services diagnostics + identity & token metrics
         aoai_diag_kql = """
         AzureDiagnostics
         | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
-        | summarize Calls = count(), Errors = countif(toint(ResultSignature) >= 400) by OperationName, Category, _ResourceId
-        | take 25
+        | extend CallerIp = tostring(column_ifexists("CallerIpAddress", "")),
+                 Identity = coalesce(tostring(column_ifexists("CallerIdentity_s", "")), tostring(column_ifexists("Identity_s", "")), tostring(column_ifexists("AADObjectId_g", "")), "")
+        | summarize Calls = count(), Errors = countif(toint(ResultSignature) >= 400) by OperationName, Category, _ResourceId, CallerIp, Identity
+        | take 50
         """
         aoai_diag_summary.extend(run_kql(client, ws_id, aoai_diag_kql))
 
@@ -91,13 +98,23 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         AzureMetrics
         | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
         | where MetricName in ("ProcessedPromptTokens", "GeneratedCompletionTokens")
-        | summarize Total = sum(Total) by MetricName
+        | extend ResourceId = tolower(tostring(_ResourceId))
+        | summarize Total = sum(Total) by MetricName, ResourceId
         """
         for m in run_kql(client, ws_id, metrics_kql):
-            if m.get("MetricName") == "ProcessedPromptTokens":
-                aoai_metrics["prompt_tokens"] += int(m.get("Total") or 0)
-            elif m.get("MetricName") == "GeneratedCompletionTokens":
-                aoai_metrics["completion_tokens"] += int(m.get("Total") or 0)
+            val = int(m.get("Total") or 0)
+            rid = str(m.get("ResourceId") or "").strip().lower()
+            metric_name = m.get("MetricName")
+            if metric_name == "ProcessedPromptTokens":
+                aoai_metrics["prompt_tokens"] += val
+                if rid:
+                    entry = aoai_metrics["by_resource"].setdefault(rid, {"prompt_tokens": 0, "completion_tokens": 0})
+                    entry["prompt_tokens"] += val
+            elif metric_name == "GeneratedCompletionTokens":
+                aoai_metrics["completion_tokens"] += val
+                if rid:
+                    entry = aoai_metrics["by_resource"].setdefault(rid, {"prompt_tokens": 0, "completion_tokens": 0})
+                    entry["completion_tokens"] += val
 
         # 2. OTel GenAI spans from workspace-based App Insights (`AppDependencies` + `AppRequests`)
         otel_kql = f"""
@@ -234,10 +251,57 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                     {"timestamp": str(row.get("TimeGenerated", "")), "log": line[:400], "table": "AppServiceConsoleLogs"}
                 )
 
+        # 4. Control-plane activity audit (`AzureActivity`, 7-day lookback)
+        activity_kql = """
+        AzureActivity
+        | where TimeGenerated > ago(168h)
+        | extend RP = toupper(iff(isnotempty(tostring(column_ifexists("ResourceProviderValue", ""))), tostring(column_ifexists("ResourceProviderValue", "")), tostring(column_ifexists("ResourceProvider", "")))),
+                 OpVal = iff(isnotempty(tostring(column_ifexists("OperationNameValue", ""))), tostring(column_ifexists("OperationNameValue", "")), tostring(column_ifexists("OperationName", ""))),
+                 ResourceId = tolower(tostring(_ResourceId))
+        | where RP in ("MICROSOFT.COGNITIVESERVICES", "MICROSOFT.MACHINELEARNINGSERVICES", "MICROSOFT.APP", "MICROSOFT.WEB", "MICROSOFT.AUTHORIZATION", "MICROSOFT.NETWORK")
+        | where isnotempty(ResourceId)
+        | summarize LastEvent = max(TimeGenerated), Caller = take_any(Caller), Operations = make_set(OpVal, 10) by ResourceId
+        | take 500
+        """
+        for row in run_kql(client, ws_id, activity_kql, hours=168):
+            rid = str(row.get("ResourceId") or "").strip().lower()
+            if not rid:
+                continue
+            last_event = str(row.get("LastEvent") or "")
+            caller = str(row.get("Caller") or "")
+            raw_ops = row.get("Operations") or []
+            if isinstance(raw_ops, str):
+                try:
+                    parsed = json.loads(raw_ops)
+                    ops = [str(o) for o in parsed if o] if isinstance(parsed, list) else [raw_ops]
+                except ValueError:
+                    ops = [raw_ops] if raw_ops else []
+            elif isinstance(raw_ops, (list, tuple, set)):
+                ops = [str(o) for o in raw_ops if o]
+            else:
+                ops = [str(raw_ops)] if raw_ops else []
+
+            existing = activity_by_resource.get(rid)
+            if existing is None:
+                activity_by_resource[rid] = {
+                    "last_event": last_event,
+                    "caller": caller,
+                    "operations": list(dict.fromkeys(ops)),
+                }
+            else:
+                if last_event and last_event > existing["last_event"]:
+                    existing["last_event"] = last_event
+                    if caller:
+                        existing["caller"] = caller
+                elif not existing["caller"] and caller:
+                    existing["caller"] = caller
+                existing["operations"] = list(dict.fromkeys([*existing["operations"], *ops]))
+
     return {
         "aoai_diag_summary": aoai_diag_summary,
         "aoai_metrics": aoai_metrics,
         "traces_by_workload": traces_by_workload,
         "shadow_http_hits": shadow_http_hits,
         "console_ai_hits": console_ai_hits,
+        "activity_by_resource": activity_by_resource,
     }

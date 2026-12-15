@@ -56,6 +56,15 @@ def load_env(env_path: Path | None = None) -> None:
             os.environ[key] = v.strip()
 
 
+def is_foundry_dataplane_enabled() -> bool:
+    """Return True only when CONNECTOR_ENABLE_FOUNDRY_DATAPLANE is explicitly opted in."""
+    return os.getenv("CONNECTOR_ENABLE_FOUNDRY_DATAPLANE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 @dataclass(frozen=True)
 class ConnectorConfig:
     tenant_id: str

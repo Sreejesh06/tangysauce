@@ -112,6 +112,117 @@ class DiscoveredWorkload(BaseModel):
     risk_score: int = 0
     risk_level: str = "SAFE"  # SAFE | GUARDED | HIGH | CRITICAL
     findings: list[BenchmarkFinding] = Field(default_factory=list)
+    service_kind: str = ""
+    service_category: str = ""
+    tags: dict[str, str] = Field(default_factory=dict)
+    missing_governance_tags: list[str] = Field(default_factory=list)
+    is_tag_shadow: bool = False
+    policy_compliance_state: str = "Unknown"
+    diagnostic_settings_enabled: bool | None = None
+
+
+class FoundryProjectSummary(BaseModel):
+    id: str
+    name: str
+    account_name: str = ""
+    account_id: str = ""
+    location: str = ""
+    resource_group: str = ""
+    endpoint: str = ""
+    public_network_access: str = "Enabled"
+    provisioning_state: str = ""
+    tags: dict[str, str] = Field(default_factory=dict)
+    agents: list[dict[str, Any]] = Field(default_factory=list)
+    agent_discovery_status: str = "disabled_by_default"
+    agent_discovery_note: str = ""
+
+
+class FoundryPosture(BaseModel):
+    dataplane_opt_in_enabled: bool = False
+    dataplane_env_var: str = "CONNECTOR_ENABLE_FOUNDRY_DATAPLANE"
+    rbac_tradeoff_note: str = (
+        "Default Reader role lists Foundry accounts, projects, and deployments via ARM. "
+        "Listing Foundry agents requires a data-plane role (Foundry User / Azure AI Developer or "
+        "Foundry Agent Consumer on https://ai.azure.com/.default); enable CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1 only when granted."
+    )
+    accounts_count: int = 0
+    projects_count: int = 0
+    agents_count: int = 0
+    projects: list[FoundryProjectSummary] = Field(default_factory=list)
+    agents: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AMLPosture(BaseModel):
+    workspaces_count: int = 0
+    registries_count: int = 0
+    online_endpoints_count: int = 0
+    batch_endpoints_count: int = 0
+    deployments_count: int = 0
+    models_count: int = 0
+    jobs_count: int = 0
+    data_collection_enabled_count: int = 0
+    workspaces_with_diagnostics_count: int = 0
+    workspaces: list[dict[str, Any]] = Field(default_factory=list)
+    registries: list[dict[str, Any]] = Field(default_factory=list)
+    online_endpoints: list[dict[str, Any]] = Field(default_factory=list)
+    batch_endpoints: list[dict[str, Any]] = Field(default_factory=list)
+    models: list[dict[str, Any]] = Field(default_factory=list)
+    jobs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class CognitiveServicesPosture(BaseModel):
+    total_accounts: int = 0
+    by_kind: dict[str, int] = Field(default_factory=dict)
+    by_service_category: dict[str, int] = Field(default_factory=dict)
+    accounts_without_diagnostics: list[str] = Field(default_factory=list)
+    usage_by_identity: list[dict[str, Any]] = Field(default_factory=list)
+    accounts: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PolicyComplianceSummary(BaseModel):
+    status: str = "not_queried"  # available | empty | unavailable | not_queried
+    compliant_count: int = 0
+    non_compliant_count: int = 0
+    exempt_count: int = 0
+    states: list[dict[str, Any]] = Field(default_factory=list)
+    defender_ai_plan: str = "unknown"
+    defender_pricings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TagGovernanceSummary(BaseModel):
+    required_tag_groups: list[str] = Field(default_factory=lambda: ["owner", "agent", "repo"])
+    compliant_count: int = 0
+    untagged_or_incomplete_count: int = 0
+    fully_untagged_count: int = 0
+    shadow_tagged_workloads: list[str] = Field(default_factory=list)
+    details: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class NetworkComponentState(BaseModel):
+    state: Literal["active", "deployed_no_telemetry", "not_deployed"] = "not_deployed"
+    deployed_count: int = 0
+    telemetry_events_24h: int = 0
+    resources: list[dict[str, Any]] = Field(default_factory=list)
+    note: str = ""
+
+
+class RuntimeNetworkPosture(BaseModel):
+    vnets_count: int = 0
+    nsgs_count: int = 0
+    private_endpoints_count: int = 0
+    azure_firewall: NetworkComponentState = Field(default_factory=NetworkComponentState)
+    application_gateway: NetworkComponentState = Field(default_factory=NetworkComponentState)
+    private_dns: NetworkComponentState = Field(default_factory=NetworkComponentState)
+    vnet_flow_logs: NetworkComponentState = Field(default_factory=NetworkComponentState)
+    private_endpoints: NetworkComponentState = Field(default_factory=NetworkComponentState)
+    dns_signals: list[dict[str, Any]] = Field(default_factory=list)
+    firewall_signals: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GatewayAndRegistryPosture(BaseModel):
+    apim_gateways: list[dict[str, Any]] = Field(default_factory=list)
+    container_registries: list[dict[str, Any]] = Field(default_factory=list)
+    function_apps_count: int = 0
 
 
 class GraphNode(BaseModel):
@@ -159,6 +270,16 @@ class PostureSummary(BaseModel):
     framework_matrix: list[FrameworkControlStatus] = Field(default_factory=list)
     graph_nodes: list[GraphNode] = Field(default_factory=list)
     graph_edges: list[GraphEdge] = Field(default_factory=list)
+    foundry_posture: FoundryPosture = Field(default_factory=FoundryPosture)
+    aml_posture: AMLPosture = Field(default_factory=AMLPosture)
+    cognitive_services_posture: CognitiveServicesPosture = Field(default_factory=CognitiveServicesPosture)
+    policy_compliance: PolicyComplianceSummary = Field(default_factory=PolicyComplianceSummary)
+    activity_feed: list[dict[str, Any]] = Field(default_factory=list)
+    activity_feed_source: str = "none"
+    tag_governance: TagGovernanceSummary = Field(default_factory=TagGovernanceSummary)
+    runtime_network_posture: RuntimeNetworkPosture = Field(default_factory=RuntimeNetworkPosture)
+    apim_and_acr_posture: GatewayAndRegistryPosture = Field(default_factory=GatewayAndRegistryPosture)
+    collector_errors: list[dict[str, str]] = Field(default_factory=list)
 
 
 class ScanSnapshotMeta(BaseModel):

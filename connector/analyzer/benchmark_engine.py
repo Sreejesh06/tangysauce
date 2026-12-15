@@ -11,17 +11,27 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import re
 from typing import Any
 
-from config import ConnectorConfig
+from config import ConnectorConfig, is_foundry_dataplane_enabled
 from models import (
+    AMLPosture,
     BenchmarkFinding,
+    CognitiveServicesPosture,
     DiscoveredWorkload,
+    FoundryPosture,
+    FoundryProjectSummary,
     FrameworkControlStatus,
+    GatewayAndRegistryPosture,
     GraphEdge,
     GraphNode,
     IdentityVerification,
+    NetworkComponentState,
+    PolicyComplianceSummary,
     PostureSummary,
+    RuntimeNetworkPosture,
+    TagGovernanceSummary,
 )
 from registry import (
     ASI_CATALOG,
@@ -425,6 +435,106 @@ def evaluate_workload(
             )
         )
 
+    # R11: Explicit No-Diagnostic-Logging Check on Native AI / ML Services
+    if w.workload_kind == "NATIVE_MODEL_SERVICE" and w.diagnostic_settings_enabled is False:
+        score += 14
+        findings.append(
+            BenchmarkFinding(
+                rule_id="R11-NO-DIAGNOSTIC-LOGS",
+                title="AI Service Missing Azure Monitor Diagnostic Settings",
+                severity="MEDIUM",
+                passed=False,
+                owasp_llm=["LLM06"],
+                owasp_agentic=["ASI10"],
+                mitre_atlas=["AML.T0040"],
+                evidence=(
+                    f"Azure Monitor diagnostic_settings.list returned 0 settings for `{w.name}` ({w.service_kind or w.resource_type}); "
+                    "audit and inference logs are not routed to Log Analytics."
+                ),
+                remediation_cli=(
+                    f"az monitor diagnostic-settings create --name ai-diag --resource {w.resource_id} "
+                    "--workspace <law-resource-id> --logs '[{\"categoryGroup\":\"allLogs\",\"enabled\":true}]'"
+                ),
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
+            )
+        )
+
+    # R12: Tag-Based Shadow AI Detection (Untagged AI Resource)
+    if w.is_tag_shadow:
+        score += 20
+        missing_str = ", ".join(w.missing_governance_tags or ["owner", "agent", "repo"])
+        findings.append(
+            BenchmarkFinding(
+                rule_id="R12-UNTAGGED-SHADOW-AI",
+                title="Untagged AI Asset (Missing Governance Tags)",
+                severity="MEDIUM",
+                passed=False,
+                owasp_llm=["LLM03"],
+                owasp_agentic=["ASI10"],
+                mitre_atlas=["AML.T0040"],
+                evidence=(
+                    f"Resource `{w.name}` has zero ARM governance tags (missing: {missing_str}), "
+                    "indicating an untracked shadow AI deployment outside IaC/ownership tagging."
+                ),
+                remediation_cli=f"az resource tag --ids {w.resource_id} --tags owner=<owner> agent={w.name} repo=<git-repo>",
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
+            )
+        )
+
+    # R13: Azure Policy Non-Compliance
+    if w.policy_compliance_state.lower() == "noncompliant":
+        score += 18
+        findings.append(
+            BenchmarkFinding(
+                rule_id="R13-AZURE-POLICY-NONCOMPLIANT",
+                title="Resource Non-Compliant with Azure Policy",
+                severity="HIGH",
+                passed=False,
+                owasp_llm=["LLM03"],
+                owasp_agentic=["ASI03"],
+                mitre_atlas=["AML.T0012"],
+                evidence=f"Microsoft.PolicyInsights reported `NonCompliant` policy state for `{w.name}`.",
+                remediation_cli=f"az policy state list --resource {w.resource_id} --filter \"ComplianceState eq 'NonCompliant'\"",
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
+            )
+        )
+
+    # R14: Azure ML Online Endpoint Missing Data Collection
+    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
+        arm_acct = w.raw_evidence.get("arm_account") or {}
+        eps_no_dc = [
+            str(ep.get("name") or "")
+            for ep in (arm_acct.get("online_endpoints") or [])
+            if ep.get("deployments") and not ep.get("data_collection_enabled")
+        ]
+        if eps_no_dc:
+            score += 16
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R14-AML-NO-DATA-COLLECTION",
+                    title=f"Azure ML Endpoint Missing Model Data Collection ({', '.join(eps_no_dc)})",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM02", "LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Online endpoint(s) {', '.join(eps_no_dc)} in workspace `{w.name}` do not have "
+                        "deployment `dataCollector.collections` configured; inference payloads cannot be audited for drift."
+                    ),
+                    remediation_cli=f"az ml online-deployment update -n <deployment> -e {eps_no_dc[0]} -w {w.name} -g {rg} --set data_collector.collections.request.enabled=true",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
     # R10: Baseline Clear Within Observed Scope
     if not findings:
         score = SAFE_BASELINE_SCORE
@@ -669,11 +779,390 @@ def _build_topology_graph(
     return nodes, list(edge_map.values())
 
 
+def _build_foundry_posture(arm_data: dict[str, Any]) -> FoundryPosture:
+    ai_accounts = arm_data.get("ai_accounts") or []
+    foundry_accts = [
+        a for a in ai_accounts
+        if str(a.get("service_category") or "").lower() == "azure_ai_foundry"
+        or str(a.get("kind") or "").lower() in ("aiservices", "foundry")
+    ]
+    raw_projects = arm_data.get("foundry_projects") or []
+    projects = [
+        FoundryProjectSummary(
+            id=str(p.get("id") or ""),
+            name=str(p.get("name") or ""),
+            account_name=str(p.get("account_name") or ""),
+            account_id=str(p.get("account_id") or ""),
+            location=str(p.get("location") or ""),
+            resource_group=str(p.get("resource_group") or ""),
+            endpoint=str(p.get("endpoint") or ""),
+            public_network_access=str(p.get("public_network_access") or "Enabled"),
+            provisioning_state=str(p.get("provisioning_state") or ""),
+            tags={str(k): str(v) for k, v in (p.get("tags") or {}).items()},
+            agents=list(p.get("agents") or []),
+            agent_discovery_status=str(p.get("agent_discovery_status") or "disabled_by_default"),
+            agent_discovery_note=str(p.get("agent_discovery_note") or ""),
+        )
+        for p in raw_projects
+    ]
+    agents = list(arm_data.get("foundry_agents") or [])
+    opt_in = bool(arm_data.get("foundry_dataplane_opt_in", is_foundry_dataplane_enabled()))
+    return FoundryPosture(
+        dataplane_opt_in_enabled=opt_in,
+        accounts_count=len(foundry_accts),
+        projects_count=len(projects),
+        agents_count=len(agents),
+        projects=projects,
+        agents=agents,
+    )
+
+
+def _build_aml_posture(arm_data: dict[str, Any]) -> AMLPosture:
+    wss = list(arm_data.get("ml_workspaces") or [])
+    regs = list(arm_data.get("ml_registries") or [])
+    oeps = list(arm_data.get("ml_online_endpoints") or [])
+    beps = list(arm_data.get("ml_batch_endpoints") or [])
+    models = list(arm_data.get("ml_models") or [])
+    jobs = list(arm_data.get("ml_jobs") or [])
+    dep_count = sum(len(ep.get("deployments") or []) for ep in oeps)
+    dc_count = sum(1 for ep in oeps if ep.get("data_collection_enabled"))
+    diag_count = sum(1 for w in wss if w.get("diagnostic_settings_enabled"))
+    return AMLPosture(
+        workspaces_count=len(wss),
+        registries_count=len(regs),
+        online_endpoints_count=len(oeps),
+        batch_endpoints_count=len(beps),
+        deployments_count=dep_count,
+        models_count=len(models),
+        jobs_count=len(jobs),
+        data_collection_enabled_count=dc_count,
+        workspaces_with_diagnostics_count=diag_count,
+        workspaces=wss,
+        registries=regs,
+        online_endpoints=oeps,
+        batch_endpoints=beps,
+        models=models,
+        jobs=jobs,
+    )
+
+
+_COG_ACCOUNT_ID_RE = re.compile(
+    r"/providers/microsoft\.cognitiveservices/accounts/([^/]+)",
+    re.IGNORECASE,
+)
+
+
+def _resolve_cog_account_name(
+    rid: str,
+    acct_name_by_rid: dict[str, str],
+    fallback: str = "",
+) -> str:
+    low = rid.strip().lower()
+    if low in acct_name_by_rid:
+        return acct_name_by_rid[low]
+    m = _COG_ACCOUNT_ID_RE.search(rid)
+    if m:
+        return m.group(1)
+    return fallback or (rid.rsplit("/", 1)[-1] if rid else "")
+
+
+def _build_cognitive_services_posture(
+    arm_data: dict[str, Any],
+    app_logs: dict[str, Any] | None,
+) -> CognitiveServicesPosture:
+    ai_accounts = list(arm_data.get("ai_accounts") or [])
+    by_kind: dict[str, int] = {}
+    by_cat: dict[str, int] = {}
+    no_diag: list[str] = []
+    acct_name_by_rid: dict[str, str] = {}
+
+    for acct in ai_accounts:
+        kind = str(acct.get("kind") or "OpenAI")
+        cat = str(acct.get("service_category") or kind.lower())
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        by_cat[cat] = by_cat.get(cat, 0) + 1
+        if acct.get("diagnostic_settings_enabled") is False:
+            no_diag.append(str(acct.get("name") or ""))
+        rid = str(acct.get("id") or "").lower()
+        if rid:
+            acct_name_by_rid[rid] = str(acct.get("name") or "")
+
+    aggregated: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+
+    def _add_usage(
+        rid: str,
+        acct_name: str,
+        caller: str,
+        caller_ip: str,
+        operation: str,
+        calls: int,
+        source: str,
+    ) -> None:
+        key = (acct_name, caller, caller_ip, operation, source)
+        existing = aggregated.get(key)
+        if existing is None:
+            aggregated[key] = {
+                "resource_id": rid,
+                "account_name": acct_name,
+                "caller": caller,
+                "caller_ip": caller_ip,
+                "operation": operation,
+                "call_count": calls,
+                "source": source,
+            }
+        else:
+            existing["call_count"] += calls
+
+    for row in (app_logs or {}).get("aoai_diag_summary") or []:
+        caller = str(row.get("Identity") or row.get("CallerIp") or "")
+        rid = str(row.get("_ResourceId") or "").lower()
+        if caller or rid:
+            _add_usage(
+                rid,
+                _resolve_cog_account_name(rid, acct_name_by_rid),
+                str(row.get("Identity") or ""),
+                str(row.get("CallerIp") or ""),
+                str(row.get("OperationName") or ""),
+                int(row.get("Calls") or 0),
+                "AzureDiagnostics",
+            )
+    for ev in arm_data.get("arm_activity_events") or []:
+        rid = str(ev.get("resource_id") or "").lower()
+        if "microsoft.cognitiveservices/accounts" in rid and ev.get("caller"):
+            _add_usage(
+                rid,
+                _resolve_cog_account_name(rid, acct_name_by_rid, str(ev.get("resource_name") or "")),
+                str(ev.get("caller") or ""),
+                "",
+                str(ev.get("operation_name") or ""),
+                1,
+                "ARM Activity Log",
+            )
+
+    usage_by_identity = sorted(
+        aggregated.values(),
+        key=lambda u: (u["source"] != "AzureDiagnostics", -u["call_count"], u["account_name"]),
+    )
+
+    return CognitiveServicesPosture(
+        total_accounts=len(ai_accounts),
+        by_kind=by_kind,
+        by_service_category=by_cat,
+        accounts_without_diagnostics=no_diag,
+        usage_by_identity=usage_by_identity[:100],
+        accounts=ai_accounts,
+    )
+
+
+def _build_policy_compliance_summary(arm_data: dict[str, Any]) -> PolicyComplianceSummary:
+    pol = arm_data.get("policy_compliance") or {}
+    pricings = list(arm_data.get("defender_pricings") or [])
+    ai_plan = next(
+        (str(p.get("pricing_tier") or "unknown") for p in pricings if str(p.get("name") or "").lower() == "ai"),
+        "NotFound" if pricings else "unknown",
+    )
+    return PolicyComplianceSummary(
+        status=str(pol.get("status") or "not_queried"),
+        compliant_count=int(pol.get("compliant_count") or 0),
+        non_compliant_count=int(pol.get("non_compliant_count") or 0),
+        exempt_count=int(pol.get("exempt_count") or 0),
+        states=list(pol.get("states") or []),
+        defender_ai_plan=ai_plan,
+        defender_pricings=pricings,
+    )
+
+
+def _build_activity_feed(
+    arm_data: dict[str, Any],
+    app_logs: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], str]:
+    arm_events = list(arm_data.get("arm_activity_events") or [])
+    law_map = (app_logs or {}).get("activity_by_resource") or {}
+    law_events: list[dict[str, Any]] = []
+    for rid, meta in law_map.items():
+        ops = meta.get("operations") or []
+        law_events.append(
+            {
+                "event_id": f"law:{rid.rsplit('/', 1)[-1]}",
+                "timestamp": str(meta.get("last_event") or ""),
+                "caller": str(meta.get("caller") or ""),
+                "operation_name": ", ".join(str(o) for o in ops[:3]),
+                "status": "Succeeded",
+                "resource_id": rid,
+                "resource_name": rid.rsplit("/", 1)[-1] if rid else "",
+                "resource_provider": rid.split("/providers/", 1)[1].split("/", 1)[0].upper() if "/providers/" in rid else "",
+                "category": "Administrative",
+                "source": "law_azure_activity",
+            }
+        )
+
+    combined = arm_events + law_events
+    combined.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
+    if arm_events and law_events:
+        source = "arm_and_law"
+    elif arm_events:
+        source = "arm_activity_log"
+    elif law_events:
+        source = "law_azure_activity"
+    else:
+        source = "none"
+    return combined[:100], source
+
+
+def _build_tag_governance_summary(scored: list[DiscoveredWorkload]) -> TagGovernanceSummary:
+    details: list[dict[str, Any]] = []
+    shadow_list: list[str] = []
+    compliant = 0
+    incomplete = 0
+
+    for w in scored:
+        missing = list(w.missing_governance_tags)
+        if not missing:
+            compliant += 1
+        else:
+            incomplete += 1
+        if w.is_tag_shadow:
+            shadow_list.append(w.id)
+        tag_status = "untagged_shadow" if w.is_tag_shadow else ("incomplete" if missing else "compliant")
+        details.append(
+            {
+                "workload_id": w.id,
+                "name": w.name,
+                "resource_type": w.resource_type,
+                "missing_tags": missing,
+                "has_owner_tag": "owner" not in missing,
+                "has_agent_tag": "agent" not in missing,
+                "has_repo_tag": "repo" not in missing,
+                "is_tag_shadow": w.is_tag_shadow,
+                "tag_status": tag_status,
+            }
+        )
+
+    return TagGovernanceSummary(
+        compliant_count=compliant,
+        untagged_or_incomplete_count=incomplete,
+        fully_untagged_count=len(shadow_list),
+        shadow_tagged_workloads=shadow_list,
+        details=details,
+    )
+
+
+def _component_state(
+    resources: list[dict[str, Any]],
+    telemetry_count: int,
+    *,
+    not_deployed_note: str,
+    no_telemetry_note: str,
+    active_note: str,
+) -> NetworkComponentState:
+    if not resources:
+        return NetworkComponentState(
+            state="not_deployed",
+            deployed_count=0,
+            telemetry_events_24h=0,
+            resources=[],
+            note=not_deployed_note,
+        )
+    if telemetry_count > 0:
+        return NetworkComponentState(
+            state="active",
+            deployed_count=len(resources),
+            telemetry_events_24h=telemetry_count,
+            resources=resources,
+            note=active_note,
+        )
+    return NetworkComponentState(
+        state="deployed_no_telemetry",
+        deployed_count=len(resources),
+        telemetry_events_24h=0,
+        resources=resources,
+        note=no_telemetry_note,
+    )
+
+
+def _build_runtime_network_posture(
+    arm_data: dict[str, Any],
+    net_flows: dict[str, Any] | None,
+) -> RuntimeNetworkPosture:
+    vnets = list(arm_data.get("vnets") or [])
+    nsgs = list(arm_data.get("nsgs") or [])
+    pes = list(arm_data.get("private_endpoints") or [])
+    firewalls = list(arm_data.get("azure_firewalls") or [])
+    app_gws = list(arm_data.get("application_gateways") or [])
+    dns_resources = list(arm_data.get("private_dns_zones") or []) + list(arm_data.get("dns_resolvers") or [])
+    flow_logs = list(arm_data.get("flow_logs") or [])
+
+    nta_flows = list((net_flows or {}).get("nta_flows") or [])
+    fw_signals = list((net_flows or {}).get("firewall_signals") or [])
+    dns_signals = list((net_flows or {}).get("dns_signals") or [])
+
+    pe_telemetry_count = sum(
+        1 for sig in dns_signals if "privatelink." in str(sig.get("query_name") or "").lower()
+    ) + sum(
+        1 for f in nta_flows if "privatelink." in str(getattr(f, "tls_sni", "") or "").lower()
+    )
+    pe_state = _component_state(
+        pes,
+        pe_telemetry_count,
+        not_deployed_note="No Private Endpoints deployed.",
+        no_telemetry_note="Private endpoint(s) attached via ARM; no private-link DNS or flow telemetry observed in 24h.",
+        active_note="Private endpoints deployed with active private-link DNS/flow telemetry.",
+    )
+
+    return RuntimeNetworkPosture(
+        vnets_count=len(vnets),
+        nsgs_count=len(nsgs),
+        private_endpoints_count=len(pes),
+        azure_firewall=_component_state(
+            firewalls,
+            len(fw_signals),
+            not_deployed_note="Azure Firewall is not deployed in subscription.",
+            no_telemetry_note="Azure Firewall deployed; no AZFW* diagnostic logs observed in 24h.",
+            active_note="Azure Firewall deployed with active AZFW diagnostic telemetry.",
+        ),
+        application_gateway=_component_state(
+            app_gws,
+            0 if not app_gws else 0,
+            not_deployed_note="Application Gateway is not deployed in subscription.",
+            no_telemetry_note="Application Gateway deployed; inspect WAF diagnostics in Log Analytics.",
+            active_note="Application Gateway active.",
+        ),
+        private_dns=_component_state(
+            dns_resources,
+            len(dns_signals),
+            not_deployed_note="No Private DNS Zones or DNS Resolvers deployed.",
+            no_telemetry_note="Private DNS deployed; no DnsEvents telemetry observed in 24h.",
+            active_note="Private DNS deployed with active DNS query signals.",
+        ),
+        vnet_flow_logs=_component_state(
+            flow_logs,
+            len(nta_flows),
+            not_deployed_note="No VNet Flow Logs configured.",
+            no_telemetry_note="VNet Flow Logs configured; no NTANetAnalytics flows observed in 24h.",
+            active_note=f"VNet Flow Logs active ({len(nta_flows)} summarized flows in 24h).",
+        ),
+        private_endpoints=pe_state,
+        dns_signals=dns_signals[:50],
+        firewall_signals=fw_signals[:50],
+    )
+
+
+def _build_gateway_and_registry_posture(arm_data: dict[str, Any]) -> GatewayAndRegistryPosture:
+    func_count = sum(1 for c in (arm_data.get("compute_apps") or []) if c.get("is_function_app"))
+    return GatewayAndRegistryPosture(
+        apim_gateways=list(arm_data.get("apim_gateways") or []),
+        container_registries=list(arm_data.get("container_registries") or []),
+        function_apps_count=func_count,
+    )
+
+
 def build_posture_summary(
     cfg: ConnectorConfig,
     identity: IdentityVerification,
     workloads: list[DiscoveredWorkload],
     arm_data: dict[str, Any] | None = None,
+    app_logs: dict[str, Any] | None = None,
+    net_flows: dict[str, Any] | None = None,
 ) -> PostureSummary:
     """Score all workloads and assemble executive KPIs, framework matrix, and blast-radius graph."""
     ai_accounts = (arm_data or {}).get("ai_accounts") or []
@@ -727,6 +1216,9 @@ def build_posture_summary(
     non_service = [w for w in scored if w.workload_kind != "NATIVE_MODEL_SERVICE"]
     avg_risk = round(sum(w.risk_score for w in scored) / max(len(scored), 1))
 
+    arm_dict = arm_data or {}
+    activity_feed, activity_source = _build_activity_feed(arm_dict, app_logs)
+
     return PostureSummary(
         scanned_at=datetime.now(timezone.utc).isoformat(),
         subscription_id=cfg.subscription_id,
@@ -747,4 +1239,14 @@ def build_posture_summary(
         framework_matrix=matrix,
         graph_nodes=nodes,
         graph_edges=edges,
+        foundry_posture=_build_foundry_posture(arm_dict),
+        aml_posture=_build_aml_posture(arm_dict),
+        cognitive_services_posture=_build_cognitive_services_posture(arm_dict, app_logs),
+        policy_compliance=_build_policy_compliance_summary(arm_dict),
+        activity_feed=activity_feed,
+        activity_feed_source=activity_source,
+        tag_governance=_build_tag_governance_summary(scored),
+        runtime_network_posture=_build_runtime_network_posture(arm_dict, net_flows),
+        apim_and_acr_posture=_build_gateway_and_registry_posture(arm_dict),
+        collector_errors=list(arm_dict.get("collector_errors") or []),
     )

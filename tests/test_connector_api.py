@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 import pytest
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 
 import main as connector_main
 from history_store import ScanHistoryStore
+from registry_store import AIRegistryStore
 
 
 @pytest.fixture
@@ -143,8 +145,31 @@ def test_workload_detail_and_testcase_catalog_endpoints(isolated_api_client: Tes
     testcases = isolated_api_client.get("/api/testcases")
     assert testcases.status_code == 200
     items = testcases.json()
-    assert len(items) == 26
+    assert len(items) == 29
     assert items[0]["id"] == "TC-01"
+    assert any(i["id"] == "TC-27" and i["env_var"] == "UC6_FOUNDRY_AGENT_URL" for i in items)
 
     missing_tc = isolated_api_client.post("/api/run-testcase/TC-999")
     assert missing_tc.status_code == 404
+
+
+def test_concurrent_registry_assets_passports_and_policy_requests(
+    tmp_path, monkeypatch, isolated_api_client: TestClient
+):
+    """Verify concurrent Tab 5 calls on a fresh SQLite registry DB never hit UNIQUE constraint 500."""
+    fresh_reg = AIRegistryStore(db_path=tmp_path / "concurrent_reg.sqlite3")
+    connector_main.app.state.registry_store = fresh_reg
+    try:
+        # Ensure posture is loaded before concurrent calls hit reconcile_posture
+        assert isolated_api_client.post("/api/scan").status_code == 200
+        endpoints = [
+            "/api/policies/evaluate?mode=merged",
+            "/api/assets",
+            "/api/passports",
+            "/api/registry",
+        ] * 4
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            responses = list(pool.map(isolated_api_client.get, endpoints))
+        assert all(r.status_code == 200 for r in responses)
+    finally:
+        connector_main.app.state.registry_store = None

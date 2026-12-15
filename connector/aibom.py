@@ -1,0 +1,297 @@
+"""
+CycloneDX 1.7 AI Bill of Materials (AI-BOM) Builder (`connector/aibom.py`).
+
+Generates a deterministic CycloneDX 1.7 JSON document covering discovered AI
+applications, machine-learning models (with `modelCard`), agent tools/MCP
+libraries, knowledge/data sources, external/native AI services, dependency edges,
+and benchmark findings mapped to vulnerability advisories.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from typing import Any
+
+from models import PostureSummary
+from normalizer import AIPassport, CONNECTOR_VERSION, CommonAssetRecord
+from redactor import redact_sensitive_text
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip()).strip("-").lower() or "item"
+
+
+def _infer_architecture_family(model_name: str) -> str:
+    low = model_name.lower()
+    if "gpt" in low:
+        return "gpt-transformer"
+    if "llama" in low:
+        return "llama-transformer"
+    if "claude" in low:
+        return "claude-transformer"
+    if "gemini" in low:
+        return "gemini-transformer"
+    if "mistral" in low:
+        return "mistral-transformer"
+    return "transformer"
+
+
+def build_cyclonedx_aibom(
+    summary: PostureSummary,
+    assets: list[CommonAssetRecord],
+    passports: list[AIPassport] | None = None,
+) -> dict[str, Any]:
+    """Build a CycloneDX 1.7 AI-BOM JSON payload from normalized assets & posture."""
+    serial_uuid = uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"azure-aispm:{summary.subscription_id}:{summary.scanned_at}",
+    )
+    passport_by_asset = {p.asset_id: p for p in (passports or [])}
+
+    components: list[dict[str, Any]] = []
+    seen_component_refs: set[str] = set()
+    services: list[dict[str, Any]] = []
+    seen_service_refs: set[str] = set()
+    dependencies: list[dict[str, Any]] = []
+
+    def _add_component(comp: dict[str, Any]) -> None:
+        ref = comp["bom-ref"]
+        if ref not in seen_component_refs:
+            seen_component_refs.add(ref)
+            components.append(comp)
+
+    def _add_service(svc: dict[str, Any]) -> None:
+        ref = svc["bom-ref"]
+        if ref not in seen_service_refs:
+            seen_service_refs.add(ref)
+            services.append(svc)
+
+    root_ref = f"azure-sub:{summary.subscription_id}"
+    root_deps: list[str] = []
+
+    for asset in assets:
+        root_deps.append(asset.asset_id)
+        psp = passport_by_asset.get(asset.asset_id)
+        comp_type = "platform" if asset.asset_type == "model_service" else "application"
+        asset_props: list[dict[str, str]] = [
+            {"name": "aispm:asset_type", "value": asset.asset_type},
+            {"name": "aispm:validation_status", "value": asset.validation_status},
+            {"name": "aispm:risk_level", "value": asset.risk_level},
+            {"name": "aispm:risk_tier", "value": asset.risk_tier},
+            {"name": "aispm:prompts_ref", "value": asset.prompts_ref},
+            {"name": "aispm:exposure", "value": asset.exposure},
+            {"name": "aispm:iac_matched", "value": str(bool(asset.iac_source.get("iac_matched"))).lower()},
+            {"name": "aispm:collected_by", "value": ",".join(asset.collected_by)},
+        ]
+        if psp is not None:
+            asset_props.append({"name": "aispm:classification", "value": psp.classification})
+
+        _add_component(
+            {
+                "type": comp_type,
+                "bom-ref": asset.asset_id,
+                "name": asset.name,
+                "group": asset.team_or_project or summary.resource_group,
+                "version": "1.0.0",
+                "properties": asset_props,
+            }
+        )
+
+        depends_on: list[str] = []
+
+        # ML Models with CycloneDX modelCard
+        for m in asset.models:
+            mname = str(m.get("name") or "").strip()
+            if not mname:
+                continue
+            mref = f"model:{_slug(mname)}"
+            depends_on.append(mref)
+            _add_component(
+                {
+                    "type": "machine-learning-model",
+                    "bom-ref": mref,
+                    "name": mname,
+                    "version": str(m.get("version") or "latest"),
+                    "modelCard": {
+                        "modelParameters": {
+                            "architectureFamily": _infer_architecture_family(mname),
+                            "task": "text-generation",
+                        },
+                        "properties": [
+                            {"name": "provider", "value": str(m.get("provider") or "unknown")},
+                            {"name": "deployment_source", "value": str(m.get("deployment_source") or "telemetry")},
+                        ],
+                    },
+                }
+            )
+
+        # Agent Tools
+        for t in asset.tools:
+            tname = str(t.get("name") or "").strip()
+            if not tname:
+                continue
+            tref = f"tool:{_slug(asset.name)}:{_slug(tname)}"
+            depends_on.append(tref)
+            _add_component(
+                {
+                    "type": "library",
+                    "bom-ref": tref,
+                    "name": tname,
+                    "group": "agent-tool",
+                    "properties": [
+                        {"name": "risk_category", "value": str(t.get("risk_category") or "standard")},
+                        {"name": "call_count", "value": str(t.get("call_count") or 1)},
+                    ],
+                }
+            )
+
+        # MCP Servers
+        for mcp in asset.mcp_servers:
+            mname = str(mcp.get("name") or "").strip()
+            if not mname:
+                continue
+            mcp_ref = f"mcp:{_slug(asset.name)}:{_slug(mname)}"
+            depends_on.append(mcp_ref)
+            _add_component(
+                {
+                    "type": "library",
+                    "bom-ref": mcp_ref,
+                    "name": mname,
+                    "group": "mcp-server",
+                    "properties": [
+                        {"name": "transport", "value": str(mcp.get("transport") or "unknown")},
+                    ],
+                }
+            )
+
+        # Knowledge & Data Sources
+        for ks in asset.knowledge_sources:
+            kname = str(ks.get("name") or "").strip()
+            if not kname:
+                continue
+            kref = f"data:{_slug(asset.name)}:{_slug(kname)}"
+            depends_on.append(kref)
+            _add_component(
+                {
+                    "type": "data",
+                    "bom-ref": kref,
+                    "name": kname,
+                    "properties": [
+                        {"name": "kind", "value": str(ks.get("kind") or "knowledge_store")},
+                    ],
+                }
+            )
+
+        # Services (Azure OpenAI & external endpoints)
+        fqdn = str((asset.network_placement or {}).get("fqdn") or "").strip()
+        if asset.asset_type == "model_service" and fqdn:
+            sref = f"service:{_slug(asset.name)}"
+            depends_on.append(sref)
+            _add_service(
+                {
+                    "bom-ref": sref,
+                    "name": asset.name,
+                    "endpoints": [fqdn if fqdn.startswith("http") else f"https://{fqdn}"],
+                    "authenticated": True,
+                    "x-trust-boundary": "azure-subscription",
+                    "properties": [{"name": "classification", "value": "native_azure_ai"}],
+                }
+            )
+
+        for host in (asset.network_placement or {}).get("egress_hosts") or []:
+            host_str = str(host).strip()
+            if not host_str:
+                continue
+            sref = f"service:ext:{_slug(host_str)}"
+            depends_on.append(sref)
+            is_native = host_str.endswith(".openai.azure.com")
+            _add_service(
+                {
+                    "bom-ref": sref,
+                    "name": host_str,
+                    "endpoints": [f"https://{host_str}"],
+                    "authenticated": True,
+                    "x-trust-boundary": "azure-subscription" if is_native else "external-public",
+                    "properties": [
+                        {
+                            "name": "classification",
+                            "value": "native_azure_ai" if is_native else "external_shadow_ai",
+                        }
+                    ],
+                }
+            )
+
+        dependencies.append(
+            {
+                "ref": asset.asset_id,
+                "dependsOn": list(dict.fromkeys(depends_on)),
+            }
+        )
+
+    dependencies.insert(0, {"ref": root_ref, "dependsOn": root_deps})
+
+    # Vulnerabilities from failing BenchmarkFindings
+    vulnerabilities: list[dict[str, Any]] = []
+    for w in summary.workloads:
+        asset_ref = f"azure:{summary.subscription_id}:{w.id}"
+        for f in w.findings:
+            if f.passed:
+                continue
+            clean_desc, _ = redact_sensitive_text(f.evidence)
+            clean_rec, _ = redact_sensitive_text(f.remediation_cli)
+            advisories = [
+                {"title": tag}
+                for tag in [*f.owasp_llm, *f.owasp_agentic, *f.mitre_atlas]
+            ]
+            vulnerabilities.append(
+                {
+                    "bom-ref": f"vuln:{w.id}:{f.rule_id}",
+                    "id": f.rule_id,
+                    "source": {"name": "Azure AI-SPM Benchmark Engine"},
+                    "ratings": [
+                        {
+                            "severity": f.severity.lower(),
+                            "score": round(w.risk_score / 10.0, 1),
+                            "method": "other",
+                        }
+                    ],
+                    "description": clean_desc,
+                    "recommendation": clean_rec,
+                    "advisories": advisories,
+                    "affects": [{"ref": asset_ref}],
+                }
+            )
+
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.7",
+        "serialNumber": f"urn:uuid:{serial_uuid}",
+        "version": 1,
+        "metadata": {
+            "timestamp": summary.scanned_at,
+            "tools": {
+                "components": [
+                    {
+                        "type": "application",
+                        "name": "azure-aispm-connector",
+                        "version": CONNECTOR_VERSION,
+                    }
+                ]
+            },
+            "component": {
+                "type": "platform",
+                "bom-ref": root_ref,
+                "name": f"azure-subscription:{summary.subscription_id}",
+                "group": summary.resource_group,
+            },
+            "properties": [
+                {"name": "aispm:org_risk_score", "value": str(summary.org_risk_score)},
+                {"name": "aispm:total_workloads", "value": str(summary.total_workloads)},
+            ],
+        },
+        "components": components,
+        "services": services,
+        "dependencies": dependencies,
+        "vulnerabilities": vulnerabilities,
+    }

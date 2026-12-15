@@ -8,6 +8,7 @@ so scan-to-scan posture drift can be compared without external database dependen
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
 
 from config import HISTORY_DB_FILE
@@ -20,16 +21,18 @@ class ScanHistoryStore:
     def __init__(self, db_path: Path = HISTORY_DB_FILE, max_history: int = 50) -> None:
         self.db_path = Path(db_path)
         self.max_history = max(1, int(max_history))
+        self._lock = threading.RLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS posture_scans (
@@ -65,7 +68,7 @@ class ScanHistoryStore:
     def record_scan(self, summary: PostureSummary) -> int:
         """Persist a scan snapshot and prune entries older than `max_history`."""
         payload = summary.model_dump_json()
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO posture_scans (
@@ -103,7 +106,7 @@ class ScanHistoryStore:
     def list_scans(self, limit: int = 20) -> list[ScanSnapshotMeta]:
         """Return newest-first scan metadata summaries."""
         safe_limit = max(1, int(limit))
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT scan_id, scanned_at, subscription_id, resource_group,
@@ -119,7 +122,7 @@ class ScanHistoryStore:
 
     def get_scan(self, scan_id: int) -> tuple[ScanSnapshotMeta, PostureSummary] | None:
         """Fetch a stored scan metadata + full PostureSummary by `scan_id`."""
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT scan_id, scanned_at, subscription_id, resource_group,
@@ -136,7 +139,7 @@ class ScanHistoryStore:
 
     def get_latest_two(self) -> list[tuple[ScanSnapshotMeta, PostureSummary]]:
         """Return up to the 2 most recent stored snapshots in newest-first order."""
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT scan_id, scanned_at, subscription_id, resource_group,
@@ -154,6 +157,6 @@ class ScanHistoryStore:
 
     def count_scans(self) -> int:
         """Return total number of recorded scan snapshots."""
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM posture_scans").fetchone()
         return int(row["cnt"]) if row is not None else 0

@@ -56,6 +56,8 @@ def mine_network_flows(
 
     nta_flows: list[NetworkFlowRecord] = []
     egress_by_workload: dict[str, list[NetworkFlowRecord]] = {}
+    firewall_signals: list[dict[str, Any]] = []
+    dns_signals: list[dict[str, Any]] = []
 
     for ws_id in workspace_ids:
         if not ws_id:
@@ -142,8 +144,57 @@ def mine_network_flows(
                 )
                 egress_by_workload.setdefault(wl, []).append(rec)
 
+        # 3. Azure Firewall & DNS query logs (if Firewall / DNS diagnostics are configured)
+        fw_kql = """
+        AzureDiagnostics
+        | where TimeGenerated > ago(24h)
+        | where Category in ("AZFWApplicationRule", "AZFWNetworkRule", "AZFWDnsQuery")
+        | extend Msg = tostring(column_ifexists("msg_s", "")),
+                 Fqdn = tostring(column_ifexists("Fqdn_s", "")),
+                 Action = tostring(column_ifexists("Action_s", ""))
+        | project TimeGenerated, Category, Fqdn, Action, Msg, _ResourceId
+        | take 100
+        """
+        for row in run_kql(client, ws_id, fw_kql):
+            fqdn = str(row.get("Fqdn") or "")
+            msg = str(row.get("Msg") or "")
+            is_ai = any(d in f"{fqdn} {msg}".lower() for d in (*ext_domains, "openai.azure.com", "services.ai.azure.com"))
+            firewall_signals.append(
+                {
+                    "timestamp": str(row.get("TimeGenerated") or ""),
+                    "category": str(row.get("Category") or ""),
+                    "fqdn": fqdn,
+                    "action": str(row.get("Action") or ""),
+                    "message": msg[:200],
+                    "resource_id": str(row.get("_ResourceId") or ""),
+                    "is_ai_domain": is_ai,
+                }
+            )
+
+        dns_kql = """
+        DnsEvents
+        | where TimeGenerated > ago(24h)
+        | extend Name = tostring(column_ifexists("Name", "")),
+                 ClientIP = tostring(column_ifexists("ClientIP", ""))
+        | summarize QueryCount = count() by Name, ClientIP
+        | take 100
+        """
+        for row in run_kql(client, ws_id, dns_kql):
+            qname = str(row.get("Name") or "")
+            is_ai = any(d in qname.lower() for d in (*ext_domains, "openai.azure.com", "services.ai.azure.com"))
+            dns_signals.append(
+                {
+                    "query_name": qname,
+                    "client_ip": str(row.get("ClientIP") or ""),
+                    "query_count": int(row.get("QueryCount") or 0),
+                    "is_ai_domain": is_ai,
+                }
+            )
+
     return {
         "resolved_ai_edge_ips": edge_ip_map,
         "nta_flows": nta_flows,
         "egress_by_workload": egress_by_workload,
+        "firewall_signals": firewall_signals,
+        "dns_signals": dns_signals,
     }

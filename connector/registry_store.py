@@ -1,0 +1,591 @@
+"""
+Step-2 IaC Validation & 72-Hour SLA AI Registry Store (`connector/registry_store.py`).
+
+Maintains a local SQLite registry of discovered AI workloads, validates them
+against Bicep/JSON IaC declarations, tracks stakeholder triage actions
+(`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`), and flags unassigned
+workloads breaching the 72-hour ownership SLA.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+import registry
+from config import DEFAULT_DATA_DIR, ROOT_DIR
+from models import DiscoveredWorkload, PostureSummary
+
+DEFAULT_REGISTRY_DB_FILE = DEFAULT_DATA_DIR / "ai_registry.sqlite3"
+DEFAULT_SLA_HOURS = 72
+
+_BICEP_RESOURCE_HEADER_RE = re.compile(
+    r"^\s*resource\s+([A-Za-z_][A-Za-z0-9_]*)\s+'([^'@]+)@[^']+'\s*(?:existing\s*)?="
+)
+_BICEP_NAME_RE = re.compile(r"^\s*name\s*:\s*'([^']+)'")
+
+_FALLBACK_OWNER_TAG_KEYS = ("owner", "Owner", "contact", "createdBy", "maintainer")
+_FALLBACK_TEAM_TAG_KEYS = ("team", "Team", "project", "costCenter", "workload")
+
+
+class RegistryTriageRequest(BaseModel):
+    action: Literal["APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW"]
+    owner: str = ""
+    team: str = ""
+    notes: str = ""
+    actor: str = "security-reviewer"
+
+
+class RegistryRecord(BaseModel):
+    workload_id: str
+    asset_id: str
+    name: str
+    workload_kind: str
+    is_agent: bool
+    iac_matched: bool
+    iac_source: str
+    validation_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"]
+    triage_action: str
+    owner: str | None = None
+    team: str | None = None
+    first_seen_at: str
+    updated_at: str
+    hours_unassigned: float
+    sla_hours: int = DEFAULT_SLA_HOURS
+    is_sla_overdue: bool = False
+    retired_with_active_traffic: bool = False
+    notes: str = ""
+
+
+def _parse_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    raw = str(ts).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _normalize_ref_now(reference_now: datetime | None) -> datetime:
+    if reference_now is None:
+        return datetime.now(timezone.utc)
+    if reference_now.tzinfo is None:
+        return reference_now.replace(tzinfo=timezone.utc)
+    return reference_now.astimezone(timezone.utc)
+
+
+def _build_bicep_name_pattern(template_name: str) -> str:
+    parts = re.split(r"\$\{[^}]+\}", template_name)
+    escaped = "[A-Za-z0-9-]+".join(re.escape(p) for p in parts)
+    return f"^{escaped}$"
+
+
+def _parse_bicep_file(bicep_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
+    declarations: dict[str, dict[str, str]] = {}
+    try:
+        rel_path = str(bicep_path.relative_to(root_dir))
+    except ValueError:
+        rel_path = str(bicep_path)
+
+    lines = bicep_path.read_text(encoding="utf-8").splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _BICEP_RESOURCE_HEADER_RE.match(line)
+        if not m:
+            i += 1
+            continue
+
+        symbol = m.group(1)
+        rtype = m.group(2)
+        start_line = i + 1
+
+        # Collect block until balanced braces close
+        brace_depth = line.count("{") - line.count("}")
+        block_lines = [line]
+        j = i + 1
+        while j < len(lines) and (brace_depth > 0 or "{" not in "".join(block_lines)):
+            nxt = lines[j]
+            block_lines.append(nxt)
+            brace_depth += nxt.count("{") - nxt.count("}")
+            j += 1
+
+        template_name = ""
+        for blk_line in block_lines[1:]:
+            nm = _BICEP_NAME_RE.match(blk_line)
+            if nm:
+                template_name = nm.group(1)
+                break
+
+        if template_name:
+            declarations[template_name] = {
+                "symbol": symbol,
+                "resource_type": rtype.lower(),
+                "template_name": template_name,
+                "name_pattern": _build_bicep_name_pattern(template_name),
+                "source": f"{rel_path}:{start_line}",
+                "bicep_file": rel_path,
+            }
+
+        i = max(j, i + 1)
+
+    return declarations
+
+
+def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
+    """Parse `AISPM_IAC_MANIFEST` JSON or `infra/*.bicep` for declared AI/compute resources."""
+    manifest_env = os.getenv("AISPM_IAC_MANIFEST", "").strip()
+    if manifest_env:
+        manifest_path = Path(manifest_env)
+        if manifest_path.is_file():
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                out: dict[str, dict[str, str]] = {}
+                if isinstance(raw, dict):
+                    items = raw.get("declarations") if isinstance(raw.get("declarations"), list) else None
+                    if items is not None:
+                        for entry in items:
+                            if isinstance(entry, dict) and entry.get("name"):
+                                k = str(entry["name"])
+                                out[k] = {
+                                    "symbol": str(entry.get("symbol", k)),
+                                    "resource_type": str(entry.get("resource_type", "")).lower(),
+                                    "template_name": k,
+                                    "name_pattern": _build_bicep_name_pattern(k),
+                                    "source": str(entry.get("source", str(manifest_path))),
+                                    "bicep_file": str(entry.get("source", str(manifest_path))),
+                                }
+                    else:
+                        for k, v in raw.items():
+                            if isinstance(v, dict):
+                                tname = str(v.get("template_name") or k)
+                                out[str(k)] = {
+                                    "symbol": str(v.get("symbol", k)),
+                                    "resource_type": str(v.get("resource_type", "")).lower(),
+                                    "template_name": tname,
+                                    "name_pattern": str(v.get("name_pattern") or _build_bicep_name_pattern(tname)),
+                                    "source": str(v.get("source", str(manifest_path))),
+                                    "bicep_file": str(v.get("bicep_file", v.get("source", str(manifest_path)))),
+                                }
+                            elif isinstance(v, str):
+                                out[str(k)] = {
+                                    "symbol": str(k),
+                                    "resource_type": "",
+                                    "template_name": str(k),
+                                    "name_pattern": _build_bicep_name_pattern(str(k)),
+                                    "source": v,
+                                    "bicep_file": v,
+                                }
+                elif isinstance(raw, list):
+                    for entry in raw:
+                        if isinstance(entry, dict) and entry.get("name"):
+                            k = str(entry["name"])
+                            out[k] = {
+                                "symbol": str(entry.get("symbol", k)),
+                                "resource_type": str(entry.get("resource_type", "")).lower(),
+                                "template_name": k,
+                                "name_pattern": _build_bicep_name_pattern(k),
+                                "source": str(entry.get("source", str(manifest_path))),
+                                "bicep_file": str(entry.get("source", str(manifest_path))),
+                            }
+                return out
+            except (OSError, ValueError):
+                pass
+
+    infra_dir = Path(root_dir) / "infra"
+    if not infra_dir.is_dir():
+        return {}
+
+    declarations: dict[str, dict[str, str]] = {}
+    for bicep_file in sorted(infra_dir.glob("*.bicep")):
+        declarations.update(_parse_bicep_file(bicep_file, Path(root_dir)))
+    return declarations
+
+
+def match_iac_declaration(
+    workload_name: str,
+    resource_type: str,
+    declarations: dict[str, dict[str, str]],
+) -> dict[str, str] | None:
+    """Match a runtime workload against parsed IaC declarations by exact or parameterized name."""
+    if workload_name in declarations:
+        return declarations[workload_name]
+
+    rt_lower = (resource_type or "").lower()
+    for decl in declarations.values():
+        decl_rt = decl.get("resource_type", "").lower()
+        if decl_rt and rt_lower and decl_rt != rt_lower:
+            continue
+        pattern = decl.get("name_pattern") or _build_bicep_name_pattern(decl.get("template_name", ""))
+        if pattern and re.match(pattern, workload_name):
+            return decl
+
+    for decl in declarations.values():
+        pattern = decl.get("name_pattern") or ""
+        if pattern and re.match(pattern, workload_name):
+            return decl
+    return None
+
+
+def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | None]:
+    raw = w.raw_evidence or {}
+    arm_meta = raw.get("arm_account") or raw.get("arm_compute") or {}
+    tags = arm_meta.get("tags") or {}
+    if not isinstance(tags, dict):
+        tags = {}
+
+    owner_keys = getattr(registry, "OWNER_TAG_KEYS", _FALLBACK_OWNER_TAG_KEYS)
+    team_keys = getattr(registry, "TEAM_TAG_KEYS", _FALLBACK_TEAM_TAG_KEYS)
+
+    owner: str | None = None
+    for k in owner_keys:
+        val = tags.get(k) or tags.get(str(k).lower())
+        if isinstance(val, str) and val.strip():
+            owner = val.strip()
+            break
+    if not owner:
+        created_by = arm_meta.get("created_by")
+        if isinstance(created_by, str) and created_by.strip() and "@" in created_by:
+            owner = created_by.strip()
+
+    team: str | None = None
+    for k in team_keys:
+        if str(k).lower() == "workload":
+            continue
+        val = tags.get(k) or tags.get(str(k).lower())
+        if isinstance(val, str) and val.strip():
+            team = val.strip()
+            break
+    return owner, team
+
+
+def _has_active_traffic(w: DiscoveredWorkload) -> bool:
+    return bool(w.call_count_24h > 0 or w.traces or w.network_flows)
+
+
+def _default_validation(w: DiscoveredWorkload, iac_matched: bool) -> tuple[Literal["APPROVED_AI", "SHADOW_AI"], str]:
+    if iac_matched and (not w.is_shadow_ai) and w.app_insights_enabled:
+        return "APPROVED_AI", "AUTO_IAC_VALIDATED"
+    return "SHADOW_AI", "PENDING_TRIAGE"
+
+
+class AIRegistryStore:
+    """SQLite-backed Step-2 IaC validation and 72-hour SLA AI registry store."""
+
+    def __init__(self, db_path: Path | None = None, sla_hours: int = DEFAULT_SLA_HOURS) -> None:
+        self.db_path = Path(db_path) if db_path is not None else DEFAULT_REGISTRY_DB_FILE
+        self.sla_hours = max(1, int(sla_hours))
+        self._lock = threading.RLock()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_registry (
+                    workload_id TEXT PRIMARY KEY,
+                    asset_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    workload_kind TEXT NOT NULL,
+                    is_agent INTEGER NOT NULL,
+                    iac_matched INTEGER NOT NULL,
+                    iac_source TEXT NOT NULL,
+                    validation_status TEXT NOT NULL,
+                    triage_action TEXT NOT NULL,
+                    owner TEXT,
+                    team TEXT,
+                    first_seen_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    sla_hours INTEGER NOT NULL,
+                    retired_with_active_traffic INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT NOT NULL DEFAULT '',
+                    actor TEXT NOT NULL DEFAULT 'system'
+                )
+                """
+            )
+            conn.commit()
+
+    @staticmethod
+    def _compute_sla(
+        first_seen_at: str,
+        owner: str | None,
+        sla_hours: int,
+        ref_now: datetime,
+    ) -> tuple[float, bool]:
+        if owner:
+            return 0.0, False
+        first_dt = _parse_utc(first_seen_at) or ref_now
+        hours_unassigned = round(max(0.0, (ref_now - first_dt).total_seconds() / 3600.0), 2)
+        return hours_unassigned, hours_unassigned >= sla_hours
+
+    def _row_to_record(self, row: sqlite3.Row, ref_now: datetime) -> RegistryRecord:
+        owner = str(row["owner"]) if row["owner"] else None
+        team = str(row["team"]) if row["team"] else None
+        sla_hours = int(row["sla_hours"])
+        first_seen_at = str(row["first_seen_at"])
+        hours_unassigned, is_sla_overdue = self._compute_sla(first_seen_at, owner, sla_hours, ref_now)
+        return RegistryRecord(
+            workload_id=str(row["workload_id"]),
+            asset_id=str(row["asset_id"]),
+            name=str(row["name"]),
+            workload_kind=str(row["workload_kind"]),
+            is_agent=bool(row["is_agent"]),
+            iac_matched=bool(row["iac_matched"]),
+            iac_source=str(row["iac_source"]),
+            validation_status=str(row["validation_status"]),  # type: ignore[arg-type]
+            triage_action=str(row["triage_action"]),
+            owner=owner,
+            team=team,
+            first_seen_at=first_seen_at,
+            updated_at=str(row["updated_at"]),
+            hours_unassigned=hours_unassigned,
+            sla_hours=sla_hours,
+            is_sla_overdue=is_sla_overdue,
+            retired_with_active_traffic=bool(row["retired_with_active_traffic"]),
+            notes=str(row["notes"] or ""),
+        )
+
+    def get_record(
+        self,
+        workload_id: str,
+        *,
+        reference_now: datetime | None = None,
+    ) -> RegistryRecord | None:
+        """Fetch a single registry record by `workload_id`."""
+        ref_now = _normalize_ref_now(reference_now)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM ai_registry WHERE workload_id = ?",
+                (workload_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_record(row, ref_now)
+
+    def reconcile_posture(
+        self,
+        summary: PostureSummary,
+        *,
+        reference_now: datetime | None = None,
+        root_dir: Path = ROOT_DIR,
+    ) -> list[RegistryRecord]:
+        """Reconcile current discovered workloads against IaC declarations and persisted triage state."""
+        ref_now = _normalize_ref_now(reference_now)
+        scanned_dt = _parse_utc(summary.scanned_at)
+        seed_dt = scanned_dt if (scanned_dt is not None and scanned_dt <= ref_now) else ref_now
+        seed_iso = seed_dt.isoformat()
+        now_iso = ref_now.isoformat()
+
+        declarations = discover_iac_declarations(root_dir=root_dir)
+        records: list[RegistryRecord] = []
+
+        with self._lock, self._connect() as conn:
+            for w in summary.workloads:
+                asset_id = f"azure:{summary.subscription_id}:{w.id}"
+                decl = match_iac_declaration(w.name, w.resource_type, declarations)
+                iac_matched = decl is not None
+                iac_source = decl["source"] if decl is not None else ""
+                active_traffic = _has_active_traffic(w)
+
+                existing = conn.execute(
+                    "SELECT * FROM ai_registry WHERE workload_id = ?",
+                    (w.id,),
+                ).fetchone()
+
+                if existing is None:
+                    val_status, triage_action = _default_validation(w, iac_matched)
+                    tag_owner, tag_team = _extract_tags_ownership(w)
+                    retired_traffic = val_status == "RETIRED" and active_traffic
+                    conn.execute(
+                        """
+                        INSERT INTO ai_registry (
+                            workload_id, asset_id, name, workload_kind, is_agent,
+                            iac_matched, iac_source, validation_status, triage_action,
+                            owner, team, first_seen_at, updated_at, sla_hours,
+                            retired_with_active_traffic, notes, actor
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(workload_id) DO UPDATE SET
+                            asset_id = excluded.asset_id,
+                            name = excluded.name,
+                            workload_kind = excluded.workload_kind,
+                            is_agent = excluded.is_agent,
+                            iac_matched = excluded.iac_matched,
+                            iac_source = excluded.iac_source,
+                            updated_at = excluded.updated_at,
+                            retired_with_active_traffic = excluded.retired_with_active_traffic
+                        """,
+                        (
+                            w.id,
+                            asset_id,
+                            w.name,
+                            w.workload_kind,
+                            int(w.is_agent),
+                            int(iac_matched),
+                            iac_source,
+                            val_status,
+                            triage_action,
+                            tag_owner,
+                            tag_team,
+                            seed_iso,
+                            now_iso,
+                            self.sla_hours,
+                            int(retired_traffic),
+                            "",
+                            "system",
+                        ),
+                    )
+                else:
+                    existing_action = str(existing["triage_action"])
+                    existing_status = str(existing["validation_status"])
+                    existing_owner = existing["owner"]
+                    existing_team = existing["team"]
+
+                    if existing_action in {"APPROVE", "RETIRE", "FLAG_SHADOW"}:
+                        val_status = existing_status
+                        triage_action = existing_action
+                    elif existing_action == "ASSIGN_OWNER":
+                        val_status = existing_status
+                        triage_action = existing_action
+                    else:
+                        val_status, triage_action = _default_validation(w, iac_matched)
+
+                    if not existing_owner or not existing_team:
+                        tag_owner, tag_team = _extract_tags_ownership(w)
+                        existing_owner = existing_owner or tag_owner
+                        existing_team = existing_team or tag_team
+
+                    retired_traffic = val_status == "RETIRED" and active_traffic
+                    conn.execute(
+                        """
+                        UPDATE ai_registry
+                        SET asset_id = ?, name = ?, workload_kind = ?, is_agent = ?,
+                            iac_matched = ?, iac_source = ?, validation_status = ?,
+                            triage_action = ?, owner = ?, team = ?,
+                            updated_at = ?, retired_with_active_traffic = ?
+                        WHERE workload_id = ?
+                        """,
+                        (
+                            asset_id,
+                            w.name,
+                            w.workload_kind,
+                            int(w.is_agent),
+                            int(iac_matched),
+                            iac_source,
+                            val_status,
+                            triage_action,
+                            existing_owner,
+                            existing_team,
+                            now_iso,
+                            int(retired_traffic),
+                            w.id,
+                        ),
+                    )
+
+                row = conn.execute(
+                    "SELECT * FROM ai_registry WHERE workload_id = ?",
+                    (w.id,),
+                ).fetchone()
+                if row is not None:
+                    records.append(self._row_to_record(row, ref_now))
+
+            conn.commit()
+
+        return records
+
+    def apply_triage(
+        self,
+        workload_id: str,
+        req: RegistryTriageRequest,
+        summary: PostureSummary,
+        *,
+        reference_now: datetime | None = None,
+        root_dir: Path = ROOT_DIR,
+    ) -> RegistryRecord:
+        """Apply stakeholder triage decision (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`)."""
+        with self._lock:
+            ref_now = _normalize_ref_now(reference_now)
+            workload = next((w for w in summary.workloads if w.id == workload_id), None)
+
+            existing = self.get_record(workload_id, reference_now=ref_now)
+            if existing is None:
+                if workload is None:
+                    raise KeyError(f"Workload '{workload_id}' not found")
+                self.reconcile_posture(summary, reference_now=ref_now, root_dir=root_dir)
+                existing = self.get_record(workload_id, reference_now=ref_now)
+                if existing is None:
+                    raise KeyError(f"Workload '{workload_id}' not found")
+
+            owner_in = req.owner.strip()
+            team_in = req.team.strip()
+            notes_in = req.notes.strip()
+
+            if req.action == "ASSIGN_OWNER" and not owner_in:
+                raise ValueError("owner is required when action is ASSIGN_OWNER")
+
+            owner = owner_in or existing.owner
+            team = team_in or existing.team
+            notes = notes_in if notes_in else existing.notes
+
+            if req.action == "APPROVE":
+                val_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"] = "APPROVED_AI"
+            elif req.action == "RETIRE":
+                val_status = "RETIRED"
+            elif req.action == "FLAG_SHADOW":
+                val_status = "SHADOW_AI"
+            else:  # ASSIGN_OWNER
+                val_status = existing.validation_status
+
+            active_traffic = _has_active_traffic(workload) if workload is not None else existing.retired_with_active_traffic
+            retired_traffic = val_status == "RETIRED" and active_traffic
+            now_iso = ref_now.isoformat()
+
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE ai_registry
+                    SET validation_status = ?, triage_action = ?, owner = ?, team = ?,
+                        updated_at = ?, retired_with_active_traffic = ?, notes = ?, actor = ?
+                    WHERE workload_id = ?
+                    """,
+                    (
+                        val_status,
+                        req.action,
+                        owner,
+                        team,
+                        now_iso,
+                        int(retired_traffic),
+                        notes,
+                        req.actor.strip() or "security-reviewer",
+                        workload_id,
+                    ),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM ai_registry WHERE workload_id = ?",
+                    (workload_id,),
+                ).fetchone()
+
+            assert row is not None
+            return self._row_to_record(row, ref_now)
