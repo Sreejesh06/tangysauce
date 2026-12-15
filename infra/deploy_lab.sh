@@ -146,6 +146,8 @@ if ! DEPLOY_OUT=$(az deployment group create \
     enableFoundryAgentApp=true \
     foundryAgentName="$FOUNDRY_AGENT_NAME" \
     enablePrivateEndpoint="$ENABLE_PRIVATE_ENDPOINT" \
+    enableFunctionApp=true \
+    enableApimGateway=true \
     projectTag="$PROJECT_TAG" \
     ownerTag="$OWNER_TAG" \
     envTag="$ENV_TAG" \
@@ -166,6 +168,8 @@ if ! DEPLOY_OUT=$(az deployment group create \
       enableFoundryAgentApp=true \
       foundryAgentName="$FOUNDRY_AGENT_NAME" \
       enablePrivateEndpoint="$ENABLE_PRIVATE_ENDPOINT" \
+      enableFunctionApp=true \
+      enableApimGateway=true \
       projectTag="$PROJECT_TAG" \
       ownerTag="$OWNER_TAG" \
       envTag="$ENV_TAG" \
@@ -188,6 +192,22 @@ UC3_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["uc3Url"]["val
 UC4_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["uc4Url"]["value"])' <<< "$DEPLOY_OUT")
 UC5_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["uc5Url"]["value"])' <<< "$DEPLOY_OUT")
 UC6_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["uc6Url"]["value"])' <<< "$DEPLOY_OUT")
+AZURE_FUNCTION_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["functionAppUrl"]["value"])' <<< "$DEPLOY_OUT")
+AZURE_FUNCTION_NAME=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["functionAppName"]["value"])' <<< "$DEPLOY_OUT")
+APIM_GATEWAY_URL=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["apimGatewayUrl"]["value"])' <<< "$DEPLOY_OUT")
+
+if [[ -n "$AZURE_FUNCTION_NAME" && -f "$ROOT_DIR/workloads/azure_function/function_app.py" ]]; then
+  echo "Deploying Azure Function App code ($AZURE_FUNCTION_NAME) via zip deploy..."
+  FUNC_ZIP="$(mktemp -t aispm-func).zip"
+  (cd "$ROOT_DIR/workloads/azure_function" && zip -qr "$FUNC_ZIP" .)
+  az functionapp deployment source config-zip \
+    --resource-group "$RG" \
+    --name "$AZURE_FUNCTION_NAME" \
+    --src "$FUNC_ZIP" \
+    --build-remote true \
+    -o none || echo "WARNING: Function App zip deploy returned warning; check function logs."
+  rm -f "$FUNC_ZIP"
+fi
 
 echo "[4/7] Attaching AOAI prompt-token spike metric alert to cost-guard action group..."
 az deployment sub create \
@@ -307,18 +327,27 @@ az network watcher flow-log create \
   --tags "project=${PROJECT_TAG}" "owner=${OWNER_TAG}" "env=${ENV_TAG}" \
   -o none || echo "INFO: Flow log creation returned warning; continuing."
 
-echo "[7/7] Creating dedicated Read-Only Service Principal (Reader role only)..."
-SP_JSON=$(az ad sp create-for-rbac \
-  --name "sp-aispm-readonly-connector" \
-  --role "Reader" \
-  --scopes "/subscriptions/$SUB_ID" \
-  -o json)
+echo "[7/7] Ensuring dedicated Read-Only Service Principal (Reader role only)..."
+if [[ -n "${CONNECTOR_CLIENT_ID:-}" && -n "${CONNECTOR_CLIENT_SECRET:-}" && "${CONNECTOR_SUBSCRIPTION_ID:-}" == "$SUB_ID" ]] && \
+   az ad sp show --id "$CONNECTOR_CLIENT_ID" -o none 2>/dev/null; then
+  echo "INFO: Reusing existing Reader SP ($CONNECTOR_CLIENT_ID) from .env."
+  CONNECTOR_APP_ID="$CONNECTOR_CLIENT_ID"
+  CONNECTOR_PASS="$CONNECTOR_CLIENT_SECRET"
+  CONNECTOR_TENANT="${CONNECTOR_TENANT_ID:-$TENANT_ID}"
+else
+  SP_JSON=$(az ad sp create-for-rbac \
+    --name "sp-aispm-readonly-connector" \
+    --role "Reader" \
+    --scopes "/subscriptions/$SUB_ID" \
+    -o json)
 
-CONNECTOR_APP_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["appId"])' <<< "$SP_JSON")
-CONNECTOR_PASS=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])' <<< "$SP_JSON")
-CONNECTOR_TENANT=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tenant"])' <<< "$SP_JSON")
+  CONNECTOR_APP_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["appId"])' <<< "$SP_JSON")
+  CONNECTOR_PASS=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])' <<< "$SP_JSON")
+  CONNECTOR_TENANT=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tenant"])' <<< "$SP_JSON")
+fi
+CONNECTOR_SECRET_EXPIRES="$(az ad app credential list --id "$CONNECTOR_APP_ID" --query "[0].endDateTime" -o tsv 2>/dev/null || true)"
 
-python3 - "$ENV_FILE" "$CONNECTOR_TENANT" "$CONNECTOR_APP_ID" "$CONNECTOR_PASS" "$SUB_ID" "$LOC" "$AOAI_ENDPOINT" "$FOUNDRY_PROJECT_ENDPOINT" "$FOUNDRY_AGENT_ID" "$LAW_WORKSPACE_ID" "$UC1_URL" "$UC2_URL" "$UC3_URL" "$UC4_URL" "$UC5_URL" "$UC6_URL" <<'PY'
+python3 - "$ENV_FILE" "$CONNECTOR_TENANT" "$CONNECTOR_APP_ID" "$CONNECTOR_PASS" "$CONNECTOR_SECRET_EXPIRES" "$SUB_ID" "$LOC" "$AOAI_ENDPOINT" "$FOUNDRY_PROJECT_ENDPOINT" "$FOUNDRY_AGENT_ID" "$LAW_WORKSPACE_ID" "$UC1_URL" "$UC2_URL" "$UC3_URL" "$UC4_URL" "$UC5_URL" "$UC6_URL" "$AZURE_FUNCTION_URL" "$APIM_GATEWAY_URL" <<'PY'
 import sys
 from pathlib import Path
 
@@ -327,18 +356,21 @@ updates = {
     "CONNECTOR_TENANT_ID": sys.argv[2],
     "CONNECTOR_CLIENT_ID": sys.argv[3],
     "CONNECTOR_CLIENT_SECRET": sys.argv[4],
-    "CONNECTOR_SUBSCRIPTION_ID": sys.argv[5],
-    "AZURE_LOCATION": sys.argv[6],
-    "AOAI_ENDPOINT": sys.argv[7],
-    "FOUNDRY_PROJECT_ENDPOINT": sys.argv[8],
-    "FOUNDRY_AGENT_ID": sys.argv[9],
-    "LAW_WORKSPACE_ID": sys.argv[10],
-    "UC1_HR_CHAT_URL": sys.argv[11],
-    "UC2_REFUND_AGENT_URL": sys.argv[12],
-    "UC3_CONTRACT_SHADOW_URL": sys.argv[13],
-    "UC4_OPS_CREW_URL": sys.argv[14],
-    "UC5_STEALTH_BOT_URL": sys.argv[15],
-    "UC6_FOUNDRY_AGENT_URL": sys.argv[16],
+    "CONNECTOR_CLIENT_SECRET_EXPIRES": sys.argv[5],
+    "CONNECTOR_SUBSCRIPTION_ID": sys.argv[6],
+    "AZURE_LOCATION": sys.argv[7],
+    "AOAI_ENDPOINT": sys.argv[8],
+    "FOUNDRY_PROJECT_ENDPOINT": sys.argv[9],
+    "FOUNDRY_AGENT_ID": sys.argv[10],
+    "LAW_WORKSPACE_ID": sys.argv[11],
+    "UC1_HR_CHAT_URL": sys.argv[12],
+    "UC2_REFUND_AGENT_URL": sys.argv[13],
+    "UC3_CONTRACT_SHADOW_URL": sys.argv[14],
+    "UC4_OPS_CREW_URL": sys.argv[15],
+    "UC5_STEALTH_BOT_URL": sys.argv[16],
+    "UC6_FOUNDRY_AGENT_URL": sys.argv[17],
+    "AZURE_FUNCTION_URL": sys.argv[18],
+    "APIM_GATEWAY_URL": sys.argv[19],
 }
 lines = env_path.read_text().splitlines()
 seen = set()
@@ -368,3 +400,5 @@ echo "UC3 Shadow App    : $UC3_URL (AppService=$USE_APP_SERVICE)"
 echo "UC4 Ops Crew      : $UC4_URL"
 echo "UC5 Stealth       : $UC5_URL"
 echo "UC6 Foundry Agent : $UC6_URL"
+echo "Azure Function    : $AZURE_FUNCTION_URL"
+echo "APIM AI Gateway   : $APIM_GATEWAY_URL"

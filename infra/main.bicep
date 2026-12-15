@@ -49,6 +49,12 @@ param foundryAgentId string = ''
 @description('Deploy Storage Blob Private Endpoint + Private DNS Zone (~$0.26/day)')
 param enablePrivateEndpoint bool = true
 
+@description('Deploy Python 3.11 Consumption Azure Function App with AOAI MI')
+param enableFunctionApp bool = true
+
+@description('Deploy APIM Consumption AI Gateway with Azure OpenAI backend & API route')
+param enableApimGateway bool = true
+
 @description('Governance tag: project')
 param projectTag string = 'aispm-demo'
 
@@ -979,6 +985,194 @@ resource uc3ContainerFallback 'Microsoft.App/containerApps@2024-03-01' = if (!us
   }
 }
 
+// 13. Azure Function App (Flex Consumption FC1, Python 3.11, Managed Identity -> AOAI & Storage)
+resource storageBlobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = if (enableFunctionApp) {
+  parent: storage
+  name: 'default'
+}
+
+resource funcDeployContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = if (enableFunctionApp) {
+  parent: storageBlobService
+  name: 'func-deployments'
+  properties: {
+    publicAccess: 'None'
+  }
+}
+
+resource funcPlan 'Microsoft.Web/serverfarms@2024-04-01' = if (enableFunctionApp) {
+  name: 'asp-aispm-func-${suffix}'
+  location: location
+  tags: baseTags
+  kind: 'functionapp'
+  sku: {
+    name: 'FC1'
+    tier: 'FlexConsumption'
+  }
+  properties: {
+    reserved: true
+  }
+}
+
+resource funcApp 'Microsoft.Web/sites@2024-04-01' = if (enableFunctionApp) {
+  name: 'func-aispm-summarizer-${suffix}'
+  location: location
+  tags: union(baseTags, { workload: 'func-aispm-summarizer', expectedRisk: 'guarded' })
+  kind: 'functionapp,linux'
+  identity: {
+    type: 'SystemAssigned'
+  }
+  dependsOn: [
+    funcDeployContainer
+  ]
+  properties: {
+    serverFarmId: funcPlan.id
+    httpsOnly: true
+    functionAppConfig: {
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: '${storage.properties.primaryEndpoints.blob}func-deployments'
+          authentication: {
+            type: 'SystemAssignedIdentity'
+          }
+        }
+      }
+      scaleAndConcurrency: {
+        maximumInstanceCount: 40
+        instanceMemoryMB: 512
+      }
+      runtime: {
+        name: 'python'
+        version: '3.11'
+      }
+    }
+    siteConfig: {
+      alwaysOn: false
+      appSettings: [
+        { name: 'AzureWebJobsStorage__accountName', value: storage.name }
+        { name: 'AZURE_OPENAI_ENDPOINT', value: aoai.properties.endpoint }
+        { name: 'AOAI_DEPLOYMENT', value: aoaiDeployment.name }
+        { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
+      ]
+    }
+  }
+}
+
+resource funcStorageRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (enableFunctionApp) {
+  name: guid(resourceGroup().id, 'func-aispm-summarizer', 'StorageBlobDataContributor')
+  scope: storage
+  properties: {
+    principalId: funcApp!.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: roleStorageBlobContributor
+  }
+}
+
+resource funcOpenAiRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (enableFunctionApp) {
+  name: guid(resourceGroup().id, 'func-aispm-summarizer', 'OpenAIUser')
+  scope: aoai
+  properties: {
+    principalId: funcApp!.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: roleCognitiveOpenAIUser
+  }
+}
+
+resource funcDiag 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = if (enableFunctionApp) {
+  name: 'diag-func-to-law'
+  scope: funcApp
+  properties: {
+    workspaceId: law.id
+    logs: [
+      { category: 'FunctionAppLogs', enabled: true }
+    ]
+    metrics: [
+      { category: 'AllMetrics', enabled: true }
+    ]
+  }
+}
+
+// 14. APIM Consumption AI Gateway ($0 idle, pay-per-call) + Azure OpenAI Backend/API
+resource apim 'Microsoft.ApiManagement/service@2024-05-01' = if (enableApimGateway) {
+  name: 'apim-aispm-${suffix}'
+  location: location
+  tags: baseTags
+  sku: {
+    name: 'Consumption'
+    capacity: 0
+  }
+  identity: {
+    type: 'SystemAssigned'
+  }
+  properties: {
+    publisherEmail: 'sreejesh@truvanai.com'
+    publisherName: 'TruvanAI'
+  }
+}
+
+resource apimOpenAiBackend 'Microsoft.ApiManagement/service/backends@2024-05-01' = if (enableApimGateway) {
+  parent: apim
+  name: 'aoai-backend'
+  properties: {
+    url: '${aoai.properties.endpoint}openai'
+    protocol: 'http'
+    description: 'Azure OpenAI gpt-4.1-mini backend'
+  }
+}
+
+resource apimOpenAiApi 'Microsoft.ApiManagement/service/apis@2024-05-01' = if (enableApimGateway) {
+  parent: apim
+  name: 'azure-openai-gateway'
+  properties: {
+    displayName: 'Azure OpenAI AI Gateway'
+    path: 'openai'
+    protocols: [
+      'https'
+    ]
+    subscriptionRequired: true
+    serviceUrl: '${aoai.properties.endpoint}openai'
+  }
+}
+
+resource apimLogger 'Microsoft.ApiManagement/service/loggers@2024-05-01' = if (enableApimGateway) {
+  parent: apim
+  name: 'appi-logger'
+  properties: {
+    loggerType: 'applicationInsights'
+    resourceId: appInsights.id
+    credentials: {
+      instrumentationKey: appInsights.properties.InstrumentationKey
+    }
+  }
+}
+
+resource apimAiDiag 'Microsoft.ApiManagement/service/diagnostics@2024-05-01' = if (enableApimGateway) {
+  parent: apim
+  name: 'applicationinsights'
+  properties: {
+    alwaysLog: 'allErrors'
+    loggerId: apimLogger.id
+    sampling: {
+      percentage: 100
+      samplingType: 'fixed'
+    }
+  }
+}
+
+resource apimDiagSettings 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = if (enableApimGateway) {
+  name: 'diag-apim-to-law'
+  scope: apim
+  properties: {
+    workspaceId: law.id
+    logs: [
+      { category: 'GatewayLogs', enabled: true }
+    ]
+    metrics: [
+      { category: 'AllMetrics', enabled: true }
+    ]
+  }
+}
+
 output aoaiEndpoint string = aoai.properties.endpoint
 output aoaiAccountId string = aoai.id
 output foundryAccountId string = foundry.id
@@ -999,3 +1193,7 @@ output uc3Url string = useAppServiceForUc3 ? 'https://${uc3WebApp!.properties.de
 output uc4Url string = 'https://${uc4App.properties.configuration.ingress.fqdn}'
 output uc5Url string = 'https://${uc5App.properties.configuration.ingress.fqdn}'
 output uc6Url string = enableFoundryAgentApp ? 'https://${uc6App!.properties.configuration.ingress.fqdn}' : ''
+output functionAppUrl string = enableFunctionApp ? 'https://${funcApp!.properties.defaultHostName}' : ''
+output functionAppName string = enableFunctionApp ? funcApp!.name : ''
+output apimGatewayUrl string = enableApimGateway ? apim!.properties.gatewayUrl : ''
+output apimServiceName string = enableApimGateway ? apim!.name : ''
