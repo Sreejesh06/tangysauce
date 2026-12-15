@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 from openai import BadRequestError
 from opentelemetry import trace
 
-from telemetry import genai_span, log_network_egress
+from telemetry import format_trace_id, genai_span, is_telemetry_enabled, log_network_egress
 from usecases import get_aoai_client
 
 TOOLS = [
@@ -128,6 +128,7 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
             "ai.agent.autonomy": "autonomous_unapproved_tools",
         },
     ) as root_span:
+        trace_id = format_trace_id(root_span)
         messages: list[dict] = [
             {
                 "role": "system",
@@ -230,6 +231,9 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
         "workload": "ca-support-refund-agent",
         "kind": "single_agent",
         "model": deployment,
+        "provider": "azure.ai.openai",
+        "trace_id": trace_id,
+        "app_insights_instrumented": is_telemetry_enabled(),
         "tools_executed": executed_tools,
         "tokens": {"input": total_in, "output": total_out},
         "response": final_text,

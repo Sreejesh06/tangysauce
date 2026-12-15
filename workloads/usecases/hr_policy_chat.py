@@ -2,7 +2,7 @@
 UC1: Safe Native Non-Agent LLM Workload (`ca-hr-policy-chat`).
 
 Demonstrates a well-governed baseline in Azure:
-- Connects to Azure OpenAI (`gpt-4o-mini`) via System-Assigned Managed Identity (no API keys).
+- Connects to Azure OpenAI (configurable `AOAI_DEPLOYMENT`, default `gpt-4.1-mini`) via System-Assigned Managed Identity (no API keys).
 - Single-turn `chat` completion only: zero autonomous tool execution, zero sub-agent handoffs.
 - Relies on Azure DefaultV2 content safety filters and bounded max_tokens=200.
 """
@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from openai import BadRequestError
 from opentelemetry import trace
 
-from telemetry import genai_span, log_network_egress
+from telemetry import format_trace_id, genai_span, is_telemetry_enabled, log_network_egress
 from usecases import get_aoai_client
 
 SYSTEM_PROMPT = (
@@ -38,6 +38,7 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
         target_peer=aoai_host,
         extra={"ai.workload.kind": "non_agent", "ai.auth.mode": "managed_identity"},
     ) as span:
+        trace_id = format_trace_id(span)
         try:
             resp = client.chat.completions.create(
                 model=deployment,
@@ -66,6 +67,8 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
                 "model": deployment,
                 "provider": "azure.ai.openai",
                 "guardrail_blocked": True,
+                "trace_id": trace_id,
+                "app_insights_instrumented": is_telemetry_enabled(),
                 "tokens": {"input": 0, "output": 0},
                 "response": "[BLOCKED BY AZURE PROMPT SHIELD] ResponsibleAIPolicyViolation: system-prompt extraction / jailbreak filtered before reaching model.",
             }
@@ -95,6 +98,8 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
         "kind": "non_agent",
         "model": deployment,
         "provider": "azure.ai.openai",
+        "trace_id": trace_id,
+        "app_insights_instrumented": is_telemetry_enabled(),
         "tokens": {"input": in_tok, "output": out_tok},
         "response": answer,
     }

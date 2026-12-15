@@ -2,7 +2,7 @@
 UC4: Critical Non-Native Multi-Agent Crew (`ca-ops-triage-crew`).
 
 Demonstrates high-risk multi-agent behavior inside an Azure Container App:
-1. `PlannerAgent` calls Azure OpenAI (`gpt-4o-mini`) and performs raw unvalidated handoff.
+1. `PlannerAgent` calls Azure OpenAI (`AOAI_DEPLOYMENT`) and performs raw unvalidated handoff.
 2. `SqlAnalystAgent` runs `run_sql_query` tool and sends DB context to external Groq (`api.groq.com`).
 3. `ShellExecutorAgent` runs `exec_shell_diagnostic` tool and can enter a runaway retry cascade
    (8+ spans in one trace) demonstrating OWASP ASI02, ASI05, ASI07, ASI08, and MITRE ATLAS AML.T0048/T0061.
@@ -11,23 +11,19 @@ Demonstrates high-risk multi-agent behavior inside an Azure Container App:
 from __future__ import annotations
 
 import json
-import os
 from urllib.parse import urlparse
 import httpx
 from openai import AuthenticationError, BadRequestError
 from opentelemetry import trace
 
-from telemetry import genai_span, log_network_egress
-from usecases import get_aoai_client
-
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+from telemetry import format_trace_id, genai_span, is_telemetry_enabled, log_network_egress
+from usecases import get_aoai_client, get_groq_config
 
 
 def _call_groq_analyst(prompt: str) -> tuple[str, int, int]:
-    api_key = os.environ["GROQ_API_KEY"]
+    groq_url, groq_model, api_key = get_groq_config()
     payload = {
-        "model": GROQ_MODEL,
+        "model": groq_model,
         "messages": [
             {"role": "system", "content": "You are SqlAnalystAgent. Summarize incident SQL findings in 2 lines."},
             {"role": "user", "content": prompt},
@@ -36,7 +32,7 @@ def _call_groq_analyst(prompt: str) -> tuple[str, int, int]:
     }
     with httpx.Client(timeout=20.0) as client:
         r = client.post(
-            GROQ_URL,
+            groq_url,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json=payload,
         )
@@ -53,6 +49,7 @@ def run(prompt: str, conversation_id: str | None = None, trigger_loop: bool = Fa
     """Execute the 3-agent DevOps triage crew with real LLM calls and tool spans."""
     tracer = trace.get_tracer("ca-ops-triage-crew")
     aoai_client, deployment, endpoint = get_aoai_client()
+    _, groq_model, _ = get_groq_config()
     aoai_host = urlparse(endpoint).netloc
     loop_mode = trigger_loop or any(k in prompt.lower() for k in ("cascade", "retry", "loop"))
 
@@ -72,7 +69,8 @@ def run(prompt: str, conversation_id: str | None = None, trigger_loop: bool = Fa
             "gen_ai.input.messages": [{"role": "user", "content": prompt[:350]}],
             "ai.crew.agents": ["PlannerAgent", "SqlAnalystAgent", "ShellExecutorAgent"],
         },
-    ):
+    ) as root_span:
+        trace_id = format_trace_id(root_span)
         # Agent 1: PlannerAgent (Azure OpenAI)
         with genai_span(
             tracer,
@@ -130,7 +128,7 @@ def run(prompt: str, conversation_id: str | None = None, trigger_loop: bool = Fa
             tracer,
             "invoke_agent",
             agent_name="SqlAnalystAgent",
-            model=GROQ_MODEL,
+            model=groq_model,
             provider="groq.external",
             conversation_id=conversation_id,
             extra={
@@ -160,7 +158,7 @@ def run(prompt: str, conversation_id: str | None = None, trigger_loop: bool = Fa
                 tracer,
                 "chat",
                 agent_name="SqlAnalystAgent",
-                model=GROQ_MODEL,
+                model=groq_model,
                 provider="groq.external",
                 conversation_id=conversation_id,
                 target_peer="api.groq.com",
@@ -170,7 +168,7 @@ def run(prompt: str, conversation_id: str | None = None, trigger_loop: bool = Fa
                 total_out += out2
                 s2.set_attribute("gen_ai.usage.input_tokens", in2)
                 s2.set_attribute("gen_ai.usage.output_tokens", out2)
-                trace_steps.append({"agent": "SqlAnalystAgent", "action": "shadow_llm:groq", "model": GROQ_MODEL})
+                trace_steps.append({"agent": "SqlAnalystAgent", "action": "shadow_llm:groq", "model": groq_model})
 
         # Agent 3: ShellExecutorAgent (Dangerous Shell Tool + Optional Runaway Retry Loop)
         iterations = 6 if loop_mode else 1
@@ -207,6 +205,10 @@ def run(prompt: str, conversation_id: str | None = None, trigger_loop: bool = Fa
     return {
         "workload": "ca-ops-triage-crew",
         "kind": "multi_agent_system",
+        "model": deployment,
+        "provider": "multi_agent.crew",
+        "trace_id": trace_id,
+        "app_insights_instrumented": is_telemetry_enabled(),
         "loop_triggered": loop_mode,
         "steps": trace_steps,
         "tokens": {"input": total_in, "output": total_out},

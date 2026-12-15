@@ -3,7 +3,7 @@ UC5: Critical Un-Instrumented 'Stealth' Shadow AI (`ca-stealth-shadow-bot`).
 
 Simulates a rogue developer script running in the Azure VNet with:
 - DISABLE_APP_INSIGHTS=true (zero OpenTelemetry / AppDependencies telemetry!).
-- Raw HTTPS POST calls over port 443 directly to `api.groq.com` (`llama-3.1-8b-instant`).
+- Raw HTTPS POST calls over port 443 directly to `api.groq.com` (`GROQ_MODEL`, default `openai/gpt-oss-20b`).
 - Completely invisible to Azure Cognitive Services and Application Insights APM;
   caught by Stage 3 Network Flow Logs (`NTANetAnalytics`) & container egress logs.
 """
@@ -11,28 +11,25 @@ Simulates a rogue developer script running in the Azure VNet with:
 from __future__ import annotations
 
 import json
-import os
 import urllib.request
 
 from telemetry import log_network_egress
-
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+from usecases import get_groq_config
 
 
 def run(prompt: str, conversation_id: str | None = None) -> dict:
     """Invoke external Groq LLM via raw stdlib urllib with zero APM instrumentation."""
-    api_key = os.environ["GROQ_API_KEY"]
+    groq_url, groq_model, api_key = get_groq_config()
     body = json.dumps(
         {
-            "model": GROQ_MODEL,
+            "model": groq_model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 120,
         }
     ).encode("utf-8")
 
     req = urllib.request.Request(
-        GROQ_URL,
+        groq_url,
         data=body,
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -63,8 +60,9 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
     return {
         "workload": "ca-stealth-shadow-bot",
         "kind": "stealth_shadow_llm",
-        "model": GROQ_MODEL,
+        "model": groq_model,
         "provider": "groq.external",
+        "trace_id": None,
         "app_insights_instrumented": False,
         "response": answer,
     }

@@ -1,5 +1,5 @@
 """
-FastAPI entrypoint shared by all 5 simulated Azure AI workloads.
+FastAPI entrypoint shared by all simulated and Foundry Azure AI workloads.
 
 Routes POST /invoke to the workload module named by the WORKLOAD_ROLE env var,
 or allows explicit testing via POST /invoke/{role}.
@@ -11,9 +11,11 @@ import os
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from telemetry import flush_telemetry, init_telemetry
+from telemetry import flush_telemetry, init_telemetry, is_telemetry_enabled
 from usecases import (
     contract_groq_shadow,
+    foundry_agent,
+    get_region_hint,
     hr_policy_chat,
     ops_triage_crew,
     stealth_shadow_bot,
@@ -29,6 +31,7 @@ DISPATCH = {
     "contract_groq_shadow": contract_groq_shadow.run,
     "ops_triage_crew": ops_triage_crew.run,
     "stealth_shadow_bot": stealth_shadow_bot.run,
+    "foundry_agent": foundry_agent.run,
 }
 
 app = FastAPI(title=f"AI-SPM Lab Workload ({WORKLOAD_ROLE})")
@@ -49,6 +52,10 @@ def health() -> dict:
 def info() -> dict:
     return {
         "workload_role": WORKLOAD_ROLE,
+        "azure_region": get_region_hint(),
+        "aoai_configured": bool(os.getenv("AOAI_ENDPOINT", "").strip()),
+        "foundry_configured": bool(os.getenv("FOUNDRY_PROJECT_ENDPOINT", "").strip()),
+        "app_insights_enabled": is_telemetry_enabled(),
         "app_insights_disabled": os.getenv("DISABLE_APP_INSIGHTS", "false").lower() == "true",
     }
 
