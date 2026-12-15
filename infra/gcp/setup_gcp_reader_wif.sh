@@ -18,18 +18,20 @@ if [[ -f "$ENV_FILE" ]]; then
   set +a
 fi
 
-GCLOUD_CFG="${GCP_GCLOUD_CONFIG:-truvan}"
-GCP_ACCOUNT="${GCP_ACCOUNT:-sreejesh@truvanai.com}"
-PROJECT_ID="${GCP_PROJECT_ID:-arctic-welder-517806-b8}"
+GCLOUD_CFG="${GCP_GCLOUD_CONFIG:-aispm-gcp}"
+GCP_ACCOUNT="${GCP_ACCOUNT:?ERROR: Set GCP_ACCOUNT in .env or environment}"
+PROJECT_ID="${GCP_PROJECT_ID:-${GCP_PROJECT_IDS:-}}"
+PROJECT_ID="${PROJECT_ID%%,*}"
+PROJECT_ID="${PROJECT_ID:?ERROR: Set GCP_PROJECT_ID or GCP_PROJECT_IDS in .env or environment}"
 REGION="${GCP_REGION:-asia-south1}"
 SA_NAME="${GCP_READER_SA_NAME:-sa-aispm-reader}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 POOL_ID="${GCP_WIF_POOL_ID:-aispm-entra-pool}"
-PROVIDER_ID="${GCP_WIF_PROVIDER_ID:-entra-truvan}"
+PROVIDER_ID="${GCP_WIF_PROVIDER_ID:-entra-oidc}"
 
-ENTRA_TENANT_ID="${CONNECTOR_TENANT_ID:-${AZURE_TENANT_ID:-070bc441-7fa8-4d55-bbd4-75716393495a}}"
-ENTRA_CLIENT_ID="${CONNECTOR_CLIENT_ID:-bb14a85c-80b7-40a2-8f61-e3b1ec0ee0c4}"
-AZURE_CFG_DIR="${AZURE_CONFIG_DIR:-$HOME/.azure-truvan}"
+ENTRA_TENANT_ID="${CONNECTOR_TENANT_ID:-${AZURE_TENANT_ID:?ERROR: Set CONNECTOR_TENANT_ID or AZURE_TENANT_ID}}"
+ENTRA_CLIENT_ID="${CONNECTOR_CLIENT_ID:?ERROR: Set CONNECTOR_CLIENT_ID in .env or environment}"
+AZURE_CFG_DIR="${AZURE_CONFIG_DIR:-$HOME/.azure-aispm}"
 
 gcmd() {
   CLOUDSDK_ACTIVE_CONFIG_NAME="$GCLOUD_CFG" CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud "$@"
@@ -95,20 +97,20 @@ if command -v az >/dev/null 2>&1 && [[ -d "$AZURE_CFG_DIR" ]]; then
     ENTRA_SP_OBJECT_ID="$(AZURE_CONFIG_DIR="$AZURE_CFG_DIR" az ad sp show --id "$ENTRA_CLIENT_ID" --query 'id' -o tsv 2>/dev/null || true)"
   fi
 fi
-ENTRA_SP_OBJECT_ID="${ENTRA_SP_OBJECT_ID:-1c5c9907-74ee-462f-a2ce-d9a47753b5be}"
+ENTRA_SP_OBJECT_ID="${ENTRA_SP_OBJECT_ID:?ERROR: Set GCP_ENTRA_SP_OBJECT_ID or sign in to az CLI to resolve Entra SP object ID}"
 
 gcmd iam workload-identity-pools describe "$POOL_ID" --location=global >/dev/null 2>&1 || \
   gcmd iam workload-identity-pools create "$POOL_ID" \
     --location=global \
     --display-name="AI-SPM Entra WIF Pool" \
-    --description="Federates TruvanAI Entra SP to sa-aispm-reader without SA keys"
+    --description="Federates Entra Reader SP to sa-aispm-reader without SA keys"
 
 gcmd iam workload-identity-pools providers describe "$PROVIDER_ID" \
   --workload-identity-pool="$POOL_ID" --location=global >/dev/null 2>&1 || \
   gcmd iam workload-identity-pools providers create-oidc "$PROVIDER_ID" \
     --workload-identity-pool="$POOL_ID" \
     --location=global \
-    --display-name="TruvanAI Entra OIDC" \
+    --display-name="Entra Reader OIDC" \
     --issuer-uri="https://sts.windows.net/${ENTRA_TENANT_ID}/" \
     --allowed-audiences="api://${ENTRA_CLIENT_ID},${ENTRA_CLIENT_ID}" \
     --attribute-mapping="google.subject=assertion.sub,attribute.appid=assertion.appid"

@@ -55,6 +55,9 @@ param enableFunctionApp bool = true
 @description('Deploy APIM Consumption AI Gateway with Azure OpenAI backend & API route')
 param enableApimGateway bool = true
 
+@description('APIM publisher email')
+param apimPublisherEmail string = 'platform@example.com'
+
 @description('Governance tag: project')
 param projectTag string = 'aispm-demo'
 
@@ -1105,8 +1108,8 @@ resource apim 'Microsoft.ApiManagement/service@2024-05-01' = if (enableApimGatew
     type: 'SystemAssigned'
   }
   properties: {
-    publisherEmail: 'sreejesh@truvanai.com'
-    publisherName: 'TruvanAI'
+    publisherEmail: apimPublisherEmail
+    publisherName: 'Platform Team'
   }
 }
 

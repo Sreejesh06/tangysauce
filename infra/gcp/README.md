@@ -1,23 +1,23 @@
 # GCP AI-SPM Lab Provisioning (`infra/gcp`)
 
-Automated, cost-guarded provisioning and teardown for the Google Cloud AI-SPM target lab on project `arctic-welder-517806-b8` (`truvanai.com` organization).
+Automated, cost-guarded provisioning and teardown for the Google Cloud AI-SPM target lab on a target GCP project (`<YOUR_GCP_PROJECT_ID>`).
 
 ## 1. Account & CLI Isolation
 
-All scripts isolate `gcloud` operations to a dedicated non-active configuration (`truvan`) using `CLOUDSDK_ACTIVE_CONFIG_NAME=truvan` on every `gcloud` invocation so your default `gcloud` configuration is never altered:
+All scripts isolate `gcloud` operations to a dedicated non-active configuration (`aispm-gcp`, or `GCP_GCLOUD_CONFIG`) using `CLOUDSDK_ACTIVE_CONFIG_NAME` on every `gcloud` invocation so your default `gcloud` configuration is never altered:
 
 ```bash
-gcloud config configurations create truvan --no-activate
-CLOUDSDK_ACTIVE_CONFIG_NAME=truvan gcloud config set account sreejesh@truvanai.com
-CLOUDSDK_ACTIVE_CONFIG_NAME=truvan gcloud config set project arctic-welder-517806-b8
-CLOUDSDK_ACTIVE_CONFIG_NAME=truvan gcloud config set compute/region asia-south1
+gcloud config configurations create aispm-gcp --no-activate
+CLOUDSDK_ACTIVE_CONFIG_NAME=aispm-gcp gcloud config set account <YOUR_EMAIL>
+CLOUDSDK_ACTIVE_CONFIG_NAME=aispm-gcp gcloud config set project <YOUR_GCP_PROJECT_ID>
+CLOUDSDK_ACTIVE_CONFIG_NAME=aispm-gcp gcloud config set compute/region asia-south1
 ```
 
 ## 2. Cost Guardrails First
 
 `deploy_gcp_lab.sh` enforces cost guardrails **before** creating any billable resources:
 
-1. Creates/verifies a monthly billing budget (`aispm-demo-budget`, default `1000 INR`) scoped to project `arctic-welder-517806-b8` with alerts at `50%`, `80%`, `100%` actual spend and `100%` forecasted spend.
+1. Creates/verifies a monthly billing budget (`aispm-demo-budget`, default `1000 INR`) scoped to project `<YOUR_GCP_PROJECT_ID>` with alerts at `50%`, `80%`, `100%` actual spend and `100%` forecasted spend.
 2. Keeps expensive idle resources **`not_deployed`**:
    - **No Cloud NAT** (~$1/day avoided; Cloud Run uses Direct VPC Egress `--vpc-egress=private-ranges-only`).
    - **No GKE** clusters.
@@ -28,11 +28,11 @@ Estimated idle cost: **~$0.01–$0.05/day** (Artifact Registry image storage + m
 
 ## 3. Keyless Authentication (Entra ID -> GCP WIF)
 
-`setup_gcp_reader_wif.sh` configures zero-key Workload Identity Federation from the existing Microsoft Entra Reader Service Principal (`bb14a85c-80b7-40a2-8f61-e3b1ec0ee0c4`, SP object ID `1c5c9907-74ee-462f-a2ce-d9a47753b5be`):
+`setup_gcp_reader_wif.sh` configures zero-key Workload Identity Federation from the existing Microsoft Entra Reader Service Principal (`<YOUR_ENTRA_APP_ID>`):
 
-1. Checks `iam.disableServiceAccountKeyCreation` and creates `sa-aispm-reader@arctic-welder-517806-b8.iam.gserviceaccount.com` with **zero user-managed SA keys**.
+1. Checks `iam.disableServiceAccountKeyCreation` and creates `sa-aispm-reader@<YOUR_GCP_PROJECT_ID>.iam.gserviceaccount.com` with **zero user-managed SA keys**.
 2. Binds 16 read-only roles (`cloudasset.viewer`, `aiplatform.viewer`, `discoveryengine.viewer`, `run.viewer`, `cloudfunctions.viewer`, `compute.networkViewer`, `dns.reader`, `logging.viewer`, `monitoring.viewer`, `cloudtrace.viewer`, `serviceusage.serviceUsageViewer`, `iam.securityReviewer`, `serviceusage.apiKeysViewer`, `orgpolicy.policyViewer`, `documentai.viewer`, `artifactregistry.reader`).
-3. Creates Workload Identity Pool `aispm-entra-pool` + OIDC provider `entra-truvan` (`issuer-uri: https://sts.windows.net/070bc441-7fa8-4d55-bbd4-75716393495a/`, `allowed-audiences: api://bb14a85c-80b7-40a2-8f61-e3b1ec0ee0c4`) and grants `roles/iam.workloadIdentityUser` to the Entra SP object ID.
+3. Creates Workload Identity Pool `aispm-entra-pool` + OIDC provider (`issuer-uri: https://sts.windows.net/<YOUR_ENTRA_TENANT_ID>/`, `allowed-audiences: api://<YOUR_ENTRA_APP_ID>`) and grants `roles/iam.workloadIdentityUser` to the Entra SP object ID.
 
 ## 4. Lab Inventory & Security Test Fixtures
 

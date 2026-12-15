@@ -20,15 +20,16 @@ if [[ -f "$ENV_FILE" ]]; then
   set +a
 fi
 
-GCLOUD_CFG="${GCP_GCLOUD_CONFIG:-truvan}"
-GCP_ACCOUNT="${GCP_ACCOUNT:-sreejesh@truvanai.com}"
-PROJECT_ID="${GCP_PROJECT_ID:-arctic-welder-517806-b8}"
-BILLING_ACCOUNT="${GCP_BILLING_ACCOUNT:-0171B4-288E66-EA5CC9}"
+GCLOUD_CFG="${GCP_GCLOUD_CONFIG:-aispm-gcp}"
+GCP_ACCOUNT="${GCP_ACCOUNT:?ERROR: Set GCP_ACCOUNT in .env or environment}"
+PROJECT_ID="${GCP_PROJECT_ID:-${GCP_PROJECT_IDS%%,*}}"
+PROJECT_ID="${PROJECT_ID:?ERROR: Set GCP_PROJECT_ID or GCP_PROJECT_IDS in .env or environment}"
+BILLING_ACCOUNT="${GCP_BILLING_ACCOUNT:-}"
 BUDGET_AMOUNT="${GCP_BUDGET_AMOUNT:-1000INR}"
 REGION="${GCP_REGION:-asia-south1}"
 VERTEX_REGION="${GCP_VERTEX_REGION:-us-central1}"
 DOCAI_REGION="${GCP_DOCAI_REGION:-us}"
-OWNER_LABEL="${GCP_OWNER_LABEL:-sreejesh}"
+OWNER_LABEL="${GCP_OWNER_LABEL:-platform}"
 ENV_LABEL="${GCP_ENV_LABEL:-test}"
 PROJECT_LABEL="${GCP_PROJECT_LABEL:-aispm-demo}"
 REPO_LABEL="${GCP_REPO_LABEL:-cloud-connector}"
@@ -74,9 +75,9 @@ gcmd services enable \
   --quiet
 
 echo "[2/7] COST GUARDRAIL GATE: Creating/verifying GCP Billing Budget ($BUDGET_AMOUNT)..."
-if [[ -n "${GCP_BUDGET_ID:-}" ]] && gcmd billing budgets describe "$GCP_BUDGET_ID" --billing-account="$BILLING_ACCOUNT" >/dev/null 2>&1; then
+if [[ -n "$BILLING_ACCOUNT" ]] && [[ -n "${GCP_BUDGET_ID:-}" ]] && gcmd billing budgets describe "$GCP_BUDGET_ID" --billing-account="$BILLING_ACCOUNT" >/dev/null 2>&1; then
   echo "Verified existing budget: billingAccounts/${BILLING_ACCOUNT}/budgets/${GCP_BUDGET_ID}"
-else
+elif [[ -n "$BILLING_ACCOUNT" ]]; then
   if ! gcmd billing budgets create \
     --billing-account="$BILLING_ACCOUNT" \
     --display-name="aispm-demo-budget" \
@@ -92,6 +93,12 @@ else
       echo "ERROR: Aborting paid resource provisioning until budget exists or GCP_ALLOW_QUOTA_FALLBACK=true." >&2
       exit 1
     fi
+  fi
+else
+  echo "WARNING: GCP_BILLING_ACCOUNT not set; skipping billing budget creation." >&2
+  if [[ "${GCP_ALLOW_QUOTA_FALLBACK:-false}" != "true" ]]; then
+    echo "ERROR: Set GCP_BILLING_ACCOUNT (or GCP_ALLOW_QUOTA_FALLBACK=true) before provisioning." >&2
+    exit 1
   fi
 fi
 
