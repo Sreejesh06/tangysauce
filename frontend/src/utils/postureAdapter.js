@@ -8,7 +8,15 @@ const KIND_LABELS = {
 const RESOURCE_KIND_LABELS = {
   'microsoft.app/containerapps': 'Container App',
   'microsoft.web/sites': 'App Service',
-  'microsoft.cognitiveservices/accounts': 'Azure OpenAI',
+  'microsoft.web/sites/functionapp': 'Function App',
+  'microsoft.cognitiveservices/accounts': 'Cognitive Services',
+  'microsoft.cognitiveservices/accounts/projects': 'Foundry Project',
+  'microsoft.machinelearningservices/workspaces': 'Azure ML Workspace',
+  'microsoft.machinelearningservices/registries': 'Azure ML Registry',
+  'microsoft.apimanagement/service': 'API Management',
+  'microsoft.containerservice/managedclusters': 'AKS Cluster',
+  'microsoft.search/searchservices': 'AI Search',
+  'microsoft.containerregistry/registries': 'Container Registry',
 };
 
 function clampWords(text, maxWords = 16) {
@@ -76,10 +84,19 @@ export function formatKindLabel(kindOrWorkload, maybeWorkload) {
 }
 
 /**
- * Maps an Azure ARM resource type string into a short human-readable service label.
+ * Maps an Azure ARM resource type (and optional service kind) into a short human-readable label.
  */
-export function formatResourceKind(resourceType) {
+export function formatResourceKind(resourceType, serviceKind = '') {
   const normalized = String(resourceType || '').toLowerCase();
+  if (normalized === 'microsoft.cognitiveservices/accounts' && serviceKind) {
+    const kind = String(serviceKind).trim();
+    if (/^openai$/i.test(kind)) return 'Azure OpenAI';
+    if (/^aiservices$/i.test(kind)) return 'Foundry / AI Services';
+    return `Cognitive · ${kind}`;
+  }
+  if (normalized === 'microsoft.web/sites' && /functionapp/i.test(String(serviceKind || ''))) {
+    return 'Function App';
+  }
   return RESOURCE_KIND_LABELS[normalized] || 'Azure Resource';
 }
 
@@ -175,6 +192,17 @@ export function describeWorkloadPlainly(workload) {
     }
     if (workload.local_auth_enabled === true) {
       whyParts.push('ARM reports disableLocalAuth=false, permitting static subscription keys.');
+    }
+    if (workload.is_tag_shadow && Array.isArray(workload.missing_governance_tags) && workload.missing_governance_tags.length > 0) {
+      whyParts.push(
+        `Missing required governance tags (${workload.missing_governance_tags.join(', ')}), flagged as tag-based shadow AI.`
+      );
+    }
+    if (workload.diagnostic_settings_enabled === false) {
+      whyParts.push('Monitor diagnostic settings are not enabled on this resource.');
+    }
+    if (String(workload.policy_compliance_state || '').toLowerCase() === 'noncompliant') {
+      whyParts.push('Azure Policy reports NonCompliant state for this resource.');
     }
     if (whyParts.length === 0 && failing[0]?.evidence) {
       whyParts.push(failing[0].evidence);
@@ -322,8 +350,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   ASI03: {
     whatItChecks:
-      'Checks whether the AI app or model service uses overly broad Azure roles (like Contributor) or static API keys instead of a tightly scoped identity.',
-    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH'],
+      'Checks whether the AI app or model service uses overly broad Azure roles (like Contributor), static API keys, or non-compliant Azure Policy guardrails.',
+    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT'],
   },
   ASI04: {
     whatItChecks:
@@ -357,8 +385,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   ASI10: {
     whatItChecks:
-      'Checks for shadow AI apps calling external model providers outside Azure OpenAI or hiding from monitoring by disabling application telemetry.',
-    preferredRules: ['R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS'],
+      'Checks for shadow AI apps calling external model providers, untagged AI resources lacking owner/agent/repo tags, or services with telemetry/diagnostics disabled.',
+    preferredRules: ['R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS', 'R12-UNTAGGED-SHADOW-AI', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION'],
   },
   LLM01: {
     whatItChecks:
@@ -372,8 +400,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   LLM03: {
     whatItChecks:
-      'Checks whether an AI workload holds excessive agency — combining broad cloud permissions, risky tools, static keys, or unapproved state-changing actions.',
-    preferredRules: ['R4-OVERPRIV-RBAC', 'R3-NO-HITL', 'R2-DANGEROUS-TOOLS', 'R4-LOCAL-KEY-AUTH'],
+      'Checks whether an AI workload holds excessive agency — combining broad cloud permissions, risky tools, static keys, or non-compliant Azure Policy controls.',
+    preferredRules: ['R4-OVERPRIV-RBAC', 'R3-NO-HITL', 'R2-DANGEROUS-TOOLS', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'R12-UNTAGGED-SHADOW-AI'],
   },
   LLM04: {
     whatItChecks:
@@ -387,8 +415,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   LLM06: {
     whatItChecks:
-      'Checks whether missing iteration caps, missing token rate limits, or unlogged shadow calls let a workload consume unbounded LLM quota and budget.',
-    preferredRules: ['R6-RUNAWAY-LOOP', 'R9-DARK-AI-BLINDSPOT'],
+      'Checks whether missing iteration caps, missing token rate limits, disabled Monitor diagnostics, or unlogged shadow calls bypass quota and audit visibility.',
+    preferredRules: ['R6-RUNAWAY-LOOP', 'R9-DARK-AI-BLINDSPOT', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION'],
   },
   LLM07: {
     whatItChecks:
@@ -412,8 +440,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   'AML.T0012': {
     whatItChecks:
-      'MITRE ATLAS technique where attackers abuse over-privileged Managed Identities or static subscription API keys to pivot across AI and data resources.',
-    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH'],
+      'MITRE ATLAS technique where attackers abuse over-privileged Managed Identities, static subscription API keys, or non-compliant policy configurations to pivot across AI resources.',
+    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT'],
   },
   'AML.T0024': {
     whatItChecks:
@@ -427,8 +455,8 @@ const CONTROL_PLAIN_GUIDE = {
   },
   'AML.T0040': {
     whatItChecks:
-      'MITRE ATLAS technique where callers access external shadow inference APIs or static local API key endpoints outside governed Entra ID channels.',
-    preferredRules: ['R8-SHADOW-EGRESS', 'R9-DARK-AI-BLINDSPOT', 'R4-LOCAL-KEY-AUTH'],
+      'MITRE ATLAS technique where callers access external shadow inference APIs, static API key endpoints, untagged AI services, or unmonitored endpoints.',
+    preferredRules: ['R8-SHADOW-EGRESS', 'R9-DARK-AI-BLINDSPOT', 'R4-LOCAL-KEY-AUTH', 'R12-UNTAGGED-SHADOW-AI', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION'],
   },
   'AML.T0048': {
     whatItChecks:
@@ -518,6 +546,14 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
       };
 
     case 'ASI03':
+      if (ruleIds.has('R13-AZURE-POLICY-NONCOMPLIANT') && !workload?.local_auth_enabled && privRoles.length === 0) {
+        return {
+          shortWhy: 'Azure Policy reports NonCompliant state',
+          reason: primaryFinding?.evidence || `Microsoft.PolicyInsights flagged ${name} as NonCompliant against active governance policy assignments.`,
+          remedyExplain:
+            'Inspect the non-compliant policy assignment in Azure Policy (or the Azure Posture tab) and align resource configuration with the assigned policy.',
+        };
+      }
       if (workload?.local_auth_enabled && privRoles.length === 0) {
         return {
           shortWhy: 'Static subscription API keys enabled (disableLocalAuth=false)',
@@ -582,6 +618,30 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
       };
 
     case 'ASI10':
+      if (ruleIds.has('R12-UNTAGGED-SHADOW-AI') && !workload?.network_egress_hosts?.length) {
+        return {
+          shortWhy: 'Untagged shadow AI resource (missing owner/agent/repo tags)',
+          reason: primaryFinding?.evidence || `${name} lacks required ARM governance tags (owner, agent, repo), marking it as an untracked shadow AI deployment.`,
+          remedyExplain:
+            'Apply required owner, agent, and repo tags to the Azure resource and register its ownership in the AI Registry.',
+        };
+      }
+      if (ruleIds.has('R11-NO-DIAGNOSTIC-LOGS') && !workload?.network_egress_hosts?.length) {
+        return {
+          shortWhy: 'Azure Monitor diagnostic settings missing',
+          reason: primaryFinding?.evidence || `${name} has zero Azure Monitor diagnostic settings configured, leaving audit and inference logs uncollected.`,
+          remedyExplain:
+            'Attach a diagnostic setting routing allLogs to your Log Analytics workspace so inference and audit events are recorded.',
+        };
+      }
+      if (ruleIds.has('R14-AML-NO-DATA-COLLECTION') && !workload?.network_egress_hosts?.length) {
+        return {
+          shortWhy: 'Azure ML endpoint missing data collection',
+          reason: primaryFinding?.evidence || `${name} has online endpoint deployments without dataCollector.collections enabled.`,
+          remedyExplain:
+            'Enable deployment data collection on the Azure ML online endpoint to capture inference payloads for drift and safety auditing.',
+        };
+      }
       if (workload?.app_insights_enabled === false) {
         return {
           shortWhy: `App Insights OFF + rogue egress to ${hostList}:443`,
@@ -638,6 +698,22 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
       };
 
     case 'LLM03':
+      if (ruleIds.has('R13-AZURE-POLICY-NONCOMPLIANT') && !workload?.local_auth_enabled && privRoles.length === 0 && tools.length === 0) {
+        return {
+          shortWhy: 'Resource NonCompliant with Azure Policy',
+          reason: primaryFinding?.evidence || `Microsoft.PolicyInsights reported NonCompliant state on ${name}.`,
+          remedyExplain:
+            'Review the non-compliant policy definition in Azure Policy and remediate the flagged resource setting.',
+        };
+      }
+      if (ruleIds.has('R12-UNTAGGED-SHADOW-AI') && !workload?.local_auth_enabled && privRoles.length === 0 && tools.length === 0) {
+        return {
+          shortWhy: 'Untagged AI asset outside governance registry',
+          reason: primaryFinding?.evidence || `${name} is missing owner, agent, and repo ARM tags.`,
+          remedyExplain:
+            'Tag the resource with owner, agent, and repo metadata and link it to its IaC repository.',
+        };
+      }
       if (workload?.local_auth_enabled && privRoles.length === 0 && tools.length === 0) {
         return {
           shortWhy: 'Static API keys widen model access beyond Entra ID roles',
@@ -682,6 +758,22 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
       };
 
     case 'LLM06':
+      if (ruleIds.has('R11-NO-DIAGNOSTIC-LOGS')) {
+        return {
+          shortWhy: 'Azure Monitor diagnostic logging disabled on AI service',
+          reason: primaryFinding?.evidence || `${name} has zero diagnostic settings attached, leaving token metrics and audit logs unrouted.`,
+          remedyExplain:
+            'Create an Azure Monitor diagnostic setting sending allLogs to your Log Analytics workspace.',
+        };
+      }
+      if (ruleIds.has('R14-AML-NO-DATA-COLLECTION')) {
+        return {
+          shortWhy: 'Azure ML endpoint data collection disabled',
+          reason: primaryFinding?.evidence || `${name} has online deployments without dataCollector configured.`,
+          remedyExplain:
+            'Enable data_collector.collections on the Azure ML online deployment.',
+        };
+      }
       if (ruleIds.has('R6-RUNAWAY-LOOP')) {
         return {
           shortWhy: `Unbounded loop generated ${maxSpans || 'excessive'} spans without cap`,
@@ -730,6 +822,14 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
       };
 
     case 'AML.T0012':
+      if (ruleIds.has('R13-AZURE-POLICY-NONCOMPLIANT') && !workload?.local_auth_enabled && privRoles.length === 0) {
+        return {
+          shortWhy: 'Non-compliant Azure Policy configuration on AI asset',
+          reason: primaryFinding?.evidence || `Microsoft.PolicyInsights reported NonCompliant policy state for ${name}.`,
+          remedyExplain:
+            'Audit and remediate the failing Azure Policy assignment on this resource.',
+        };
+      }
       if (workload?.local_auth_enabled && privRoles.length === 0) {
         return {
           shortWhy: 'Valid static API keys bypass per-identity Entra RBAC',
@@ -770,6 +870,30 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
       };
 
     case 'AML.T0040':
+      if (ruleIds.has('R12-UNTAGGED-SHADOW-AI') && !workload?.local_auth_enabled && !workload?.network_egress_hosts?.length) {
+        return {
+          shortWhy: 'Untagged shadow AI service without ownership metadata',
+          reason: primaryFinding?.evidence || `${name} lacks owner, agent, and repo ARM tags.`,
+          remedyExplain:
+            'Apply governance tags (owner, agent, repo) and approve or retire the asset in the AI Registry.',
+        };
+      }
+      if (ruleIds.has('R11-NO-DIAGNOSTIC-LOGS') && !workload?.local_auth_enabled && !workload?.network_egress_hosts?.length) {
+        return {
+          shortWhy: 'AI inference service missing Monitor diagnostic settings',
+          reason: primaryFinding?.evidence || `${name} has no diagnostic settings configured to log inference API calls.`,
+          remedyExplain:
+            'Enable Azure Monitor diagnostic settings to route inference and audit logs to Log Analytics.',
+        };
+      }
+      if (ruleIds.has('R14-AML-NO-DATA-COLLECTION') && !workload?.local_auth_enabled && !workload?.network_egress_hosts?.length) {
+        return {
+          shortWhy: 'AML endpoint inference payloads uncollected',
+          reason: primaryFinding?.evidence || `${name} has deployed endpoints with data collection disabled.`,
+          remedyExplain:
+            'Enable dataCollector.collections on the Azure ML online deployment.',
+        };
+      }
       if (workload?.local_auth_enabled) {
         return {
           shortWhy: 'Model inference API reachable via static local subscription keys',
@@ -911,12 +1035,12 @@ export function evaluateWorkloadControlCell(workload, ctrl) {
   }
 
   if (workload?.workload_kind === 'NATIVE_MODEL_SERVICE') {
-    if (!['ASI03', 'LLM03', 'AML.T0012', 'AML.T0040'].includes(controlId)) {
+    if (!['ASI03', 'ASI10', 'LLM02', 'LLM03', 'LLM06', 'AML.T0012', 'AML.T0040'].includes(controlId)) {
       return {
         status: 'N/A',
         whatItChecks,
-        shortWhy: 'Model endpoint (not an app/agent)',
-        reason: `${workload.name} is the underlying Azure OpenAI model deployment endpoint, evaluated on identity and local API key controls (ASI03, LLM03, AML.T0012, AML.T0040) rather than app-layer agent prompts.`,
+        shortWhy: 'Model / ML service (not an app/agent)',
+        reason: `${workload.name} is an underlying Azure AI / ML model service evaluated on identity, local API key, policy, tagging, and diagnostic logging controls (ASI03, ASI10, LLM02, LLM03, LLM06, AML.T0012, AML.T0040) rather than app-layer agent prompts.`,
         remedyExplain: '',
         remediationCli: '',
         finding: null,

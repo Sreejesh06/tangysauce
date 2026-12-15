@@ -86,6 +86,7 @@ export default function TriageOverview({
   drift = null,
   onOpenXray,
   onOpenBenchmarks,
+  onOpenSurface,
 }) {
   const [scopeFilter, setScopeFilter] = useState('ALL')
 
@@ -196,8 +197,23 @@ export default function TriageOverview({
               {w.name}
             </span>
             <span className="rounded-md border border-white/[0.08] bg-[#2A2A29] px-1.5 py-0.5 text-[10px] font-medium text-[#9B9A97]">
-              {formatResourceKind(w.resource_type)}
+              {formatResourceKind(w.resource_type, w.service_kind)}
             </span>
+            {w.is_tag_shadow && (
+              <span className="rounded-md border border-[#FFA344]/30 bg-[#3F2A1D] px-1.5 py-0.5 text-[10px] font-semibold text-[#FFA344]">
+                Tag Shadow
+              </span>
+            )}
+            {String(w.policy_compliance_state || '').toLowerCase() === 'noncompliant' && (
+              <span className="rounded-md border border-[#FF7369]/30 bg-[#3D2222] px-1.5 py-0.5 text-[10px] font-semibold text-[#FF7369]">
+                Policy NonCompliant
+              </span>
+            )}
+            {w.diagnostic_settings_enabled === false && (
+              <span className="rounded-md border border-[#F2C94C]/30 bg-[#3B2E1D] px-1.5 py-0.5 text-[10px] font-semibold text-[#F2C94C]">
+                No Diagnostics
+              </span>
+            )}
           </div>
 
           <p className="mt-1 max-w-[310px] text-[11.5px] leading-snug text-[#9B9A97]">
@@ -430,6 +446,61 @@ export default function TriageOverview({
           </p>
         </button>
       </div>
+
+      {/* Compact Azure 2.2 Surface Strip linking into Azure Posture view */}
+      {(posture?.foundry_posture ||
+        posture?.aml_posture ||
+        posture?.policy_compliance ||
+        posture?.tag_governance ||
+        posture?.runtime_network_posture) && (
+        <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-[#E6E6E5]">Azure Control &amp; Surface:</span>
+            <button
+              type="button"
+              onClick={() => onOpenSurface?.('foundry')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#9A6DD7]/40 hover:text-[#9A6DD7]"
+            >
+              Foundry: {posture?.foundry_posture?.projects_count ?? 0} proj / {posture?.foundry_posture?.agents_count ?? 0} agents
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenSurface?.('aml')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#529CCA]/40 hover:text-[#529CCA]"
+            >
+              AML: {posture?.aml_posture?.workspaces_count ?? 0} ws / {posture?.aml_posture?.models_count ?? 0} models
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenSurface?.('policy')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#4DAB9A]/40 hover:text-[#4DAB9A]"
+            >
+              Policy: {posture?.policy_compliance?.non_compliant_count ?? 0} non-compliant
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenSurface?.('tags')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#FFA344]/40 hover:text-[#FFA344]"
+            >
+              Tag Shadow: {posture?.tag_governance?.untagged_or_incomplete_count ?? 0}
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenSurface?.('activity')}
+              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#529CCA]/40 hover:text-[#529CCA]"
+            >
+              Activity: {(posture?.activity_feed || []).length}
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenSurface?.('ALL')}
+            className="font-semibold text-[#529CCA] hover:underline"
+          >
+            Inspect Azure Posture →
+          </button>
+        </div>
+      )}
 
       {/* Main Centerpiece: Categorized AI Use Cases — Risky vs. Non-Risky (Safe) Executive Table */}
       <section data-tour="triage-table" className="studio-card overflow-hidden rounded-2xl">

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  Cloud,
   Loader2,
   Lock,
   RefreshCw,
@@ -13,19 +14,24 @@ import { summarizeLogScopes } from './utils/postureAdapter'
 import LandingPage from './components/landing/LandingPage'
 import InteractiveFlowchart from './components/dashboard/InteractiveFlowchart'
 import TriageOverview from './components/dashboard/TriageOverview'
+import RegistryPassportsView from './components/dashboard/RegistryPassportsView'
+import AzureSurfaceView from './components/dashboard/AzureSurfaceView'
 import BenchmarkMatrixView from './components/dashboard/BenchmarkMatrixView'
 import BehaviorXrayView from './components/dashboard/BehaviorXrayView'
 import LiveTrafficDrawer from './components/dashboard/LiveTrafficDrawer'
+import ConnectAzureModal from './components/dashboard/ConnectAzureModal'
 import { CommandPalette, RbacProofModal } from './components/dashboard/CommandPaletteAndModals'
 import GuidedWalkthrough from './components/dashboard/GuidedWalkthrough'
 
-const VALID_TABS = ['overview', 'benchmarks', 'xray', 'topology']
+const VALID_TABS = ['overview', 'registry', 'surface', 'benchmarks', 'xray', 'topology']
 
 const EXEC_TABS = [
   { id: 'overview', step: '1', label: 'Risky vs Safe' },
   { id: 'benchmarks', step: '2', label: 'MITRE & OWASP' },
   { id: 'xray', step: '3', label: 'Agent & Log X-Ray' },
   { id: 'topology', step: '4', label: 'Topology' },
+  { id: 'registry', step: '5', label: 'Registry & Passports' },
+  { id: 'surface', step: '6', label: 'Azure Posture' },
 ]
 
 function readInitialMode() {
@@ -80,7 +86,9 @@ export default function App() {
   const [banner, setBanner] = useState('')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [rbacOpen, setRbacOpen] = useState(false)
+  const [connectOpen, setConnectOpen] = useState(false)
   const [simulateOpen, setSimulateOpen] = useState(false)
+  const [surfaceSection, setSurfaceSection] = useState('ALL')
   const [tourStage, setTourStage] = useState(readInitialTourStage)
   const [tourMode, setTourMode] = useState(readInitialTourMode)
   const [tourStep, setTourStep] = useState(0)
@@ -186,7 +194,7 @@ export default function App() {
         await fetchLivePosture()
         setBanner(
           nextMode === 'demo'
-            ? 'Demo Replay active ($0.00/day · replaying captured Azure uaenorth telemetry).'
+            ? 'Demo Replay active ($0.00/day · replaying captured Azure telemetry).'
             : 'Switched to Live Azure crawl mode.'
         )
       } catch (err) {
@@ -212,7 +220,7 @@ export default function App() {
       fetchDrift()
       setBanner(
         activeMode === 'demo'
-          ? `Demo replay completed from captured Azure uaenorth logs (${data.total_workloads} AI assets, $0.00 cloud cost).`
+          ? `Demo replay completed from captured Azure logs (${data.total_workloads} AI assets, $0.00 cloud cost).`
           : `Live Azure crawl completed (${data.total_workloads} AI assets verified with Reader SP).`
       )
     } catch (err) {
@@ -294,8 +302,15 @@ export default function App() {
 
   const handleCloseOverlays = useCallback(() => {
     setRbacOpen(false)
+    setConnectOpen(false)
     setSimulateOpen(false)
     setPaletteOpen(false)
+  }, [])
+
+  const handleOpenSurface = useCallback((sectionKey = 'ALL') => {
+    setSurfaceSection(sectionKey || 'ALL')
+    setActiveTab('surface')
+    setMode('dashboard')
   }, [])
 
   const handleFocusBenchmarkCell = useCallback((workloadId, controlId) => {
@@ -346,6 +361,7 @@ export default function App() {
         <LandingPage
           posture={posture}
           onEnterStudio={handleEnterStudio}
+          onOpenConnectAzure={() => setConnectOpen(true)}
           onTriggerScan={handleScan}
           scanning={scanning}
         />
@@ -454,7 +470,7 @@ export default function App() {
                 })}
               </nav>
 
-              {/* Right: Mode toggle + Run test cases + Crawl Azure / Replay */}
+              {/* Right: Mode toggle + Connect Azure + Run test cases + Crawl Azure / Replay */}
               <div data-tour="live-actions" className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -473,6 +489,15 @@ export default function App() {
                     }`}
                   />
                   <span>{runtimeMode === 'demo' ? 'Demo Replay · $0/day' : 'Live Azure'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setConnectOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.10] bg-[#252525] px-2.5 py-1.5 text-[11px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.18] hover:bg-[#2F2F2F]"
+                >
+                  <Cloud className="h-3.5 w-3.5 text-[#529CCA]" />
+                  <span>Connect Azure</span>
                 </button>
 
                 <button
@@ -634,6 +659,13 @@ export default function App() {
                   >
                     Retry live crawl
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setConnectOpen(true)}
+                    className="rounded-xl border border-[#529CCA]/35 bg-[#1E3244] px-4 py-2 text-xs font-semibold text-[#529CCA] hover:bg-[#253D52]"
+                  >
+                    Azure Setup Guide
+                  </button>
                 </div>
               </div>
             ) : activeTab === 'overview' ? (
@@ -642,6 +674,21 @@ export default function App() {
                 drift={drift}
                 onOpenXray={(id) => handleOpenXray(id, 'proof')}
                 onOpenBenchmarks={handleOpenBenchmarks}
+                onOpenSurface={handleOpenSurface}
+              />
+            ) : activeTab === 'registry' ? (
+              <RegistryPassportsView
+                posture={posture}
+                selectedId={selectedId}
+                onSelectWorkload={setSelectedId}
+                runtimeMode={runtimeMode}
+              />
+            ) : activeTab === 'surface' ? (
+              <AzureSurfaceView
+                posture={posture}
+                initialSection={surfaceSection}
+                onOpenConnectAzure={() => setConnectOpen(true)}
+                onOpenXray={(id) => handleOpenXray(id, 'proof')}
               />
             ) : activeTab === 'benchmarks' ? (
               <BenchmarkMatrixView
@@ -707,6 +754,7 @@ export default function App() {
         onSelectWorkload={(id) => handleOpenXray(id, 'proof')}
         onOpenBenchmarks={handleOpenBenchmarks}
         onOpenRbacProof={() => setRbacOpen(true)}
+        onOpenConnectAzure={() => setConnectOpen(true)}
         onOpenSimulate={() => setSimulateOpen(true)}
         onStartTour={() => handleStartTour('full', 0)}
         onScan={handleScan}
@@ -716,6 +764,19 @@ export default function App() {
         open={rbacOpen}
         onClose={() => setRbacOpen(false)}
         identity={posture?.identity}
+        foundryPosture={posture?.foundry_posture}
+        onOpenConnectAzure={() => setConnectOpen(true)}
+      />
+
+      <ConnectAzureModal
+        open={connectOpen}
+        onClose={() => setConnectOpen(false)}
+        runtimeMode={runtimeMode}
+        posture={posture}
+        onSwitchMode={handleToggleMode}
+        onRunScan={handleScan}
+        switchingMode={switchingMode}
+        scanning={scanning}
       />
 
       <GuidedWalkthrough
@@ -732,7 +793,7 @@ export default function App() {
         xraySubTab={xraySubTab}
         rbacOpen={rbacOpen}
         simulateOpen={simulateOpen}
-        overlaySuppressed={rbacOpen || simulateOpen || paletteOpen}
+        overlaySuppressed={rbacOpen || connectOpen || simulateOpen || paletteOpen}
         scanning={scanning}
         onNavigateTab={(tab) => handleEnterStudio(tab)}
         onOpenXray={handleOpenXray}

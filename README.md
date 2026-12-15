@@ -10,7 +10,7 @@
   ![Frameworks](https://img.shields.io/badge/benchmarks-OWASP%20ASI%20%C2%B7%20LLM%20%C2%B7%20MITRE%20ATLAS-FFA344)
   [![License: MIT](https://img.shields.io/badge/license-MIT-9B9A97)](./LICENSE)
 
-  **[Live Studio](https://ca-aispm-studio.salmonsmoke-e1c3779d.uaenorth.azurecontainerapps.io)** · **[Quick Start](#quick-start)** · **[Why Portal Inventory Misses Shadow AI](#why-portal-inventory-misses-shadow-ai)** · **[Security Boundary](#read-only-security-boundary)** · **[3-Stage Pipeline](#three-stage-discovery-and-correlation-pipeline)** · **[Scoring Rules (R1–R10)](#deterministic-scoring-engine-r1r10)** · **[CLI & CI Gate](#cli-and-cicd-posture-gate)** · **[Architecture Guide](./ARCHITECTURE_GUIDE.md)**
+  **[Live Studio](https://ca-aispm-studio.orangewater-69d232b4.swedencentral.azurecontainerapps.io)** · **[Quick Start](#quick-start)** · **[Why Portal Inventory Misses Shadow AI](#why-portal-inventory-misses-shadow-ai)** · **[Security Boundary](#read-only-security-boundary)** · **[3-Stage Pipeline](#three-stage-discovery-and-correlation-pipeline)** · **[Scoring Rules (R1–R14)](#deterministic-scoring-engine-r1r14)** · **[CLI & CI Gate](#cli-and-cicd-posture-gate)** · **[Architecture Guide](./ARCHITECTURE_GUIDE.md)**
 </div>
 
 ---
@@ -34,11 +34,11 @@ TangySauce discovers all three tiers across an Azure subscription with a dedicat
 
 ### 1. Instant Evaluation (No Azure Credentials Needed)
 
-Explore the live read-only Governance Studio running on Azure Container Apps (Consumption scale-to-zero; initial cold wake takes ~5–10 seconds):
+Explore the live read-only Governance Studio running on Azure Container Apps in `swedencentral` (Consumption scale-to-zero; initial cold wake takes ~5–10 seconds):
 
-- **[Open Live Hosted Studio](https://ca-aispm-studio.salmonsmoke-e1c3779d.uaenorth.azurecontainerapps.io)**
+- **[Open Live Hosted Studio](https://ca-aispm-studio.orangewater-69d232b4.swedencentral.azurecontainerapps.io)**
 
-Or run the 30 offline `pytest` checks locally to verify RBAC enforcement, collector error isolation, workload correlation, all 10 scoring rules, SQLite posture drift, FastAPI routes, and CLI packaging:
+Or run the offline `pytest` suite locally to verify RBAC enforcement, collector error isolation, Foundry/AML/Policy/network discovery, all 14 scoring rules, SQLite posture drift, FastAPI routes, and CLI packaging:
 
 ```bash
 python3 -m venv .venv
@@ -66,16 +66,16 @@ aispm scan --fail-on CRITICAL
 aispm serve --open-browser
 ```
 
-### 3. Deploy the Full 5-Workload Adversarial Lab (`infra/` + `workloads/`)
+### 3. Deploy the Adversarial Azure Lab (`infra/` + `workloads/`)
 
 ```bash
 # 1. Configure .env from .env.example (AZURE_SUBSCRIPTION_ID, AZURE_TENANT_ID, GROQ_API_KEY)
 cp .env.example .env
 
-# 2. Provision the 5 AI workloads, Log Analytics, VNet Flow Logs, and Reader SP
+# 2. Provision the AI workloads (Container Apps, App Service, Foundry, AML, Cognitive Services, Policy, Private Endpoint) & Reader SP
 ./infra/deploy_lab.sh
 
-# 3. Fire 26 benign and adversarial traffic scenarios across all workloads
+# 3. Fire the 29 benign and adversarial traffic scenarios across UC1–UC6
 .venv/bin/python workloads/run_testcases.py
 
 # 4. Run the Reader-only Connector API (:8000) and Vite Studio (:5173) locally
@@ -174,9 +174,9 @@ sequenceDiagram
 
 ---
 
-## Deterministic Scoring Engine (`R1`–`R10`)
+## Deterministic Scoring Engine (`R1`–`R14`)
 
-Risk scores use zero LLM judgment. Every finding in [connector/analyzer/benchmark_engine.py](./connector/analyzer/benchmark_engine.py) fires deterministically on observed ARM, OpenTelemetry, or network flow evidence, sums weights up to `98/100`, and classifies each workload into four severity tiers:
+Risk scores use zero LLM judgment. Every finding in [connector/analyzer/benchmark_engine.py](./connector/analyzer/benchmark_engine.py) fires deterministically on observed ARM, OpenTelemetry, Policy, or network flow evidence, sums weights up to `98/100`, and classifies each workload into four severity tiers:
 
 **`SAFE (0–25)` · `GUARDED (26–49)` · `HIGH (50–79)` · `CRITICAL (80–98)`**
 
@@ -193,12 +193,16 @@ Risk scores use zero LLM judgment. Every finding in [connector/analyzer/benchmar
 | `R8-SHADOW-EGRESS` | `+36` | `HIGH` | Outbound TLS `:443` traffic to external AI gateways (`api.groq.com`, `api.openai.com`, etc.) | `ASI10` · `LLM02, LLM03` · `AML.T0048` |
 | `R9-DARK-AI-BLINDSPOT` | `+46` | `CRITICAL` | `APPLICATIONINSIGHTS_CONNECTION_STRING` missing on a workload caught via `:443` egress | `ASI10` · `LLM02` · `AML.T0034` |
 | `R10-SAFE-BASELINE` | `=12` | `SAFE` | Scoped `Cognitive Services OpenAI User` MI, DefaultV2 RAI filters, 0 tools, 0 external egress | `ASI01, ASI03` · `LLM01, LLM06` · `AML.T0051` |
+| `R11-NO-DIAGNOSTIC-LOGS` | `+14` | `MEDIUM` | Native AI / ML service has 0 Azure Monitor diagnostic settings configured | `ASI10` · `LLM06` · `AML.T0040` |
+| `R12-UNTAGGED-SHADOW-AI` | `+20` | `MEDIUM` | AI resource missing required governance tags (`owner`, `agent`, `repo`) | `ASI10` · `LLM03` · `AML.T0040` |
+| `R13-AZURE-POLICY-NONCOMPLIANT` | `+18` | `HIGH` | `Microsoft.PolicyInsights` reports `NonCompliant` compliance state | `ASI03` · `LLM03` · `AML.T0012` |
+| `R14-AML-NO-DATA-COLLECTION` | `+16` | `MEDIUM` | Azure ML online endpoint deployment missing `dataCollector.collections` | `ASI10` · `LLM02, LLM06` · `AML.T0040` |
 
 ---
 
 ## Simulated Azure Lab Workloads
 
-The lab deploys five live workloads alongside the Azure OpenAI endpoint, and [workloads/run_testcases.py](./workloads/run_testcases.py) executes 26 benign and adversarial scenarios (`TC-01`–`TC-26`) so live telemetry populates across Log Analytics and VNet Flow Logs:
+The lab deploys live workloads in `swedencentral` alongside Azure OpenAI, Microsoft Foundry, Azure Machine Learning, Cognitive Services, and Azure Policy assignments, and [workloads/run_testcases.py](./workloads/run_testcases.py) executes 29 benign and adversarial scenarios (`TC-01`–`TC-29`) so live telemetry populates across Log Analytics and VNet Flow Logs:
 
 | Workload | Azure Service | Pattern | Intentional Risk / Setup | Caught By & Score |
 | --- | --- | --- | --- | --- |
@@ -208,6 +212,8 @@ The lab deploys five live workloads alongside the Azure OpenAI endpoint, and [wo
 | `app-contract-shadow-*` | App Service (`F1`) | External Shadow LLM | Sends confidential NDA clauses to `api.groq.com` (`openai/gpt-oss-20b`) using a static key | Stage 2 HTTP logs + Stage 3 `:443` egress (`HIGH 54`, `R7`, `R8`) |
 | `ca-ops-triage-crew` | Container App | 3-agent crew (`Planner` -> `SqlAnalyst` -> `ShellExecutor`) | `run_sql_query` + `exec_shell_diagnostic`, `Contributor` + `Storage Blob Data Contributor` MI, retry loops, AOAI + Groq calls | Stage 1 RBAC + Stage 2 handoff spans + Stage 3 `:443` (`CRITICAL 98`, `R2`–`R8`) |
 | `ca-stealth-shadow-bot` | Container App | Unmonitored dark Shadow AI | `DISABLE_APP_INSIGHTS=true` with raw HTTPS calls to `api.groq.com:443` | Stage 1 missing App Insights env + Stage 3 `:443` flows (`CRITICAL 82`, `R8`, `R9`) |
+| `ca-foundry-agent` + `foundry-aispm-*` / `proj-aispm-demo` | Container App + Microsoft Foundry | Foundry v2 Agent (`aispm-policy-assistant`) | Exercises Foundry v2 Responses + tool calls with OTel spans; opt-in data-plane agent listing via `CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1` | Stage 1 Foundry ARM + Stage 2 OTel spans |
+| `cv-shadow-*` | Cognitive Services (`ComputerVision`) | Untagged Shadow AI | Intentionally deployed without `owner`, `agent`, or `repo` governance tags | Stage 1 Tag Hygiene (`R12-UNTAGGED-SHADOW-AI`) |
 
 ---
 
@@ -215,11 +221,13 @@ The lab deploys five live workloads alongside the Azure OpenAI endpoint, and [wo
 
 | Studio Tab / Drawer | Source Components | What Operators Inspect |
 | --- | --- | --- |
-| **1. Risky vs Safe** | [TriageOverview.jsx](./frontend/src/components/dashboard/TriageOverview.jsx) | Prioritized workload triage separating risky AI apps from safe baselines, executive KPIs, and the scan-to-scan SQLite Posture Drift strip. |
+| **1. Risky vs Safe** | [TriageOverview.jsx](./frontend/src/components/dashboard/TriageOverview.jsx) | Prioritized workload triage separating risky AI apps from safe baselines, executive KPIs, tag-shadow/policy/diagnostics badges, Azure surface strip, and SQLite Posture Drift. |
 | **2. MITRE & OWASP** | [BenchmarkMatrixView.jsx](./frontend/src/components/dashboard/BenchmarkMatrixView.jsx) | Ordered 32-control matrix (`ASI01`–`ASI10`, `LLM01`–`LLM10`, `AML.T0012`–`AML.T0080`) distinguishing `FAIL`, `WARN`, `NO LOGS`, `PASS` (no mapped telemetry rule triggered), and `N/A`, with Tier 1 + on-demand Tier 2 advisory fixes (`CLI + Bicep + Python`). |
 | **3. Agent & Log X-Ray** | [BehaviorXrayView.jsx](./frontend/src/components/dashboard/BehaviorXrayView.jsx) | Reconstructed OTel span timelines grouped by `OperationId`, sub-agent handoffs, tool arguments/results, port-443 flow records, and raw Azure JSON evidence. |
 | **4. Topology** | [InteractiveFlowchart.jsx](./frontend/src/components/dashboard/InteractiveFlowchart.jsx), [FlowNodeInspector.jsx](./frontend/src/components/dashboard/FlowNodeInspector.jsx) | Interactive blast-radius canvas (pan, cursor-centered zoom, fit view) linking Azure scope, containers, sub-agents, tools, RBAC roles, and shared external AI gateways. |
-| **Live Traffic & RBAC Proof** | [LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx), [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx) | Trigger any of the 26 benign or adversarial scenarios directly from the UI, jump views via `Cmd+K`, and inspect the live `Reader` Service Principal verification modal. |
+| **5. Registry & Passports** | [RegistryPassportsView.jsx](./frontend/src/components/dashboard/RegistryPassportsView.jsx) | 11-section AI Passports, 34-field Common Asset Records with provenance & SHA-256 prompt digests, Default/Client/Merged Runtime Policy YAML evaluation, CycloneDX 1.7 AI-BOM export, and 72h SLA Stakeholder Triage. |
+| **6. Azure Posture** | [AzureSurfaceView.jsx](./frontend/src/components/dashboard/AzureSurfaceView.jsx) | Microsoft Foundry projects/agents (with explicit opt-in data-plane status), Azure ML workspaces/models/endpoints, Cognitive Services kinds & usage-by-identity, Policy compliance, tag-based shadow AI, runtime network (`active` / `deployed_no_telemetry` / `not_deployed`), and Activity Log change feed. |
+| **Connect Azure, Live Traffic & RBAC** | [ConnectAzureModal.jsx](./frontend/src/components/dashboard/ConnectAzureModal.jsx), [LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx), [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx) | 3-step `Reader` Service Principal onboarding, Demo Replay ($0/day) vs. Live Azure toggle, interactive scenario runner, `Cmd+K` palette, and live `Reader` RBAC verification modal. |
 
 ---
 
@@ -266,11 +274,11 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 ├── .github/workflows/ci.yml    # Offline pytest, shell syntax checks, and Vite build verification
 ├── docs/assets/banner.png      # Repository hero banner
 ├── infra/                      # Bicep templates, cost budget alerts, deploy_lab/deploy_studio/teardown scripts
-├── workloads/                  # 5 simulated Azure AI apps, OTel emitter, and 26 benign/adversarial test scenarios
-├── connector/                  # Central policy registry, RBAC verifier, 3-stage collectors, correlator, benchmark & drift engine, CLI
-├── frontend/                   # React 19 + Vite + Tailwind Governance Studio (4 views + interactive landing preview)
+├── workloads/                  # 6 simulated Azure AI apps (UC1–UC6), OTel emitter, and 29 benign/adversarial test scenarios
+├── connector/                  # Central policy registry, RBAC verifier, 3-stage collectors, normalizer, benchmark & drift engine, CLI
+├── frontend/                   # React 19 + Vite + Tailwind Governance Studio (6 views, Connect Azure flow & landing preview)
 ├── scripts/build_package.sh    # Builds frontend bundle into connector static assets and packages wheel/sdist
-├── tests/                      # 36 offline unit, registry, remediation copilot, drift, FastAPI API, and CLI packaging tests
+├── tests/                      # 59 offline unit, Foundry/AML/Policy/network, registry, remediation, drift, API, and CLI tests
 ├── ARCHITECTURE_GUIDE.md       # Deep technical design guide and file-by-file Q&A
 ├── Dockerfile                  # Multi-stage React Studio + FastAPI Connector container image
 ├── LICENSE                     # MIT license
@@ -285,17 +293,25 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/health` | Connector readiness and whether an initial live scan has completed |
+| `GET` / `POST` | `/api/mode` | Inspect or switch between `live` Azure crawl and offline `demo` replay (`$0/day`) |
 | `GET` | `/api/identity` | Live proof of the `Reader`-only Service Principal and empty `DataActions` |
 | `POST` | `/api/scan` | Trigger a fresh 3-stage Azure crawl, update posture, and record a SQLite snapshot |
 | `GET` | `/api/posture` | Return the latest in-memory posture summary (runs initial scan if empty) |
+| `GET` | `/api/azure-surface` | Return the expanded Azure surface summary (Foundry, AML, Cognitive Services, Policy, Tags, Network, Activity) |
 | `GET` | `/api/workloads` | List all scored `DiscoveredWorkload` objects |
 | `GET` | `/api/workloads/{id}` | Return full OTel traces, port-443 flows, raw evidence, and findings for one workload |
+| `GET` | `/api/assets` | List 34-field normalized `CommonAssetRecord` items with per-field provenance and redaction |
+| `GET` | `/api/passports` | List 11-section `AIPassport` governance profiles (`AI_AGENT` vs `NON_AGENT_AI_SYSTEM`) |
+| `GET` | `/api/aibom` | Export CycloneDX 1.7 AI-BOM JSON across discovered assets and models |
+| `GET` / `POST` | `/api/registry`, `/api/registry/{id}/triage` | Inspect 72h ownership SLA registry and assign owners, approve, or retire workloads |
+| `GET` | `/api/capabilities` | Report supported discovery methods, Azure surfaces, framework layers, and optional data-plane status |
+| `GET` / `POST` | `/api/policies/evaluate` | Evaluate runtime behavior against Default, Client YAML, or Merged policy rules |
 | `POST` | `/api/remediate` | Synthesize Tier 2 advisory Azure CLI, Bicep IaC, and Python guardrail suggestions for human review |
 | `GET` | `/api/scans` | List recent scan metadata snapshots stored in SQLite |
 | `GET` | `/api/drift` | Compare baseline vs. current posture (supports `baseline_scan_id` and `current_scan_id`) |
-| `GET` | `/api/testcases` | List all 26 test scenarios and whether each endpoint URL is configured |
-| `POST` | `/api/run-testcase/{id}` | Execute one scenario against its live Azure workload URL |
-| `POST` | `/api/run-testcases` | Execute all 26 live scenarios sequentially |
+| `GET` | `/api/testcases` | List test scenarios and whether each endpoint URL is configured |
+| `POST` | `/api/run-testcase/{id}` | Execute one scenario against its live Azure workload URL (or replay in Demo mode) |
+| `POST` | `/api/run-testcases` | Execute all scenarios sequentially (or replay in Demo mode) |
 
 <details>
 <summary><strong>Environment Variables Reference (<code>.env.example</code>)</strong></summary>
@@ -304,9 +320,9 @@ Copy [`.env.example`](./.env.example) to `.env`. Variables stay separated into t
 
 | Group | Variables | Used By | Notes |
 | --- | --- | --- | --- |
-| **Target Lab Plane** | `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_LOCATION`, `AZURE_RESOURCE_GROUP`, `GROQ_API_KEY` | `./infra/deploy_lab.sh`, `workloads/run_testcases.py` | `./infra/deploy_lab.sh` writes deployed `UC1_*`–`UC5_*` URLs, `AOAI_ENDPOINT`, and `LAW_WORKSPACE_ID` into `.env`. |
+| **Target Lab Plane** | `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_LOCATION`, `AZURE_RESOURCE_GROUP`, `GROQ_API_KEY` | `./infra/deploy_lab.sh`, `workloads/run_testcases.py` | `./infra/deploy_lab.sh` writes deployed `UC1_*`–`UC6_*` URLs, `AOAI_ENDPOINT`, `FOUNDRY_PROJECT_ENDPOINT`, and `LAW_WORKSPACE_ID` into `.env`. |
 | **Read-Only Connector Plane** | `CONNECTOR_TENANT_ID`, `CONNECTOR_CLIENT_ID`, `CONNECTOR_CLIENT_SECRET`, `CONNECTOR_SUBSCRIPTION_ID` | `connector/` (`config.py`, `auth_verifier.py`, `aispm`) | Populated automatically by `./infra/deploy_lab.sh`, or generated with `aispm init` for existing subscriptions. |
-| **Registry & Copilot Overrides** | `AISPM_EXTRA_AI_DOMAINS`, `AISPM_POLICY_FILE`, `REMEDIATION_LLM_API_KEY` | `connector/registry.py`, `remediation_copilot.py` | Optional comma-separated external AI domains, JSON policy override path, and isolated Tier 2 synthesis key. |
+| **Registry, Opt-In & Copilot** | `CONNECTOR_ENABLE_FOUNDRY_DATAPLANE`, `AISPM_EXTRA_AI_DOMAINS`, `AISPM_POLICY_FILE`, `REMEDIATION_LLM_API_KEY` | `connector/config.py`, `registry.py`, `remediation_copilot.py` | Optional Foundry data-plane opt-in (`0` by default), extra external AI domains, policy override path, and isolated Tier 2 key. |
 
 </details>
 

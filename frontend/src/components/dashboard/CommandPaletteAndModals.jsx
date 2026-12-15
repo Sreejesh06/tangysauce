@@ -12,6 +12,7 @@ export function CommandPalette({
   onSelectWorkload,
   onOpenBenchmarks,
   onOpenRbacProof,
+  onOpenConnectAzure,
   onOpenSimulate,
   onStartTour,
   onScan,
@@ -60,6 +61,20 @@ export function CommandPalette({
         run: () => onNavigateTab('topology'),
       },
       {
+        id: 'view-registry',
+        group: 'Views',
+        title: '5. Registry & Passports',
+        subtitle: '11-section AI Passports, Common Asset Records, Policy-as-Code & CycloneDX AI-BOM',
+        run: () => onNavigateTab('registry'),
+      },
+      {
+        id: 'view-surface',
+        group: 'Views',
+        title: '6. Azure Posture & Surface',
+        subtitle: 'Foundry projects, Azure ML, Cognitive kinds, Policy compliance, Tag Shadow AI & Activity feed',
+        run: () => onNavigateTab('surface'),
+      },
+      {
         id: 'view-cover',
         group: 'Views',
         title: 'Overview cover',
@@ -78,6 +93,17 @@ export function CommandPalette({
               subtitle:
                 'Self-guided 8-stop walkthrough of RBAC scope, OTel spans, stealth VNet flows & OWASP/MITRE fixes',
               run: () => onStartTour(),
+            },
+          ]
+        : []),
+      ...(onOpenConnectAzure
+        ? [
+            {
+              id: 'act-connect-azure',
+              group: 'Actions',
+              title: 'Connect your Azure subscription',
+              subtitle: '3-step Reader-only Service Principal setup & live vs Demo Replay toggle',
+              run: () => onOpenConnectAzure(),
             },
           ]
         : []),
@@ -149,6 +175,7 @@ export function CommandPalette({
     onSelectWorkload,
     onOpenBenchmarks,
     onOpenRbacProof,
+    onOpenConnectAzure,
     onOpenSimulate,
     onStartTour,
     onScan,
@@ -269,7 +296,13 @@ export function CommandPalette({
   )
 }
 
-export function RbacProofModal({ open, onClose, identity }) {
+export function RbacProofModal({
+  open,
+  onClose,
+  identity,
+  foundryPosture = null,
+  onOpenConnectAzure,
+}) {
   useEffect(() => {
     if (!open) return
     const onKey = (e) => {
@@ -393,9 +426,33 @@ export function RbacProofModal({ open, onClose, identity }) {
             {idInfo.control_vs_data_plane_note ||
               'Verified: Reader role grants control-plane */read with DataActions=[] — zero write or storage-blob access.'}
           </div>
+
+          {foundryPosture && (
+            <div className="rounded-xl border border-[#529CCA]/22 bg-[#1B252E] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
+              <span className="font-semibold text-[#529CCA]">Foundry Data-Plane Opt-In:</span>{' '}
+              {foundryPosture.dataplane_opt_in_enabled
+                ? `Enabled via ${foundryPosture.dataplane_env_var || 'CONNECTOR_ENABLE_FOUNDRY_DATAPLANE'}=1.`
+                : foundryPosture.rbac_tradeoff_note ||
+                  'Disabled by default to preserve DataActions=[]. Set CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1 with Azure AI User role to list Foundry agents.'}
+            </div>
+          )}
         </div>
 
-        <div className="mt-4 flex justify-end">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          {onOpenConnectAzure ? (
+            <button
+              type="button"
+              onClick={() => {
+                onClose()
+                onOpenConnectAzure()
+              }}
+              className="rounded-xl border border-white/[0.12] bg-[#252525] px-3.5 py-2 text-xs font-semibold text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              Connect your Azure subscription →
+            </button>
+          ) : (
+            <span />
+          )}
           <button
             type="button"
             onClick={onClose}

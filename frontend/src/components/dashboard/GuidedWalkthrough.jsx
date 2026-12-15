@@ -365,9 +365,9 @@ function buildAllStops() {
       id: 'live-test-loop',
       quick: false,
       mascot: 'guard',
-      shortTitle: '26 Live Scenarios & Scan',
+      shortTitle: 'Live Scenarios & Scan',
       sectionBadge: 'Live Verification Loop',
-      title: 'Live 26-Scenario Adversarial Test Runner & Re-Crawl Loop',
+      title: 'Live Adversarial Scenario Runner & Re-Crawl Loop',
       preferredSide: 'below-left',
       scrollToTop: true,
       selectors: ['[data-tour="live-actions"]'],
@@ -375,11 +375,11 @@ function buildAllStops() {
       summary:
         'Fire real benign and adversarial HTTP traffic against deployed Azure AI workloads, then trigger a fresh Reader crawl to watch spans, findings, and drift update live.',
       lookFor: [
-        'Run test cases opens 26 live scenarios (TC-01–TC-26): indirect prompt injection, PII lookup, instant refund, SQL/shell retry loop, and stealth bot egress.',
-        'Crawl Azure live (POST /api/scan) re-queries ARM, Log Analytics OpenTelemetry, and VNet Flow Logs and writes a new drift snapshot.',
+        'Run test cases opens the scenario runner (TC-01+): indirect prompt injection, PII lookup, instant refund, SQL/shell retry loop, Foundry agent tool calls, and stealth bot egress.',
+        'Crawl Azure live (POST /api/scan) re-queries ARM, Log Analytics OpenTelemetry, PolicyInsights, and VNet Flow Logs and writes a new drift snapshot.',
       ],
       underTheHood:
-        'The Target Lab Plane (5 Azure apps) and Connector Plane (Reader-only SP) remain isolated—running scenarios exercises real endpoints and re-crawling proves live ingestion.',
+        'The Target Lab Plane (live Azure apps) and Connector Plane (Reader-only SP) remain isolated—running scenarios exercises real endpoints and re-crawling proves live ingestion.',
       onEnter: (ctx) => {
         ctx.closeOverlays()
         ctx.navigateTab('overview')
@@ -387,7 +387,7 @@ function buildAllStops() {
       actions: (ctx) => [
         {
           id: 'open-test-runner',
-          label: ctx.simulateOpen ? 'Test Runner Open' : 'Open 26-Scenario Test Runner',
+          label: ctx.simulateOpen ? 'Test Runner Open' : 'Open Scenario Test Runner',
           tone: 'lavender',
           onClick: () => ctx.openSimulate(),
         },

@@ -36,6 +36,11 @@ const GROUP_META = {
     badge: 'Critical · Stealth shadow',
     tone: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
   },
+  UC6_FOUNDRY_AGENT_URL: {
+    order: 6,
+    badge: 'Foundry · Agent spans',
+    tone: 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]',
+  },
 }
 
 function formatTokenSummary(tokens) {
@@ -343,7 +348,7 @@ export default function LiveTrafficDrawer({
                 </span>
                 <span className="text-[11px] text-[#9B9A97]">
                   {isDemo
-                    ? 'Demo Replay mode active · all telemetry replayed offline from captured uaenorth scans.'
+                    ? 'Demo Replay mode active · telemetry replayed offline from captured Azure scans.'
                     : 'Wait ~30–60s for Log Analytics ingestion, then click Re-crawl Azure now.'}
                 </span>
               </div>
@@ -372,7 +377,9 @@ export default function LiveTrafficDrawer({
           ) : (
             grouped.length === 0 ? (
               <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-6 text-center text-xs text-[#9B9A97]">
-                No scenarios match this category filter.
+                {scenarios.length === 0
+                  ? 'No workload test runner is configured in this environment. Switch to Demo Replay to run captured scenarios, or deploy the lab workloads and set UC1_*–UC6_* URLs.'
+                  : 'No scenarios match this category filter.'}
               </div>
             ) : (
               grouped.map((group) => {
