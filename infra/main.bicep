@@ -58,6 +58,22 @@ param enableApimGateway bool = true
 @description('APIM publisher email')
 param apimPublisherEmail string = 'platform@example.com'
 
+@description('Deploy optional Azure Database for PostgreSQL Flexible Server (Standard_B1ms)')
+param enablePostgres bool = false
+
+@description('Region for optional PostgreSQL Flexible Server (defaults to main location)')
+param postgresLocation string = location
+
+@description('PostgreSQL Flexible Server administrator login')
+param postgresAdminUser string = 'aispmadmin'
+
+@secure()
+@description('PostgreSQL Flexible Server administrator password (required when enablePostgres is true)')
+param postgresAdminPassword string = ''
+
+@description('PostgreSQL database name')
+param postgresDbName string = 'aispm_saas'
+
 @description('Governance tag: project')
 param projectTag string = 'aispm-demo'
 
@@ -1176,6 +1192,65 @@ resource apimDiagSettings 'Microsoft.Insights/diagnosticSettings@2021-05-01-prev
   }
 }
 
+// 15. Optional Azure Database for PostgreSQL Flexible Server (Standard_B1ms Burstable, 32 GB, PG 16)
+resource postgresServer 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = if (enablePostgres) {
+  name: 'pg-aispm-${suffix}'
+  location: postgresLocation
+  tags: baseTags
+  sku: {
+    name: 'Standard_B1ms'
+    tier: 'Burstable'
+  }
+  properties: {
+    version: '16'
+    administratorLogin: postgresAdminUser
+    administratorLoginPassword: postgresAdminPassword
+    storage: {
+      storageSizeGB: 32
+    }
+    backup: {
+      backupRetentionDays: 7
+      geoRedundantBackup: 'Disabled'
+    }
+    highAvailability: {
+      mode: 'Disabled'
+    }
+  }
+}
+
+resource postgresDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2024-08-01' = if (enablePostgres) {
+  parent: postgresServer
+  name: postgresDbName
+  properties: {
+    charset: 'UTF8'
+    collation: 'en_US.utf8'
+  }
+}
+
+resource postgresFirewallAzure 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2024-08-01' = if (enablePostgres) {
+  parent: postgresServer
+  name: 'AllowAzureServices'
+  dependsOn: [
+    postgresDatabase
+  ]
+  properties: {
+    startIpAddress: '0.0.0.0'
+    endIpAddress: '0.0.0.0'
+  }
+}
+
+resource postgresSecureTransport 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2024-08-01' = if (enablePostgres) {
+  parent: postgresServer
+  name: 'require_secure_transport'
+  dependsOn: [
+    postgresFirewallAzure
+  ]
+  properties: {
+    value: 'ON'
+    source: 'user-override'
+  }
+}
+
 output aoaiEndpoint string = aoai.properties.endpoint
 output aoaiAccountId string = aoai.id
 output foundryAccountId string = foundry.id
@@ -1200,3 +1275,5 @@ output functionAppUrl string = enableFunctionApp ? 'https://${funcApp!.propertie
 output functionAppName string = enableFunctionApp ? funcApp!.name : ''
 output apimGatewayUrl string = enableApimGateway ? apim!.properties.gatewayUrl : ''
 output apimServiceName string = enableApimGateway ? apim!.name : ''
+output postgresServerFqdn string = enablePostgres ? postgresServer!.properties.fullyQualifiedDomainName : ''
+output postgresDbName string = enablePostgres ? postgresDbName : ''

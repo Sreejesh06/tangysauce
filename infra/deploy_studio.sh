@@ -96,6 +96,10 @@ if [[ -n "$COPILOT_KEY" ]]; then
   SECRET_ARGS+=("remediation-llm-key=${COPILOT_KEY}")
   ENV_ARGS+=("REMEDIATION_LLM_API_KEY=secretref:remediation-llm-key")
 fi
+if [[ -n "${DATABASE_URL:-}" ]]; then
+  SECRET_ARGS+=("database-url=${DATABASE_URL}")
+  ENV_ARGS+=("DATABASE_URL=secretref:database-url")
+fi
 
 echo "[3/3] Deploying Container App ($APP_NAME) into $CAE_NAME (scale-to-zero Consumption)..."
 if az containerapp show --name "$APP_NAME" --resource-group "$RG" -o none 2>/dev/null; then
