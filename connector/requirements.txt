@@ -11,3 +11,4 @@ httpx==0.28.1
 six==1.17.0
 pytest==8.3.4
 google-auth>=2.35.0
+psycopg[binary]>=3.2.0

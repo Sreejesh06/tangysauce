@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +21,7 @@ from pydantic import BaseModel
 
 import registry
 from config import DEFAULT_DATA_DIR, ROOT_DIR
+from db import StorageBackend, adapt_sql, is_postgres_url, open_db_connection, resolve_database_url
 from models import DiscoveredWorkload, PostureSummary
 
 DEFAULT_REGISTRY_DB_FILE = DEFAULT_DATA_DIR / "ai_registry.sqlite3"
@@ -284,20 +284,37 @@ def _default_validation(w: DiscoveredWorkload, iac_matched: bool) -> tuple[Liter
 
 
 class AIRegistryStore:
-    """SQLite-backed Step-2 IaC validation and 72-hour SLA AI registry store."""
+    """PostgreSQL / SQLite-backed Step-2 IaC validation and 72-hour SLA AI registry store."""
 
-    def __init__(self, db_path: Path | None = None, sla_hours: int = DEFAULT_SLA_HOURS) -> None:
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        sla_hours: int = DEFAULT_SLA_HOURS,
+        *,
+        database_url: str | None = None,
+    ) -> None:
+        if database_url is not None:
+            resolved_url = str(database_url).strip()
+        elif db_path is not None:
+            resolved_url = ""
+        else:
+            resolved_url = resolve_database_url()
+
+        self.backend: StorageBackend = "postgresql" if is_postgres_url(resolved_url) else "sqlite"
+        self.database_url: str = resolved_url if self.backend == "postgresql" else ""
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_REGISTRY_DB_FILE
         self.sla_hours = max(1, int(sla_hours))
         self._lock = threading.RLock()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.backend == "sqlite":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 10000")
-        return conn
+    def _connect(self) -> Any:
+        return open_db_connection(
+            self.backend,
+            database_url=self.database_url,
+            db_path=self.db_path,
+        )
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -339,7 +356,7 @@ class AIRegistryStore:
         hours_unassigned = round(max(0.0, (ref_now - first_dt).total_seconds() / 3600.0), 2)
         return hours_unassigned, hours_unassigned >= sla_hours
 
-    def _row_to_record(self, row: sqlite3.Row, ref_now: datetime) -> RegistryRecord:
+    def _row_to_record(self, row: Any, ref_now: datetime) -> RegistryRecord:
         owner = str(row["owner"]) if row["owner"] else None
         team = str(row["team"]) if row["team"] else None
         sla_hours = int(row["sla_hours"])
@@ -374,11 +391,9 @@ class AIRegistryStore:
     ) -> RegistryRecord | None:
         """Fetch a single registry record by `workload_id`."""
         ref_now = _normalize_ref_now(reference_now)
+        sql = adapt_sql("SELECT * FROM ai_registry WHERE workload_id = ?", self.backend)
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM ai_registry WHERE workload_id = ?",
-                (workload_id,),
-            ).fetchone()
+            row = conn.execute(sql, (workload_id,)).fetchone()
         if row is None:
             return None
         return self._row_to_record(row, ref_now)
@@ -400,42 +415,63 @@ class AIRegistryStore:
         declarations = discover_iac_declarations(root_dir=root_dir)
         records: list[RegistryRecord] = []
 
+        select_sql = adapt_sql("SELECT * FROM ai_registry WHERE workload_id = ?", self.backend)
+        insert_sql = adapt_sql(
+            """
+            INSERT INTO ai_registry (
+                workload_id, asset_id, name, workload_kind, is_agent,
+                iac_matched, iac_source, validation_status, triage_action,
+                owner, team, first_seen_at, updated_at, sla_hours,
+                retired_with_active_traffic, notes, actor
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workload_id) DO UPDATE SET
+                asset_id = excluded.asset_id,
+                name = excluded.name,
+                workload_kind = excluded.workload_kind,
+                is_agent = excluded.is_agent,
+                iac_matched = excluded.iac_matched,
+                iac_source = excluded.iac_source,
+                updated_at = excluded.updated_at,
+                retired_with_active_traffic = excluded.retired_with_active_traffic
+            """,
+            self.backend,
+        )
+        update_sql = adapt_sql(
+            """
+            UPDATE ai_registry
+            SET asset_id = ?, name = ?, workload_kind = ?, is_agent = ?,
+                iac_matched = ?, iac_source = ?, validation_status = ?,
+                triage_action = ?, owner = ?, team = ?,
+                updated_at = ?, retired_with_active_traffic = ?
+            WHERE workload_id = ?
+            """,
+            self.backend,
+        )
+
         with self._lock, self._connect() as conn:
             for w in summary.workloads:
-                asset_id = f"azure:{summary.subscription_id}:{w.id}"
+                w_cloud = str(getattr(w, "cloud", "azure") or "azure").lower()
+                raw_ev = getattr(w, "raw_evidence", None) or {}
+                tenant_ref = (
+                    str(raw_ev.get("project_id") or "")
+                    if w_cloud == "gcp"
+                    else summary.subscription_id
+                ) or summary.subscription_id
+                asset_id = f"{w_cloud}:{tenant_ref}:{w.id}"
                 decl = match_iac_declaration(w.name, w.resource_type, declarations)
                 iac_matched = decl is not None
                 iac_source = decl["source"] if decl is not None else ""
                 active_traffic = _has_active_traffic(w)
 
-                existing = conn.execute(
-                    "SELECT * FROM ai_registry WHERE workload_id = ?",
-                    (w.id,),
-                ).fetchone()
+                existing = conn.execute(select_sql, (w.id,)).fetchone()
 
                 if existing is None:
                     val_status, triage_action = _default_validation(w, iac_matched)
                     tag_owner, tag_team = _extract_tags_ownership(w)
                     retired_traffic = val_status == "RETIRED" and active_traffic
                     conn.execute(
-                        """
-                        INSERT INTO ai_registry (
-                            workload_id, asset_id, name, workload_kind, is_agent,
-                            iac_matched, iac_source, validation_status, triage_action,
-                            owner, team, first_seen_at, updated_at, sla_hours,
-                            retired_with_active_traffic, notes, actor
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(workload_id) DO UPDATE SET
-                            asset_id = excluded.asset_id,
-                            name = excluded.name,
-                            workload_kind = excluded.workload_kind,
-                            is_agent = excluded.is_agent,
-                            iac_matched = excluded.iac_matched,
-                            iac_source = excluded.iac_source,
-                            updated_at = excluded.updated_at,
-                            retired_with_active_traffic = excluded.retired_with_active_traffic
-                        """,
+                        insert_sql,
                         (
                             w.id,
                             asset_id,
@@ -478,14 +514,7 @@ class AIRegistryStore:
 
                     retired_traffic = val_status == "RETIRED" and active_traffic
                     conn.execute(
-                        """
-                        UPDATE ai_registry
-                        SET asset_id = ?, name = ?, workload_kind = ?, is_agent = ?,
-                            iac_matched = ?, iac_source = ?, validation_status = ?,
-                            triage_action = ?, owner = ?, team = ?,
-                            updated_at = ?, retired_with_active_traffic = ?
-                        WHERE workload_id = ?
-                        """,
+                        update_sql,
                         (
                             asset_id,
                             w.name,
@@ -503,10 +532,7 @@ class AIRegistryStore:
                         ),
                     )
 
-                row = conn.execute(
-                    "SELECT * FROM ai_registry WHERE workload_id = ?",
-                    (w.id,),
-                ).fetchone()
+                row = conn.execute(select_sql, (w.id,)).fetchone()
                 if row is not None:
                     records.append(self._row_to_record(row, ref_now))
 
@@ -561,14 +587,22 @@ class AIRegistryStore:
             retired_traffic = val_status == "RETIRED" and active_traffic
             now_iso = ref_now.isoformat()
 
+            update_triage_sql = adapt_sql(
+                """
+                UPDATE ai_registry
+                SET validation_status = ?, triage_action = ?, owner = ?, team = ?,
+                    updated_at = ?, retired_with_active_traffic = ?, notes = ?, actor = ?
+                WHERE workload_id = ?
+                """,
+                self.backend,
+            )
+            select_triage_sql = adapt_sql(
+                "SELECT * FROM ai_registry WHERE workload_id = ?",
+                self.backend,
+            )
             with self._connect() as conn:
                 conn.execute(
-                    """
-                    UPDATE ai_registry
-                    SET validation_status = ?, triage_action = ?, owner = ?, team = ?,
-                        updated_at = ?, retired_with_active_traffic = ?, notes = ?, actor = ?
-                    WHERE workload_id = ?
-                    """,
+                    update_triage_sql,
                     (
                         val_status,
                         req.action,
@@ -582,10 +616,7 @@ class AIRegistryStore:
                     ),
                 )
                 conn.commit()
-                row = conn.execute(
-                    "SELECT * FROM ai_registry WHERE workload_id = ?",
-                    (workload_id,),
-                ).fetchone()
+                row = conn.execute(select_triage_sql, (workload_id,)).fetchone()
 
             assert row is not None
             return self._row_to_record(row, ref_now)

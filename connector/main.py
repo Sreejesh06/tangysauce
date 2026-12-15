@@ -61,13 +61,14 @@ app.add_middleware(
 WORKLOAD_HINTS = WORKLOAD_ENV_HINTS
 
 _scan_lock = threading.Lock()
+_store_lock = threading.Lock()
 _live_posture: PostureSummary | None = None
 _demo_posture: PostureSummary | None = None
 _last_arm_data: dict[str, Any] | None = None
-_history_store = ScanHistoryStore()
-_demo_history_store = ScanHistoryStore(db_path=DEFAULT_DATA_DIR / "demo_scan_history.sqlite3")
-_registry_store = AIRegistryStore()
-_demo_registry_store = AIRegistryStore(db_path=DEFAULT_DATA_DIR / "demo_ai_registry.sqlite3")
+_history_store: ScanHistoryStore | None = None
+_demo_history_store: ScanHistoryStore | None = None
+_registry_store: AIRegistryStore | None = None
+_demo_registry_store: AIRegistryStore | None = None
 
 
 class PolicyEvalRequest(BaseModel):
@@ -77,18 +78,46 @@ class PolicyEvalRequest(BaseModel):
 
 def get_history_store(demo: bool | None = None) -> ScanHistoryStore:
     """Return app-scoped history store (isolated demo SQLite DB when in demo mode)."""
+    global _history_store, _demo_history_store
     use_demo = demo_replay.is_demo_mode() if demo is None else demo
     if use_demo:
-        return getattr(app.state, "demo_history_store", None) or _demo_history_store
-    return getattr(app.state, "history_store", None) or _history_store
+        override = getattr(app.state, "demo_history_store", None)
+        if override is not None:
+            return override
+        with _store_lock:
+            if _demo_history_store is None:
+                _demo_history_store = ScanHistoryStore(db_path=DEFAULT_DATA_DIR / "demo_scan_history.sqlite3")
+            return _demo_history_store
+
+    override = getattr(app.state, "history_store", None)
+    if override is not None:
+        return override
+    with _store_lock:
+        if _history_store is None:
+            _history_store = ScanHistoryStore()
+        return _history_store
 
 
 def get_registry_store(demo: bool | None = None) -> AIRegistryStore:
     """Return app-scoped AI registry store (isolated demo SQLite DB when in demo mode)."""
+    global _registry_store, _demo_registry_store
     use_demo = demo_replay.is_demo_mode() if demo is None else demo
     if use_demo:
-        return getattr(app.state, "demo_registry_store", None) or _demo_registry_store
-    return getattr(app.state, "registry_store", None) or _registry_store
+        override = getattr(app.state, "demo_registry_store", None)
+        if override is not None:
+            return override
+        with _store_lock:
+            if _demo_registry_store is None:
+                _demo_registry_store = AIRegistryStore(db_path=DEFAULT_DATA_DIR / "demo_ai_registry.sqlite3")
+            return _demo_registry_store
+
+    override = getattr(app.state, "registry_store", None)
+    if override is not None:
+        return override
+    with _store_lock:
+        if _registry_store is None:
+            _registry_store = AIRegistryStore()
+        return _registry_store
 
 
 CloudTarget = Literal["azure", "gcp", "all"]
@@ -201,8 +230,8 @@ def execute_live_scan(cloud: CloudTarget | None = None) -> PostureSummary:
 
 def load_or_scan(cloud: CloudTarget | None = None) -> PostureSummary:
     """Return in-memory posture for active mode, else seed demo or run live scan."""
+    global _live_posture, _demo_posture
     if demo_replay.is_demo_mode():
-        global _demo_posture
         if _demo_posture is not None:
             return _demo_posture
         with _scan_lock:
@@ -220,6 +249,13 @@ def load_or_scan(cloud: CloudTarget | None = None) -> PostureSummary:
     with _scan_lock:
         if _live_posture is not None and cloud is None:
             return _live_posture
+        if cloud is None:
+            store = get_history_store(demo=False)
+            if store.backend == "postgresql":
+                latest = store.get_latest_two()
+                if latest:
+                    _live_posture = latest[0][1]
+                    return _live_posture
         return _execute_live_scan_unlocked(cloud=cloud)
 
 
@@ -235,7 +271,11 @@ def _import_run_testcases():
 @app.get("/api/health")
 def health() -> dict:
     active_posture = _demo_posture if demo_replay.is_demo_mode() else _live_posture
-    return {"status": "ok", "scanned": active_posture is not None}
+    return {
+        "status": "ok",
+        "scanned": active_posture is not None,
+        "storage_backend": get_history_store().backend,
+    }
 
 
 @app.get("/api/mode")
@@ -541,7 +581,11 @@ def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) ->
 def get_connector_capabilities() -> dict:
     summary = load_or_scan()
     arm_data = None if demo_replay.is_demo_mode() else _last_arm_data
-    return build_capabilities_report(summary, arm_data=arm_data).model_dump()
+    return build_capabilities_report(
+        summary,
+        arm_data=arm_data,
+        storage_backend=get_history_store().backend,
+    ).model_dump()
 
 
 @app.get("/api/azure-surface")

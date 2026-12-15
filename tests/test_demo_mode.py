@@ -75,7 +75,7 @@ def test_demo_api_mode_toggle_posture_drift_testcases_and_remediation(isolated_d
         # Health keeps exact live contract
         health_res = client.get("/api/health")
         assert health_res.status_code == 200
-        assert health_res.json() == {"status": "ok", "scanned": False}
+        assert health_res.json() == {"status": "ok", "scanned": False, "storage_backend": "sqlite"}
 
         # Switch to Demo Replay via API
         sw_demo = client.post("/api/mode", json={"mode": "demo"})

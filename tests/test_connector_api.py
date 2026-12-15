@@ -84,7 +84,7 @@ def test_health_scan_posture_workloads_and_drift_flow(isolated_api_client: TestC
     # Initial health before first scan
     res = isolated_api_client.get("/api/health")
     assert res.status_code == 200
-    assert res.json() == {"status": "ok", "scanned": False}
+    assert res.json() == {"status": "ok", "scanned": False, "storage_backend": "sqlite"}
 
     # First scan establishes baseline
     scan1 = isolated_api_client.post("/api/scan")

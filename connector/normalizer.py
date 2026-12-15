@@ -164,6 +164,7 @@ class ConnectorCapabilitiesReport(BaseModel):
     connector_version: str = CONNECTOR_VERSION
     platform: str = "azure"
     clouds_supported: list[str] = Field(default_factory=lambda: ["azure", "gcp"])
+    storage_backend: str = "sqlite"
     identity_posture: dict[str, Any]
     gcp_identity_posture: dict[str, Any] | None = None
     supported_methods: list[dict[str, str]]
@@ -773,6 +774,8 @@ def build_passports(
 def build_capabilities_report(
     summary: PostureSummary,
     arm_data: dict[str, Any] | None = None,
+    *,
+    storage_backend: str = "sqlite",
 ) -> ConnectorCapabilitiesReport:
     """Summarize connector identity posture, supported discovery methods, Azure surfaces, and 9 framework pieces."""
     catalog = getattr(registry, "DISCOVERY_METHOD_CATALOG", _FALLBACK_METHOD_CATALOG)
@@ -914,6 +917,7 @@ def build_capabilities_report(
         connector_version=CONNECTOR_VERSION,
         platform="multi-cloud" if gcp_posture.enabled else "azure",
         clouds_supported=["azure", "gcp"],
+        storage_backend=storage_backend,
         identity_posture={
             "cloud": summary.identity.cloud,
             "client_id": summary.identity.client_id,

@@ -42,6 +42,8 @@ def isolate_workspace_dotenv(tmp_path, monkeypatch):
         "GCP_REGIONS",
         "GCP_ENTRA_TOKEN_SCOPE",
         "CONNECTOR_CLIENT_SECRET_EXPIRES",
+        "DATABASE_URL",
+        "CONNECTOR_DATABASE_URL",
     ):
         monkeypatch.delenv(var, raising=False)
 
