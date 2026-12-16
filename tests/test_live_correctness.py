@@ -59,8 +59,14 @@ ARG_ROWS = [
             ]
         },
     ),
-    _row(f"{RG}/providers/Microsoft.Network/networkWatchers/nw/flowLogs/fl-x", "microsoft.network/networkwatchers/flowlogs",
-         {"enabled": True, "targetResourceId": "vnet-x"}),
+    # Flow logs live in NetworkWatcherRG; kept because the target is in the scoped RG.
+    _row(f"/subscriptions/{FAKE_SUBSCRIPTION_ID}/resourceGroups/NetworkWatcherRG/providers/Microsoft.Network/networkWatchers/nw/flowLogs/fl-x",
+         "microsoft.network/networkwatchers/flowlogs",
+         {"enabled": True, "targetResourceId": f"{RG}/providers/Microsoft.Network/virtualNetworks/vnet-x"}),
+    # ...and one targeting another RG is dropped.
+    _row(f"/subscriptions/{FAKE_SUBSCRIPTION_ID}/resourceGroups/NetworkWatcherRG/providers/Microsoft.Network/networkWatchers/nw/flowLogs/fl-other",
+         "microsoft.network/networkwatchers/flowlogs",
+         {"enabled": True, "targetResourceId": f"/subscriptions/{FAKE_SUBSCRIPTION_ID}/resourceGroups/other-rg/providers/Microsoft.Network/virtualNetworks/v"}),
     _row(f"{RG}/providers/Microsoft.Storage/storageAccounts/stx", "microsoft.storage/storageaccounts",
          {"allowBlobPublicAccess": True}, sku={"name": "Standard_LRS"}),
     _row(f"{RG}/providers/Microsoft.Insights/components/appi-x", "microsoft.insights/components",
