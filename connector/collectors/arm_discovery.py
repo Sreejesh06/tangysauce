@@ -239,7 +239,12 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     rg_filter = ""
     if scope_mode == "rg" and cfg.resource_group:
         safe_rg = cfg.resource_group.replace('"', '\\"')
-        rg_filter = f'\n    | where resourceGroup =~ "{safe_rg}"'
+        # Flow logs live in NetworkWatcherRG, not the workload RG: fetch them subscription-wide
+        # and keep only those targeting a resource inside the scoped RG (filtered below).
+        rg_filter = (
+            f'\n    | where resourceGroup =~ "{safe_rg}"'
+            ' or type =~ "microsoft.network/networkwatchers/flowlogs"'
+        )
     kql = f"""
     Resources
     | where type in~ ({arm_type_list}){rg_filter}
@@ -807,6 +812,9 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             )
 
         elif rtype == "microsoft.network/networkwatchers/flowlogs":
+            target_rg = _parse_rg(str(props.get("targetResourceId") or ""))
+            if scope_mode == "rg" and cfg.resource_group and target_rg.lower() != cfg.resource_group.lower():
+                continue
             flow_logs.append(
                 {
                     "id": rid,
