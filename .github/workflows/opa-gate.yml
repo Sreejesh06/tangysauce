@@ -2,7 +2,7 @@ name: AI guardrails (OPA)
 
 on:
   pull_request:
-    paths: ['**/*.tf', 'infra/opa/**']
+    paths: ['**/*.tf', '**/*.bicep', '*.bicep', 'infra/opa/**']
 
 jobs:
   opa:
@@ -15,11 +15,43 @@ jobs:
       - name: Unit-test the policies
         run: opa test infra/opa -v
       - uses: hashicorp/setup-terraform@v3
-      - name: Plan and evaluate
+      - name: Plan and evaluate Terraform
         # Plans WITHOUT cloud credentials (no backend, no refresh); only static resource config is evaluated.
         run: |
           for d in $(find . -name '*.tf' -not -path './.terraform/*' -exec dirname {} \; | sort -u); do
             ( cd "$d" && terraform init -backend=false -input=false >/dev/null && terraform plan -refresh=false -input=false -lock=false -out=tfplan >/dev/null 2>&1 && terraform show -json tfplan > "$GITHUB_WORKSPACE/plan.json" ) || { echo "::warning::skipping $d (plan needs variables or providers)"; continue; }
-            deny=$(opa eval -f raw -d "$GITHUB_WORKSPACE/infra/opa" -i "$GITHUB_WORKSPACE/plan.json" 'array.concat(sort(data.aispm.terraform.deny), sort(data.aispm.gcp.deny))')
+            deny=$(opa eval -f raw -d "$GITHUB_WORKSPACE/infra/opa" -i "$GITHUB_WORKSPACE/plan.json" 'array.concat(array.concat(sort(data.aispm.terraform.deny), sort(data.aispm.gcp.deny)), sort(data.aispm.azure.deny))')
             if [ "$deny" != "[]" ] && [ "$deny" != "set()" ]; then echo "::error::policy violations in $d: $deny"; exit 1; fi
           done
+      - name: Build and evaluate Bicep (ARM)
+        # Compiles Bicep templates locally to ARM JSON without Azure credentials and evaluates data.aispm.azure_arm.deny.
+        # Templates listed with a non-empty reason under `aispm.config.bicep_exemptions` in `infra/opa/config.json`
+        # or starting with `// aispm-opa: exempt <reason>` on line 1 are intentionally skipped.
+        run: |
+          set -euo pipefail
+          az bicep install
+          tmp_arm=$(mktemp)
+          trap 'rm -f "$tmp_arm"' EXIT
+          while IFS= read -r f; do
+            rel="${f#./}"
+            exempt_reason=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); r=d.get("aispm",{}).get("config",{}).get("bicep_exemptions",{}).get(sys.argv[2],""); print(r.strip() if isinstance(r,str) else "")' "$GITHUB_WORKSPACE/infra/opa/config.json" "$rel")
+            if [ -n "$exempt_reason" ]; then
+              echo "::notice::skipping exempt Bicep template $rel ($exempt_reason)"
+              continue
+            fi
+            first_line=$(head -n 1 "$f" | tr -d '\r')
+            if printf '%s\n' "$first_line" | grep -Eq '^//[[:space:]]*aispm-opa:[[:space:]]*exempt[[:space:]]+[^[:space:]]'; then
+              echo "::notice::skipping exempt Bicep template $rel ($first_line)"
+              continue
+            fi
+            az bicep build --file "$f" --stdout > "$tmp_arm"
+            warn=$(opa eval -f raw -d "$GITHUB_WORKSPACE/infra/opa" -i "$tmp_arm" 'sort(data.aispm.azure_arm.warn)')
+            if [ "$warn" != "[]" ] && [ "$warn" != "set()" ] && [ -n "$warn" ]; then
+              echo "::warning::unresolved ARM expressions in $rel: $warn"
+            fi
+            deny=$(opa eval -f raw -d "$GITHUB_WORKSPACE/infra/opa" -i "$tmp_arm" 'sort(data.aispm.azure_arm.deny)')
+            if [ "$deny" != "[]" ] && [ "$deny" != "set()" ]; then
+              echo "::error::policy violations in $rel: $deny"
+              exit 1
+            fi
+          done < <(find . -name '*.bicep' -not -path './.git/*' -not -path './node_modules/*' -not -path './.venv/*' | sort)
