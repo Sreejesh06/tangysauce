@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -28,6 +28,12 @@ from aibom import build_cyclonedx_aibom
 from analyzer.benchmark_engine import build_posture_summary
 from analyzer.correlator import correlate_ai_inventory, correlate_aws_inventory, correlate_gcp_inventory
 from analyzer.drift_tracker import compare_posture_snapshots
+from analyzer.causal_graph import build_causal_graph, filter_graph
+from analyzer.observability import cloud_observability
+from pipeline_status import PipelineTracker, replay_snapshot
+from passport_export import passport_to_html, passport_to_markdown
+from workflow_remediation import build_remediation_workflow
+from workflow_store import WorkflowError, WorkflowStore, WorkflowTransitionRequest
 from analyzer.policy_engine import PolicyMode, evaluate_runtime_policies
 from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
@@ -214,7 +220,18 @@ def _scan_aws() -> tuple[dict[str, Any], IdentityVerification, list]:
     return aws_data, build_identity_verification(aws_data.get("auth") or {}), correlate_aws_inventory(aws_data)
 
 
+_pipeline = PipelineTracker()
+
+
 def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSummary:
+    try:
+        return _execute_live_scan_tracked(cloud)
+    except BaseException as exc:  # recorded for /api/pipeline, then re-raised unchanged
+        _pipeline.fail(exc)
+        raise
+
+
+def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSummary:
     """Run full crawl across Azure and/or GCP using Reader-only credentials."""
     global _live_posture, _demo_posture, _last_arm_data, _live_inputs
     if demo_replay.is_demo_mode():
@@ -227,6 +244,7 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
     run_azure = target in ("azure", "all")
     run_gcp = target in ("gcp", "all")
     run_aws = target == "aws" or (target == "all" and is_aws_configured())
+    _pipeline.begin([c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on])
 
     cfg: ConnectorConfig | None = None
     identity: IdentityVerification | None = None
@@ -237,37 +255,41 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
 
     collector_telemetry: list[dict[str, Any]] = []
     if run_azure:
-        cfg = ConnectorConfig.from_env()
-        identity = verify_reader_only_access(cfg)
-        arm_data = discover_control_plane(cfg)
-        _last_arm_data = arm_data
-        collector_telemetry.extend(arm_data.get("collector_telemetry") or [])
-        ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
-        aoai_hosts = [
-            acct.get("endpoint", "").replace("https://", "").rstrip("/")
-            for acct in arm_data.get("ai_accounts", [])
-        ]
-        if "telemetry_out" in inspect.signature(mine_application_logs).parameters:
-            app_logs = mine_application_logs(cfg, ws_ids, telemetry_out=collector_telemetry)
-        else:
-            app_logs = mine_application_logs(cfg, ws_ids)
-        apply_cost_metric_fallback(arm_data, app_logs)
-        if "telemetry_out" in inspect.signature(mine_network_flows).parameters:
-            net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts, telemetry_out=collector_telemetry)
-        else:
-            net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
-        correlated.extend(correlate_ai_inventory(arm_data, app_logs, net_flows))
+        with _pipeline.stage("azure", "collect"):
+            cfg = ConnectorConfig.from_env()
+            identity = verify_reader_only_access(cfg)
+            arm_data = discover_control_plane(cfg)
+            _last_arm_data = arm_data
+            collector_telemetry.extend(arm_data.get("collector_telemetry") or [])
+            ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
+            aoai_hosts = [
+                acct.get("endpoint", "").replace("https://", "").rstrip("/")
+                for acct in arm_data.get("ai_accounts", [])
+            ]
+            if "telemetry_out" in inspect.signature(mine_application_logs).parameters:
+                app_logs = mine_application_logs(cfg, ws_ids, telemetry_out=collector_telemetry)
+            else:
+                app_logs = mine_application_logs(cfg, ws_ids)
+            apply_cost_metric_fallback(arm_data, app_logs)
+            if "telemetry_out" in inspect.signature(mine_network_flows).parameters:
+                net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts, telemetry_out=collector_telemetry)
+            else:
+                net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
+        with _pipeline.stage("azure", "correlate"):
+            correlated.extend(correlate_ai_inventory(arm_data, app_logs, net_flows))
     else:
         _last_arm_data = None
 
     gcp_data: dict[str, Any] | None = None
     gcp_identity: dict[str, Any] | None = None
     if run_gcp:
-        gcp_cfg = GCPConfig.from_env()
-        gcp_mod = _load_gcp_collector()
-        gcp_data = gcp_mod.discover_gcp(gcp_cfg)
-        gcp_identity = dict(gcp_data.get("auth") or {})
-        correlated.extend(correlate_gcp_inventory(gcp_data))
+        with _pipeline.stage("gcp", "collect"):
+            gcp_cfg = GCPConfig.from_env()
+            gcp_mod = _load_gcp_collector()
+            gcp_data = gcp_mod.discover_gcp(gcp_cfg)
+            gcp_identity = dict(gcp_data.get("auth") or {})
+        with _pipeline.stage("gcp", "correlate"):
+            correlated.extend(correlate_gcp_inventory(gcp_data))
         if cfg is None:
             cfg = ConnectorConfig(
                 tenant_id=gcp_cfg.tenant_id,
@@ -283,9 +305,11 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
     aws_data: dict[str, Any] | None = None
     aws_identity: dict[str, Any] | None = None
     if run_aws:
-        aws_data, aws_id_model, aws_workloads = _scan_aws()
+        with _pipeline.stage("aws", "collect"):
+            aws_data, aws_id_model, aws_workloads = _scan_aws()
         aws_identity = dict(aws_data.get("auth") or {})
-        correlated.extend(aws_workloads)
+        with _pipeline.stage("aws", "correlate"):
+            correlated.extend(aws_workloads)
         if cfg is None:
             regions = aws_data.get("regions") or ["us-east-1"]
             cfg = ConnectorConfig(
@@ -327,23 +351,31 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
         "arm_data": arm_data, "app_logs": app_logs, "net_flows": net_flows, "gcp_data": copy.deepcopy(gcp_data), "gcp_identity": gcp_identity,
         "aws_data": copy.deepcopy(aws_data), "aws_identity": aws_identity,
     } if (aws_data is not None or gcp_data is not None) else None
-    summary = build_posture_summary(
-        cfg,
-        identity,
-        correlated,
-        arm_data=arm_data,
-        app_logs=app_logs,
-        net_flows=net_flows,
-        gcp_data=gcp_data,
-        gcp_identity=gcp_identity,
-        telemetry_out=collector_telemetry,
-        repo_scan=repo_scan_data,
-        eventgrid_events=recent_eg_events,
-        aws_data=aws_data,
-        aws_identity=aws_identity,
-    )
+    _clouds_run = [c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on]
+    with _pipeline.stage(_clouds_run[0], "benchmark"):
+        summary = build_posture_summary(
+            cfg,
+            identity,
+            correlated,
+            arm_data=arm_data,
+            app_logs=app_logs,
+            net_flows=net_flows,
+            gcp_data=gcp_data,
+            gcp_identity=gcp_identity,
+            telemetry_out=collector_telemetry,
+            repo_scan=repo_scan_data,
+            eventgrid_events=recent_eg_events,
+            aws_data=aws_data,
+            aws_identity=aws_identity,
+        )
+    for _c in _clouds_run[1:]:
+        _pipeline.skip(_c, "benchmark", f"scored together with {_clouds_run[0]} in one pass")
     _live_posture = summary
-    get_history_store(demo=False).record_scan(summary)
+    with _pipeline.stage(_clouds_run[0], "persist"):
+        get_history_store(demo=False).record_scan(summary)
+    for _c in _clouds_run[1:]:
+        _pipeline.skip(_c, "persist", f"stored together with {_clouds_run[0]}")
+    _pipeline.finish(summary)
     return summary
 
 
@@ -686,7 +718,10 @@ def list_ai_passports() -> list[dict]:
 
 
 @app.get("/api/passports/{workload_id}")
-def get_ai_passport(workload_id: str) -> dict:
+def get_ai_passport(workload_id: str, format: str = "json"):
+    """One passport. `format=json` (default) | `md` | `html` (self-contained, printable; use Print -> Save as PDF)."""
+    if format not in ("json", "md", "html"):
+        raise HTTPException(status_code=400, detail="format must be json, md or html")
     summary = load_or_scan()
     _, _, _, passports = _build_normalized_context(summary)
     for passport in passports:
@@ -695,15 +730,50 @@ def get_ai_passport(workload_id: str) -> dict:
             or passport.asset_id == workload_id
             or passport.passport_id == workload_id
         ):
+            if format == "md":
+                return PlainTextResponse(passport_to_markdown(passport), media_type="text/markdown; charset=utf-8")
+            if format == "html":
+                return HTMLResponse(passport_to_html(passport))
             return passport.model_dump()
     raise HTTPException(status_code=404, detail=f"Passport {workload_id} not found")
 
 
 @app.get("/api/aibom")
-def get_cyclonedx_aibom() -> dict:
+def get_cyclonedx_aibom(cloud: str | None = None) -> dict:
     summary = load_or_scan()
     _, _, assets, passports = _build_normalized_context(summary)
-    return build_cyclonedx_aibom(summary, assets, passports)
+    return build_cyclonedx_aibom(summary, assets, passports, cloud=cloud)
+
+
+@app.get("/api/pipeline")
+def get_scan_pipeline() -> dict:
+    """Stages of the most recent scan per cloud (collect, correlate, benchmark, persist): ok | partial | failed | skipped, with timings."""
+    snap = None if demo_replay.is_demo_mode() else _pipeline.snapshot()
+    return snap if snap is not None else replay_snapshot(load_or_scan())
+
+
+@app.get("/api/causal-graph")
+def get_causal_graph(cloud: str | None = None, workload: str | None = None, depth: int = Query(3, ge=1, le=6)) -> dict:
+    """Cross-cloud causal graph: every edge carries evidence, confidence and an `uncertain` flag. `blast_radius` keeps the legacy shape."""
+    summary = load_or_scan()
+    _, _, assets, _ = _build_normalized_context(summary)
+    graph = filter_graph(build_causal_graph(summary, assets), cloud=cloud, workload=workload, depth=depth)
+    body = graph.model_dump()
+    body["blast_radius"] = {
+        "nodes": [n.model_dump() for n in summary.graph_nodes if not cloud or any(x.id == n.id for x in graph.nodes)],
+        "edges": [e.model_dump() for e in summary.graph_edges if not cloud or (e.source in {x.id for x in graph.nodes} and e.target in {x.id for x in graph.nodes})],
+    }
+    return body
+
+
+@app.get("/api/observability")
+def get_cross_cloud_observability(cloud: str | None = None) -> dict:
+    """Per-cloud and per-workload observability coverage (on / off / silent / unknown / not_applicable). Missing data is never 'on'."""
+    summary = load_or_scan()
+    _, _, assets, _ = _build_normalized_context(summary)
+    if cloud:
+        assets = [a for a in assets if a.cloud == cloud.lower()]
+    return cloud_observability(assets, summary)
 
 
 @app.get("/api/registry")
@@ -720,7 +790,51 @@ def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) ->
         record = get_registry_store().apply_triage(workload_id, req, summary)
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    get_workflow_store().record_triage(summary, workload_id, req.action, req.actor, req.notes)
     return record.model_dump()
+
+
+def get_workflow_store() -> WorkflowStore:
+    """Workflow event log lives in the same database as the (demo or live) registry it belongs to."""
+    reg = get_registry_store()
+    store = getattr(reg, "_workflow_store", None)
+    if store is None:
+        store = WorkflowStore(reg)
+        reg._workflow_store = store  # type: ignore[attr-defined]
+    return store
+
+
+@app.get("/api/workflow/summary")
+def workflow_summary(cloud: str | None = None) -> dict:
+    """Governance lifecycle board: workloads per state (all clouds), allowed transitions and SLA breaches."""
+    return get_workflow_store().board(load_or_scan(), cloud)
+
+
+@app.get("/api/workflow/{workload_id}")
+def workflow_detail(workload_id: str) -> dict:
+    try:
+        return get_workflow_store().describe(load_or_scan(), workload_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/workflow/{workload_id}/remediation")
+def workflow_remediation(workload_id: str) -> dict:
+    """advice -> plan -> dry-run -> confirm -> verify for one workload. Advisory; reports whether execution is enabled, never executes."""
+    try:
+        return build_remediation_workflow(load_or_scan(), workload_id, demo=demo_replay.is_demo_mode())
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/workflow/{workload_id}/transition")
+def workflow_transition(workload_id: str, req: WorkflowTransitionRequest) -> dict:
+    try:
+        return get_workflow_store().transition(load_or_scan(), workload_id, req)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except WorkflowError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/api/capabilities")

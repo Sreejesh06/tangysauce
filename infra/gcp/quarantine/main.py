@@ -3,7 +3,7 @@
 DRY RUN by default: it logs what it would do. Set DRY_RUN=false only after reviewing the logs.
 Message (JSON): {"kind": "cloud_run_service"|"cloud_function"|"vertex_endpoint", "project": "...", "location": "...", "name": "..."}
 Safety: the project must be in ALLOWED_PROJECTS; a resource labelled aispm-protected=true is never touched; labels are merged,
-never replaced; nothing is deleted. UNVERIFIED: INGRESS_TRAFFIC_NONE / ingressSettings values against a live project.
+never replaced; nothing is deleted. UNVERIFIED: INGRESS_TRAFFIC_INTERNAL_ONLY / ingressSettings values against a live project.
 """
 import base64
 import json
@@ -25,7 +25,7 @@ PROJ = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 
 def _target(kind, project, location, name):
     if kind == "cloud_run_service":
-        return f"https://run.googleapis.com/v2/projects/{project}/locations/{location}/services/{name}", "labels,ingress", {"ingress": "INGRESS_TRAFFIC_NONE"}
+        return f"https://run.googleapis.com/v2/projects/{project}/locations/{location}/services/{name}", "labels,ingress", {"ingress": "INGRESS_TRAFFIC_INTERNAL_ONLY"}
     if kind == "cloud_function":
         return (f"https://cloudfunctions.googleapis.com/v2/projects/{project}/locations/{location}/functions/{name}", "labels,serviceConfig.ingressSettings",
                 {"serviceConfig": {"ingressSettings": "ALLOW_INTERNAL_ONLY"}})
