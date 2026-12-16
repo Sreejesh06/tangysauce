@@ -42,10 +42,13 @@ class RoleAssignmentInfo(BaseModel):
 class AgentSpanNode(BaseModel):
     timestamp: str
     operation: str
+    span_id: str | None = None
+    parent_span_id: str | None = None
     agent_name: str | None = None
     model: str | None = None
     provider: str | None = None
     tool_name: str | None = None
+    tool_call_id: str | None = None
     tool_args: str | None = None
     tool_result: str | None = None
     handoff_from: str | None = None
@@ -76,6 +79,9 @@ class TraceExecution(BaseModel):
 class NetworkFlowRecord(BaseModel):
     timestamp: str = ""
     src_ip: str = ""
+    src_subnet: str = ""
+    vpc_network: str = ""
+    dns_zone: str = ""
     dst_ip: str = ""
     dst_port: int = 443
     tls_sni: str = ""
@@ -139,12 +145,14 @@ class DiscoveredWorkload(BaseModel):
     risk_score: int = 0
     risk_level: str = "SAFE"  # SAFE | GUARDED | HIGH | CRITICAL
     findings: list[BenchmarkFinding] = Field(default_factory=list)
-    service_kind: str = ""
-    service_category: str = ""
+    # Governance context (populated by `analyzer.correlator.apply_governance_context`)
+    cloud: str = "azure"  # azure | gcp
+    service_kind: str = ""  # e.g. OpenAI, AIServices, FoundryProject, ContainerApp, APIM
     tags: dict[str, str] = Field(default_factory=dict)
-    missing_governance_tags: list[str] = Field(default_factory=list)
-    is_tag_shadow: bool = False
-    policy_compliance_state: str = "Unknown"
+    missing_governance_tags: list[str] = Field(default_factory=list)  # subset of owner | agent | repo
+    is_tag_shadow: bool = False  # resource carries zero governance tags at all
+    policy_compliance_state: str = "Unknown"  # Compliant | NonCompliant | Exempt | Unknown
+    service_category: str = ""
     diagnostic_settings_enabled: bool | None = None
     security_alerts: list[dict[str, Any]] = Field(default_factory=list)
     sentinel_incidents: list[dict[str, Any]] = Field(default_factory=list)

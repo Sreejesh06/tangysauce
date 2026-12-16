@@ -9,6 +9,7 @@ into unified `DiscoveredWorkload` objects with reconstructed agent span trees.
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 from models import AgentSpanNode, DiscoveredWorkload, NetworkFlowRecord, RoleAssignmentInfo, TraceExecution
@@ -56,23 +57,19 @@ def _match_key(resource_name: str, mapping: dict[str, list[Any]]) -> list[Any]:
 
 
 def evaluate_tag_hygiene(raw_tags: Any, *, has_explicit_tags_field: bool = True) -> tuple[dict[str, str], list[str], bool]:
-    """Check `owner`, `agent`, and `repo` tag groups; return (tags_dict, missing_groups, is_untagged_shadow)."""
-    if not isinstance(raw_tags, dict):
-        tags: dict[str, str] = {}
-    else:
-        tags = {str(k): str(v) for k, v in raw_tags.items() if str(k).strip()}
+    """Check `owner`, `agent`, and `repo` tag groups; return (tags_dict, missing_groups, is_untagged_shadow).
 
-    lower_tags = {k.lower(): v.strip() for k, v in tags.items() if isinstance(v, str) and v.strip()}
-    missing: list[str] = []
-    if not any(k in lower_tags for k in OWNER_TAG_KEYS):
-        missing.append("owner")
-    if not any(k in lower_tags for k in AGENT_TAG_KEYS):
-        missing.append("agent")
-    if not any(k in lower_tags for k in REPO_TAG_KEYS):
-        missing.append("repo")
-
-    is_untagged_shadow = has_explicit_tags_field and len(tags) == 0
-    return tags, missing, is_untagged_shadow
+    A resource is a tag shadow only when it has no tags at all (and the payload carried a tags
+    field); partially tagged resources report what is missing instead.
+    """
+    tags = {str(k): str(v) for k, v in raw_tags.items() if str(k).strip()} if isinstance(raw_tags, dict) else {}
+    present = {k.lower() for k, v in tags.items() if str(v).strip()}
+    missing = [
+        label
+        for label, keys in (("owner", OWNER_TAG_KEYS), ("agent", AGENT_TAG_KEYS), ("repo", REPO_TAG_KEYS))
+        if not present.intersection(keys)
+    ]
+    return tags, missing, has_explicit_tags_field and not tags
 
 
 def _build_policy_state_index(arm_data: dict[str, Any]) -> dict[str, str]:
@@ -96,6 +93,110 @@ def _build_policy_state_index(arm_data: dict[str, Any]) -> dict[str, str]:
     return index
 
 
+
+def _match_foundry_projects(acct: dict[str, Any], foundry_projects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    acct_id = str(acct.get("id") or "").strip().lower()
+    acct_name = str(acct.get("name") or "").strip().lower()
+    matched: list[dict[str, Any]] = []
+    for proj in foundry_projects:
+        proj_id = str(proj.get("id") or "").strip().lower()
+        if acct_id and proj_id.startswith(f"{acct_id}/projects/"):
+            matched.append(proj)
+        elif not proj_id and acct_name and str(proj.get("parent_account") or proj.get("account_name") or "").strip().lower() == acct_name:
+            matched.append(proj)
+    return matched
+
+
+_PROVIDER_BY_SERVICE_CATEGORY = {
+    "azure_ai_foundry": "azure.ai.foundry",
+    "azure_openai": "azure.ai.openai",
+    "multi_service_ai": "azure.cognitiveservices",
+    "speech": "azure.ai.speech",
+    "vision": "azure.ai.vision",
+    "language": "azure.ai.language",
+    "document_intelligence": "azure.ai.documentintelligence",
+    "content_safety": "azure.ai.contentsafety",
+}
+
+
+def _service_category_for_ai_account(acct: dict[str, Any]) -> str:
+    raw_kind = str(acct.get("kind") or "OpenAI")
+    return str(acct.get("service_category") or COGNITIVE_SERVICE_KIND_MAP.get(raw_kind.lower(), raw_kind.lower()))
+
+
+def _provider_for_ai_account(acct: dict[str, Any]) -> str:
+    cat = _service_category_for_ai_account(acct).strip().lower()
+    if cat in _PROVIDER_BY_SERVICE_CATEGORY:
+        return _PROVIDER_BY_SERVICE_CATEGORY[cat]
+    return f"azure.cognitive.{cat}" if cat else "azure.ai.openai"
+
+
+def _metrics_for_account(aoai_metrics: dict[str, Any], acct_id_low: str, total_ai_accounts: int) -> dict[str, Any]:
+    """Return AzureMetrics totals for one Cognitive Services account.
+
+    Uses the per-resource breakdown from the log miner. Only when no breakdown exists
+    (legacy payloads) and the scan holds a single account are the global totals
+    attributed to it; otherwise totals would be double counted across accounts.
+    """
+    by_resource = aoai_metrics.get("by_resource")
+    if isinstance(by_resource, dict) and by_resource:
+        return dict(by_resource.get(acct_id_low) or {})
+    if total_ai_accounts == 1:
+        return {k: v for k, v in aoai_metrics.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return {}
+
+
+def _extract_sub_and_rg(resource_id: str) -> tuple[str, str]:
+    rid = str(resource_id or "")
+    sub_m = re.search(r"/subscriptions/([^/]+)", rid, re.IGNORECASE)
+    rg_m = re.search(r"/resourcegroups/([^/]+)", rid, re.IGNORECASE)
+    return (sub_m.group(1).lower() if sub_m else "", rg_m.group(1).lower() if rg_m else "")
+
+
+def _unique_workload_id(
+    raw_name: str,
+    resource_id: str,
+    name_counts: dict[str, int],
+    used_ids: set[str],
+) -> str:
+    if name_counts.get(raw_name, 0) <= 1 and raw_name not in used_ids:
+        used_ids.add(raw_name)
+        return raw_name
+    sub_id, rg_name = _extract_sub_and_rg(resource_id)
+    parts = [p for p in (sub_id[:8], rg_name, raw_name) if p]
+    candidate = "-".join(parts) if parts else raw_name
+    if candidate in used_ids:
+        idx = 2
+        while f"{candidate}-{idx}" in used_ids:
+            idx += 1
+        candidate = f"{candidate}-{idx}"
+    used_ids.add(candidate)
+    return candidate
+
+
+def _extract_subnet_key(subnet_id: str) -> tuple[str, str]:
+    """Return `(rg/vnet/subnet, subnet_name)` lowercased from an ARM subnet resource ID."""
+    raw = str(subnet_id or "").strip().lower()
+    if not raw:
+        return "", ""
+    m = re.search(
+        r"/resourcegroups/([^/]+)/providers/microsoft\.network/virtualnetworks/([^/]+)/subnets/([^/]+)",
+        raw,
+    )
+    if m:
+        rg, vnet, subnet = m.group(1), m.group(2), m.group(3)
+        return f"{rg}/{vnet}/{subnet}", subnet
+    if "/subnets/" in raw:
+        name = raw.rsplit("/subnets/", 1)[-1]
+        return name, name
+    return raw, raw
+
+
+def _diag_flag(meta: dict[str, Any]) -> bool | None:
+    val = meta.get("diagnostic_settings_enabled")
+    return bool(val) if val is not None else None
+
+
 def correlate_ai_inventory(
     arm_data: dict[str, Any],
     app_logs: dict[str, Any],
@@ -107,72 +208,112 @@ def correlate_ai_inventory(
     traces_map: dict[str, list[TraceExecution]] = app_logs.get("traces_by_workload", {})
     shadow_map: dict[str, list[dict[str, Any]]] = app_logs.get("shadow_http_hits", {})
     console_map: dict[str, list[dict[str, Any]]] = app_logs.get("console_ai_hits", {})
+    activity_map: dict[str, dict[str, Any]] = app_logs.get("activity_by_resource", {})
+    apim_llm_summary: list[dict[str, Any]] = app_logs.get("apim_llm_summary", [])
     egress_map: dict[str, list[NetworkFlowRecord]] = net_flows.get("egress_by_workload", {})
     nta_flows: list[NetworkFlowRecord] = net_flows.get("nta_flows", [])
+    azfw_flows: list[NetworkFlowRecord] = net_flows.get("azfw_flows", [])
+    all_net_flows = [*nta_flows, *azfw_flows]
     policy_by_rid = _build_policy_state_index(arm_data)
+
+    foundry_projects = arm_data.get("foundry_projects", [])
+
+    name_counts: dict[str, int] = {}
+    for group_key in (
+        "ai_accounts",
+        "foundry_projects",
+        "compute_apps",
+        "ml_workspaces",
+        "ml_endpoints",
+        "apim_gateways",
+        "bot_services",
+        "logic_apps",
+        "databricks_workspaces",
+        "synapse_workspaces",
+    ):
+        for item in arm_data.get(group_key, []) or []:
+            nm = str(item.get("name") or "")
+            if nm:
+                name_counts[nm] = name_counts.get(nm, 0) + 1
+    used_ids: set[str] = set()
+
+    def _governance(meta: dict[str, Any]) -> dict[str, Any]:
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
+            meta.get("tags"), has_explicit_tags_field="tags" in meta
+        )
+        rid_low = str(meta.get("id") or "").lower()
+        return {
+            "tags": tags_dict,
+            "missing_governance_tags": missing_tags,
+            "is_tag_shadow": is_untagged,
+            "policy_compliance_state": policy_by_rid.get(rid_low)
+            or str(meta.get("policy_compliance_state") or "Unknown"),
+        }
 
     # 1. Native Azure OpenAI / Foundry / Cognitive Services accounts
     aoai_metrics = app_logs.get("aoai_metrics", {})
-    metrics_by_rid: dict[str, dict[str, int]] = aoai_metrics.get("by_resource") or {}
     aoai_diag = app_logs.get("aoai_diag_summary", [])
     ai_accounts = arm_data.get("ai_accounts", [])
+    total_ai_accounts = len(ai_accounts)
 
     for acct in ai_accounts:
         acct_rid = str(acct.get("id") or "")
-        acct_rid_low = acct_rid.lower()
+        acct_id_low = acct_rid.lower()
+        wl_id = _unique_workload_id(acct["name"], acct_rid, name_counts, used_ids)
         raw_kind = str(acct.get("kind") or "OpenAI")
-        service_cat = str(
-            acct.get("service_category")
-            or COGNITIVE_SERVICE_KIND_MAP.get(raw_kind.lower(), raw_kind.lower())
-        )
+        service_cat = _service_category_for_ai_account(acct)
         is_llm_kind = service_cat in ("azure_openai", "azure_ai_foundry", "multi_service_ai")
-
         models = [d["model_name"] for d in acct.get("deployments", []) if d.get("model_name")]
         if not models and not is_llm_kind:
             models = [f"{service_cat}-service"]
+        matched_projects = _match_foundry_projects(acct, foundry_projects)
+        activity_audit = activity_map.get(acct_id_low)
 
-        provider_name = "azure.ai.openai" if service_cat == "azure_openai" else (
-            "azure.ai.foundry" if service_cat == "azure_ai_foundry" else f"azure.cognitive.{service_cat}"
-        )
-
-        # Attribute diagnostics & metrics to this specific account when _ResourceId is present
         acct_diag = [
-            d for d in aoai_diag
-            if str(d.get("_ResourceId") or "").strip().lower() == acct_rid_low
+            d
+            for d in aoai_diag
+            if (not d.get("_ResourceId") and total_ai_accounts == 1)
+            or str(d.get("_ResourceId") or "").strip().lower() == acct_id_low
         ]
-        if not acct_diag and aoai_diag and all(not d.get("_ResourceId") for d in aoai_diag) and len(ai_accounts) == 1:
-            acct_diag = aoai_diag
-
         acct_calls = sum(int(d.get("Calls") or 0) for d in acct_diag)
-        if acct_rid_low in metrics_by_rid:
-            tok_in = int(metrics_by_rid[acct_rid_low].get("prompt_tokens") or 0)
-            tok_out = int(metrics_by_rid[acct_rid_low].get("completion_tokens") or 0)
-            if acct_calls == 0:
-                acct_calls = int(metrics_by_rid[acct_rid_low].get("total_calls") or 0)
-        elif not metrics_by_rid and len(ai_accounts) == 1 and is_llm_kind:
-            tok_in = int(aoai_metrics.get("prompt_tokens") or 0)
-            tok_out = int(aoai_metrics.get("completion_tokens") or 0)
-            if acct_calls == 0:
-                acct_calls = int(aoai_metrics.get("total_calls") or 0)
-        else:
-            tok_in = 0
-            tok_out = 0
+        acct_metrics = _metrics_for_account(aoai_metrics, acct_id_low, total_ai_accounts)
+        if not acct_calls and acct_metrics.get("total_calls"):
+            acct_calls = int(acct_metrics["total_calls"])
 
-        diag_enabled = acct.get("diagnostic_settings_enabled")
+        diag_enabled = _diag_flag(acct)
         sources = ["ARM Resource Graph"]
         if diag_enabled:
             sources.append("AzureDiagnostics")
-        if acct_diag or tok_in or tok_out or acct_calls:
+        if acct_metrics:
             sources.append("AzureMetrics")
+        if matched_projects:
+            sources.append("Foundry Projects")
+        if activity_audit:
+            sources.append("Azure Activity Log")
 
-        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
-            acct.get("tags"),
-            has_explicit_tags_field="tags" in acct,
-        )
+        raw_ev: dict[str, Any] = {
+            "arm_account": acct,
+            "azure_diagnostics": acct_diag[:10],
+            "azure_metrics": acct_metrics,
+        }
+        if matched_projects:
+            raw_ev["foundry_projects"] = matched_projects
+        if activity_audit:
+            raw_ev["activity_audit"] = activity_audit
+        if apim_llm_summary:
+            matched_apim = [
+                row
+                for row in apim_llm_summary
+                if not row.get("ResourceId")
+                or _extract_sub_and_rg(str(row.get("ResourceId") or "")) == _extract_sub_and_rg(acct_rid)
+            ]
+            if matched_apim:
+                raw_ev["apim_llm_summary"] = matched_apim[:10]
 
+        gov = _governance(acct)
         workloads.append(
             DiscoveredWorkload(
-                id=acct["name"],
+                id=wl_id,
                 name=acct["name"],
                 resource_id=acct_rid,
                 resource_type=acct["type"],
@@ -181,106 +322,99 @@ def correlate_ai_inventory(
                 is_agent=False,
                 is_multi_agent=False,
                 is_native_azure_ai=True,
-                is_shadow_ai=is_untagged,
+                is_shadow_ai=gov["is_tag_shadow"],
                 discovery_sources=sources,
                 models=models,
-                providers=[provider_name],
+                providers=[_provider_for_ai_account(acct)],
                 managed_identity_roles=acct.get("roles", []),
                 app_insights_enabled=bool(diag_enabled),
                 local_auth_enabled=not bool(acct.get("disable_local_auth", False)),
-                tokens_in_24h=tok_in,
-                tokens_out_24h=tok_out,
+                tokens_in_24h=int(acct_metrics.get("prompt_tokens") or 0),
+                tokens_out_24h=int(acct_metrics.get("completion_tokens") or 0),
                 call_count_24h=acct_calls,
                 service_kind=raw_kind,
                 service_category=service_cat,
-                tags=tags_dict,
-                missing_governance_tags=missing_tags,
-                is_tag_shadow=is_untagged,
-                policy_compliance_state=policy_by_rid.get(acct_rid_low, "Unknown"),
-                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
-                raw_evidence={
-                    "arm_account": acct,
-                    "azure_diagnostics": acct_diag[:10],
-                    "azure_metrics": {"prompt_tokens": tok_in, "completion_tokens": tok_out},
-                },
+                diagnostic_settings_enabled=diag_enabled,
+                raw_evidence=raw_ev,
+                **gov,
             )
         )
 
-    # 1b. Microsoft Foundry Projects (ARM accounts/projects + optional opt-in agents)
-    for proj in arm_data.get("foundry_projects", []):
+    # 1b. Microsoft Foundry projects (ARM accounts/projects; agents only with the data-plane opt-in)
+    for proj in foundry_projects:
         proj_rid = str(proj.get("id") or "")
-        proj_rid_low = proj_rid.lower()
         proj_name = str(proj.get("name") or "")
-        if not proj_name:
+        if not proj_name or not proj_rid:
             continue
-        proj_agents = proj.get("agents") or []
-        ag_models = sorted({str(a.get("model") or "") for a in proj_agents if a.get("model")})
-        ag_tools = sorted({str(t) for a in proj_agents for t in (a.get("tools") or []) if t})
-        ag_names = sorted({str(a.get("name") or a.get("id") or "") for a in proj_agents if a.get("name") or a.get("id")})
-        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
-            proj.get("tags"),
-            has_explicit_tags_field="tags" in proj,
-        )
+        agents = [a for a in proj.get("agents") or [] if isinstance(a, dict)]
+        agent_names = sorted({str(a.get("name") or a.get("id") or "") for a in agents} - {""})
+        wl_id = _unique_workload_id(proj_name, proj_rid, name_counts, used_ids)
+        activity_audit = activity_map.get(proj_rid.lower())
         sources = ["ARM Resource Graph"]
-        if proj.get("agent_discovery_status") == "collected":
+        if agents:
+            sources.append("Foundry Agent Service")
+        elif proj.get("agent_discovery_status") == "collected":
             sources.append("Foundry Data-Plane API")
-
+        if activity_audit:
+            sources.append("Azure Activity Log")
+        gov = _governance(proj)
         workloads.append(
             DiscoveredWorkload(
-                id=f"{proj.get('account_name', 'foundry')}--{proj_name}" if proj.get("account_name") else proj_name,
+                id=wl_id,
                 name=proj_name,
                 resource_id=proj_rid,
                 resource_type="microsoft.cognitiveservices/accounts/projects",
                 location=str(proj.get("location") or ""),
-                workload_kind="SINGLE_AGENT" if proj_agents else "NATIVE_MODEL_SERVICE",
-                is_agent=bool(proj_agents),
-                is_multi_agent=len(ag_names) >= 2,
+                workload_kind=(
+                    ("MULTI_AGENT_SYSTEM" if len(agent_names) >= 2 else "SINGLE_AGENT") if agents else "NATIVE_MODEL_SERVICE"
+                ),
+                is_agent=bool(agents),
+                is_multi_agent=len(agent_names) >= 2,
                 is_native_azure_ai=True,
-                is_shadow_ai=is_untagged,
+                is_shadow_ai=gov["is_tag_shadow"],
                 discovery_sources=sources,
-                models=ag_models,
+                models=sorted({str(a.get("model") or "") for a in agents} - {""}),
                 providers=["azure.ai.foundry"],
-                tools_observed=ag_tools,
-                sub_agents=ag_names,
+                tools_observed=sorted({str(t) for a in agents for t in a.get("tools") or [] if t}),
+                sub_agents=agent_names,
+                managed_identity_roles=proj.get("roles", []),
                 app_insights_enabled=True,
                 service_kind="FoundryProject",
                 service_category="azure_ai_foundry",
-                tags=tags_dict,
-                missing_governance_tags=missing_tags,
-                is_tag_shadow=is_untagged,
-                policy_compliance_state=policy_by_rid.get(proj_rid_low, "Unknown"),
-                raw_evidence={"arm_account": proj},
+                raw_evidence={
+                    "arm_account": proj,
+                    **({"foundry_agents": agents} if agents else {}),
+                    **({"activity_audit": activity_audit} if activity_audit else {}),
+                },
+                **gov,
             )
         )
 
-    # 1c. Azure Machine Learning Workspaces (Hub / Project / Classic)
+    # 1c. Azure Machine Learning workspaces (Hub / Project / Classic) and online endpoints (ADR-012)
     for ws in arm_data.get("ml_workspaces", []):
         ws_rid = str(ws.get("id") or "")
-        ws_rid_low = ws_rid.lower()
         ws_name = str(ws.get("name") or "")
         if not ws_name:
             continue
-        ws_models = sorted({str(m.get("name") or "") for m in ws.get("models") or [] if m.get("name")})
+        wl_id = _unique_workload_id(ws_name, ws_rid, name_counts, used_ids)
+        activity_audit = activity_map.get(ws_rid.lower())
+        ws_models_set = {str(m.get("name") or "") for m in ws.get("models") or [] if isinstance(m, dict)}
         for ep in ws.get("online_endpoints") or []:
             for dep in ep.get("deployments") or []:
                 if dep.get("model"):
-                    ws_models.append(str(dep["model"]))
-        ws_models = sorted(set(ws_models))
-        diag_enabled = ws.get("diagnostic_settings_enabled")
-        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
-            ws.get("tags"),
-            has_explicit_tags_field="tags" in ws,
-        )
-        sources = ["ARM Resource Graph"]
+                    ws_models_set.add(str(dep["model"]))
+        diag_enabled = _diag_flag(ws)
+        ws_sources = ["ARM Resource Graph"]
         if diag_enabled:
-            sources.append("AzureDiagnostics")
+            ws_sources.append("AzureDiagnostics")
         if ws.get("online_endpoints") or ws.get("models"):
-            sources.append("Azure ML ARM API")
-
-        ws_kind = str(ws.get("kind") or "Default")
+            ws_sources.append("Azure ML ARM API")
+        if activity_audit:
+            ws_sources.append("Azure Activity Log")
+        gov = _governance(ws)
         workloads.append(
             DiscoveredWorkload(
-                id=ws_name,
+                id=wl_id,
                 name=ws_name,
                 resource_id=ws_rid,
                 resource_type=str(ws.get("type") or "microsoft.machinelearningservices/workspaces"),
@@ -289,80 +423,108 @@ def correlate_ai_inventory(
                 is_agent=False,
                 is_multi_agent=False,
                 is_native_azure_ai=True,
-                is_shadow_ai=is_untagged,
-                discovery_sources=sources,
-                models=ws_models,
+                is_shadow_ai=gov["is_tag_shadow"],
+                discovery_sources=ws_sources,
+                models=sorted(ws_models_set - {""}),
                 providers=["azure.machinelearning"],
                 managed_identity_roles=ws.get("roles", []),
-                app_insights_enabled=bool(diag_enabled) if diag_enabled is not None else True,
-                service_kind=ws_kind,
+                app_insights_enabled=diag_enabled if diag_enabled is not None else True,
+                local_auth_enabled=None,
                 service_category="azure_ai_foundry" if ws.get("is_foundry") else "azure_ml_workspace",
-                tags=tags_dict,
-                missing_governance_tags=missing_tags,
-                is_tag_shadow=is_untagged,
-                policy_compliance_state=policy_by_rid.get(ws_rid_low, "Unknown"),
-                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
-                raw_evidence={"arm_account": ws},
+                diagnostic_settings_enabled=diag_enabled,
+                raw_evidence={
+                    "arm_account": ws,
+                    **({"activity_audit": activity_audit} if activity_audit else {}),
+                },
+                **gov,
             )
         )
 
-    # 1d. Azure APIM AI Gateways (when AI routes/backends or workload tags exist)
-    for gw in arm_data.get("apim_gateways", []):
-        gw_tags_dict, gw_missing_tags, gw_untagged = evaluate_tag_hygiene(
-            gw.get("tags"),
-            has_explicit_tags_field="tags" in gw,
-        )
-        if not (gw.get("ai_routes_detected") or "workload" in gw_tags_dict):
-            continue
-        gw_rid = str(gw.get("id") or "")
-        gw_rid_low = gw_rid.lower()
-        diag_enabled = gw.get("diagnostic_settings_enabled")
+    for ep in arm_data.get("ml_endpoints", []):
+        ep_rid = str(ep.get("id") or "")
+        wl_id = _unique_workload_id(ep["name"], ep_rid, name_counts, used_ids)
+        activity_audit = activity_map.get(ep_rid.lower())
+        ep_sources = ["ARM Resource Graph"]
+        if activity_audit:
+            ep_sources.append("Azure Activity Log")
+        auth_mode = str(ep.get("auth_mode") or "").lower()
+        local_auth = auth_mode in ("key", "aml_token") if auth_mode else None
         workloads.append(
             DiscoveredWorkload(
-                id=gw["name"],
-                name=gw["name"],
+                id=wl_id,
+                name=ep["name"],
+                resource_id=ep_rid,
+                resource_type=ep["type"],
+                location=ep.get("location", ""),
+                workload_kind="NATIVE_MODEL_SERVICE",
+                is_agent=False,
+                is_multi_agent=False,
+                is_native_azure_ai=True,
+                is_shadow_ai=False,
+                discovery_sources=ep_sources,
+                models=[ep["name"]],
+                providers=["azure.machinelearning"],
+                managed_identity_roles=ep.get("roles", []),
+                app_insights_enabled=True,
+                local_auth_enabled=local_auth,
+                service_category="aml_online_endpoint",
+                raw_evidence={
+                    "arm_ml_endpoint": ep,
+                    **({"activity_audit": activity_audit} if activity_audit else {}),
+                },
+                **_governance(ep),
+            )
+        )
+
+    # 1d. API Management instances that front AI backends (AI gateways)
+    for gw in arm_data.get("apim_gateways", []):
+        gw_rid = str(gw.get("id") or "")
+        gw_tags = gw.get("tags") if isinstance(gw.get("tags"), dict) else {}
+        if not gw_rid or not (gw.get("ai_routes_detected") or "workload" in gw_tags):
+            continue
+        wl_id = _unique_workload_id(str(gw.get("name") or ""), gw_rid, name_counts, used_ids)
+        ai_backends = [b for b in gw.get("backends") or [] if b.get("is_ai_backend")]
+        diag_enabled = _diag_flag(gw)
+        gov = _governance(gw)
+        workloads.append(
+            DiscoveredWorkload(
+                id=wl_id,
+                name=str(gw.get("name") or wl_id),
                 resource_id=gw_rid,
                 resource_type=str(gw.get("type") or "microsoft.apimanagement/service"),
                 location=str(gw.get("location") or ""),
                 workload_kind="NON_AGENT_LLM_APP",
-                is_agent=False,
-                is_multi_agent=False,
                 is_native_azure_ai=True,
-                is_shadow_ai=gw_untagged,
-                discovery_sources=["ARM Resource Graph", "APIM AI Gateway API"],
-                models=[],
-                providers=["azure.apim.gateway"],
+                is_shadow_ai=gov["is_tag_shadow"],
+                discovery_sources=["ARM Resource Graph", "APIM REST (apis/backends)"],
+                providers=["azure.apim.ai_gateway"],
                 managed_identity_roles=gw.get("roles", []),
+                network_egress_hosts=sorted({_host(b.get("url", "")) for b in ai_backends} - {""}),
                 app_insights_enabled=bool(diag_enabled) if diag_enabled is not None else bool(gw.get("diagnostics")),
                 service_kind="APIM",
                 service_category="apim_ai_gateway",
-                tags=gw_tags_dict,
-                missing_governance_tags=gw_missing_tags,
-                is_tag_shadow=gw_untagged,
-                policy_compliance_state=policy_by_rid.get(gw_rid_low, "Unknown"),
-                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
+                diagnostic_settings_enabled=diag_enabled,
                 raw_evidence={"arm_account": gw},
+                **gov,
             )
         )
 
-    # 1e. Azure Bot Services, AI-Referencing Logic Apps, Databricks, Synapse, and AML Models/Jobs
+    # 1e. Azure Bot Services, AI-referencing Logic Apps, Databricks and Synapse workspaces
     for bot in arm_data.get("bot_services", []):
         bot_name = str(bot.get("name") or "")
         if not bot_name:
             continue
         bot_rid = str(bot.get("id") or "")
-        diag_enabled = bot.get("diagnostic_settings_enabled")
-        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
-            bot.get("tags"), has_explicit_tags_field="tags" in bot
-        )
+        diag_enabled = _diag_flag(bot)
         sources = ["ARM Resource Graph"]
         if bot.get("channels"):
             sources.append("Azure Bot Service API")
         if diag_enabled:
             sources.append("AzureDiagnostics")
+        gov = _governance(bot)
         workloads.append(
             DiscoveredWorkload(
-                id=bot_name,
+                id=_unique_workload_id(bot_name, bot_rid, name_counts, used_ids),
                 name=bot_name,
                 resource_id=bot_rid,
                 resource_type=str(bot.get("type") or "microsoft.botservice/botservices"),
@@ -371,7 +533,7 @@ def correlate_ai_inventory(
                 is_agent=True,
                 is_multi_agent=False,
                 is_native_azure_ai=True,
-                is_shadow_ai=is_untagged,
+                is_shadow_ai=gov["is_tag_shadow"],
                 discovery_sources=sources,
                 models=[],
                 providers=["azure.botservice"],
@@ -381,12 +543,9 @@ def correlate_ai_inventory(
                 local_auth_enabled=not bool(bot.get("disable_local_auth", False)),
                 service_kind="AzureBot",
                 service_category="azure_bot_service",
-                tags=tags_dict,
-                missing_governance_tags=missing_tags,
-                is_tag_shadow=is_untagged,
-                policy_compliance_state=policy_by_rid.get(bot_rid.lower(), "Unknown"),
-                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
+                diagnostic_settings_enabled=diag_enabled,
                 raw_evidence={"arm_account": bot},
+                **gov,
             )
         )
 
@@ -395,16 +554,14 @@ def correlate_ai_inventory(
         if not la_name or not la.get("references_ai"):
             continue
         la_rid = str(la.get("id") or "")
-        diag_enabled = la.get("diagnostic_settings_enabled")
-        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
-            la.get("tags"), has_explicit_tags_field="tags" in la
-        )
+        diag_enabled = _diag_flag(la)
         sources = ["ARM Resource Graph", "Logic Apps Definition Scan"]
         if diag_enabled:
             sources.append("AzureDiagnostics")
+        gov = _governance(la)
         workloads.append(
             DiscoveredWorkload(
-                id=la_name,
+                id=_unique_workload_id(la_name, la_rid, name_counts, used_ids),
                 name=la_name,
                 resource_id=la_rid,
                 resource_type=str(la.get("type") or "microsoft.logic/workflows"),
@@ -413,91 +570,55 @@ def correlate_ai_inventory(
                 is_agent=True,
                 is_multi_agent=False,
                 is_native_azure_ai=True,
-                is_shadow_ai=is_untagged,
+                is_shadow_ai=gov["is_tag_shadow"],
                 discovery_sources=sources,
                 models=[],
                 providers=["azure.logic_apps"],
                 tools_observed=list(la.get("ai_references") or []),
                 managed_identity_roles=la.get("roles", []),
-                app_insights_enabled=bool(diag_enabled) if diag_enabled is not None else False,
+                app_insights_enabled=bool(diag_enabled),
                 service_kind="LogicApp",
                 service_category="logic_app_ai",
-                tags=tags_dict,
-                missing_governance_tags=missing_tags,
-                is_tag_shadow=is_untagged,
-                policy_compliance_state=policy_by_rid.get(la_rid.lower(), "Unknown"),
-                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
+                diagnostic_settings_enabled=diag_enabled,
                 raw_evidence={"arm_account": la},
+                **gov,
             )
         )
 
-    for db in arm_data.get("databricks_workspaces", []):
-        db_name = str(db.get("name") or "")
-        if not db_name:
-            continue
-        db_rid = str(db.get("id") or "")
-        diag_enabled = db.get("diagnostic_settings_enabled")
-        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
-            db.get("tags"), has_explicit_tags_field="tags" in db
-        )
-        workloads.append(
-            DiscoveredWorkload(
-                id=db_name,
-                name=db_name,
-                resource_id=db_rid,
-                resource_type=str(db.get("type") or "microsoft.databricks/workspaces"),
-                location=str(db.get("location") or ""),
-                workload_kind="NATIVE_MODEL_SERVICE",
-                is_native_azure_ai=True,
-                is_shadow_ai=is_untagged,
-                discovery_sources=["ARM Resource Graph"] + (["AzureDiagnostics"] if diag_enabled else []),
-                providers=["azure.databricks"],
-                app_insights_enabled=bool(diag_enabled) if diag_enabled is not None else True,
-                service_kind="DatabricksWorkspace",
-                service_category="azure_databricks",
-                tags=tags_dict,
-                missing_governance_tags=missing_tags,
-                is_tag_shadow=is_untagged,
-                policy_compliance_state=policy_by_rid.get(db_rid.lower(), "Unknown"),
-                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
-                raw_evidence={"arm_account": db},
+    for group_key, default_type, provider, svc_kind, svc_cat in (
+        ("databricks_workspaces", "microsoft.databricks/workspaces", "azure.databricks", "DatabricksWorkspace", "azure_databricks"),
+        ("synapse_workspaces", "microsoft.synapse/workspaces", "azure.synapse", "SynapseWorkspace", "azure_synapse"),
+    ):
+        for item in arm_data.get(group_key, []):
+            item_name = str(item.get("name") or "")
+            if not item_name:
+                continue
+            item_rid = str(item.get("id") or "")
+            diag_enabled = _diag_flag(item)
+            gov = _governance(item)
+            workloads.append(
+                DiscoveredWorkload(
+                    id=_unique_workload_id(item_name, item_rid, name_counts, used_ids),
+                    name=item_name,
+                    resource_id=item_rid,
+                    resource_type=str(item.get("type") or default_type),
+                    location=str(item.get("location") or ""),
+                    workload_kind="NATIVE_MODEL_SERVICE",
+                    is_native_azure_ai=True,
+                    is_shadow_ai=gov["is_tag_shadow"],
+                    discovery_sources=["ARM Resource Graph"] + (["AzureDiagnostics"] if diag_enabled else []),
+                    providers=[provider],
+                    managed_identity_roles=item.get("roles", []),
+                    app_insights_enabled=diag_enabled if diag_enabled is not None else True,
+                    service_kind=svc_kind,
+                    service_category=svc_cat,
+                    diagnostic_settings_enabled=diag_enabled,
+                    raw_evidence={"arm_account": item},
+                    **gov,
+                )
             )
-        )
 
-    for syn in arm_data.get("synapse_workspaces", []):
-        syn_name = str(syn.get("name") or "")
-        if not syn_name:
-            continue
-        syn_rid = str(syn.get("id") or "")
-        diag_enabled = syn.get("diagnostic_settings_enabled")
-        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
-            syn.get("tags"), has_explicit_tags_field="tags" in syn
-        )
-        workloads.append(
-            DiscoveredWorkload(
-                id=syn_name,
-                name=syn_name,
-                resource_id=syn_rid,
-                resource_type=str(syn.get("type") or "microsoft.synapse/workspaces"),
-                location=str(syn.get("location") or ""),
-                workload_kind="NATIVE_MODEL_SERVICE",
-                is_native_azure_ai=True,
-                is_shadow_ai=is_untagged,
-                discovery_sources=["ARM Resource Graph"] + (["AzureDiagnostics"] if diag_enabled else []),
-                providers=["azure.synapse"],
-                managed_identity_roles=syn.get("roles", []),
-                app_insights_enabled=bool(diag_enabled) if diag_enabled is not None else True,
-                service_kind="SynapseWorkspace",
-                service_category="azure_synapse",
-                tags=tags_dict,
-                missing_governance_tags=missing_tags,
-                is_tag_shadow=is_untagged,
-                policy_compliance_state=policy_by_rid.get(syn_rid.lower(), "Unknown"),
-                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
-                raw_evidence={"arm_account": syn},
-            )
-        )
-
+    # 1f. Azure ML registered models and training jobs (sub-resources of a workspace)
     ws_lookup = {str(w.get("name") or ""): w for w in arm_data.get("ml_workspaces", []) if w.get("name")}
     for mod in arm_data.get("ml_models") or []:
         mod_name = str(mod.get("name") or "")
@@ -556,7 +677,7 @@ def correlate_ai_inventory(
             )
         )
 
-    # 2. Compute Workloads (Container Apps, App Services, Function Apps, VMs) correlated with logs & flows
+    # 2. Compute workloads (Container Apps, App Services, Function Apps, VMs) correlated with logs & flows
     self_app_name = os.getenv("AISPM_SELF_APP_NAME", DEFAULT_SCANNER_APP_NAME).strip().lower()
     ext_domains = get_external_ai_domains()
     for app in arm_data.get("compute_apps", []):
@@ -576,9 +697,12 @@ def correlate_ai_inventory(
         env_names_list = [str(e) for e in (app.get("env_var_names") or [])]
         has_ai_env_hints = any(AI_ENV_HINT_PATTERN.search(e) for e in env_names_list)
 
-        # Ignore non-AI compute unless AI traces, hits, flows, Function AI env hints, or workload tag exist
-        if not (traces or shadow_hits or console_hits or flows or has_ai_env_hints or "workload" in app.get("tags", {})):
+        # Ignore non-AI compute unless AI traces, hits, flows, AI env-var names, or a workload tag exist
+        if not (traces or shadow_hits or console_hits or flows or has_ai_env_hints or "workload" in (app.get("tags") or {})):
             continue
+
+        comp_rid = str(app.get("id") or "")
+        activity_audit = activity_map.get(comp_rid.lower())
 
         sources = ["ARM Resource Graph"]
         if traces:
@@ -587,6 +711,8 @@ def correlate_ai_inventory(
             sources.append("Console Logs")
         if flows or nta_flows:
             sources.append("Network / VNet Flow Logs")
+        if activity_audit:
+            sources.append("Azure Activity Log")
 
         models_set: set[str] = set()
         providers_set: set[str] = set()
@@ -605,9 +731,9 @@ def correlate_ai_inventory(
                     providers_set.add(sp.provider)
                 if sp.tool_name:
                     tools_set.add(sp.tool_name)
-                if sp.operation in ("invoke_agent", "execute_tool"):
+                if sp.operation in ("invoke_agent", "execute_tool", "invoke_workflow"):
                     is_agent = True
-                if sp.agent_name and sp.operation == "invoke_agent":
+                if sp.agent_name and sp.operation in ("invoke_agent", "invoke_workflow"):
                     agents_set.add(sp.agent_name)
                 tokens_in += sp.tokens_in
                 tokens_out += sp.tokens_out
@@ -640,27 +766,37 @@ def correlate_ai_inventory(
         is_native = any("azure" in p for p in providers_set) and not has_external_ai
         is_shadow = has_external_ai or (not app_insights_ok)
 
-        # Attach VNet NTANetAnalytics flows if workload runs inside VNet subnet
+        # Attach VNet NTANetAnalytics / Azure Firewall flows matching the workload's subnet when known
         combined_flows = list(flows)
-        if app["type"] == "microsoft.app/containerapps" and nta_flows:
-            combined_flows.extend(nta_flows[:4])
+        subnet_key, subnet_name = _extract_subnet_key(str(app.get("vnet_subnet_id") or ""))
+        if app["type"] == "microsoft.app/containerapps" and all_net_flows:
+            if subnet_key:
+                flow_src_ips = {f.src_ip for f in flows if f.src_ip}
+                matched_nta = [
+                    nf
+                    for nf in all_net_flows
+                    if (
+                        (nf.src_subnet and (nf.src_subnet.lower() == subnet_key or nf.src_subnet.lower().endswith(f"/{subnet_name}") or nf.src_subnet.lower() == subnet_name))
+                        or (not nf.src_subnet and (not nf.src_ip or nf.src_ip in flow_src_ips))
+                    )
+                ]
+                combined_flows.extend(matched_nta[:4])
+            else:
+                combined_flows.extend(all_net_flows[:4])
 
-        comp_tags, comp_missing_tags, comp_untagged = evaluate_tag_hygiene(
-            app.get("tags"),
-            has_explicit_tags_field="tags" in app,
-        )
-        if comp_untagged:
+        gov = _governance(app)
+        if gov["is_tag_shadow"]:
             is_shadow = True
 
-        comp_rid = str(app.get("id") or "")
         comp_kind = str(app.get("kind") or "")
         comp_cat = "function_app" if app.get("is_function_app") or "functionapp" in comp_kind.lower() else (
             "container_app" if app["type"] == "microsoft.app/containerapps" else "web_app"
         )
+        wl_id = _unique_workload_id(name, comp_rid, name_counts, used_ids)
 
         workloads.append(
             DiscoveredWorkload(
-                id=name,
+                id=wl_id,
                 name=name,
                 resource_id=comp_rid,
                 resource_type=app["type"],
@@ -683,47 +819,105 @@ def correlate_ai_inventory(
                 call_count_24h=max(len(traces), len(flows), len(console_hits)),
                 traces=traces,
                 network_flows=combined_flows,
-                service_kind=comp_kind,
                 service_category=comp_cat,
-                tags=comp_tags,
-                missing_governance_tags=comp_missing_tags,
-                is_tag_shadow=comp_untagged,
-                policy_compliance_state=policy_by_rid.get(comp_rid.lower(), "Unknown"),
                 diagnostic_settings_enabled=app.get("diagnostic_settings_enabled"),
                 raw_evidence={
                     "arm_compute": {
                         "id": comp_rid,
+                        "name": name,
                         "type": app["type"],
                         "kind": comp_kind,
+                        "is_function_app": bool(app.get("is_function_app", False)),
+                        "location": app.get("location", ""),
                         "resource_group": app.get("resource_group", ""),
-                        "is_function_app": bool(app.get("is_function_app")),
                         "fqdn": app.get("fqdn"),
-                        "ingress_external": app.get("ingress_external"),
-                        "vnet_subnet_id": app.get("vnet_subnet_id", ""),
+                        "tags": app.get("tags") or {},
                         "principal_id": app.get("principal_id"),
-                        "env_var_names": app.get("env_var_names"),
-                        "secret_ref_env_names": app.get("secret_ref_env_names", []),
-                        "inline_secret_env_names": app.get("inline_secret_env_names", []),
-                        "container_images": app.get("container_images", []),
+                        "roles": [r.model_dump() for r in app.get("roles", [])],
+                        "env_var_names": app.get("env_var_names") or [],
+                        "secret_ref_env_names": app.get("secret_ref_env_names") or [],
+                        "inline_secret_env_names": app.get("inline_secret_env_names") or [],
+                        "container_images": app.get("container_images") or [],
+                        "has_app_insights_env": bool(app.get("has_app_insights_env", False)),
+                        "policy_compliance_state": app.get("policy_compliance_state", "Unknown"),
                         "runtime_stack": app.get("runtime_stack", ""),
                         "function_names": list(app.get("function_names") or []),
                         "easy_auth_enabled": app.get("easy_auth_enabled"),
                         "easy_auth_unauthenticated_action": app.get("easy_auth_unauthenticated_action", ""),
-                        "diagnostic_settings_enabled": bool(app.get("diagnostic_settings_enabled", app_insights_ok)),
+                        "diagnostic_settings_enabled": app.get("diagnostic_settings_enabled"),
                         "diagnostic_destinations": list(app.get("diagnostic_destinations") or []),
                         "appsettings_blocked_for_reader": bool(app.get("appsettings_blocked_for_reader", False)),
-                        "tags": comp_tags,
-                        "roles": [r.model_dump() for r in app.get("roles", [])],
+                        "ingress_external": app.get("ingress_external"),
+                        "vnet_subnet_id": app.get("vnet_subnet_id", ""),
+                        "provisioning_state": app.get("provisioning_state", ""),
+                        "created_at": app.get("created_at", ""),
+                        "updated_at": app.get("updated_at", ""),
+                        "created_by": app.get("created_by", ""),
                     },
                     "shadow_http_hits": shadow_hits[:10],
                     "console_ai_hits": console_hits[:10],
                     "network_flows": [f.model_dump() for f in combined_flows[:10]],
+                    **({"activity_audit": activity_audit} if activity_audit else {}),
                 },
+                **gov,
             )
         )
 
+    apply_governance_context(workloads, arm_data)
     _attach_azure_secops_and_cost(workloads, arm_data, app_logs)
     return workloads
+
+
+def _host(url: str) -> str:
+    h = str(url or "").strip().lower()
+    h = h.split("://", 1)[1] if "://" in h else h
+    return h.split("/", 1)[0].split(":", 1)[0]
+
+
+_SERVICE_KIND_BY_TYPE = {
+    "microsoft.cognitiveservices/accounts/projects": "FoundryProject",
+    "microsoft.app/containerapps": "ContainerApp",
+    "microsoft.compute/virtualmachines": "VirtualMachine",
+    "microsoft.machinelearningservices/workspaces/onlineendpoints": "AMLOnlineEndpoint",
+    "microsoft.apimanagement/service": "APIM",
+    "microsoft.containerservice/managedclusters": "AKS",
+}
+
+
+def _service_kind(w: DiscoveredWorkload, meta: dict[str, Any]) -> str:
+    rtype = w.resource_type.lower()
+    kind = str(meta.get("kind") or "")
+    if rtype == "microsoft.cognitiveservices/accounts":
+        return kind or "CognitiveServices"
+    if rtype == "microsoft.web/sites":
+        return "FunctionApp" if meta.get("is_function_app") or "functionapp" in kind.lower() else "AppService"
+    if rtype == "microsoft.machinelearningservices/workspaces":
+        return {"hub": "AIHub", "project": "AIProject"}.get(kind.lower(), "AMLWorkspace")
+    return _SERVICE_KIND_BY_TYPE.get(rtype, kind or rtype.rsplit("/", 1)[-1])
+
+
+def apply_governance_context(workloads: list[DiscoveredWorkload], arm_data: dict[str, Any]) -> None:
+    """Fill cloud / service_kind / tags / tag hygiene / policy state from each workload's ARM metadata.
+
+    Values the correlator already set (PolicyInsights index, explicit service kinds) are kept.
+    """
+    policy_by_rid = _build_policy_state_index(arm_data)
+    for w in workloads:
+        raw = w.raw_evidence or {}
+        meta = next(
+            (raw[k] for k in ("arm_account", "arm_compute", "arm_ml_workspace", "arm_ml_endpoint") if isinstance(raw.get(k), dict)),
+            {},
+        )
+        w.cloud = "azure"
+        w.service_kind = w.service_kind or _service_kind(w, meta)
+        if not w.tags and not w.missing_governance_tags:
+            w.tags, w.missing_governance_tags, w.is_tag_shadow = evaluate_tag_hygiene(
+                meta.get("tags"), has_explicit_tags_field="tags" in meta
+            )
+        if not w.policy_compliance_state or w.policy_compliance_state == "Unknown":
+            w.policy_compliance_state = policy_by_rid.get(str(w.resource_id or "").lower()) or str(
+                meta.get("policy_compliance_state") or "Unknown"
+            )
 
 
 def _attach_azure_secops_and_cost(

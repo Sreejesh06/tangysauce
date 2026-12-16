@@ -465,7 +465,7 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Center: 4 Clean Segmented Tabs */}
+              {/* Center: 5 Clean Segmented Tabs */}
               <nav
                 aria-label="Executive studio views"
                 className="studio-well flex flex-wrap items-center gap-1 rounded-xl p-1"
@@ -801,6 +801,12 @@ export default function App() {
                 posture={posture}
                 initialSection={awsSection}
                 onOpenConnectCloud={() => setConnectOpen(true)}
+              />
+            ) : activeTab === 'registry' ? (
+              <RegistryPassportsView
+                posture={posture}
+                selectedId={selectedId}
+                onSelectWorkload={setSelectedId}
               />
             ) : activeTab === 'benchmarks' ? (
               <BenchmarkMatrixView

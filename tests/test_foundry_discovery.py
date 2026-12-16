@@ -67,22 +67,25 @@ def _setup_foundry_rg(monkeypatch, sample_config):
             return SimpleNamespace(data=rows)
 
     class FakeCogClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.deployments = SimpleNamespace(list=lambda _rg, _n: [])
             self.rai_policies = SimpleNamespace(list=lambda _rg, _n: [])
 
     class FakeMonClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.diagnostic_settings = SimpleNamespace(list=lambda _rid: [])
 
     class FakeAuthClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.role_assignments = SimpleNamespace(list_for_scope=lambda _s: [])
             self.role_definitions = SimpleNamespace()
 
     monkeypatch.setattr(sample_config.__class__, "build_credential", lambda self: FakeCred())
     monkeypatch.setattr(arm_discovery, "ResourceGraphClient", FakeRGClient)
     monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", FakeCogClient)
+    monkeypatch.setattr(arm_discovery, "AzureRestClient", arm_discovery._FunctionRestClient)
+    # The Foundry data-plane client is created in azure_enrichers.
+    monkeypatch.setattr(arm_discovery.enr, "AzureRestClient", arm_discovery._FunctionRestClient)
     monkeypatch.setattr(arm_discovery, "MonitorManagementClient", FakeMonClient)
     monkeypatch.setattr(arm_discovery, "AuthorizationManagementClient", FakeAuthClient)
     monkeypatch.setattr(arm_discovery, "arm_post_json", lambda *_a, **_kw: {"value": []})
@@ -104,7 +107,7 @@ def test_foundry_default_reader_skips_dataplane_agents(monkeypatch, sample_confi
     assert arm_data["foundry_dataplane_opt_in"] is False
     assert len(arm_data["foundry_projects"]) == 1
     proj = arm_data["foundry_projects"][0]
-    assert proj["name"] == "proj-triage"
+    assert proj["project_name"] == "proj-triage"
     assert proj["account_name"] == "foundry-acct-01"
     assert proj["agent_discovery_status"] == "disabled_by_default"
     assert arm_data["foundry_agents"] == []
@@ -170,7 +173,8 @@ def test_foundry_opt_in_dataplane_collects_agents_and_handles_403(monkeypatch, s
     monkeypatch.setattr(arm_discovery, "arm_get_paginated", fake_403)
     arm_403 = arm_discovery.discover_control_plane(sample_config)
     assert arm_403["foundry_projects"][0]["agent_discovery_status"] == "rbac_required"
-    assert any(e["collector"] == "foundry_agents" for e in arm_403["collector_errors"])
+    # A missing data-plane role is an expected state for the opt-in collector, not a collector error.
+    assert not any(e["collector"] == "foundry_agents" for e in arm_403["collector_errors"])
 
 
 def test_foundry_v2_agents_api_v1_shape_and_fallback(monkeypatch, sample_config, sample_identity):

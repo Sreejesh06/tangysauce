@@ -32,7 +32,11 @@ def test_state_machine_is_closed_and_every_state_reachable():
 
 def test_full_lifecycle_for_a_gcp_workload(wf):
     s = _gcp_summary()
-    wid = next(w.id for w in s.workloads if w.name == "agent-svc")
+    w = next(w for w in s.workloads if w.name == "agent-svc")
+    wid = w.id
+    # Start ownerless: the registry would otherwise take the owner from the `owner` label.
+    w.tags.pop("owner", None)
+    ((w.raw_evidence or {}).get("gcp_resource") or {}).get("labels", {}).pop("owner", None)
     d = wf.describe(s, wid)
     assert d["cloud"] == "gcp" and d["state"] in ("CLASSIFIED", "DISCOVERED") and d["events"] == []
     with pytest.raises(WorkflowError):

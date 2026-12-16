@@ -161,7 +161,8 @@ def test_function_app_ai_env_apim_acr_and_azure_surface_endpoint(
 
     monkeypatch.setattr(sample_config.__class__, "build_credential", lambda self: FakeCred())
     monkeypatch.setattr(arm_discovery, "ResourceGraphClient", lambda _c: SimpleNamespace(resources=lambda _r: SimpleNamespace(data=rows)))
-    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s, **_kw: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "AzureRestClient", arm_discovery._FunctionRestClient)
     monkeypatch.setattr(arm_discovery, "MonitorManagementClient", lambda _c, _s: SimpleNamespace(diagnostic_settings=SimpleNamespace(list=lambda _r: [])))
     monkeypatch.setattr(arm_discovery, "AuthorizationManagementClient", lambda _c, _s: SimpleNamespace(role_assignments=SimpleNamespace(list_for_scope=lambda _s: []), role_definitions=SimpleNamespace()))
     monkeypatch.setattr(arm_discovery, "arm_get_paginated", fake_get_paginated)

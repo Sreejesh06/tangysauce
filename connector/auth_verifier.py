@@ -132,8 +132,9 @@ def verify_reader_only_access(cfg: ConnectorConfig) -> IdentityVerification:
         data_actions=sorted(set(data_actions_summary)),
         is_least_privilege_reader=is_reader_only,
         control_vs_data_plane_note=(
-            "Verified: Reader role grants control-plane */read (ARM, Resource Graph, and "
-            "Log Analytics query/read) with DataActions=[] — zero write or storage-blob access."
+            "Verified: Reader role grants control-plane */read (ARM, Resource Graph, Activity Logs, and "
+            "standard Log Analytics query/read) with DataActions=[] — excludes Protected Tables, "
+            "Foundry Agents data-plane APIs, Storage blobs, and Key Vault secret values."
             + dp_note
         ),
         credential_type="client_secret",

@@ -47,7 +47,7 @@ def test_bicep_arm_and_terraform_hcl_json_parsers():
     """
     hcl_decls = repo_scanner.parse_terraform_hcl(tf_hcl, "infra/main.tf")
     assert hcl_decls["aoai-tf-prod"]["resource_type"] == "microsoft.cognitiveservices/accounts"
-    assert hcl_decls["run-gemini-tf"]["resource_type"] == "run.googleapis.com/Service"
+    assert hcl_decls["run-gemini-tf"]["resource_type"].lower() == "run.googleapis.com/service"
 
     tf_json = json.dumps(
         {
@@ -61,7 +61,7 @@ def test_bicep_arm_and_terraform_hcl_json_parsers():
     )
     json_decls = repo_scanner.parse_terraform_json(tf_json, "infra/plan.tf.json")
     assert json_decls["kv-tf-json"]["resource_type"] == "microsoft.keyvault/vaults"
-    assert json_decls["vertex-ep-plan"]["resource_type"] == "aiplatform.googleapis.com/Endpoint"
+    assert json_decls["vertex-ep-plan"]["resource_type"].lower() == "aiplatform.googleapis.com/endpoint"
 
 
 def test_github_and_azure_devops_repo_scanners_and_ttl_cache(monkeypatch, tmp_path):

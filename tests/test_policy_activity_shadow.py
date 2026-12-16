@@ -59,7 +59,7 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
             return SimpleNamespace(data=rows)
 
     class FakeCogClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.deployments = SimpleNamespace(
                 list=lambda _rg, name: [
                     SimpleNamespace(
@@ -77,17 +77,20 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
             self.rai_policies = SimpleNamespace(list=lambda _rg, _n: [])
 
     class FakeMonClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.diagnostic_settings = SimpleNamespace(
                 list=lambda rid: [SimpleNamespace(workspace_id="ws-1")] if "aoai-main" in rid else []
             )
 
     class FakeAuthClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.role_assignments = SimpleNamespace(list_for_scope=lambda _s: [])
             self.role_definitions = SimpleNamespace()
 
     def fake_get_paginated(url, _tok, **_kw):
+        if "/providers/Microsoft.Insights/diagnosticSettings?" in url:
+            # Diagnostic settings are read over REST; only aoai-main has a setting.
+            return [{"properties": {"workspaceId": "ws-1"}}] if "/accounts/aoai-main/" in url else []
         if "eventtypes/management/values" in url:
             return [
                 {
@@ -152,6 +155,7 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
     monkeypatch.setattr(sample_config.__class__, "build_credential", lambda self: FakeCred())
     monkeypatch.setattr(arm_discovery, "ResourceGraphClient", FakeRGClient)
     monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", FakeCogClient)
+    monkeypatch.setattr(arm_discovery, "AzureRestClient", arm_discovery._FunctionRestClient)
     monkeypatch.setattr(arm_discovery, "MonitorManagementClient", FakeMonClient)
     monkeypatch.setattr(arm_discovery, "AuthorizationManagementClient", FakeAuthClient)
     monkeypatch.setattr(arm_discovery, "arm_get_paginated", fake_get_paginated)
@@ -197,7 +201,7 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
     # Language service must NOT get fabricated gpt-4.1-mini or azure.ai.openai
     assert lang.service_kind == "TextAnalytics"
     assert lang.service_category == "language"
-    assert lang.providers == ["azure.cognitive.language"]
+    assert lang.providers == ["azure.ai.language"]
     assert lang.models == ["language-service"]
     assert lang.tokens_in_24h == 0
     assert aoai.tokens_in_24h == 900

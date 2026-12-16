@@ -271,7 +271,7 @@ def test_six_expanded_arm_types_discovery_correlation_and_normalization(
             return SimpleNamespace(data=rows, skip_token=None)
 
     class FakeAuthClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             pass
 
         class role_assignments:
@@ -280,7 +280,7 @@ def test_six_expanded_arm_types_discovery_correlation_and_normalization(
                 return []
 
     class FakeMonClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             pass
 
         class diagnostic_settings:
@@ -289,13 +289,14 @@ def test_six_expanded_arm_types_discovery_correlation_and_normalization(
                 return []
 
     class FakeCogClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             pass
 
     monkeypatch.setattr(arm_discovery, "ResourceGraphClient", FakeRGClient)
     monkeypatch.setattr(arm_discovery, "AuthorizationManagementClient", FakeAuthClient)
     monkeypatch.setattr(arm_discovery, "MonitorManagementClient", FakeMonClient)
     monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", FakeCogClient)
+    monkeypatch.setattr(arm_discovery, "AzureRestClient", arm_discovery._FunctionRestClient)
     monkeypatch.setattr(arm_discovery, "get_bearer_token", lambda *_args, **_kwargs: "fake-arm-token")
 
     def fake_paginated(url, _token, **_kwargs):

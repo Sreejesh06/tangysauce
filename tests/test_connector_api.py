@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 import pytest
+
+import provider_contract
 from fastapi.testclient import TestClient
 
 import main as connector_main

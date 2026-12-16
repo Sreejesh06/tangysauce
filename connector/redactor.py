@@ -10,6 +10,7 @@ AI Passports, or AI-BOM outputs.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from typing import Any
 
@@ -130,3 +131,41 @@ def sanitize_evidence_payload(payload: Any) -> tuple[Any, int]:
         return clean_dict, total
 
     return payload, 0
+
+
+# --------------------------------------------------------------------------- #
+# Access-log redaction
+# --------------------------------------------------------------------------- #
+# Query parameters that carry credentials. `code` is how Event Grid (and Azure
+# Functions keys) put a shared secret in a webhook URL.
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:code|secret|client_secret|sig|signature|token|access_token|"
+    r"key|api[-_]?key|password|pwd)=)[^&#]+"
+)
+ACCESS_LOGGER_NAME = "uvicorn.access"
+
+
+def redact_url_query_secrets(path: str) -> str:
+    """Mask the values of secret-bearing query parameters in a request path."""
+    return _QUERY_SECRET_RE.sub(lambda m: m.group(1) + REDACTED_TOKEN, path) if path else path
+
+
+class AccessLogSecretFilter(logging.Filter):
+    """Rewrites the request path in uvicorn access records so query secrets are never logged."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            record.args = (*args[:2], redact_url_query_secrets(args[2]), *args[3:])
+        return True
+
+
+def install_access_log_redaction() -> None:
+    """Attach `AccessLogSecretFilter` to the uvicorn access logger once.
+
+    Call it after uvicorn configures logging (e.g. app startup) as well as at
+    import: uvicorn's logging setup may replace the logger configuration.
+    """
+    logger = logging.getLogger(ACCESS_LOGGER_NAME)
+    if not any(isinstance(f, AccessLogSecretFilter) for f in logger.filters):
+        logger.addFilter(AccessLogSecretFilter())

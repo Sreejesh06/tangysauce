@@ -243,12 +243,17 @@ def _workload_avg_duration_ms(w: DiscoveredWorkload) -> float:
 def _build_learned_baseline(
     workload_id: str,
     prior_scans: list[PostureSummary],
+    *,
+    samples_by_wid: dict[str, list[DiscoveredWorkload]] | None = None,
 ) -> dict[str, Any]:
-    samples: list[DiscoveredWorkload] = []
-    for scan in prior_scans:
-        match = next((w for w in scan.workloads if w.id == workload_id), None)
-        if match is not None:
-            samples.append(match)
+    if samples_by_wid is not None:
+        samples = samples_by_wid.get(workload_id, [])
+    else:
+        samples = []
+        for scan in prior_scans:
+            match = next((w for w in scan.workloads if w.id == workload_id), None)
+            if match is not None:
+                samples.append(match)
 
     if not samples:
         return {
@@ -404,6 +409,11 @@ def evaluate_runtime_policies(
     pii_re = getattr(registry, "PII_PATTERN", _FALLBACK_PII_RE)
     inj_re = getattr(registry, "INJECTION_PATTERN", _FALLBACK_INJECTION_RE)
 
+    history_by_wid: dict[str, list[DiscoveredWorkload]] = {}
+    for scan in prior_scans:
+        for sw in scan.workloads:
+            history_by_wid.setdefault(sw.id, []).append(sw)
+
     workloads_out: list[dict[str, Any]] = []
     alerts: list[dict[str, Any]] = []
     learned_baselines_count = 0
@@ -415,7 +425,7 @@ def evaluate_runtime_policies(
             if reg is not None
             else ("SHADOW_AI" if (w.is_shadow_ai or not w.app_insights_enabled) else "APPROVED_AI")
         )
-        baseline = _build_learned_baseline(w.id, prior_scans)
+        baseline = _build_learned_baseline(w.id, prior_scans, samples_by_wid=history_by_wid)
         if baseline["baseline_status"] == "learned":
             learned_baselines_count += 1
 

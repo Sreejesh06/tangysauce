@@ -57,11 +57,11 @@ def test_azure_ml_full_inventory_and_data_collection_checks(monkeypatch, sample_
             return SimpleNamespace(data=rows)
 
     class FakeMonClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.diagnostic_settings = SimpleNamespace(list=lambda _rid: [])
 
     class FakeAuthClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.role_assignments = SimpleNamespace(list_for_scope=lambda _s: [])
             self.role_definitions = SimpleNamespace()
 
@@ -110,11 +110,20 @@ def test_azure_ml_full_inventory_and_data_collection_checks(monkeypatch, sample_
 
     monkeypatch.setattr(sample_config.__class__, "build_credential", lambda self: FakeCred())
     monkeypatch.setattr(arm_discovery, "ResourceGraphClient", FakeRGClient)
-    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s, **_kw: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "AzureRestClient", arm_discovery._FunctionRestClient)
     monkeypatch.setattr(arm_discovery, "MonitorManagementClient", FakeMonClient)
     monkeypatch.setattr(arm_discovery, "AuthorizationManagementClient", FakeAuthClient)
     monkeypatch.setattr(arm_discovery, "arm_get_paginated", fake_get_paginated)
     monkeypatch.setattr(arm_discovery, "arm_post_json", lambda *_a, **_kw: {"value": []})
+
+    def fake_get_json(url, _tok, **_kw):
+        # Recent jobs are read as one page (get_json), not paginated.
+        if "/jobs?" in url:
+            raise AzureRestError("HTTP 500", status_code=500)
+        return {"value": []}
+
+    monkeypatch.setattr(arm_discovery, "arm_get_json", fake_get_json)
 
     arm_data = arm_discovery.discover_control_plane(sample_config)
     assert len(arm_data["ml_registries"]) == 1

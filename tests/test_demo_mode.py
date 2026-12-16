@@ -23,9 +23,11 @@ def isolated_demo_env(tmp_path, monkeypatch):
         "CONNECTOR_SUBSCRIPTION_ID",
         "GROQ_API_KEY",
         "REMEDIATION_LLM_API_KEY",
-        "AISPM_DEMO_MODE",
     ):
         monkeypatch.delenv(var, raising=False)
+    # Registered (empty = off) so teardown also undoes values the CLI writes straight into os.environ.
+    monkeypatch.setenv("AISPM_DEMO_MODE", "")
+    monkeypatch.setenv("AISPM_DEMO_INCLUDE_AWS", "")
 
     # Point load_env to an empty file so .env from workspace is not loaded
     empty_env = tmp_path / ".empty.env"

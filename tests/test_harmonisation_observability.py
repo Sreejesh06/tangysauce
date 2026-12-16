@@ -27,7 +27,8 @@ def test_missing_data_is_never_on():
 
 def test_managed_model_service_has_no_workload_network_signals():
     summary = g.azure_summary()
-    managed = [a for a in normalize_posture(summary) if a.exposure == "managed_service"]
+    # Same rule as analyzer/observability.py: managed exposure or a model service (public AOAI is `public_endpoint`).
+    managed = [a for a in normalize_posture(summary) if a.exposure == "managed_service" or a.asset_type == "model_service"]
     assert managed
     for a in managed:
         st = {s["signal"]: s["state"] for s in a.observability["signals"]}

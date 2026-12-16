@@ -1,6 +1,7 @@
 {
  "assets": [
   {
+   "actual_cost_30d": null,
    "agent_product_version": null,
    "asset_id": "aws:123456789012:aws-lambda-proxy-llm-fn",
    "asset_type": "stealth_shadow_llm",
@@ -8,6 +9,13 @@
     "drift_status": "NO_BASELINE",
     "events": [],
     "has_drift": false
+   },
+   "classification_evidence": {
+    "classification": "suspected_ai_application",
+    "confidence": 0.15,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
@@ -19,12 +27,21 @@
     "O08"
    ],
    "confidence": "low",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
    "created_at": "<ts>",
    "credential_refs": [
     {
      "attached_policies": [],
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": null,
      "kind": "aws_execution_role",
-     "role_arn": "arn:aws:iam::123456789012:role/proxy-llm-fn-role"
+     "role_arn": "arn:aws:iam::123456789012:role/proxy-llm-fn-role",
+     "role_guid": null,
+     "role_name": null,
+     "scope": null
     }
    ],
    "data_reach": [
@@ -34,12 +51,57 @@
    "embedded_secret_flag": false,
    "embedded_secret_locations": [],
    "exposure": "internal_vnet",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
    "field_evidence": {
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R04"
+      "R01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -153,6 +215,15 @@
    ],
    "models": [],
    "name": "proxy-llm-fn",
+   "network_attribution": {
+    "ambiguous": false,
+    "attributed_flows": 0,
+    "egress_hosts": [
+     "api.openai.com"
+    ],
+    "external_ai_flows": 1,
+    "mapping_confidence": 0.7
+   },
    "network_placement": {
     "easy_auth_enabled": null,
     "easy_auth_unauthenticated_action": "",
@@ -182,6 +253,72 @@
     "vnet_subnet_id": "",
     "vpc_id": "vpc-0abc"
    },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "aws:123456789012:aws-lambda-proxy-llm-fn",
+    "cloud": "aws",
+    "coverage_pct": 16.7,
+    "gaps": [
+     "application_telemetry",
+     "network_flow",
+     "dns",
+     "metrics",
+     "guardrail_logging"
+    ],
+    "name": "proxy-llm-fn",
+    "on_count": 1,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "No application spans seen in the window (not instrumented, or no traffic).",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VPC flow logs on the workload's VPC/subnet.",
+      "note": "Flow logs enabled on 1 of 2 VPC resources.",
+      "signal": "network_flow",
+      "source": "vpc_flow_logs",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Workload does not call Bedrock.",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "No usage observed in 24h.",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
    "owner": null,
    "permission_mode": null,
    "platform": "aws",
@@ -194,6 +331,8 @@
    "risk_score": 98,
    "risk_tier": "TIER_1_CRITICAL",
    "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
    "service_kind": "lambda:function",
    "status": "active",
    "tags": {},
@@ -204,6 +343,7 @@
    "validation_status": "SHADOW_AI"
   },
   {
+   "actual_cost_30d": null,
    "agent_product_version": null,
    "asset_id": "aws:123456789012:aws-bedrock-claims-triage-agent",
    "asset_type": "ai_agent",
@@ -211,6 +351,13 @@
     "drift_status": "NO_BASELINE",
     "events": [],
     "has_drift": false
+   },
+   "classification_evidence": {
+    "classification": "confirmed_ai_agent",
+    "confidence": 0.97,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
@@ -223,9 +370,14 @@
     "O02"
    ],
    "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
    "created_at": "<ts>",
    "credential_refs": [
     {
+     "enabled": null,
+     "env_name": null,
      "is_privileged": true,
      "kind": "managed_identity_role",
      "role_guid": "AmazonBedrockFullAccess",
@@ -236,8 +388,14 @@
      "attached_policies": [
       "AmazonBedrockFullAccess"
      ],
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": null,
      "kind": "aws_execution_role",
-     "role_arn": "arn:aws:iam::123456789012:role/claims-agent-role"
+     "role_arn": "arn:aws:iam::123456789012:role/claims-agent-role",
+     "role_guid": null,
+     "role_name": null,
+     "scope": null
     }
    ],
    "data_reach": [
@@ -250,12 +408,55 @@
    "embedded_secret_flag": false,
    "embedded_secret_locations": [],
    "exposure": "managed_service",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "populated",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [],
+    "pct": 100.0,
+    "populated": 30
+   },
    "field_evidence": {
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R04"
+      "R01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -263,7 +464,7 @@
     "iac_source": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "R02"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -280,7 +481,7 @@
      "collected_at": "<ts>",
      "collected_by": [
       "R01",
-      "O02"
+      "R09"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -289,8 +490,7 @@
      "collected_at": "<ts>",
      "collected_by": [
       "R09",
-      "R14",
-      "O02"
+      "R14"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -298,8 +498,8 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R14",
-      "O02"
+      "R09",
+      "R14"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -317,7 +517,7 @@
      "collected_by": [
       "R01"
      ],
-     "confidence": "medium",
+     "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
     },
     "tools": {
@@ -334,7 +534,7 @@
    "iac_source": {
     "iac_matched": false,
     "resource_type": "AWS::Bedrock::Agent",
-    "source": "",
+    "source": "github.com/acme/claims-agent",
     "template_name": ""
    },
    "invocation_logging": {
@@ -360,17 +560,26 @@
    "is_tag_shadow": false,
    "knowledge_sources": [
     {
+     "auth_type": null,
      "kind": "tool_data_source",
-     "name": "lookup_policy"
+     "name": "lookup_policy",
+     "role": null,
+     "target": null
     },
     {
+     "auth_type": null,
      "kind": "bedrock_knowledge_base",
-     "name": "KB1CLAIMS"
+     "name": "KB1CLAIMS",
+     "role": null,
+     "target": null
     },
     {
+     "auth_type": null,
      "encrypted": false,
      "kind": "s3_bucket",
-     "name": "acme-claims-docs"
+     "name": "acme-claims-docs",
+     "role": null,
+     "target": null
     }
    ],
    "last_activity": "<ts>",
@@ -381,10 +590,12 @@
     {
      "deployment_source": "aws_control_plane",
      "name": "anthropic.claude-3-5-sonnet-20241022-v2:0",
-     "provider": "aws.bedrock"
+     "provider": "aws.bedrock",
+     "version": null
     }
    ],
    "name": "claims-triage-agent",
+   "network_attribution": {},
    "network_placement": {
     "easy_auth_enabled": null,
     "easy_auth_unauthenticated_action": "",
@@ -401,6 +612,69 @@
     "vnet_subnet_id": "",
     "vpc_id": ""
    },
+   "observability": {
+    "applicable": 5,
+    "asset_id": "aws:123456789012:aws-bedrock-claims-triage-agent",
+    "cloud": "aws",
+    "coverage_pct": 60.0,
+    "gaps": [
+     "model_invocation_logging",
+     "guardrail_logging"
+    ],
+    "name": "claims-triage-agent",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "network_flow",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "dns",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "Enable Bedrock model invocation logging (metadata only; keep text delivery off).",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
    "owner": "claims-platform",
    "permission_mode": null,
    "platform": "aws",
@@ -413,6 +687,8 @@
    "risk_score": 98,
    "risk_tier": "TIER_1_CRITICAL",
    "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
    "service_kind": "bedrock:agent",
    "status": "active",
    "tags": {
@@ -439,6 +715,7 @@
    "validation_status": "SHADOW_AI"
   },
   {
+   "actual_cost_30d": null,
    "agent_product_version": null,
    "asset_id": "aws:123456789012:aws-lambda-summarizer-fn",
    "asset_type": "llm_application",
@@ -446,6 +723,13 @@
     "drift_status": "NO_BASELINE",
     "events": [],
     "has_drift": false
+   },
+   "classification_evidence": {
+    "classification": "confirmed_ai_application",
+    "confidence": 0.89,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
@@ -456,9 +740,14 @@
     "R14"
    ],
    "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
    "created_at": "<ts>",
    "credential_refs": [
     {
+     "enabled": null,
+     "env_name": null,
      "is_privileged": true,
      "kind": "managed_identity_role",
      "role_guid": "AmazonBedrockFullAccess",
@@ -466,6 +755,8 @@
      "scope": "arn:aws:iam::123456789012:role/summarizer-role"
     },
     {
+     "enabled": null,
+     "env_name": null,
      "is_privileged": false,
      "kind": "managed_identity_role",
      "role_guid": "AWSLambdaBasicExecutionRole",
@@ -477,12 +768,23 @@
       "AmazonBedrockFullAccess",
       "AWSLambdaBasicExecutionRole"
      ],
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": null,
      "kind": "aws_execution_role",
-     "role_arn": "arn:aws:iam::123456789012:role/summarizer-role"
+     "role_arn": "arn:aws:iam::123456789012:role/summarizer-role",
+     "role_guid": null,
+     "role_name": null,
+     "scope": null
     },
     {
+     "enabled": null,
      "env_name": "OPENAI_API_KEY",
+     "is_privileged": null,
      "kind": "aws_env_var_name",
+     "role_guid": null,
+     "role_name": null,
+     "scope": null,
      "value_read": false
     }
    ],
@@ -496,12 +798,55 @@
     "aws_env:OPENAI_API_KEY"
    ],
    "exposure": "public_endpoint",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "populated",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [],
+    "pct": 100.0,
+    "populated": 30
+   },
    "field_evidence": {
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R04"
+      "R01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -525,7 +870,8 @@
     "lifecycle": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "R01",
+      "R09"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -542,6 +888,7 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
+      "R09",
       "R14"
      ],
      "confidence": "high",
@@ -560,7 +907,7 @@
      "collected_by": [
       "R01"
      ],
-     "confidence": "medium",
+     "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
     },
     "tools": {
@@ -611,6 +958,13 @@
    ],
    "models": [],
    "name": "summarizer-fn",
+   "network_attribution": {
+    "ambiguous": true,
+    "attributed_flows": 0,
+    "egress_hosts": [],
+    "external_ai_flows": 0,
+    "mapping_confidence": 0.35
+   },
    "network_placement": {
     "easy_auth_enabled": null,
     "easy_auth_unauthenticated_action": "",
@@ -638,6 +992,72 @@
     "vnet_subnet_id": "",
     "vpc_id": "vpc-0abc"
    },
+   "observability": {
+    "applicable": 7,
+    "asset_id": "aws:123456789012:aws-lambda-summarizer-fn",
+    "cloud": "aws",
+    "coverage_pct": 28.6,
+    "gaps": [
+     "application_telemetry",
+     "network_flow",
+     "dns",
+     "model_invocation_logging",
+     "guardrail_logging"
+    ],
+    "name": "summarizer-fn",
+    "on_count": 2,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "No application spans seen in the window (not instrumented, or no traffic).",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VPC flow logs on the workload's VPC/subnet.",
+      "note": "Flow logs enabled on 1 of 2 VPC resources.",
+      "signal": "network_flow",
+      "source": "vpc_flow_logs",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "Enable Bedrock model invocation logging (metadata only; keep text delivery off).",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
    "owner": "docs-team",
    "permission_mode": null,
    "platform": "aws",
@@ -650,6 +1070,8 @@
    "risk_score": 96,
    "risk_tier": "TIER_1_CRITICAL",
    "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
    "service_kind": "lambda:function",
    "status": "active",
    "tags": {
@@ -662,6 +1084,7 @@
    "validation_status": "SHADOW_AI"
   },
   {
+   "actual_cost_30d": null,
    "agent_product_version": null,
    "asset_id": "aws:123456789012:aws-bedrock-hr-helper-agent",
    "asset_type": "ai_agent",
@@ -669,6 +1092,13 @@
     "drift_status": "NO_BASELINE",
     "events": [],
     "has_drift": false
+   },
+   "classification_evidence": {
+    "classification": "confirmed_ai_agent",
+    "confidence": 0.82,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
@@ -680,9 +1110,14 @@
     "R14"
    ],
    "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
    "created_at": "<ts>",
    "credential_refs": [
     {
+     "enabled": null,
+     "env_name": null,
      "is_privileged": false,
      "kind": "managed_identity_role",
      "role_guid": "hr-agent-least-priv",
@@ -693,8 +1128,14 @@
      "attached_policies": [
       "hr-agent-least-priv"
      ],
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": null,
      "kind": "aws_execution_role",
-     "role_arn": "arn:aws:iam::123456789012:role/hr-agent-role"
+     "role_arn": "arn:aws:iam::123456789012:role/hr-agent-role",
+     "role_guid": null,
+     "role_name": null,
+     "scope": null
     }
    ],
    "data_reach": [
@@ -705,12 +1146,55 @@
    "embedded_secret_flag": false,
    "embedded_secret_locations": [],
    "exposure": "managed_service",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "populated",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [],
+    "pct": 100.0,
+    "populated": 30
+   },
    "field_evidence": {
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R04"
+      "R01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -718,7 +1202,7 @@
     "iac_source": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "R02"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -734,7 +1218,8 @@
     "lifecycle": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "R01",
+      "R09"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -751,6 +1236,7 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
+      "R09",
       "R14"
      ],
      "confidence": "high",
@@ -769,13 +1255,13 @@
      "collected_by": [
       "R01"
      ],
-     "confidence": "medium",
+     "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
     },
     "tools": {
      "collected_at": "<ts>",
      "collected_by": [
-      "O02"
+      "R01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -791,7 +1277,7 @@
    "iac_source": {
     "iac_matched": false,
     "resource_type": "AWS::Bedrock::Agent",
-    "source": "",
+    "source": "github.com/acme/hr",
     "template_name": ""
    },
    "invocation_logging": {
@@ -817,8 +1303,11 @@
    "is_tag_shadow": false,
    "knowledge_sources": [
     {
+     "auth_type": null,
      "kind": "tool_data_source",
-     "name": "lookup_employee"
+     "name": "lookup_employee",
+     "role": null,
+     "target": null
     }
    ],
    "last_activity": "<ts>",
@@ -829,10 +1318,12 @@
     {
      "deployment_source": "aws_control_plane",
      "name": "amazon.nova-pro-v1:0",
-     "provider": "aws.bedrock"
+     "provider": "aws.bedrock",
+     "version": null
     }
    ],
    "name": "hr-helper-agent",
+   "network_attribution": {},
    "network_placement": {
     "easy_auth_enabled": null,
     "easy_auth_unauthenticated_action": "",
@@ -849,6 +1340,71 @@
     "vnet_subnet_id": "",
     "vpc_id": ""
    },
+   "observability": {
+    "applicable": 5,
+    "asset_id": "aws:123456789012:aws-bedrock-hr-helper-agent",
+    "cloud": "aws",
+    "coverage_pct": 20.0,
+    "gaps": [
+     "application_telemetry",
+     "model_invocation_logging",
+     "metrics",
+     "guardrail_logging"
+    ],
+    "name": "hr-helper-agent",
+    "on_count": 1,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "No application spans seen in the window (not instrumented, or no traffic).",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "network_flow",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "dns",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "Enable Bedrock model invocation logging (metadata only; keep text delivery off).",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "No usage observed in 24h.",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Guardrail attached; activity logging not verified.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "unknown"
+     }
+    ]
+   },
    "owner": "hr",
    "permission_mode": null,
    "platform": "aws",
@@ -861,6 +1417,8 @@
    "risk_score": 62,
    "risk_tier": "TIER_2_HIGH",
    "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
    "service_kind": "bedrock:agent",
    "status": "active",
    "tags": {
@@ -881,6 +1439,7 @@
    "validation_status": "SHADOW_AI"
   },
   {
+   "actual_cost_30d": null,
    "agent_product_version": null,
    "asset_id": "aws:123456789012:aws-sagemaker-fraud-llm-endpoint",
    "asset_type": "model_service",
@@ -888,6 +1447,13 @@
     "drift_status": "NO_BASELINE",
     "events": [],
     "has_drift": false
+   },
+   "classification_evidence": {
+    "classification": "confirmed_ai_application",
+    "confidence": 0.82,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
@@ -899,9 +1465,14 @@
     "R14"
    ],
    "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
    "created_at": "<ts>",
    "credential_refs": [
     {
+     "enabled": null,
+     "env_name": null,
      "is_privileged": true,
      "kind": "managed_identity_role",
      "role_guid": "AmazonSageMakerFullAccess",
@@ -909,6 +1480,8 @@
      "scope": "arn:aws:iam::123456789012:role/sm-exec"
     },
     {
+     "enabled": null,
+     "env_name": null,
      "is_privileged": true,
      "kind": "managed_identity_role",
      "role_guid": "AdministratorAccess",
@@ -920,8 +1493,14 @@
       "AmazonSageMakerFullAccess",
       "AdministratorAccess"
      ],
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": null,
      "kind": "aws_execution_role",
-     "role_arn": "arn:aws:iam::123456789012:role/sm-exec"
+     "role_arn": "arn:aws:iam::123456789012:role/sm-exec",
+     "role_guid": null,
+     "role_name": null,
+     "scope": null
     }
    ],
    "data_reach": [
@@ -932,12 +1511,55 @@
    "embedded_secret_flag": false,
    "embedded_secret_locations": [],
    "exposure": "managed_service",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "populated",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [],
+    "pct": 100.0,
+    "populated": 30
+   },
    "field_evidence": {
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R04"
+      "R01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -945,7 +1567,7 @@
     "iac_source": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "R02"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -961,7 +1583,8 @@
     "lifecycle": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "R01",
+      "R09"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -978,6 +1601,7 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
+      "R09",
       "R14"
      ],
      "confidence": "high",
@@ -996,7 +1620,7 @@
      "collected_by": [
       "R01"
      ],
-     "confidence": "medium",
+     "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
     },
     "tools": {
@@ -1013,7 +1637,7 @@
    "iac_source": {
     "iac_matched": false,
     "resource_type": "AWS::SageMaker::Endpoint",
-    "source": "",
+    "source": "github.com/acme/fraud",
     "template_name": ""
    },
    "invocation_logging": {
@@ -1044,6 +1668,7 @@
    "missing_governance_tags": [],
    "models": [],
    "name": "fraud-llm-endpoint",
+   "network_attribution": {},
    "network_placement": {
     "easy_auth_enabled": null,
     "easy_auth_unauthenticated_action": "",
@@ -1060,6 +1685,69 @@
     "vnet_subnet_id": "",
     "vpc_id": ""
    },
+   "observability": {
+    "applicable": 4,
+    "asset_id": "aws:123456789012:aws-sagemaker-fraud-llm-endpoint",
+    "cloud": "aws",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "application_telemetry",
+     "guardrail_logging"
+    ],
+    "name": "fraud-llm-endpoint",
+    "on_count": 2,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "No application spans seen in the window (not instrumented, or no traffic).",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "network_flow",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "dns",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Workload does not call Bedrock.",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
    "owner": "risk",
    "permission_mode": null,
    "platform": "aws",
@@ -1072,6 +1760,8 @@
    "risk_score": 56,
    "risk_tier": "TIER_2_HIGH",
    "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
    "service_kind": "sagemaker:endpoint",
    "status": "active",
    "tags": {
@@ -1097,6 +1787,24 @@
    },
    "asset_id": "aws:123456789012:aws-lambda-proxy-llm-fn",
    "classification": "NON_AGENT_AI_SYSTEM",
+   "classification_evidence": {
+    "classification": "suspected_ai_application",
+    "confidence": 0.15,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
+   },
+   "cloud_specific": {
+    "aws": {
+     "account_id": "123456789012",
+     "cloudtrail_state": "active",
+     "region": "us-east-1",
+     "resource_type": "AWS::Lambda::Function",
+     "role_arn": "arn:aws:iam::123456789012:role/proxy-llm-fn-role",
+     "telemetry_incomplete": true,
+     "vpc_id": "vpc-0abc"
+    }
+   },
    "context_and_memory": {
     "conversation_count": 0,
     "has_persistent_memory": false,
@@ -1104,8 +1812,32 @@
     "prompts_ref": "sha256:d74f5fab66b2ec7e",
     "redacted_items_count": 0
    },
+   "controls": {
+    "failing_rules": [
+     "R8-SHADOW-EGRESS",
+     "R9-DARK-AI-BLINDSPOT",
+     "A6-STEALTH-SHADOW-EGRESS",
+     "A9-SHARED-ENI-UNCERTAINTY",
+     "A10-UNTAGGED-AI-ASSET",
+     "A13-NETWORK-BEHAVIOUR-ANOMALY",
+     "A14-UNKNOWN-TELEMETRY-COVERAGE"
+    ],
+    "guardrails": [],
+    "iac_source": "",
+    "iac_status": "unmanaged",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": true
+    }
+   },
    "cost": {
+    "actual_cost_30d": null,
     "call_count_24h": 0,
+    "cost_currency": "USD",
+    "cost_source": "",
     "estimated_daily_cost_usd": 0.0,
     "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
     "tokens_in_24h": 0,
@@ -1126,12 +1858,81 @@
     "nsg_open_inbound_any_ports": [],
     "pii_indicators_observed": []
    },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
    "latency": {
     "avg_duration_ms": 0.0,
     "max_duration_ms": 0.0,
     "p95_duration_ms": 0.0,
     "sample_count": 0,
     "telemetry_mode": "blindspot"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R03",
+     "R14",
+     "R10",
+     "O08"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-01-01T00:00:00+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "SHADOW_AI"
+    }
    },
    "model": {
     "guardrails_attached": [],
@@ -1144,6 +1945,89 @@
     "service_kind": "lambda:function"
    },
    "name": "proxy-llm-fn",
+   "network": {
+    "attribution": {
+     "ambiguous": false,
+     "attributed_flows": 0,
+     "egress_hosts": [
+      "api.openai.com"
+     ],
+     "external_ai_flows": 1,
+     "mapping_confidence": 0.7
+    },
+    "egress_hosts": [
+     "api.openai.com"
+    ],
+    "exposure": "internal_vnet",
+    "external_egress_bytes_24h": 5610000,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "aws:123456789012:aws-lambda-proxy-llm-fn",
+    "cloud": "aws",
+    "coverage_pct": 16.7,
+    "gaps": [
+     "application_telemetry",
+     "network_flow",
+     "dns",
+     "metrics",
+     "guardrail_logging"
+    ],
+    "name": "proxy-llm-fn",
+    "on_count": 1,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "No application spans seen in the window (not instrumented, or no traffic).",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VPC flow logs on the workload's VPC/subnet.",
+      "note": "Flow logs enabled on 1 of 2 VPC resources.",
+      "signal": "network_flow",
+      "source": "vpc_flow_logs",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Workload does not call Bedrock.",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "No usage observed in 24h.",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
    "owner": {
     "hours_unassigned": 0.0,
     "is_sla_overdue": false,
@@ -1162,8 +2046,14 @@
     "credential_refs": [
      {
       "attached_policies": [],
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": null,
       "kind": "aws_execution_role",
-      "role_arn": "arn:aws:iam::123456789012:role/proxy-llm-fn-role"
+      "role_arn": "arn:aws:iam::123456789012:role/proxy-llm-fn-role",
+      "role_guid": null,
+      "role_name": null,
+      "scope": null
      }
     ],
     "easy_auth_enabled": null,
@@ -1205,6 +2095,8 @@
     "risk_level": "CRITICAL",
     "risk_score": 98,
     "risk_tier": "TIER_1_CRITICAL",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
     "top_findings": [
      "R8-SHADOW-EGRESS",
      "R9-DARK-AI-BLINDSPOT",
@@ -1213,6 +2105,7 @@
      "A10-UNTAGGED-AI-ASSET"
     ]
    },
+   "schema_version": "2",
    "telemetry_sources": [
     "AWS Control Plane",
     "CloudTrail",
@@ -1238,6 +2131,24 @@
    },
    "asset_id": "aws:123456789012:aws-bedrock-claims-triage-agent",
    "classification": "AI_AGENT",
+   "classification_evidence": {
+    "classification": "confirmed_ai_agent",
+    "confidence": 0.97,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
+   },
+   "cloud_specific": {
+    "aws": {
+     "account_id": "123456789012",
+     "cloudtrail_state": "active",
+     "region": "us-east-1",
+     "resource_type": "AWS::Bedrock::Agent",
+     "role_arn": "arn:aws:iam::123456789012:role/claims-agent-role",
+     "telemetry_incomplete": false,
+     "vpc_id": ""
+    }
+   },
    "context_and_memory": {
     "conversation_count": 1,
     "has_persistent_memory": true,
@@ -1245,9 +2156,31 @@
     "prompts_ref": "sha256:9f2c1a77d0be4e31",
     "redacted_items_count": 0
    },
+   "controls": {
+    "failing_rules": [
+     "R9-DARK-AI-BLINDSPOT",
+     "A1-BEDROCK-INVOCATION-LOGGING-OFF",
+     "A2-BEDROCK-NO-GUARDRAIL",
+     "A5-OVERPRIV-EXECUTION-ROLE",
+     "A12-KB-BUCKET-UNENCRYPTED"
+    ],
+    "guardrails": [],
+    "iac_source": "github.com/acme/claims-agent",
+    "iac_status": "unmanaged",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": true
+    }
+   },
    "cost": {
+    "actual_cost_30d": null,
     "call_count_24h": 1,
-    "estimated_daily_cost_usd": 0.00153,
+    "cost_currency": "USD",
+    "cost_source": "",
+    "estimated_daily_cost_usd": 0.0117,
     "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
     "tokens_in_24h": 1800,
     "tokens_out_24h": 420,
@@ -1265,22 +2198,75 @@
     "external_egress_hosts": [],
     "knowledge_sources": [
      {
+      "auth_type": null,
       "kind": "tool_data_source",
-      "name": "lookup_policy"
+      "name": "lookup_policy",
+      "role": null,
+      "target": null
      },
      {
+      "auth_type": null,
       "kind": "bedrock_knowledge_base",
-      "name": "KB1CLAIMS"
+      "name": "KB1CLAIMS",
+      "role": null,
+      "target": null
      },
      {
+      "auth_type": null,
       "encrypted": false,
       "kind": "s3_bucket",
-      "name": "acme-claims-docs"
+      "name": "acme-claims-docs",
+      "role": null,
+      "target": null
      }
     ],
     "nsg_allows_internet_outbound_443": null,
     "nsg_open_inbound_any_ports": [],
     "pii_indicators_observed": []
+   },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "populated",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [],
+    "pct": 100.0,
+    "populated": 30
    },
    "latency": {
     "avg_duration_ms": 983.33,
@@ -1288,6 +2274,30 @@
     "p95_duration_ms": 510.0,
     "sample_count": 3,
     "telemetry_mode": "blindspot"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R03",
+     "R02",
+     "R09",
+     "R14",
+     "O02"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-01-01T00:00:00+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "SHADOW_AI"
+    }
    },
    "model": {
     "guardrails_attached": [],
@@ -1302,6 +2312,76 @@
     "service_kind": "bedrock:agent"
    },
    "name": "claims-triage-agent",
+   "network": {
+    "attribution": {},
+    "egress_hosts": [],
+    "exposure": "managed_service",
+    "external_egress_bytes_24h": 0,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 5,
+    "asset_id": "aws:123456789012:aws-bedrock-claims-triage-agent",
+    "cloud": "aws",
+    "coverage_pct": 60.0,
+    "gaps": [
+     "model_invocation_logging",
+     "guardrail_logging"
+    ],
+    "name": "claims-triage-agent",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "network_flow",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "dns",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "Enable Bedrock model invocation logging (metadata only; keep text delivery off).",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
    "owner": {
     "hours_unassigned": 0.0,
     "is_sla_overdue": false,
@@ -1315,6 +2395,8 @@
    "permissions": {
     "credential_refs": [
      {
+      "enabled": null,
+      "env_name": null,
       "is_privileged": true,
       "kind": "managed_identity_role",
       "role_guid": "AmazonBedrockFullAccess",
@@ -1325,8 +2407,14 @@
       "attached_policies": [
        "AmazonBedrockFullAccess"
       ],
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": null,
       "kind": "aws_execution_role",
-      "role_arn": "arn:aws:iam::123456789012:role/claims-agent-role"
+      "role_arn": "arn:aws:iam::123456789012:role/claims-agent-role",
+      "role_guid": null,
+      "role_name": null,
+      "scope": null
      }
     ],
     "easy_auth_enabled": null,
@@ -1347,7 +2435,7 @@
    "purpose_and_autonomy": {
     "autonomy_level": "single_agent_tool_use",
     "iac_matched": false,
-    "iac_source": "",
+    "iac_source": "github.com/acme/claims-agent",
     "is_multi_agent": false,
     "sub_agents": [],
     "workload_kind": "SINGLE_AGENT"
@@ -1379,6 +2467,8 @@
     "risk_level": "CRITICAL",
     "risk_score": 98,
     "risk_tier": "TIER_1_CRITICAL",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
     "top_findings": [
      "R9-DARK-AI-BLINDSPOT",
      "A1-BEDROCK-INVOCATION-LOGGING-OFF",
@@ -1387,6 +2477,7 @@
      "A12-KB-BUCKET-UNENCRYPTED"
     ]
    },
+   "schema_version": "2",
    "telemetry_sources": [
     "AWS Control Plane",
     "CloudWatch Logs",
@@ -1422,6 +2513,24 @@
    },
    "asset_id": "aws:123456789012:aws-lambda-summarizer-fn",
    "classification": "NON_AGENT_AI_SYSTEM",
+   "classification_evidence": {
+    "classification": "confirmed_ai_application",
+    "confidence": 0.89,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
+   },
+   "cloud_specific": {
+    "aws": {
+     "account_id": "123456789012",
+     "cloudtrail_state": "active",
+     "region": "us-east-1",
+     "resource_type": "AWS::Lambda::Function",
+     "role_arn": "arn:aws:iam::123456789012:role/summarizer-role",
+     "telemetry_incomplete": false,
+     "vpc_id": "vpc-0abc"
+    }
+   },
    "context_and_memory": {
     "conversation_count": 0,
     "has_persistent_memory": false,
@@ -1429,8 +2538,30 @@
     "prompts_ref": "sha256:4ba069adb56c7dc5",
     "redacted_items_count": 0
    },
+   "controls": {
+    "failing_rules": [
+     "A1-BEDROCK-INVOCATION-LOGGING-OFF",
+     "A4-PUBLIC-AI-ENDPOINT",
+     "A5-OVERPRIV-EXECUTION-ROLE",
+     "A9-SHARED-ENI-UNCERTAINTY",
+     "A11-SECRET-LIKE-ENV-NAMES"
+    ],
+    "guardrails": [],
+    "iac_source": "",
+    "iac_status": "unmanaged",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": true
+    }
+   },
    "cost": {
+    "actual_cost_30d": null,
     "call_count_24h": 2,
+    "cost_currency": "USD",
+    "cost_source": "",
     "estimated_daily_cost_usd": 0.0,
     "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
     "tokens_in_24h": 0,
@@ -1450,12 +2581,78 @@
     "nsg_open_inbound_any_ports": [],
     "pii_indicators_observed": []
    },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "populated",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [],
+    "pct": 100.0,
+    "populated": 30
+   },
    "latency": {
     "avg_duration_ms": 0.0,
     "max_duration_ms": 0.0,
     "p95_duration_ms": 0.0,
     "sample_count": 0,
     "telemetry_mode": "otel_spans"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R03",
+     "R09",
+     "R14"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-01-01T00:00:00+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "SHADOW_AI"
+    }
    },
    "model": {
     "guardrails_attached": [],
@@ -1468,6 +2665,85 @@
     "service_kind": "lambda:function"
    },
    "name": "summarizer-fn",
+   "network": {
+    "attribution": {
+     "ambiguous": true,
+     "attributed_flows": 0,
+     "egress_hosts": [],
+     "external_ai_flows": 0,
+     "mapping_confidence": 0.35
+    },
+    "egress_hosts": [],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 0,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 7,
+    "asset_id": "aws:123456789012:aws-lambda-summarizer-fn",
+    "cloud": "aws",
+    "coverage_pct": 28.6,
+    "gaps": [
+     "application_telemetry",
+     "network_flow",
+     "dns",
+     "model_invocation_logging",
+     "guardrail_logging"
+    ],
+    "name": "summarizer-fn",
+    "on_count": 2,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "No application spans seen in the window (not instrumented, or no traffic).",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VPC flow logs on the workload's VPC/subnet.",
+      "note": "Flow logs enabled on 1 of 2 VPC resources.",
+      "signal": "network_flow",
+      "source": "vpc_flow_logs",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "Enable Bedrock model invocation logging (metadata only; keep text delivery off).",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
    "owner": {
     "hours_unassigned": 0.0,
     "is_sla_overdue": false,
@@ -1484,6 +2760,8 @@
    "permissions": {
     "credential_refs": [
      {
+      "enabled": null,
+      "env_name": null,
       "is_privileged": true,
       "kind": "managed_identity_role",
       "role_guid": "AmazonBedrockFullAccess",
@@ -1491,6 +2769,8 @@
       "scope": "arn:aws:iam::123456789012:role/summarizer-role"
      },
      {
+      "enabled": null,
+      "env_name": null,
       "is_privileged": false,
       "kind": "managed_identity_role",
       "role_guid": "AWSLambdaBasicExecutionRole",
@@ -1502,12 +2782,23 @@
        "AmazonBedrockFullAccess",
        "AWSLambdaBasicExecutionRole"
       ],
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": null,
       "kind": "aws_execution_role",
-      "role_arn": "arn:aws:iam::123456789012:role/summarizer-role"
+      "role_arn": "arn:aws:iam::123456789012:role/summarizer-role",
+      "role_guid": null,
+      "role_name": null,
+      "scope": null
      },
      {
+      "enabled": null,
       "env_name": "OPENAI_API_KEY",
+      "is_privileged": null,
       "kind": "aws_env_var_name",
+      "role_guid": null,
+      "role_name": null,
+      "scope": null,
       "value_read": false
      }
     ],
@@ -1561,6 +2852,8 @@
     "risk_level": "CRITICAL",
     "risk_score": 96,
     "risk_tier": "TIER_1_CRITICAL",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
     "top_findings": [
      "A1-BEDROCK-INVOCATION-LOGGING-OFF",
      "A4-PUBLIC-AI-ENDPOINT",
@@ -1569,6 +2862,7 @@
      "A11-SECRET-LIKE-ENV-NAMES"
     ]
    },
+   "schema_version": "2",
    "telemetry_sources": [
     "AWS Control Plane",
     "CloudWatch Logs",
@@ -1593,6 +2887,24 @@
    },
    "asset_id": "aws:123456789012:aws-bedrock-hr-helper-agent",
    "classification": "AI_AGENT",
+   "classification_evidence": {
+    "classification": "confirmed_ai_agent",
+    "confidence": 0.82,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
+   },
+   "cloud_specific": {
+    "aws": {
+     "account_id": "123456789012",
+     "cloudtrail_state": "active",
+     "region": "us-east-1",
+     "resource_type": "AWS::Bedrock::Agent",
+     "role_arn": "arn:aws:iam::123456789012:role/hr-agent-role",
+     "telemetry_incomplete": false,
+     "vpc_id": ""
+    }
+   },
    "context_and_memory": {
     "conversation_count": 0,
     "has_persistent_memory": true,
@@ -1600,8 +2912,32 @@
     "prompts_ref": "sha256:41ab77c30e5d9a10",
     "redacted_items_count": 0
    },
+   "controls": {
+    "failing_rules": [
+     "R9-DARK-AI-BLINDSPOT",
+     "A1-BEDROCK-INVOCATION-LOGGING-OFF"
+    ],
+    "guardrails": [
+     {
+      "name": "gr-hr-0001",
+      "type": "bedrock_guardrail"
+     }
+    ],
+    "iac_source": "github.com/acme/hr",
+    "iac_status": "unmanaged",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": true
+    }
+   },
    "cost": {
+    "actual_cost_30d": null,
     "call_count_24h": 0,
+    "cost_currency": "USD",
+    "cost_source": "",
     "estimated_daily_cost_usd": 0.0,
     "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
     "tokens_in_24h": 0,
@@ -1618,13 +2954,60 @@
     "external_egress_hosts": [],
     "knowledge_sources": [
      {
+      "auth_type": null,
       "kind": "tool_data_source",
-      "name": "lookup_employee"
+      "name": "lookup_employee",
+      "role": null,
+      "target": null
      }
     ],
     "nsg_allows_internet_outbound_443": null,
     "nsg_open_inbound_any_ports": [],
     "pii_indicators_observed": []
+   },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "populated",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [],
+    "pct": 100.0,
+    "populated": 30
    },
    "latency": {
     "avg_duration_ms": 0.0,
@@ -1632,6 +3015,29 @@
     "p95_duration_ms": 0.0,
     "sample_count": 0,
     "telemetry_mode": "blindspot"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R03",
+     "R02",
+     "R09",
+     "R14"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-01-01T00:00:00+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "SHADOW_AI"
+    }
    },
    "model": {
     "guardrails_attached": [
@@ -1651,6 +3057,78 @@
     "service_kind": "bedrock:agent"
    },
    "name": "hr-helper-agent",
+   "network": {
+    "attribution": {},
+    "egress_hosts": [],
+    "exposure": "managed_service",
+    "external_egress_bytes_24h": 0,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 5,
+    "asset_id": "aws:123456789012:aws-bedrock-hr-helper-agent",
+    "cloud": "aws",
+    "coverage_pct": 20.0,
+    "gaps": [
+     "application_telemetry",
+     "model_invocation_logging",
+     "metrics",
+     "guardrail_logging"
+    ],
+    "name": "hr-helper-agent",
+    "on_count": 1,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "No application spans seen in the window (not instrumented, or no traffic).",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "network_flow",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "dns",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "Enable Bedrock model invocation logging (metadata only; keep text delivery off).",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "No usage observed in 24h.",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Guardrail attached; activity logging not verified.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "unknown"
+     }
+    ]
+   },
    "owner": {
     "hours_unassigned": 0.0,
     "is_sla_overdue": false,
@@ -1664,6 +3142,8 @@
    "permissions": {
     "credential_refs": [
      {
+      "enabled": null,
+      "env_name": null,
       "is_privileged": false,
       "kind": "managed_identity_role",
       "role_guid": "hr-agent-least-priv",
@@ -1674,8 +3154,14 @@
       "attached_policies": [
        "hr-agent-least-priv"
       ],
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": null,
       "kind": "aws_execution_role",
-      "role_arn": "arn:aws:iam::123456789012:role/hr-agent-role"
+      "role_arn": "arn:aws:iam::123456789012:role/hr-agent-role",
+      "role_guid": null,
+      "role_name": null,
+      "scope": null
      }
     ],
     "easy_auth_enabled": null,
@@ -1694,7 +3180,7 @@
    "purpose_and_autonomy": {
     "autonomy_level": "single_agent_tool_use",
     "iac_matched": false,
-    "iac_source": "",
+    "iac_source": "github.com/acme/hr",
     "is_multi_agent": false,
     "sub_agents": [],
     "workload_kind": "SINGLE_AGENT"
@@ -1716,11 +3202,14 @@
     "risk_level": "HIGH",
     "risk_score": 62,
     "risk_tier": "TIER_2_HIGH",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
     "top_findings": [
      "R9-DARK-AI-BLINDSPOT",
      "A1-BEDROCK-INVOCATION-LOGGING-OFF"
     ]
    },
+   "schema_version": "2",
    "telemetry_sources": [
     "AWS Control Plane",
     "CloudWatch Logs",
@@ -1754,6 +3243,24 @@
    },
    "asset_id": "aws:123456789012:aws-sagemaker-fraud-llm-endpoint",
    "classification": "NON_AGENT_AI_SYSTEM",
+   "classification_evidence": {
+    "classification": "confirmed_ai_application",
+    "confidence": 0.82,
+    "signals": [],
+    "strength": "",
+    "telemetry_incomplete": false
+   },
+   "cloud_specific": {
+    "aws": {
+     "account_id": "123456789012",
+     "cloudtrail_state": "active",
+     "region": "us-east-1",
+     "resource_type": "AWS::SageMaker::Endpoint",
+     "role_arn": "arn:aws:iam::123456789012:role/sm-exec",
+     "telemetry_incomplete": false,
+     "vpc_id": ""
+    }
+   },
    "context_and_memory": {
     "conversation_count": 0,
     "has_persistent_memory": false,
@@ -1761,8 +3268,28 @@
     "prompts_ref": "sha256:d8ba7aa5dcab4ab0",
     "redacted_items_count": 0
    },
+   "controls": {
+    "failing_rules": [
+     "A3-UNENCRYPTED-AI-ENDPOINT",
+     "A5-OVERPRIV-EXECUTION-ROLE",
+     "A17-SAGEMAKER-DATA-CAPTURE-OFF"
+    ],
+    "guardrails": [],
+    "iac_source": "github.com/acme/fraud",
+    "iac_status": "unmanaged",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": true
+    }
+   },
    "cost": {
+    "actual_cost_30d": null,
     "call_count_24h": 1,
+    "cost_currency": "USD",
+    "cost_source": "",
     "estimated_daily_cost_usd": 0.0,
     "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
     "tokens_in_24h": 0,
@@ -1782,12 +3309,79 @@
     "nsg_open_inbound_any_ports": [],
     "pii_indicators_observed": []
    },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "populated",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [],
+    "pct": 100.0,
+    "populated": 30
+   },
    "latency": {
     "avg_duration_ms": 0.0,
     "max_duration_ms": 0.0,
     "p95_duration_ms": 0.0,
     "sample_count": 0,
     "telemetry_mode": "otel_spans"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R03",
+     "R02",
+     "R09",
+     "R14"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-01-01T00:00:00+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "SHADOW_AI"
+    }
    },
    "model": {
     "guardrails_attached": [],
@@ -1800,6 +3394,76 @@
     "service_kind": "sagemaker:endpoint"
    },
    "name": "fraud-llm-endpoint",
+   "network": {
+    "attribution": {},
+    "egress_hosts": [],
+    "exposure": "managed_service",
+    "external_egress_bytes_24h": 0,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 4,
+    "asset_id": "aws:123456789012:aws-sagemaker-fraud-llm-endpoint",
+    "cloud": "aws",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "application_telemetry",
+     "guardrail_logging"
+    ],
+    "name": "fraud-llm-endpoint",
+    "on_count": 2,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "No application spans seen in the window (not instrumented, or no traffic).",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "silent"
+     },
+     {
+      "fix_hint": "",
+      "note": "Multi-region trail logging.",
+      "signal": "audit",
+      "source": "cloudtrail",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "network_flow",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "dns",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Workload does not call Bedrock.",
+      "signal": "model_invocation_logging",
+      "source": "bedrock_invocation_logging",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
    "owner": {
     "hours_unassigned": 0.0,
     "is_sla_overdue": false,
@@ -1813,6 +3477,8 @@
    "permissions": {
     "credential_refs": [
      {
+      "enabled": null,
+      "env_name": null,
       "is_privileged": true,
       "kind": "managed_identity_role",
       "role_guid": "AmazonSageMakerFullAccess",
@@ -1820,6 +3486,8 @@
       "scope": "arn:aws:iam::123456789012:role/sm-exec"
      },
      {
+      "enabled": null,
+      "env_name": null,
       "is_privileged": true,
       "kind": "managed_identity_role",
       "role_guid": "AdministratorAccess",
@@ -1831,8 +3499,14 @@
        "AmazonSageMakerFullAccess",
        "AdministratorAccess"
       ],
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": null,
       "kind": "aws_execution_role",
-      "role_arn": "arn:aws:iam::123456789012:role/sm-exec"
+      "role_arn": "arn:aws:iam::123456789012:role/sm-exec",
+      "role_guid": null,
+      "role_name": null,
+      "scope": null
      }
     ],
     "easy_auth_enabled": null,
@@ -1860,7 +3534,7 @@
    "purpose_and_autonomy": {
     "autonomy_level": "managed_model_endpoint",
     "iac_matched": false,
-    "iac_source": "",
+    "iac_source": "github.com/acme/fraud",
     "is_multi_agent": false,
     "sub_agents": [],
     "workload_kind": "NATIVE_MODEL_SERVICE"
@@ -1885,12 +3559,15 @@
     "risk_level": "HIGH",
     "risk_score": 56,
     "risk_tier": "TIER_2_HIGH",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
     "top_findings": [
      "A3-UNENCRYPTED-AI-ENDPOINT",
      "A5-OVERPRIV-EXECUTION-ROLE",
      "A17-SAGEMAKER-DATA-CAPTURE-OFF"
     ]
    },
+   "schema_version": "2",
    "telemetry_sources": [
     "AWS Control Plane",
     "CloudWatch Logs",

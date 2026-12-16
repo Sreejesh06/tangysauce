@@ -329,7 +329,7 @@ def test_arm_discovery_skip_token_new_types_web_nsg_and_connections(monkeypatch,
             return SimpleNamespace(data=page1, skip_token="tok-page-2")
 
     class FakeCogClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.deployments = SimpleNamespace(list=lambda _rg, _n: [])
             self.rai_policies = SimpleNamespace(list=lambda _rg, _n: [])
 
@@ -352,14 +352,17 @@ def test_arm_discovery_skip_token_new_types_web_nsg_and_connections(monkeypatch,
             self.role_definitions = SimpleNamespace(get_by_id=lambda _id: SimpleNamespace(role_name="Reader"))
 
     def fake_arm_get_json(url: str, _token: str, **_kwargs):
-        if url.endswith("/config/web?api-version=2023-12-01"):
+        if "/config/web?" in url:
             return {"properties": {"linuxFxVersion": "PYTHON|3.11"}}
-        if url.endswith("/authsettingsV2?api-version=2023-12-01"):
+        if "/authsettingsV2?" in url:
             return {"properties": {"platform": {"enabled": True}, "globalValidation": {"unauthenticatedClientAction": "Return401"}}}
         return {}
 
     def fake_arm_get_paginated(url: str, _token: str, **_kwargs):
-        if "/functions?api-version=2023-12-01" in url:
+        if "/providers/Microsoft.Insights/diagnosticSettings?" in url:
+            rid = url.split("/providers/Microsoft.Insights/diagnosticSettings?")[0].replace("https://management.azure.com", "")
+            return [{"properties": {"workspaceId": "/subscriptions/s/law-1"}}] if rid in (kv_id, func_id) else []
+        if "/functions?" in url:
             return [{"name": "func-ai-worker/run_agent"}, {"name": "func-ai-worker/health"}]
         if f"{foundry_acct_id}/connections?" in url:
             return [
@@ -409,11 +412,15 @@ def test_arm_discovery_skip_token_new_types_web_nsg_and_connections(monkeypatch,
     monkeypatch.setattr(arm_discovery, "arm_get_json", fake_arm_get_json)
     monkeypatch.setattr(arm_discovery, "arm_get_paginated", fake_arm_get_paginated)
     monkeypatch.setattr(arm_discovery, "arm_post_json", lambda *_a, **_k: {"value": []})
+    # Discovery talks to ARM through AzureRestClient; route it to the patched arm_* functions.
+    monkeypatch.setattr(arm_discovery, "AzureRestClient", arm_discovery._FunctionRestClient)
 
     out = arm_discovery.discover_control_plane(sample_config)
 
-    assert len(rg_calls) == 2
-    assert rg_calls[1].options.skip_token == "tok-page-2"
+    # Role assignments and Defender pricings are separate Resource Graph tables; check paging on the inventory query.
+    inventory_calls = [r for r in rg_calls if str(getattr(r, "query", "")).lstrip().startswith("Resources")]
+    assert len(inventory_calls) == 2
+    assert inventory_calls[1].options.skip_token == "tok-page-2"
 
     assert len(out["key_vaults"]) == 1 and out["key_vaults"][0]["diagnostic_settings_enabled"] is True
     assert len(out["storage_accounts"]) == 1 and out["storage_accounts"][0]["allow_shared_key_access"] is False
@@ -439,7 +446,7 @@ def test_arm_discovery_skip_token_new_types_web_nsg_and_connections(monkeypatch,
     assert "SECRET-MUST-NOT-LEAK" not in json.dumps(conns)
 
     telemetry_collectors = {t["collector"] for t in out["collector_telemetry"]}
-    assert {"resource_graph", "web_sites_enrichment", "ai_connections", "policy_insights"}.issubset(telemetry_collectors)
+    assert {"resource_graph", "web_sites", "ai_connections", "policy_insights"}.issubset(telemetry_collectors)
 
 
 def test_kql_table_not_present_classification_and_azure_metrics_expansion(monkeypatch, sample_config):
@@ -482,6 +489,7 @@ def test_kql_table_not_present_classification_and_azure_metrics_expansion(monkey
         "security_alerts_kql",
         "sentinel_incidents_kql",
         "storage_blob_access",
+        "apim_llm_summary",
     }
     assert app_out["aoai_metrics"]["total_calls"] == 42
     assert app_out["aoai_metrics"]["successful_calls"] == 40
