@@ -17,6 +17,7 @@ import TriageOverview from './components/dashboard/TriageOverview'
 import RegistryPassportsView from './components/dashboard/RegistryPassportsView'
 import AzureSurfaceView from './components/dashboard/AzureSurfaceView'
 import GCPSurfaceView from './components/dashboard/GCPSurfaceView'
+import AWSSurfaceView from './components/dashboard/AWSSurfaceView'
 import BenchmarkMatrixView from './components/dashboard/BenchmarkMatrixView'
 import BehaviorXrayView from './components/dashboard/BehaviorXrayView'
 import LiveTrafficDrawer from './components/dashboard/LiveTrafficDrawer'
@@ -24,7 +25,7 @@ import ConnectAzureModal from './components/dashboard/ConnectAzureModal'
 import { CommandPalette, RbacProofModal } from './components/dashboard/CommandPaletteAndModals'
 import GuidedWalkthrough from './components/dashboard/GuidedWalkthrough'
 
-const VALID_TABS = ['overview', 'registry', 'surface', 'gcp', 'benchmarks', 'xray', 'topology']
+const VALID_TABS = ['overview', 'registry', 'surface', 'gcp', 'aws', 'benchmarks', 'xray', 'topology']
 
 const EXEC_TABS = [
   { id: 'overview', step: '1', label: 'Risky vs Safe' },
@@ -34,6 +35,7 @@ const EXEC_TABS = [
   { id: 'registry', step: '5', label: 'Registry & Passports' },
   { id: 'surface', step: '6', label: 'Azure Posture' },
   { id: 'gcp', step: '7', label: 'GCP Posture' },
+  { id: 'aws', step: '8', label: 'AWS Posture' },
 ]
 
 function readInitialMode() {
@@ -92,6 +94,7 @@ export default function App() {
   const [simulateOpen, setSimulateOpen] = useState(false)
   const [surfaceSection, setSurfaceSection] = useState('ALL')
   const [gcpSection, setGcpSection] = useState('ALL')
+  const [awsSection, setAwsSection] = useState('ALL')
   const [cloudFilter, setCloudFilter] = useState('all')
   const [tourStage, setTourStage] = useState(readInitialTourStage)
   const [tourMode, setTourMode] = useState(readInitialTourMode)
@@ -320,6 +323,12 @@ export default function App() {
   const handleOpenGcpSurface = useCallback((sectionKey = 'ALL') => {
     setGcpSection(sectionKey || 'ALL')
     setActiveTab('gcp')
+    setMode('dashboard')
+  }, [])
+
+  const handleOpenAwsSurface = useCallback((sectionKey = 'ALL') => {
+    setAwsSection(sectionKey || 'ALL')
+    setActiveTab('aws')
     setMode('dashboard')
   }, [])
 
@@ -583,12 +592,27 @@ export default function App() {
                     </button>
                   )}
 
+                  {/* AWS Scope (if configured) */}
+                  {posture?.aws_posture?.enabled && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenAwsSurface('ALL')}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#FFA344]/30 bg-[#3F2A1D] px-2 py-0.5 font-medium text-[#FFA344] transition hover:bg-[#4A3322]"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#FFA344]" />
+                      <span className="font-mono text-[10.5px]">
+                        AWS {posture.aws_posture.account_id || 'account'}
+                      </span>
+                    </button>
+                  )}
+
                   {/* Cloud Switcher */}
                   <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#191919] p-0.5">
                     {[
                       { key: 'all', label: 'All' },
                       { key: 'azure', label: 'Azure' },
                       { key: 'gcp', label: 'GCP' },
+                      { key: 'aws', label: 'AWS' },
                     ].map((c) => (
                       <button
                         key={c.key}
@@ -731,6 +755,7 @@ export default function App() {
                 onOpenBenchmarks={handleOpenBenchmarks}
                 onOpenSurface={handleOpenSurface}
                 onOpenGcpSurface={handleOpenGcpSurface}
+                onOpenAwsSurface={handleOpenAwsSurface}
               />
             ) : activeTab === 'registry' ? (
               <RegistryPassportsView
@@ -754,6 +779,12 @@ export default function App() {
                 initialSection={gcpSection}
                 onOpenConnectCloud={() => setConnectOpen(true)}
                 onOpenXray={(id) => handleOpenXray(id, 'proof')}
+              />
+            ) : activeTab === 'aws' ? (
+              <AWSSurfaceView
+                posture={posture}
+                initialSection={awsSection}
+                onOpenConnectCloud={() => setConnectOpen(true)}
               />
             ) : activeTab === 'benchmarks' ? (
               <BenchmarkMatrixView

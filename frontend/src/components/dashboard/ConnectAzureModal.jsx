@@ -44,6 +44,95 @@ GCP_AUTH_MODE=wif_entra
 aispm verify-identity --cloud all
 aispm scan --cloud all --fail-on CRITICAL`
 
+const AWS_STEP_1_CFN = `# aispm-reader-role.yaml  (read-only; no write actions, no S3 object reads)
+AWSTemplateFormatVersion: '2010-09-09'
+Parameters:
+  AispmPrincipalArn: { Type: String, Description: ARN of the principal/account that runs the connector }
+  ExternalId: { Type: String, NoEcho: true, MinLength: 16, Description: Secret shared with the connector (confused-deputy protection) }
+Resources:
+  AispmReaderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: AISPMReader
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref AispmPrincipalArn }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { 'sts:ExternalId': !Ref ExternalId } }
+      Policies:
+        - PolicyName: AispmReadOnlyDiscovery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Resource: '*'
+                Action:
+                  - lambda:ListFunctions
+                  - lambda:ListTags
+                  - lambda:GetFunctionUrlConfig
+                  - bedrock:List*
+                  - bedrock:Get*
+                  - sagemaker:List*
+                  - sagemaker:Describe*
+                  - bedrock-agentcore:List*
+                  - bedrock-agentcore:Get*
+                  - sagemaker:Search
+                  - sagemaker:QueryLineage
+                  - comprehend:List*
+                  - comprehend:Describe*
+                  - rekognition:Describe*
+                  - rekognition:List*
+                  - textract:List*
+                  - textract:Get*
+                  - transcribe:List*
+                  - translate:List*
+                  - polly:List*
+                  - lex:List*
+                  - lex:Describe*
+                  - kendra:List*
+                  - kendra:Describe*
+                  - personalize:List*
+                  - personalize:Describe*
+                  - frauddetector:Get*
+                  - frauddetector:Describe*
+                  - ec2:Describe*
+                  - ecs:List*
+                  - ecs:Describe*
+                  - eks:List*
+                  - eks:Describe*
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                  - s3:GetBucketEncryption
+                  - s3:GetBucketTagging
+                  - logs:DescribeLogGroups
+                  - logs:FilterLogEvents
+                  - cloudtrail:DescribeTrails
+                  - cloudtrail:GetTrailStatus
+                  - cloudtrail:LookupEvents
+                  - route53resolver:List*
+                  - network-firewall:List*
+                  - network-firewall:Describe*
+                  - iam:GetRole
+                  - iam:ListAttachedRolePolicies
+                  - iam:SimulatePrincipalPolicy
+                  - sts:GetCallerIdentity`
+
+const AWS_STEP_2_CMD = `aws cloudformation deploy --stack-name aispm-reader --template-file aispm-reader-role.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides AispmPrincipalArn=<CONNECTOR_PRINCIPAL_ARN> ExternalId=<RANDOM_16+_CHAR_SECRET>`
+
+const AWS_STEP_3_ENV = `# .env (STS AssumeRole: no access keys are stored)
+AWS_REGIONS=us-east-1,us-west-2
+AWS_ROLE_ARN=arn:aws:iam::<TARGET_ACCOUNT_ID>:role/AISPMReader
+AWS_EXTERNAL_ID=<RANDOM_16+_CHAR_SECRET>
+# Optional: AWS_PROFILE=<sso-profile>   (IAM Identity Center / SSO)
+
+aispm verify-identity --cloud aws
+aispm scan --cloud aws --fail-on CRITICAL`
+
 function CopyButton({ id, text, copiedId, onCopy }) {
   const copied = copiedId === id
   return (
@@ -108,6 +197,11 @@ export default function ConnectAzureModal({
   const gcpZeroKeys = (gcpAuth?.user_managed_sa_keys_count ?? 0) === 0
   const gcpReaderOk = Boolean(gcpAuth?.is_least_privilege_reader && gcpAuth?.zero_write_permissions_verified)
 
+  const awsAuth = posture?.aws_posture?.auth || posture?.aws_identity || null
+  const awsEnabled = Boolean(posture?.aws_posture?.enabled)
+  const awsReaderOk = Boolean(awsAuth?.is_least_privilege_reader && awsAuth?.zero_write_permissions_verified)
+  const awsStaticKeys = Boolean(awsAuth?.uses_static_keys)
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#121212]/75 p-4 backdrop-blur-sm"
@@ -132,14 +226,14 @@ export default function ConnectAzureModal({
                   <Lock className="h-3 w-3" /> Read-Only Multi-Cloud Onboarding
                 </span>
                 <span className="font-mono text-[10.5px] text-[#9B9A97]">
-                  Azure Reader · GCP Keyless WIF
+                  Azure Reader · GCP Keyless WIF · AWS AssumeRole
                 </span>
               </div>
               <h2 className="mt-1.5 text-base font-semibold text-[#F0F0EF]">
                 Connect cloud
               </h2>
               <p className="mt-0.5 text-xs text-[#9B9A97]">
-                Audit Azure (Foundry, AML, Cognitive, Policy, VNet) and GCP (Vertex, Discovery Engine, Cloud Run, Audit Logs) with zero write permissions.
+                Audit Azure (Foundry, AML, Cognitive, Policy, VNet) GCP (Vertex, Discovery Engine, Cloud Run, Audit Logs) and AWS (Bedrock, SageMaker, Lambda, CloudTrail, VPC Flow Logs) with zero write permissions.
               </p>
             </div>
           </div>
@@ -256,6 +350,33 @@ export default function ConnectAzureModal({
                   : 'Zero SA JSON keys required'}
               </div>
             </div>
+
+            {/* AWS Auth Card */}
+            <div className="rounded-lg border border-white/[0.08] bg-[#202020] p-2.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[#F0F0EF]">AWS STS Identity</span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                    awsEnabled && awsReaderOk
+                      ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                      : awsEnabled
+                        ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                        : 'border-white/[0.12] bg-[#252525] text-[#9B9A97]'
+                  }`}
+                >
+                  <CheckCircle2 className="h-3 w-3" />
+                  {awsEnabled ? (awsReaderOk ? 'Read-Only Verified' : 'Check Pending') : 'Not Configured'}
+                </span>
+              </div>
+              <div className="mt-1 truncate font-mono text-[10px] text-[#9B9A97]">
+                {awsAuth?.caller_arn || 'Set AWS_REGIONS (+ AWS_ROLE_ARN and AWS_EXTERNAL_ID)'}
+              </div>
+              <div className={`mt-1 font-mono text-[10px] ${awsStaticKeys ? 'text-[#FFA344]' : 'text-[#4DAB9A]'}`}>
+                {awsEnabled
+                  ? `${awsAuth?.credential_type || 'default chain'} · ${awsStaticKeys ? 'static keys detected, prefer SSO/AssumeRole' : 'no static keys'}`
+                  : 'STS AssumeRole + ExternalId, no stored keys'}
+              </div>
+            </div>
           </div>
 
           {azId?.recommended_auth_note && (
@@ -285,6 +406,15 @@ export default function ConnectAzureModal({
             }`}
           >
             GCP (Keyless Entra WIF)
+          </button>
+          <button
+            type="button"
+            onClick={() => setCloudTab('aws')}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              cloudTab === 'aws' ? 'bg-[#343433] text-[#F0F0EF]' : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+            }`}
+          >
+            AWS (AssumeRole)
           </button>
         </div>
 
@@ -392,6 +522,58 @@ export default function ConnectAzureModal({
             <div className="rounded-xl border border-[#4DAB9A]/25 bg-[#1B2825] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
               <span className="font-semibold text-[#4DAB9A]">Zero-Key Guarantee:</span>{' '}
               The connector exchanges short-lived Entra OIDC tokens via Google STS (<code className="text-[#F0F0EF]">sts.googleapis.com</code>) to impersonate <code className="text-[#F0F0EF]">sa-aispm-reader</code> — never creating or storing GCP Service Account JSON keys, and verifying zero write permissions via <code className="text-[#F0F0EF]">testIamPermissions</code>.
+            </div>
+          </div>
+        )}
+
+        {/* Tab 3: AWS STS AssumeRole Setup */}
+        {cloudTab === 'aws' && (
+          <div className="mt-3 space-y-3">
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
+                  <KeyRound className="h-3.5 w-3.5 text-[#FFA344]" />
+                  <span>1. Create the read-only role (CloudFormation)</span>
+                </div>
+                <CopyButton id="aws1" text={AWS_STEP_1_CFN} copiedId={copiedId} onCopy={handleCopy} />
+              </div>
+              <pre className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
+                {AWS_STEP_1_CFN}
+              </pre>
+            </div>
+
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#529CCA]" />
+                  <span>2. Deploy it in the target account with a secret ExternalId</span>
+                </div>
+                <CopyButton id="aws2" text={AWS_STEP_2_CMD} copiedId={copiedId} onCopy={handleCopy} />
+              </div>
+              <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
+                {AWS_STEP_2_CMD}
+              </pre>
+            </div>
+
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
+                  <Terminal className="h-3.5 w-3.5 text-[#FFA344]" />
+                  <span>3. Point the connector at the role and verify</span>
+                </div>
+                <CopyButton id="aws3" text={AWS_STEP_3_ENV} copiedId={copiedId} onCopy={handleCopy} />
+              </div>
+              <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
+                {AWS_STEP_3_ENV}
+              </pre>
+            </div>
+
+            <div className="rounded-xl border border-[#4DAB9A]/25 bg-[#1B2825] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
+              <span className="font-semibold text-[#4DAB9A]">Read-only guarantee:</span>{' '}
+              The connector assumes this role via STS with a required ExternalId, never creates or stores access keys, reads S3 metadata only
+              (never objects), records environment variable <em>names</em> but never values, and proves zero write permissions with{' '}
+              <code className="text-[#F0F0EF]">iam:SimulatePrincipalPolicy</code>. If a permission is missing, that surface is reported as
+              partial coverage, never as clean.
             </div>
           </div>
         )}

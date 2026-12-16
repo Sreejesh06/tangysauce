@@ -94,18 +94,19 @@ export function formatKindLabel(kindOrWorkload, maybeWorkload) {
 }
 
 /**
- * Returns the normalized cloud identifier ('azure' | 'gcp') for a workload or asset.
+ * Returns the normalized cloud identifier ('azure' | 'gcp' | 'aws') for a workload or asset.
  */
 export function getWorkloadCloud(item) {
   const explicit = String(item?.cloud || item?.platform || '').toLowerCase();
-  if (explicit === 'gcp' || explicit === 'azure') return explicit;
+  if (explicit === 'gcp' || explicit === 'azure' || explicit === 'aws') return explicit;
   const rt = String(item?.resource_type || '').toLowerCase();
   if (rt.includes('.googleapis.com')) return 'gcp';
+  if (rt.startsWith('aws::') || String(item?.resource_id || '').startsWith('arn:aws:')) return 'aws';
   return 'azure';
 }
 
 /**
- * Filters a PostureSummary object to a single cloud ('azure' | 'gcp') or returns it unchanged for 'all'.
+ * Filters a PostureSummary object to a single cloud ('azure' | 'gcp' | 'aws') or returns it unchanged for 'all'.
  */
 export function filterPostureByCloud(posture, cloudFilter = 'all') {
   if (!posture || !cloudFilter || cloudFilter === 'all') return posture;
@@ -156,6 +157,19 @@ export function filterPostureByCloud(posture, cloudFilter = 'all') {
   };
 }
 
+const AWS_RESOURCE_KIND_LABELS = {
+  'aws::bedrock::agent': 'Bedrock Agent',
+  'aws::bedrock::provisionedmodelthroughput': 'Bedrock Provisioned Model',
+  'aws::sagemaker::endpoint': 'SageMaker Endpoint',
+  'aws::sagemaker::notebookinstance': 'SageMaker Notebook',
+  'aws::sagemaker::trainingjob': 'SageMaker Training Job',
+  'aws::sagemaker::processingjob': 'SageMaker Processing Job',
+  'aws::lambda::function': 'Lambda Function',
+  'aws::ec2::instance': 'EC2 Instance',
+  'aws::ecs::service': 'ECS Service',
+  'aws::eks::cluster': 'EKS Cluster',
+};
+
 /**
  * Maps a cloud resource type (and optional service kind) into a short human-readable label.
  */
@@ -181,6 +195,8 @@ export function formatResourceKind(resourceType, serviceKind = '') {
   if (normalized.includes('artifactregistry.googleapis.com')) return 'Artifact Registry';
   if (normalized.includes('apikeys.googleapis.com')) return 'GCP API Key';
   if (normalized.includes('.googleapis.com')) return serviceKind || 'GCP Resource';
+  if (AWS_RESOURCE_KIND_LABELS[normalized]) return AWS_RESOURCE_KIND_LABELS[normalized];
+  if (normalized.startsWith('aws::')) return serviceKind || 'AWS Resource';
   return 'Azure Resource';
 }
 
@@ -409,11 +425,12 @@ export function summarizeWorkloadControls(workload) {
  */
 export function summarizeLogScopes(workload) {
   const isGcp = getWorkloadCloud(workload) === 'gcp';
+  const isAws = getWorkloadCloud(workload) === 'aws';
   const sources = Array.isArray(workload?.discovery_sources)
     ? workload.discovery_sources.map((s) => String(s).toLowerCase())
     : [];
   const raw = workload?.raw_evidence || {};
-  const badges = [isGcp ? 'CAI' : 'ARM'];
+  const badges = [isAws ? 'AWS API' : isGcp ? 'CAI' : 'ARM'];
 
   if (
     (workload?.traces || []).length > 0 ||
@@ -434,7 +451,7 @@ export function summarizeLogScopes(workload) {
     (workload?.network_flows || []).length > 0 ||
     sources.some((s) => s.includes('network') || s.includes('vnet') || s.includes('vpc'))
   ) {
-    badges.push(isGcp ? 'VPC / Egress :443' : 'VNet :443 Flow');
+    badges.push(isAws ? 'VPC Flow / DNS' : isGcp ? 'VPC / Egress :443' : 'VNet :443 Flow');
   }
 
   if (
@@ -447,6 +464,8 @@ export function summarizeLogScopes(workload) {
     sources.some((s) => s.includes('audit') || s.includes('cloud_logging'))
   ) {
     badges.push('Cloud Audit');
+  } else if (isAws && sources.some((s) => s.includes('cloudtrail'))) {
+    badges.push('CloudTrail');
   }
 
   const telemetryBlindspot =
@@ -460,7 +479,7 @@ const CONTROL_PLAIN_GUIDE = {
   ASI01: {
     whatItChecks:
       'Checks whether untrusted text (such as a support ticket, email, or document) or unauthenticated public endpoints can steer an AI agent into running unauthorized actions.',
-    preferredRules: ['R1-GOAL-HIJACK', 'G5-PUBLIC-INVOKER-ALLUSERS'],
+    preferredRules: ['R1-GOAL-HIJACK', 'G5-PUBLIC-INVOKER-ALLUSERS', 'A4-PUBLIC-AI-ENDPOINT'],
   },
   ASI02: {
     whatItChecks:
@@ -470,12 +489,12 @@ const CONTROL_PLAIN_GUIDE = {
   ASI03: {
     whatItChecks:
       'Checks whether the AI app or model service uses overly broad cloud roles (like Contributor or default Compute SA), static/unrestricted API keys, or non-compliant policies.',
-    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'G3-DEFAULT-COMPUTE-SA', 'G4-UNRESTRICTED-API-KEY'],
+    preferredRules: ['R4-OVERPRIV-RBAC', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'G3-DEFAULT-COMPUTE-SA', 'G4-UNRESTRICTED-API-KEY', 'A5-OVERPRIV-EXECUTION-ROLE', 'A11-SECRET-LIKE-ENV-NAMES'],
   },
   ASI04: {
     whatItChecks:
       'Checks whether autonomous agents rely on external unvetted inference endpoints, static API keys, or unverified dependencies alongside live tool execution.',
-    preferredRules: ['R8-SHADOW-EGRESS'],
+    preferredRules: ['R8-SHADOW-EGRESS', 'A6-STEALTH-SHADOW-EGRESS', 'A13-NETWORK-BEHAVIOUR-ANOMALY'],
   },
   ASI05: {
     whatItChecks:
@@ -505,37 +524,37 @@ const CONTROL_PLAIN_GUIDE = {
   ASI10: {
     whatItChecks:
       'Checks for shadow AI apps calling external model providers, untagged/unlabelled AI resources lacking owner/agent/repo metadata, or services with telemetry/logging disabled.',
-    preferredRules: ['R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS', 'R12-UNTAGGED-SHADOW-AI', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION', 'G1-VERTEX-LOGGING-OFF', 'G2-UNLABELLED-SHADOW-AI', 'G6-MISSING-DATA-ACCESS-LOGS'],
+    preferredRules: ['R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS', 'R12-UNTAGGED-SHADOW-AI', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION', 'G1-VERTEX-LOGGING-OFF', 'G2-UNLABELLED-SHADOW-AI', 'G6-MISSING-DATA-ACCESS-LOGS', 'A1-BEDROCK-INVOCATION-LOGGING-OFF', 'A6-STEALTH-SHADOW-EGRESS', 'A7-NO-CLOUDTRAIL', 'A8-NO-VPC-FLOW-LOGS', 'A9-SHARED-ENI-UNCERTAINTY', 'A10-UNTAGGED-AI-ASSET', 'A13-NETWORK-BEHAVIOUR-ANOMALY', 'A14-UNKNOWN-TELEMETRY-COVERAGE'],
   },
   LLM01: {
     whatItChecks:
       'Checks whether crafted user input, upstream text, or unauthenticated public AI endpoints can override system instructions in chat or agent prompts.',
-    preferredRules: ['R1-GOAL-HIJACK', 'R5-INTER-AGENT', 'G5-PUBLIC-INVOKER-ALLUSERS'],
+    preferredRules: ['R1-GOAL-HIJACK', 'R5-INTER-AGENT', 'G5-PUBLIC-INVOKER-ALLUSERS', 'A2-BEDROCK-NO-GUARDRAIL'],
   },
   LLM02: {
     whatItChecks:
       'Checks whether confidential data (SSN or card digits, token hashes, or private contract text) leaks into logs or out to third-party AI servers, or runs without endpoint request-response logging.',
-    preferredRules: ['R7-PII-EXPOSURE', 'R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS', 'G1-VERTEX-LOGGING-OFF'],
+    preferredRules: ['R7-PII-EXPOSURE', 'R9-DARK-AI-BLINDSPOT', 'R8-SHADOW-EGRESS', 'G1-VERTEX-LOGGING-OFF', 'A1-BEDROCK-INVOCATION-LOGGING-OFF', 'A3-UNENCRYPTED-AI-ENDPOINT', 'A12-KB-BUCKET-UNENCRYPTED', 'A11-SECRET-LIKE-ENV-NAMES'],
   },
   LLM03: {
     whatItChecks:
       'Checks whether an AI workload holds excessive agency — combining broad cloud permissions, default compute SAs, unrestricted API keys, public invokers, risky tools, or missing governance labels.',
-    preferredRules: ['R4-OVERPRIV-RBAC', 'R3-NO-HITL', 'R2-DANGEROUS-TOOLS', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'R12-UNTAGGED-SHADOW-AI', 'G2-UNLABELLED-SHADOW-AI', 'G3-DEFAULT-COMPUTE-SA', 'G4-UNRESTRICTED-API-KEY', 'G5-PUBLIC-INVOKER-ALLUSERS'],
+    preferredRules: ['R4-OVERPRIV-RBAC', 'R3-NO-HITL', 'R2-DANGEROUS-TOOLS', 'R4-LOCAL-KEY-AUTH', 'R13-AZURE-POLICY-NONCOMPLIANT', 'R12-UNTAGGED-SHADOW-AI', 'G2-UNLABELLED-SHADOW-AI', 'G3-DEFAULT-COMPUTE-SA', 'G4-UNRESTRICTED-API-KEY', 'G5-PUBLIC-INVOKER-ALLUSERS', 'A5-OVERPRIV-EXECUTION-ROLE', 'A10-UNTAGGED-AI-ASSET', 'A4-PUBLIC-AI-ENDPOINT'],
   },
   LLM04: {
     whatItChecks:
       'Checks whether workloads rely on unvetted external model APIs and third-party inference hosts instead of approved cloud model deployments.',
-    preferredRules: ['R8-SHADOW-EGRESS'],
+    preferredRules: ['R8-SHADOW-EGRESS', 'A6-STEALTH-SHADOW-EGRESS'],
   },
   LLM05: {
     whatItChecks:
       'Checks whether workloads send prompts to external unvetted model providers or untrusted supply chains where training/runtime integrity cannot be verified.',
-    preferredRules: ['R8-SHADOW-EGRESS'],
+    preferredRules: ['R8-SHADOW-EGRESS', 'A6-STEALTH-SHADOW-EGRESS', 'A2-BEDROCK-NO-GUARDRAIL'],
   },
   LLM06: {
     whatItChecks:
       'Checks whether missing iteration caps, missing token rate limits, disabled Monitor/Vertex/Data Access audit logging, or unlogged shadow calls bypass quota and audit visibility.',
-    preferredRules: ['R6-RUNAWAY-LOOP', 'R9-DARK-AI-BLINDSPOT', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION', 'G1-VERTEX-LOGGING-OFF', 'G6-MISSING-DATA-ACCESS-LOGS'],
+    preferredRules: ['R6-RUNAWAY-LOOP', 'R9-DARK-AI-BLINDSPOT', 'R11-NO-DIAGNOSTIC-LOGS', 'R14-AML-NO-DATA-COLLECTION', 'G1-VERTEX-LOGGING-OFF', 'G6-MISSING-DATA-ACCESS-LOGS', 'A1-BEDROCK-INVOCATION-LOGGING-OFF', 'A7-NO-CLOUDTRAIL', 'A14-UNKNOWN-TELEMETRY-COVERAGE'],
   },
   LLM07: {
     whatItChecks:
@@ -545,7 +564,7 @@ const CONTROL_PLAIN_GUIDE = {
   LLM08: {
     whatItChecks:
       'Checks whether hidden system instructions, tool schemas, API token hashes, or internal workflow parameters leak into model logs or external egress.',
-    preferredRules: ['R7-PII-EXPOSURE', 'R1-GOAL-HIJACK'],
+    preferredRules: ['R7-PII-EXPOSURE', 'R1-GOAL-HIJACK', 'A12-KB-BUCKET-UNENCRYPTED'],
   },
   LLM09: {
     whatItChecks:
@@ -674,7 +693,48 @@ function buildGcpFindingCopy(workload, primaryFinding) {
   }
 }
 
+function buildAwsFindingCopy(workload, primaryFinding) {
+  const name = workload?.name || 'AWS asset';
+  const ev = primaryFinding?.evidence;
+  switch (String(primaryFinding?.rule_id || '')) {
+    case 'A1-BEDROCK-INVOCATION-LOGGING-OFF':
+      return { shortWhy: 'Bedrock model invocation logging is off in this region', reason: ev || `${name} calls Bedrock but no CloudWatch/S3 invocation log destination is configured.`, remedyExplain: 'Enable Bedrock model invocation logging to CloudWatch Logs or S3 so prompts and responses are auditable.' };
+    case 'A2-BEDROCK-NO-GUARDRAIL':
+      return { shortWhy: 'Bedrock agent has no guardrail attached', reason: ev || `${name} has no guardrailConfiguration, so prompts and responses are not filtered.`, remedyExplain: 'Attach a Bedrock Guardrail to the agent (content, PII and prompt-attack filters).' };
+    case 'A3-UNENCRYPTED-AI-ENDPOINT':
+      return { shortWhy: 'SageMaker resource has no customer-managed KMS key', reason: ev || `${name} is not encrypted with a customer-managed KMS key.`, remedyExplain: 'Recreate the endpoint config or notebook with a KMS key so model data is encrypted under your control.' };
+    case 'A4-PUBLIC-AI-ENDPOINT':
+      return { shortWhy: 'AI endpoint is publicly reachable without IAM auth', reason: ev || `${name} can be invoked without IAM or private network controls.`, remedyExplain: 'Require AWS_IAM auth on the Function URL, disable direct internet access, and keep the endpoint private.' };
+    case 'A5-OVERPRIV-EXECUTION-ROLE':
+      return { shortWhy: 'Execution role holds broad managed policies', reason: ev || `${name} runs with an over-privileged IAM role.`, remedyExplain: 'Replace broad managed policies with a least-privilege policy scoped to the specific AI actions and resources.' };
+    case 'A6-STEALTH-SHADOW-EGRESS':
+      return { shortWhy: 'Uninstrumented egress to an AI provider (network metadata only)', reason: ev || `${name} contacts an AI provider but emits no application or audit telemetry. Network data alone cannot confirm invocation.`, remedyExplain: 'Route AI traffic through a governed gateway or VPC endpoint and enable application logging for this workload.' };
+    case 'A7-NO-CLOUDTRAIL':
+      return { shortWhy: 'No active multi-region CloudTrail trail', reason: ev || 'AI control-plane and invoke events cannot be audited without an active trail.', remedyExplain: 'Create and start a multi-region CloudTrail trail that delivers to a protected S3 bucket.' };
+    case 'A8-NO-VPC-FLOW-LOGS':
+      return { shortWhy: 'VPC-attached AI workload has no Flow Logs', reason: ev || `${name} runs in a VPC with no flow logs, so egress cannot be attributed.`, remedyExplain: 'Enable VPC Flow Logs to CloudWatch Logs for the workload VPC.' };
+    case 'A9-SHARED-ENI-UNCERTAINTY':
+      return { shortWhy: 'Shared Lambda ENI blocks reliable network attribution', reason: ev || `${name} shares an ENI with other functions, so flows cannot be attributed to it with confidence.`, remedyExplain: 'Give AI Lambdas dedicated subnets or security groups so each function has distinguishable ENIs.' };
+    case 'A10-UNTAGGED-AI-ASSET':
+      return { shortWhy: 'AI asset has no governance tags (owner / agent / repo)', reason: ev || `${name} carries no tags, so ownership is unknown.`, remedyExplain: 'Tag the resource with owner, agent and repo and register it in the AI Registry.' };
+    case 'A11-SECRET-LIKE-ENV-NAMES':
+      return { shortWhy: 'Secret-like environment variable names (values not read)', reason: ev || `${name} has environment variables named like credentials.`, remedyExplain: 'Move secrets to Secrets Manager or SSM SecureString and reference them at runtime.' };
+    case 'A12-KB-BUCKET-UNENCRYPTED':
+      return { shortWhy: 'Knowledge base S3 bucket lacks default encryption', reason: ev || `${name} retrieves from an S3 bucket with no default encryption.`, remedyExplain: 'Enable default SSE-KMS encryption on the knowledge base bucket.' };
+    case 'A13-NETWORK-BEHAVIOUR-ANOMALY':
+      return { shortWhy: 'Network behaviour deviates from the workload baseline', reason: ev || `${name} shows unusual outbound behaviour in flow or DNS metadata.`, remedyExplain: 'Review security-group egress rules and the destination, then corroborate with application and audit logs.' };
+    case 'A14-UNKNOWN-TELEMETRY-COVERAGE':
+      return { shortWhy: 'Telemetry coverage is incomplete, so risk cannot be ruled out', reason: ev || `${name} has missing application or audit telemetry. Controls that depend on it show NO LOGS, never PASS.`, remedyExplain: 'Associate a CloudWatch log group with the workload and grant logs:FilterLogEvents and cloudtrail:LookupEvents to the reader role.' };
+    default:
+      return null;
+  }
+}
+
 function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFails, primaryFinding) {
+  if (/^A\d/.test(String(primaryFinding?.rule_id || ''))) {
+    const awsCopy = buildAwsFindingCopy(workload, primaryFinding);
+    if (awsCopy) return awsCopy;
+  }
   if (String(primaryFinding?.rule_id || '').startsWith('G')) {
     const gcpCopy = buildGcpFindingCopy(workload, primaryFinding);
     if (gcpCopy) return gcpCopy;
