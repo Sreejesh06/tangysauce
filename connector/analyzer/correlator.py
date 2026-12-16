@@ -743,6 +743,7 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
             if svc.get("has_cloud_trace_env"):
                 matched_fn["has_cloud_trace_env"] = True
             for list_key in (
+                "vpc_subnetworks",
                 "env_var_names",
                 "secret_ref_env_names",
                 "inline_secret_env_names",
@@ -757,6 +758,19 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
 
         deduped_run_services.append(svc)
 
+    from collectors.gcp.classification import classify_gcp_serverless
+    from collectors.gcp.flow_attribution import attribute_flows
+
+    _net = gcp_data.get("network") or {}
+    _flow_attr = attribute_flows(
+        list(_net.get("vpc_flow_events") or []),
+        list(_net.get("flow_logs_enabled_subnets") or []),
+        [*deduped_run_services, *raw_functions],
+    )
+    _sa_ai_roles: dict[str, list[str]] = gcp_data.get("sa_ai_roles") or {}
+    _audit_events = list(logs.get("audit_events") or [])
+    _logs_partial = [f"logs_miner:{e.get('collector')}" for e in (logs.get("collector_errors") or []) if isinstance(e, dict)]
+
     for svc, rtype, svc_cat in [
         *[(s, "run.googleapis.com/Service", "cloud_run") for s in deduped_run_services],
         *[(f, "cloudfunctions.googleapis.com/Function", "cloud_function") for f in raw_functions],
@@ -767,11 +781,22 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
         pid = str(svc.get("project_id") or default_pid)
         traces = [t for raw_t in _match_key(name, traces_raw) if (t := _coerce_trace(raw_t)) is not None]
         flows = [f for raw_f in _match_key(name, egress_raw) if (f := _coerce_flow(raw_f)) is not None]
+        attributed_flows = [
+            f for raw_f in _flow_attr["attributed_by_workload"].get(name, []) if (f := _coerce_flow({**raw_f, "source_table": raw_f.get("source_table") or "compute.googleapis.com/vpc_flows"})) is not None
+        ]
+        flows = [*flows, *attributed_flows]
         console_hits = _match_key(name, console_map)
         ai_hints = list(svc.get("ai_env_hints") or [])
         labels_dict, missing_tags, is_untagged = evaluate_tag_hygiene(svc.get("labels"), has_explicit_tags_field=True)
 
-        if not (traces or flows or console_hits or ai_hints or svc.get("has_ai_package_hint") or "agent" in labels_dict or "workload" in labels_dict):
+        _cls, _evidence = classify_gcp_serverless(
+            svc, workload_id=name, traces=traces, flows=flows, console_hits=console_hits, sa_ai_roles=_sa_ai_roles,
+            audit_events=_audit_events, data_access_map=data_access_map, logs_partial=_logs_partial,
+            attributed_flow_count=len([f for f in attributed_flows if f.is_external_ai]),
+        )
+        _strong_or_cap = any(e.signal_type in ("iam_ai_permissions", "gcp_audit_model_invoke", "gcp_audit_agent_query") for e in _evidence)
+
+        if not (traces or flows or console_hits or ai_hints or svc.get("has_ai_package_hint") or "agent" in labels_dict or "workload" in labels_dict or _strong_or_cap):
             continue
 
         models_set: set[str] = set()
@@ -814,6 +839,7 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
         if any(f.is_uninstrumented_shadow for f in flows):
             trace_ok = False
 
+        is_agent = is_agent or _cls.is_agentic
         if is_multi:
             wkind = "MULTI_AGENT_SYSTEM"
         elif is_agent:
@@ -875,6 +901,10 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
                     "console_ai_hits": console_hits[:10],
                     "network_flows": [f.model_dump() for f in flows[:10]],
                     "data_access_logging_enabled": data_access_map,
+                    "metrics": ((gcp_data.get("metrics") or {}).get("by_workload") or {}).get(name),
+                    "classification": _cls.model_dump(),
+                    "evidence": [{"signal": e.signal_type, "strength": e.strength.value, "source": e.source.value, "summary": e.summary} for e in _evidence],
+                    "flow_attribution": {"attributed": len(attributed_flows), "mapping_confidence": attributed_flows[0].mapping_confidence if attributed_flows else None},
                 },
             )
         )
@@ -944,6 +974,16 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
             continue
         seen_ids.add(w.id)
         unique_workloads.append(w)
+
+    # IaC cross-check (R02): attach the managed/unmanaged/unverified status of each live resource (by resource id).
+    iac_status = (gcp_data.get("iac") or {}).get("status_by_resource") or {}
+    for w in unique_workloads:
+        res = w.raw_evidence.get("gcp_resource") if isinstance(w.raw_evidence, dict) else None
+        status = iac_status.get(str((res or {}).get("id") or ""))
+        if status:
+            w.raw_evidence["iac_status"] = status
+            if status == "unmanaged":
+                w.is_shadow_ai = True
 
     return unique_workloads
 

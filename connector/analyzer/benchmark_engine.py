@@ -1116,6 +1116,26 @@ def evaluate_workload(
                 )
             )
 
+        # G7: live AI asset not declared in the scanned IaC (only when IaC paths were scanned and no declaration matches)
+        if w.raw_evidence.get("iac_status") == "unmanaged":
+            score += 12
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="G7-UNMANAGED-AI-RESOURCE",
+                    title="GCP AI Resource Not Declared in Scanned IaC (Shadow Asset)",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM03"],
+                    owasp_agentic=["ASI04", "ASI10"],
+                    mitre_atlas=["AML.T0010"],
+                    evidence=f"`{w.name}` exists in project `{project_id}` but no Terraform declaration of the same kind and name was found in the scanned IaC paths.",
+                    remediation_cli="terraform import <address> <project>/<location>/<name>  # or decommission if unauthorized",
+                    finding_type="RISK_INDICATOR",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
     # AWS Rules A1-A14 (advisory-only AWS CLI remediation; nothing is ever auto-applied)
     if w.cloud == "aws":
         score += _evaluate_aws_rules(w, findings)
@@ -2058,8 +2078,63 @@ def _build_gcp_posture(
                 "findings": [],
             }
         ),
+        observability=list(de.get("observability") or []),
+        privacy_review_resources=list(de.get("privacy_review_resources") or []),
+        billing=dict(gcp_data.get("billing") or {}),
+        iac=dict(gcp_data.get("iac") or {}),
+        egress_controls=dict(net.get("egress_controls") or {}),
+        flow_attribution=_gcp_flow_attribution_summary(gcp_data),
+        metrics={k: v for k, v in (gcp_data.get("metrics") or {}).items() if k != "collector_errors"},
+        enforcement_findings=_gcp_enforcement_findings(gcp_data),
+        integrations=dict(gcp_data.get("integrations") or {}),
         collector_errors=list(gcp_data.get("collector_errors") or []),
     )
+
+
+def _gcp_flow_attribution_summary(gcp_data: dict[str, Any]) -> dict[str, Any]:
+    from collectors.gcp.flow_attribution import attribute_flows
+
+    net = gcp_data.get("network") or {}
+    serverless = gcp_data.get("serverless") or {}
+    res = attribute_flows(
+        list(net.get("vpc_flow_events") or []), list(net.get("flow_logs_enabled_subnets") or []),
+        [*(serverless.get("cloud_run_services") or []), *(serverless.get("cloud_functions") or [])],
+    )
+    return {
+        "attributed_flows": sum(len(v) for v in res["attributed_by_workload"].values()),
+        "attributed_workloads": sorted(res["attributed_by_workload"]),
+        "ambiguous_flows": len(res["ambiguous"]),
+        "unattributed_flows": res["unattributed_count"],
+        "connector_only_workloads": res["connector_only_workloads"],
+        "note": res["note"],
+    }
+
+
+def _gcp_enforcement_findings(gcp_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Project/org-level GCP checks. Verified-absent only; an unreadable API never becomes a finding."""
+    from collectors.gcp.billing import billing_findings
+
+    out: list[dict[str, Any]] = []
+
+    def add(rule: str, severity: str, title: str, evidence: str, resource: str = "") -> None:
+        out.append({"rule": rule, "severity": severity, "title": title, "evidence": evidence, "resource": resource, "advisory_only": True})
+
+    for f in billing_findings(gcp_data.get("billing") or {}):
+        add(f["rule"], f["severity"], "No billing budget on the billing account", f["evidence"], f["project_id"])
+    for o in (gcp_data.get("discovery_engine") or {}).get("observability") or []:
+        if o.get("privacy_review_required"):
+            add("G8-DE-SENSITIVE-LOGGING", "MEDIUM", "Gemini Enterprise prompt/response (sensitive) logging is on",
+                f"{o.get('kind')} `{o.get('name')}` has sensitive logging enabled; run a privacy review of what is logged and who can read it.", str(o.get("resource") or ""))
+    ec = (gcp_data.get("network") or {}).get("egress_controls") or {}
+    if ec and (ec.get("access") or {}).get("dns_response") and ec.get("dns_unblocked_ai_domains"):
+        n = len(ec["dns_unblocked_ai_domains"])
+        add("G9-DNS-AI-DOMAINS-UNBLOCKED", "LOW", "Known external AI domains are not blocked by any DNS response policy",
+            f"{n} known external AI domain(s) resolve freely (e.g. {', '.join(ec['dns_unblocked_ai_domains'][:3])}).")
+    scc = gcp_data.get("scc_status") or {}
+    if scc.get("status") == "available" and scc.get("ai_findings"):
+        add("G10-SCC-AI-FINDINGS", "MEDIUM", "Active Security Command Center findings on AI resources",
+            f"{len(scc['ai_findings'])} active finding(s) on Vertex AI / Discovery Engine / serverless AI resources (by severity: {scc.get('by_severity')}).")
+    return out
 
 
 def _aws_state(raw: dict[str, Any] | None) -> AWSNetworkComponentState:

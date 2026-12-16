@@ -357,6 +357,15 @@ class GCPPosture(BaseModel):
         "note": "Security Command Center requires organization-level IAM permissions.",
         "findings": [],
     })
+    observability: list[dict[str, Any]] = Field(default_factory=list)  # Discovery Engine ObservabilityConfig booleans per engine/assistant
+    privacy_review_resources: list[str] = Field(default_factory=list)
+    billing: dict[str, Any] = Field(default_factory=dict)
+    iac: dict[str, Any] = Field(default_factory=dict)
+    metrics: dict[str, Any] = Field(default_factory=dict)  # Cloud Monitoring aggregates (total/median/max only)
+    flow_attribution: dict[str, Any] = Field(default_factory=dict)  # counts: attributed / ambiguous / unattributed VPC flows
+    egress_controls: dict[str, Any] = Field(default_factory=dict)  # Cloud NGFW / Secure Web Proxy / DNS response policies
+    enforcement_findings: list[dict[str, Any]] = Field(default_factory=list)
+    integrations: dict[str, Any] = Field(default_factory=dict)
     collector_errors: list[dict[str, str]] = Field(default_factory=list)
 
 
@@ -612,5 +621,7 @@ class AssistedRemediationResponse(BaseModel):
     code_guardrail: str = ""
     aws_cli: str = ""
     aws_policy: str = ""  # generated IAM/SCP/Guardrail document or API params (JSON) for AWS workloads
+    gcp_cli: str = ""
+    gcp_policy: str = ""  # generated Org Policy / VPC-SC / egress / identity document (JSON) for GCP workloads
     verification_step: str = ""
     context_keys_used: list[str] = Field(default_factory=list)
