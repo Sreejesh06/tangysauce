@@ -94,6 +94,11 @@ def is_purview_ai_enabled() -> bool:
     return _env_flag("CONNECTOR_ENABLE_PURVIEW_AI", default=False)
 
 
+def is_power_platform_enabled() -> bool:
+    """Return True when CONNECTOR_ENABLE_POWER_PLATFORM is opted in (Power Platform / Dataverse / Graph read roles)."""
+    return _env_flag("CONNECTOR_ENABLE_POWER_PLATFORM", default=False)
+
+
 def is_gcp_configured() -> bool:
     """Return True only when GCP_PROJECT_IDS is configured in env (loads .env first if needed)."""
     load_env()

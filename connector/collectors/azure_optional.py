@@ -280,6 +280,75 @@ def _next_link(resp: httpx.Response, base: str) -> str | None:
 # 1. Entra ID / Entra Agent ID via Microsoft Graph
 # ---------------------------------------------------------------------------
 
+def normalize_graph_agent_identity(ag: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize a Microsoft Graph `microsoft.graph.agentIdentity` record (metadata only)."""
+    ag_id = str(ag.get("id") or "").strip()
+    if not ag_id:
+        return None
+    sp_type = str(ag.get("servicePrincipalType") or "").strip() or "AgentIdentity"
+    rec: dict[str, Any] = {
+        "id": ag_id,
+        "app_id": str(ag.get("appId") or ""),
+        "display_name": str(ag.get("displayName") or ag_id),
+        "service_principal_type": sp_type,
+        "principal_kind": "agent_identity",
+        "account_enabled": bool(ag.get("accountEnabled", True)),
+        "tags": [str(t) for t in (ag.get("tags") or [])],
+        "created_at": str(ag.get("createdDateTime") or ""),
+    }
+    blueprint_id = str(ag.get("agentIdentityBlueprintId") or "").strip()
+    if blueprint_id:
+        rec["agent_identity_blueprint_id"] = blueprint_id
+    return rec
+
+
+def fetch_graph_agent_identities(
+    client: AzureRestClient,
+    telemetry_out: list[dict[str, Any]] | None = None,
+    *,
+    collector: str = COLLECTOR_ENTRA,
+    api_version: str = "v1.0",
+    page_size: int = 100,
+    collector_errors: list[dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """List Entra Agent IDs via Graph `/servicePrincipals/microsoft.graph.agentIdentity` (read-only).
+
+    Shared by `collect_entra_identity_posture` (beta) and `collectors.power_platform`
+    (v1.0, max 100/page) so Entra Agent Identity paging and normalization live in one place.
+    Returns `(normalized_items, status)` where status is one of
+    `collected`, `empty`, `rbac_required`, `unsupported`, or `error`.
+    """
+    base = GRAPH_BETA_BASE if api_version == "beta" else GRAPH_BASE
+    url = f"{base}/servicePrincipals/microsoft.graph.agentIdentity?$top={int(page_size)}"
+    try:
+        raw_items = paginated_with_telemetry(
+            client,
+            url,
+            telemetry_out=telemetry_out,
+            stage=STAGE,
+            collector=collector,
+            api_or_table="graph/servicePrincipals/microsoft.graph.agentIdentity",
+            api_version=api_version,
+        ).items
+    except AzureRestError as exc:
+        if exc.status_code in (401, 403):
+            return [], "rbac_required"
+        if exc.status_code in (400, 404):
+            return [], "unsupported"
+        record_collector_error(collector_errors, collector, "graph/agentIdentity", exc)
+        return [], "error"
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for ag in raw_items:
+        rec = normalize_graph_agent_identity(ag)
+        if rec is None or rec["id"] in seen:
+            continue
+        seen.add(rec["id"])
+        normalized.append(rec)
+    return normalized, ("collected" if normalized else "empty")
+
+
 def _entra_result(status: str, note: str, tenant_id: str | None = None, **lists: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {"status": status, "env_var": ENV_GRAPH_IDENTITY}
     if tenant_id is not None:
@@ -426,35 +495,20 @@ def collect_entra_identity_posture(
                     )
 
             # 1d. Entra Agent ID identities (Graph beta; absent in many tenants).
-            try:
-                agents = _pages(
-                    f"{GRAPH_BETA_BASE}/servicePrincipals/microsoft.graph.agentIdentity?$top=999",
-                    "graph/servicePrincipals/microsoft.graph.agentIdentity",
-                    "beta",
-                )
-            except AzureRestError as exc:
-                agents = []
-                if exc.status_code not in (400, 401, 403, 404):
-                    record_collector_error(collector_errors, COLLECTOR_ENTRA, "graph/agentIdentity", exc)
+            fetched_agents, _agent_status = fetch_graph_agent_identities(
+                client,
+                telemetry_out,
+                collector=COLLECTOR_ENTRA,
+                api_version="beta",
+                page_size=999,
+                collector_errors=collector_errors,
+            )
             known = {a["id"] for a in agent_identities}
-            for ag in agents:
-                ag_id = str(ag.get("id") or "")
-                if not ag_id or ag_id in known:
+            for rec in fetched_agents:
+                if rec["id"] in known:
                     continue
-                known.add(ag_id)
-                sp_type = str(ag.get("servicePrincipalType") or "") or "AgentIdentity"
-                agent_identities.append(
-                    {
-                        "id": ag_id,
-                        "app_id": str(ag.get("appId") or ""),
-                        "display_name": str(ag.get("displayName") or ag_id),
-                        "service_principal_type": sp_type,
-                        "principal_kind": "agent_identity",
-                        "account_enabled": bool(ag.get("accountEnabled", True)),
-                        "tags": [str(t) for t in (ag.get("tags") or [])],
-                        "created_at": str(ag.get("createdDateTime") or ""),
-                    }
-                )
+                known.add(rec["id"])
+                agent_identities.append(rec)
     finally:
         if owns_client:
             client.close()

@@ -468,9 +468,9 @@ def _asset_type_from_workload(w: DiscoveredWorkload) -> AssetType:
         return "model"
     if w.workload_kind == "ML_TRAINING_JOB":
         return "training_job"
-    if sk == "AzureBot":
+    if sk in ("AzureBot", "copilot_studio"):
         return "bot_service"
-    if sk == "LogicApp":
+    if sk in ("LogicApp", "m365_agent"):
         return "workflow_agent"
     mapping: dict[str, AssetType] = {
         "NATIVE_MODEL_SERVICE": "model_service",

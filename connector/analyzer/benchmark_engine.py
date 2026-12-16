@@ -338,6 +338,158 @@ def _evaluate_aws_rules(w: DiscoveredWorkload, findings: list[BenchmarkFinding])
     return score
 
 
+def _evaluate_power_platform_rules(w: DiscoveredWorkload, findings: list[BenchmarkFinding]) -> int:
+    """Evaluate Copilot Studio / Power Platform posture signals (PP1-PP4); returns added risk score."""
+    pp = w.raw_evidence.get("power_platform_agent")
+    if not isinstance(pp, dict) or not pp:
+        return 0
+
+    score = 0
+    env_label = str(pp.get("environment_name") or pp.get("environment_id") or "default")
+
+    def _as_int(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, int):
+            return val
+        try:
+            return int(str(val).strip())
+        except ValueError:
+            return None
+
+    # PP1: Copilot Studio authenticationmode == None (1)
+    auth_mode = _as_int(pp.get("authenticationmode"))
+    auth_label = str(pp.get("authentication_mode_label") or "").strip()
+    if auth_mode == 1 or auth_label.lower() == "none":
+        score += 28
+        findings.append(
+            BenchmarkFinding(
+                rule_id="PP1-COPILOT-NO-AUTH",
+                title="Copilot Studio Agent Has Authentication Disabled (None)",
+                severity="HIGH",
+                passed=False,
+                owasp_llm=["LLM01", "LLM03"],
+                owasp_agentic=["ASI01", "ASI03"],
+                mitre_atlas=["AML.T0012", "AML.T0040"],
+                evidence=(
+                    f"Copilot Studio agent `{w.name}` in environment `{env_label}` has "
+                    "`authenticationmode=1` (None), permitting unauthenticated interaction."
+                ),
+                remediation_cli=(
+                    "In Copilot Studio -> Settings -> Security -> Authentication, switch authentication "
+                    "from 'No authentication' to 'Authenticate with Microsoft' (Integrated Entra ID)."
+                ),
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="CODE_GUARDRAIL",
+                advisory_only=True,
+            )
+        )
+
+    # PP2: Copilot Studio accesscontrolpolicy == Any (0) or Any multi-tenant (3)
+    access_policy = _as_int(pp.get("accesscontrolpolicy"))
+    access_label = str(pp.get("access_control_policy_label") or "").strip()
+    is_multi_tenant_any = access_policy == 3 or access_label.lower() == "any multi-tenant"
+    is_any_access = access_policy == 0 or access_label.lower() == "any"
+    if is_multi_tenant_any or is_any_access:
+        score += 30 if is_multi_tenant_any else 26
+        policy_desc = "3 (Any multi-tenant)" if is_multi_tenant_any else "0 (Any)"
+        findings.append(
+            BenchmarkFinding(
+                rule_id="PP2-COPILOT-OPEN-ACCESS-POLICY",
+                title=(
+                    "Copilot Studio Agent Allows Multi-Tenant Open Access"
+                    if is_multi_tenant_any
+                    else "Copilot Studio Agent Allows Open Access (Any)"
+                ),
+                severity="CRITICAL" if is_multi_tenant_any else "HIGH",
+                passed=False,
+                owasp_llm=["LLM02", "LLM03"],
+                owasp_agentic=["ASI03", "ASI10"],
+                mitre_atlas=["AML.T0012", "AML.T0040"],
+                evidence=(
+                    f"Copilot Studio agent `{w.name}` in environment `{env_label}` sets "
+                    f"`accesscontrolpolicy={policy_desc}` instead of restricting access to Agent readers or Group membership."
+                ),
+                remediation_cli=(
+                    "Restrict Copilot Studio access control policy to 'Group membership' (2) or "
+                    "'Agent readers' (1) in Power Platform / Copilot Studio security settings."
+                ),
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="CODE_GUARDRAIL",
+                advisory_only=True,
+            )
+        )
+
+    # PP3: Knowledge sources present (botcomponent componenttype == 16)
+    ks_items = [k for k in (pp.get("knowledge_sources") or []) if isinstance(k, dict)]
+    if not ks_items:
+        ks_items = [
+            c
+            for c in (pp.get("components") or [])
+            if isinstance(c, dict) and _as_int(c.get("componenttype")) == 16
+        ]
+    ks_count = max(len(ks_items), int(pp.get("knowledge_sources_count") or 0))
+    if ks_count > 0:
+        score += 14
+        ks_names = [
+            str(k.get("name") or k.get("schemaname") or k.get("botcomponentid") or "knowledge-source")
+            for k in ks_items[:5]
+        ]
+        names_suffix = f" ({', '.join(ks_names)})" if ks_names else ""
+        findings.append(
+            BenchmarkFinding(
+                rule_id="PP3-COPILOT-KNOWLEDGE-SOURCES",
+                title=f"Copilot Studio Agent Grounded on Knowledge Sources ({ks_count})",
+                severity="MEDIUM",
+                passed=False,
+                owasp_llm=["LLM02", "LLM08", "LLM09"],
+                owasp_agentic=["ASI06"],
+                mitre_atlas=["AML.T0057", "AML.T0080"],
+                evidence=(
+                    f"Copilot Studio agent `{w.name}` attaches {ks_count} Knowledge Source component(s) "
+                    f"(`componenttype=16`){names_suffix}; verify grounding data-access boundaries and DLP controls."
+                ),
+                remediation_cli=(
+                    "Audit attached Copilot Studio Knowledge Sources (componenttype=16), enforce delegated "
+                    "user permissions on SharePoint/Dataverse sources, and apply Purview DLP policies."
+                ),
+                finding_type="RISK_INDICATOR",
+                remediation_kind="CODE_GUARDRAIL",
+                advisory_only=True,
+            )
+        )
+
+    # PP4: Published (publishedon present) but unowned (no _ownerid_value)
+    published_on = str(pp.get("publishedon") or "").strip()
+    owner_id = str(pp.get("owner_id") or pp.get("_ownerid_value") or "").strip()
+    if published_on and not owner_id:
+        score += 18
+        findings.append(
+            BenchmarkFinding(
+                rule_id="PP4-COPILOT-PUBLISHED-UNOWNED",
+                title="Published Copilot Studio Agent Has No Assigned Owner",
+                severity="MEDIUM",
+                passed=False,
+                owasp_llm=["LLM03"],
+                owasp_agentic=["ASI10"],
+                mitre_atlas=["AML.T0040"],
+                evidence=(
+                    f"Copilot Studio agent `{w.name}` in environment `{env_label}` was published on "
+                    f"`{published_on}` but has no Dataverse owner (`_ownerid_value` is empty)."
+                ),
+                remediation_cli=(
+                    "Assign an active owner or Entra security group to the Copilot Studio bot in "
+                    "Power Platform Admin Center, or unpublish the orphaned agent."
+                ),
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="CODE_GUARDRAIL",
+                advisory_only=True,
+            )
+        )
+
+    return score
+
+
 def evaluate_workload(
     w: DiscoveredWorkload,
     rg: str,
@@ -804,7 +956,11 @@ def evaluate_workload(
         )
 
     # R9: Telemetry Blindspot (Verified Missing Instrumentation)
-    if not w.app_insights_enabled and w.workload_kind not in ("NATIVE_MODEL_SERVICE", "ML_MODEL", "ML_TRAINING_JOB"):
+    if (
+        not w.app_insights_enabled
+        and w.workload_kind not in ("NATIVE_MODEL_SERVICE", "ML_MODEL", "ML_TRAINING_JOB")
+        and w.service_kind not in ("copilot_studio", "m365_agent")
+    ):
         score += 46
         port443_targets = sorted({f"{f.tls_sni}:{f.dst_port}" for f in w.network_flows if f.tls_sni and f.dst_port})
         net_reason = (
@@ -1289,6 +1445,10 @@ def evaluate_workload(
     # AWS Rules A1-A14 (advisory-only AWS CLI remediation; nothing is ever auto-applied)
     if w.cloud == "aws":
         score += _evaluate_aws_rules(w, findings)
+
+    # Power Platform / Copilot Studio Rules PP1-PP4
+    if w.service_kind in ("copilot_studio", "m365_agent") or "power_platform_agent" in w.raw_evidence:
+        score += _evaluate_power_platform_rules(w, findings)
 
     # R10: Baseline Clear Within Observed Scope
     if not findings:
@@ -2017,6 +2177,7 @@ def _build_security_ops_posture(
         sentinel_incidents=sentinel_incidents[:50],
         cost_management=dict(arm_data.get("cost_management") or {}),
         entra_identity=dict(arm_data.get("entra_identity") or {}),
+        power_platform=dict(arm_data.get("power_platform") or {}),
         acr_sbom=dict(arm_data.get("acr_sbom") or {}),
         aks_gpu=dict(arm_data.get("aks_gpu") or {}),
         purview_ai=dict(arm_data.get("purview_ai") or {}),

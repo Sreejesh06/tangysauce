@@ -36,7 +36,7 @@ from collectors.aws.confidence import (
     classify_workload,
     make_evidence_id,
 )
-from config import is_foundry_dataplane_enabled, is_purview_ai_enabled
+from config import is_foundry_dataplane_enabled, is_power_platform_enabled, is_purview_ai_enabled
 from models import DiscoveredWorkload, PostureSummary
 
 _AZURE_AI_HOST_SUFFIXES: tuple[str, ...] = (
@@ -372,6 +372,7 @@ class AzureAdapter(CloudAdapter):
             or raw.get("arm_compute")
             or raw.get("arm_ml_workspace")
             or raw.get("arm_ml_endpoint")
+            or raw.get("power_platform_agent")
             or {}
         )
         return meta if isinstance(meta, dict) else {}
@@ -482,6 +483,22 @@ class AzureAdapter(CloudAdapter):
             if sname and sname not in seen_ks:
                 seen_ks.add(sname)
                 knowledge_sources.append({"name": sname, "kind": "azure_ai_search"})
+
+        # 3b. Power Platform / Copilot Studio agent knowledge sources
+        pp_meta = raw.get("power_platform_agent") or {}
+        if isinstance(pp_meta, dict):
+            for ks in pp_meta.get("knowledge_sources") or []:
+                if isinstance(ks, dict):
+                    ks_name = str(ks.get("name") or ks.get("schemaname") or ks.get("botcomponentid") or "").strip()
+                    if ks_name and ks_name not in seen_ks:
+                        seen_ks.add(ks_name)
+                        knowledge_sources.append(
+                            {
+                                "name": ks_name,
+                                "kind": "copilot_studio_knowledge_source",
+                                "target": str(ks.get("schemaname") or ks.get("botcomponentid") or "") or None,
+                            }
+                        )
 
         # 4. Foundry / AML project connections (MCP vs knowledge sources)
         ai_connections = scan_ctx.get("ai_connections") or []
@@ -1454,6 +1471,22 @@ class AzureAdapter(CloudAdapter):
                     "Opt-in read-only Graph audit log search job, sensitivity label lookup, Purview DLP/Insider Risk "
                     "alerts_v2, and optional Purview Data Map datasource listing. DSPM for AI dashboard/policies, "
                     "DLP policy inventory, and Insider Risk policies have no public API."
+                ),
+            },
+            {
+                "name": "Microsoft Power Platform, Copilot Studio & Agent 365",
+                "env_var": "CONNECTOR_ENABLE_POWER_PLATFORM",
+                "enabled": is_power_platform_enabled(),
+                "scopes": [
+                    "https://api.powerplatform.com/.default",
+                    "{dataverse_url}/.default",
+                    "https://graph.microsoft.com/.default",
+                ],
+                "rbac_tradeoff_note": (
+                    "Requires Power Platform reader (/tenants/{tenantId}), per-environment Dataverse read-only "
+                    "application user (bot, botcomponent, connectionreference, workflow), and Graph read scopes "
+                    "(CopilotPackages.Read.All, AgentIdentity.Read.All, AgentIdentityBlueprint.Read.All). "
+                    "Power Automate admin flows remain unsupported."
                 ),
             },
         ]
