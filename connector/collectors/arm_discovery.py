@@ -25,8 +25,7 @@ from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
 from collectors import azure_enrichers as enr
-from collectors import azure_optional
-from collectors import purview_ai
+from collectors import azure_optional, power_platform, purview_ai
 from collectors.azure_rest import (
     ARM_BASE,
     ARM_SCOPE,
@@ -1697,6 +1696,13 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         entra_identity = azure_optional.collect_entra_identity_posture(
             cred, cfg.tenant_id, collector_telemetry, collector_errors=collector_errors
         )
+        power_platform_posture = power_platform.collect_power_platform_posture(
+            cred,
+            cfg.tenant_id,
+            collector_telemetry,
+            entra_identity=entra_identity,
+            collector_errors=collector_errors,
+        )
         acr_sbom = azure_optional.collect_acr_sbom_inspection(
             cred, cfg.tenant_id, container_registries, collector_telemetry, collector_errors=collector_errors
         )
@@ -1759,6 +1765,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "subscription_ids": discovered_subs,
         "foundry_agents": foundry_agents,
         "entra_identity": entra_identity,
+        "power_platform": power_platform_posture,
         "acr_sbom": acr_sbom,
         "aks_gpu": aks_gpu,
         "purview_ai": purview_ai_posture,

@@ -293,6 +293,7 @@ class AzureSecurityOpsPosture(BaseModel):
     sentinel_incidents: list[dict[str, Any]] = Field(default_factory=list)
     cost_management: dict[str, Any] = Field(default_factory=dict)
     entra_identity: dict[str, Any] = Field(default_factory=dict)
+    power_platform: dict[str, Any] = Field(default_factory=dict)
     acr_sbom: dict[str, Any] = Field(default_factory=dict)
     aks_gpu: dict[str, Any] = Field(default_factory=dict)
     purview_ai: dict[str, Any] = Field(default_factory=dict)

@@ -141,10 +141,21 @@ DISCOVERED_SECURITY_RESOURCE_TYPES: tuple[str, ...] = (
 
 OUT_OF_SCOPE_ABOVE_READER: tuple[dict[str, str], ...] = (
     {
-        "surface": "Microsoft Copilot Studio, Power Platform, Power Automate & Agent 365",
+        "surface": "Microsoft Copilot Studio, Power Platform & Agent 365 (Opt-In; Power Automate unsupported)",
         "cloud": "azure",
-        "required_permission": "Power Platform / Microsoft 365 Admin API",
-        "reader_boundary": "Not exposed via Azure Resource Manager Reader (DataActions: []).",
+        "status": "opt_in",
+        "opt_in_env_var": "CONNECTOR_ENABLE_POWER_PLATFORM",
+        "required_permission": (
+            "Power Platform reader (/tenants/{tenantId}), per-environment Dataverse read-only application user "
+            "(read on bot, botcomponent, connectionreference, workflow), and Microsoft Graph application permissions "
+            "CopilotPackages.Read.All, AgentIdentity.Read.All, AgentIdentityBlueprint.Read.All "
+            "(optional unstable beta: AgentInstance.Read.All)"
+        ),
+        "reader_boundary": (
+            "Above ARM Reader (DataActions: []); disabled by default and enabled via "
+            "CONNECTOR_ENABLE_POWER_PLATFORM=1. Power Automate admin flows remain unsupported "
+            "(requires admin-equivalent management app registration with no read-only option)."
+        ),
     },
     {
         "surface": "Microsoft Purview DSPM for AI & AI Interaction Audit",

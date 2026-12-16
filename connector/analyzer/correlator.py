@@ -864,6 +864,12 @@ def correlate_ai_inventory(
             )
         )
 
+    pp_data = arm_data.get("power_platform")
+    if isinstance(pp_data, dict):
+        from collectors.power_platform import build_power_platform_workloads
+
+        workloads.extend(build_power_platform_workloads(pp_data, used_ids=used_ids))
+
     apply_governance_context(workloads, arm_data)
     _attach_azure_secops_and_cost(workloads, arm_data, app_logs)
     if isinstance(arm_data.get("purview_ai"), dict):
