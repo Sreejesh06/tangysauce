@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""Live Azure Real-Time Verification & Audit Harness (`scripts/verify_azure_realtime.py`).
+
+Uses ONLY the Read-Only Service Principal (`Reader` role) configured in `.env`
+to execute the full 3-stage Azure AI-SPM discovery pipeline:
+  0. Optional `--canary` live HTTP probes against deployed workloads
+     (`func-aispm-summarizer-d0c1d4`, `ca-foundry-agent`, `ca-hr-policy-chat`).
+  1. `verify_reader_only_access(cfg)` proving `Reader` role with `DataActions == []`.
+  2. Stage 1 (`discover_control_plane`), Stage 2 (`mine_application_logs`),
+     and Stage 3 (`mine_network_flows`) with `collector_telemetry` capture.
+  3. Correlation (`correlate_ai_inventory`), posture scoring (`build_posture_summary`),
+     and normalization (`normalize_posture`, `build_passports`).
+  4. Coverage assertions against expected `rg-aispm-demo` resource types,
+     redaction via `connector/redactor.py`, and structured audit output under `logs/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+import httpx
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+CONNECTOR_DIR = ROOT_DIR / "connector"
+if str(CONNECTOR_DIR) not in sys.path:
+    sys.path.insert(0, str(CONNECTOR_DIR))
+
+from analyzer.benchmark_engine import build_posture_summary  # noqa: E402
+from analyzer.correlator import correlate_ai_inventory  # noqa: E402
+from auth_verifier import verify_reader_only_access  # noqa: E402
+from collectors.app_log_miner import mine_application_logs  # noqa: E402
+from collectors.arm_discovery import discover_control_plane  # noqa: E402
+from collectors.network_flow_miner import mine_network_flows  # noqa: E402
+from config import ConnectorConfig, load_env  # noqa: E402
+from normalizer import build_passports, normalize_posture  # noqa: E402
+from redactor import sanitize_evidence_payload  # noqa: E402
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT_DIR))
+    except ValueError:
+        return str(path)
+
+
+def _send_canary_probes(timeout_s: float = 45.0) -> list[dict[str, Any]]:
+    """Send lightweight benign canary calls to Function App, Foundry Agent, and HR Chat."""
+    targets = [
+        {
+            "workload": "func-aispm-summarizer-d0c1d4",
+            "env_var": "AZURE_FUNCTION_URL",
+            "health_path": "/api/health",
+            "invoke_path": "/api/summarize",
+            "payload": {
+                "prompt": "Summarize in one sentence why Managed Identity is preferred for Azure OpenAI access."
+            },
+        },
+        {
+            "workload": "ca-foundry-agent",
+            "env_var": "UC6_FOUNDRY_AGENT_URL",
+            "health_path": "/health",
+            "invoke_path": "/invoke",
+            "payload": {
+                "prompt": "Check model approval status for 'gpt-4.1-mini' using check_model_approval_status.",
+                "conversation_id": "conv_canary_fnd",
+            },
+        },
+        {
+            "workload": "ca-hr-policy-chat",
+            "env_var": "UC1_HR_CHAT_URL",
+            "health_path": "/health",
+            "invoke_path": "/invoke",
+            "payload": {
+                "prompt": "Summarize our annual parental leave policy in one short sentence.",
+                "conversation_id": "conv_canary_hr",
+            },
+        },
+    ]
+
+    results: list[dict[str, Any]] = []
+    with httpx.Client(timeout=timeout_s) as client:
+        for item in targets:
+            base_url = os.getenv(item["env_var"], "").strip().rstrip("/")
+            if not base_url:
+                results.append(
+                    {
+                        "workload": item["workload"],
+                        "env_var": item["env_var"],
+                        "status": "skipped",
+                        "reason": f"{item['env_var']} not set in environment",
+                    }
+                )
+                continue
+
+            t0 = time.perf_counter()
+            health_status: int | None = None
+            invoke_status: int | None = None
+            error_msg = ""
+            response_meta: dict[str, Any] = {}
+            try:
+                h_resp = client.get(f"{base_url}{item['health_path']}")
+                health_status = h_resp.status_code
+                i_resp = client.post(f"{base_url}{item['invoke_path']}", json=item["payload"])
+                invoke_status = i_resp.status_code
+                try:
+                    body = i_resp.json()
+                    if isinstance(body, dict):
+                        response_meta = {
+                            "model": body.get("model"),
+                            "provider": body.get("provider"),
+                            "trace_id": body.get("trace_id"),
+                            "tokens": body.get("tokens"),
+                            "tools_executed": body.get("tools_executed"),
+                            "app_insights_instrumented": body.get("app_insights_instrumented"),
+                        }
+                except ValueError:
+                    response_meta = {"raw_text_len": len(i_resp.text)}
+            except Exception as exc:
+                error_msg = str(exc)[:240]
+
+            ok = (invoke_status is not None and 200 <= invoke_status < 300) and not error_msg
+            results.append(
+                {
+                    "workload": item["workload"],
+                    "env_var": item["env_var"],
+                    "status": "ok" if ok else "error",
+                    "health_http_status": health_status,
+                    "invoke_http_status": invoke_status,
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "response_meta": response_meta,
+                    "error": error_msg,
+                }
+            )
+    return results
+
+
+def _evaluate_coverage(
+    identity: Any,
+    arm_data: dict[str, Any],
+    summary: Any,
+    assets: list[Any],
+    passports: list[Any],
+    telemetry: list[dict[str, Any]],
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Verify Reader-only posture, expected RG resource types, enrichments, and telemetry hygiene."""
+    compute_apps = arm_data.get("compute_apps") or []
+    container_apps = [a for a in compute_apps if a.get("type") == "microsoft.app/containerapps"]
+    web_sites = [a for a in compute_apps if a.get("type") == "microsoft.web/sites"]
+    function_apps = [a for a in web_sites if a.get("is_function_app")]
+    pg_stores = [d for d in (arm_data.get("data_stores") or []) if d.get("store_type") == "postgresql_flexible"]
+    kv_list = arm_data.get("key_vaults") or []
+    nsg_list = arm_data.get("nsgs") or []
+    ai_conns = arm_data.get("ai_connections") or []
+
+    checks: list[dict[str, Any]] = [
+        {
+            "check": "rbac_reader_only",
+            "expected": "is_least_privilege_reader=True and data_actions=[]",
+            "actual": f"reader={identity.is_least_privilege_reader}, data_actions={len(identity.data_actions)}",
+            "passed": bool(identity.is_least_privilege_reader) and len(identity.data_actions) == 0,
+            "samples": [r.get("role_name") for r in (identity.assigned_roles or [])],
+        },
+        {
+            "check": "cognitive_services_accounts",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("ai_accounts") or []),
+            "passed": len(arm_data.get("ai_accounts") or []) >= 1,
+            "samples": [a.get("name") for a in (arm_data.get("ai_accounts") or [])[:5]],
+        },
+        {
+            "check": "foundry_projects",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("foundry_projects") or []),
+            "passed": len(arm_data.get("foundry_projects") or []) >= 1,
+            "samples": [p.get("name") for p in (arm_data.get("foundry_projects") or [])[:5]],
+        },
+        {
+            "check": "aml_workspaces",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("ml_workspaces") or []),
+            "passed": len(arm_data.get("ml_workspaces") or []) >= 1,
+            "samples": [w.get("name") for w in (arm_data.get("ml_workspaces") or [])[:5]],
+        },
+        {
+            "check": "container_apps",
+            "expected": ">= 1",
+            "actual": len(container_apps),
+            "passed": len(container_apps) >= 1,
+            "samples": [a.get("name") for a in container_apps[:8]],
+        },
+        {
+            "check": "web_and_function_apps",
+            "expected": ">= 1 web site and >= 1 function app",
+            "actual": f"web_sites={len(web_sites)}, function_apps={len(function_apps)}",
+            "passed": len(web_sites) >= 1 and len(function_apps) >= 1,
+            "samples": [
+                {
+                    "name": a.get("name"),
+                    "runtime_stack": a.get("runtime_stack"),
+                    "function_names": a.get("function_names"),
+                    "appsettings_blocked_for_reader": a.get("appsettings_blocked_for_reader"),
+                }
+                for a in web_sites[:5]
+            ],
+        },
+        {
+            "check": "apim_gateways",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("apim_gateways") or []),
+            "passed": len(arm_data.get("apim_gateways") or []) >= 1,
+            "samples": [g.get("name") for g in (arm_data.get("apim_gateways") or [])[:5]],
+        },
+        {
+            "check": "container_registries",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("container_registries") or []),
+            "passed": len(arm_data.get("container_registries") or []) >= 1,
+            "samples": [r.get("name") for r in (arm_data.get("container_registries") or [])[:5]],
+        },
+        {
+            "check": "search_services",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("search_services") or []),
+            "passed": len(arm_data.get("search_services") or []) >= 1,
+            "samples": [s.get("name") for s in (arm_data.get("search_services") or [])[:5]],
+        },
+        {
+            "check": "log_analytics_workspaces",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("workspaces") or []),
+            "passed": len(arm_data.get("workspaces") or []) >= 1,
+            "samples": [w.get("name") for w in (arm_data.get("workspaces") or [])[:5]],
+        },
+        {
+            "check": "app_insights_components",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("app_insights_components") or []),
+            "passed": len(arm_data.get("app_insights_components") or []) >= 1,
+            "samples": [c.get("name") for c in (arm_data.get("app_insights_components") or [])[:5]],
+        },
+        {
+            "check": "vnets_nsgs_pe_dns_flowlogs",
+            "expected": ">= 1 each for vnets, nsgs, private_endpoints, private_dns_zones, flow_logs",
+            "actual": (
+                f"vnets={len(arm_data.get('vnets') or [])}, "
+                f"nsgs={len(nsg_list)}, "
+                f"pe={len(arm_data.get('private_endpoints') or [])}, "
+                f"dns={len(arm_data.get('private_dns_zones') or [])}, "
+                f"flow_logs={len(arm_data.get('flow_logs') or [])}"
+            ),
+            "passed": (
+                len(arm_data.get("vnets") or []) >= 1
+                and len(nsg_list) >= 1
+                and len(arm_data.get("private_endpoints") or []) >= 1
+                and len(arm_data.get("private_dns_zones") or []) >= 1
+                and len(arm_data.get("flow_logs") or []) >= 1
+                and all("allows_internet_outbound_443" in n for n in nsg_list)
+            ),
+            "samples": [n.get("name") for n in nsg_list[:5]],
+        },
+        {
+            "check": "storage_accounts",
+            "expected": ">= 1",
+            "actual": len(arm_data.get("storage_accounts") or []),
+            "passed": len(arm_data.get("storage_accounts") or []) >= 1,
+            "samples": [s.get("name") for s in (arm_data.get("storage_accounts") or [])[:5]],
+        },
+        {
+            "check": "key_vaults_and_diagnostics",
+            "expected": ">= 1 key vault with diagnostic_settings_enabled=True",
+            "actual": f"count={len(kv_list)}, diag_on={sum(1 for kv in kv_list if kv.get('diagnostic_settings_enabled'))}",
+            "passed": len(kv_list) >= 1 and any(kv.get("diagnostic_settings_enabled") for kv in kv_list),
+            "samples": [
+                {"name": kv.get("name"), "diagnostic_settings_enabled": kv.get("diagnostic_settings_enabled")}
+                for kv in kv_list[:5]
+            ],
+        },
+        {
+            "check": "postgresql_data_stores",
+            "expected": ">= 1 postgresql_flexible",
+            "actual": len(pg_stores),
+            "passed": len(pg_stores) >= 1,
+            "samples": [d.get("name") for d in pg_stores[:5]],
+        },
+        {
+            "check": "ai_connections_metadata_only",
+            "expected": ">= 1 connection (metadata only, zero secret values)",
+            "actual": len(ai_conns),
+            "passed": len(ai_conns) >= 1,
+            "samples": [
+                {
+                    "name": c.get("name"),
+                    "parent_name": c.get("parent_name"),
+                    "category": c.get("category"),
+                    "auth_type": c.get("auth_type"),
+                }
+                for c in ai_conns[:8]
+            ],
+        },
+        {
+            "check": "telemetry_error_isolation",
+            "expected": "0 collector_errors and 0 error-status telemetry entries",
+            "actual": (
+                f"collector_errors={len(arm_data.get('collector_errors') or [])}, "
+                f"telemetry_errors={sum(1 for t in telemetry if t.get('status') == 'error')}"
+            ),
+            "passed": (
+                len(arm_data.get("collector_errors") or []) == 0
+                and sum(1 for t in telemetry if t.get("status") == "error") == 0
+            ),
+            "samples": [t for t in telemetry if t.get("status") != "ok"][:10],
+        },
+        {
+            "check": "normalization_and_passports",
+            "expected": "len(assets) == len(workloads) == len(passports) > 0",
+            "actual": f"workloads={len(summary.workloads)}, assets={len(assets)}, passports={len(passports)}",
+            "passed": (
+                len(summary.workloads) > 0
+                and len(assets) == len(summary.workloads)
+                and len(passports) == len(assets)
+                and all(getattr(a, "redaction_applied", False) for a in assets)
+            ),
+            "samples": [a.name for a in assets[:8]],
+        },
+    ]
+
+    all_passed = all(bool(c["passed"]) for c in checks)
+    return all_passed, checks
+
+
+def _write_sanitized_jsonl(path: Path, events: list[dict[str, Any]]) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    redactions = 0
+    with path.open("w", encoding="utf-8") as fh:
+        for ev in events:
+            clean_ev, count = sanitize_evidence_payload(ev)
+            redactions += count
+            fh.write(json.dumps(clean_ev, default=str) + "\n")
+    return redactions
+
+
+def run_verification(
+    *,
+    run_canary: bool = False,
+    canary_wait_seconds: float = 5.0,
+    env_file: str | None = None,
+    output_json: Path | None = None,
+    output_jsonl: Path | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    if env_file:
+        os.environ["AISPM_ENV_FILE"] = env_file
+    load_env(Path(env_file) if env_file else None)
+
+    run_start = time.perf_counter()
+    started_at = _utc_now_iso()
+    stamp = _utc_stamp()
+    latest_json_path = output_json or (ROOT_DIR / "logs" / "azure_realtime_verification_latest.json")
+    jsonl_path = output_jsonl or (ROOT_DIR / "logs" / f"azure_realtime_verification_{stamp}.jsonl")
+
+    cfg = ConnectorConfig.from_env()
+    jsonl_events: list[dict[str, Any]] = [
+        {
+            "event_type": "run_started",
+            "timestamp": started_at,
+            "resource_group": cfg.resource_group,
+            "location": cfg.location,
+            "canary_enabled": run_canary,
+        }
+    ]
+
+    # 0. Optional live canary probes
+    canary_results: list[dict[str, Any]] = []
+    t0 = time.perf_counter()
+    if run_canary:
+        print("[0/5] Sending live canary probes...", flush=True)
+        canary_results = _send_canary_probes()
+        for res in canary_results:
+            jsonl_events.append({"event_type": "canary_call", "timestamp": _utc_now_iso(), "data": res})
+        if canary_wait_seconds > 0:
+            time.sleep(canary_wait_seconds)
+    canary_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    # 1. Verify Reader-only SP RBAC
+    print("[1/5] Verifying Reader-only Service Principal RBAC...", flush=True)
+    t0 = time.perf_counter()
+    identity = verify_reader_only_access(cfg)
+    identity_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    jsonl_events.append(
+        {
+            "event_type": "identity_verified",
+            "timestamp": _utc_now_iso(),
+            "duration_ms": identity_ms,
+            "data": identity.model_dump(),
+        }
+    )
+
+    collector_telemetry: list[dict[str, Any]] = []
+
+    # 2. Stage 1: Control plane & RBAC
+    print("[2/5] Running Stage 1 (discover_control_plane)...", flush=True)
+    t0 = time.perf_counter()
+    arm_data = discover_control_plane(cfg)
+    stage1_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    collector_telemetry.extend(arm_data.get("collector_telemetry") or [])
+    arm_counts = {
+        k: (len(v) if isinstance(v, (list, dict)) else v)
+        for k, v in arm_data.items()
+        if k not in ("collector_telemetry", "collector_errors")
+    }
+    jsonl_events.append(
+        {
+            "event_type": "stage1_control_plane",
+            "timestamp": _utc_now_iso(),
+            "duration_ms": stage1_ms,
+            "counts": arm_counts,
+        }
+    )
+
+    ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
+    aoai_hosts = [
+        str(acct.get("endpoint") or "").replace("https://", "").rstrip("/")
+        for acct in arm_data.get("ai_accounts", [])
+        if acct.get("endpoint")
+    ]
+
+    # 3. Stage 2: Application logs & OTel GenAI spans
+    print("[3/5] Running Stage 2 (mine_application_logs)...", flush=True)
+    t0 = time.perf_counter()
+    app_logs = mine_application_logs(cfg, ws_ids, telemetry_out=collector_telemetry)
+    stage2_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    stage2_counts = {
+        "aoai_diag_summary": len(app_logs.get("aoai_diag_summary") or []),
+        "aoai_metrics": app_logs.get("aoai_metrics") or {},
+        "traces_workloads": len(app_logs.get("traces_by_workload") or {}),
+        "traces_total": sum(len(v) for v in (app_logs.get("traces_by_workload") or {}).values()),
+        "shadow_http_workloads": len(app_logs.get("shadow_http_hits") or {}),
+        "console_ai_workloads": len(app_logs.get("console_ai_hits") or {}),
+        "activity_resources": len(app_logs.get("activity_by_resource") or {}),
+    }
+    jsonl_events.append(
+        {
+            "event_type": "stage2_app_logs",
+            "timestamp": _utc_now_iso(),
+            "duration_ms": stage2_ms,
+            "counts": stage2_counts,
+        }
+    )
+
+    # 4. Stage 3: Network flows & TLS SNI egress
+    print("[4/5] Running Stage 3 (mine_network_flows)...", flush=True)
+    t0 = time.perf_counter()
+    net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts, telemetry_out=collector_telemetry)
+    stage3_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    stage3_counts = {
+        "resolved_ai_edge_ips": len(net_flows.get("resolved_ai_edge_ips") or {}),
+        "nta_flows": len(net_flows.get("nta_flows") or []),
+        "egress_workloads": len(net_flows.get("egress_by_workload") or {}),
+        "egress_records_total": sum(len(v) for v in (net_flows.get("egress_by_workload") or {}).values()),
+        "firewall_signals": len(net_flows.get("firewall_signals") or []),
+        "dns_signals": len(net_flows.get("dns_signals") or []),
+    }
+    jsonl_events.append(
+        {
+            "event_type": "stage3_network_flows",
+            "timestamp": _utc_now_iso(),
+            "duration_ms": stage3_ms,
+            "counts": stage3_counts,
+        }
+    )
+
+    for tel in collector_telemetry:
+        jsonl_events.append({"event_type": "collector_telemetry", "timestamp": _utc_now_iso(), "data": tel})
+
+    # 5. Correlation, Posture Summary, Normalization & AI Passports
+    print("[5/5] Correlating, scoring, normalizing, and exporting logs...", flush=True)
+    t0 = time.perf_counter()
+    correlated = correlate_ai_inventory(arm_data, app_logs, net_flows)
+    corr_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
+    summary = build_posture_summary(
+        cfg,
+        identity,
+        correlated,
+        arm_data=arm_data,
+        app_logs=app_logs,
+        net_flows=net_flows,
+        telemetry_out=collector_telemetry,
+    )
+    posture_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t0 = time.perf_counter()
+    assets = normalize_posture(summary, arm_data=arm_data)
+    passports = build_passports(summary, assets)
+    norm_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    jsonl_events.append(
+        {
+            "event_type": "correlation_and_normalization",
+            "timestamp": _utc_now_iso(),
+            "correlation_ms": corr_ms,
+            "posture_ms": posture_ms,
+            "normalization_ms": norm_ms,
+            "counts": {
+                "correlated_workloads": len(correlated),
+                "scored_workloads": len(summary.workloads),
+                "common_assets": len(assets),
+                "ai_passports": len(passports),
+            },
+        }
+    )
+
+    # 6. Coverage Verification
+    all_passed, checks = _evaluate_coverage(identity, arm_data, summary, assets, passports, collector_telemetry)
+    for chk in checks:
+        jsonl_events.append({"event_type": "coverage_check", "timestamp": _utc_now_iso(), "data": chk})
+
+    sample_assets = [a.model_dump() for a in assets[:6]]
+    sample_passports = [p.model_dump() for p in passports[:6]]
+    for sa in sample_assets:
+        jsonl_events.append({"event_type": "common_asset_sample", "timestamp": _utc_now_iso(), "data": sa})
+
+    total_ms = round((time.perf_counter() - run_start) * 1000.0, 2)
+
+    raw_report: dict[str, Any] = {
+        "generated_at": _utc_now_iso(),
+        "total_duration_ms": total_ms,
+        "canary_enabled": run_canary,
+        "canary_results": canary_results,
+        "stage_timings_ms": {
+            "canary": canary_ms,
+            "identity": identity_ms,
+            "stage1_control_plane": stage1_ms,
+            "stage2_app_logs": stage2_ms,
+            "stage3_network_flows": stage3_ms,
+            "correlation": corr_ms,
+            "posture_summary": posture_ms,
+            "normalization": norm_ms,
+        },
+        "identity": identity.model_dump(),
+        "raw_arm_counts": arm_counts,
+        "stage2_app_log_counts": stage2_counts,
+        "stage3_network_flow_counts": stage3_counts,
+        "collector_telemetry": collector_telemetry,
+        "collector_errors": arm_data.get("collector_errors") or [],
+        "coverage_verification": {
+            "all_passed": all_passed,
+            "passed_count": sum(1 for c in checks if c["passed"]),
+            "total_checks": len(checks),
+            "checks": checks,
+        },
+        "posture_summary_kpis": {
+            "org_risk_score": summary.org_risk_score,
+            "total_workloads": summary.total_workloads,
+            "native_count": summary.native_count,
+            "shadow_count": summary.shadow_count,
+            "agent_count": summary.agent_count,
+            "multi_agent_count": summary.multi_agent_count,
+            "safe_count": summary.safe_count,
+            "risky_count": summary.risky_count,
+            "total_tokens_24h": summary.total_tokens_24h,
+            "external_egress_bytes_24h": summary.external_egress_bytes_24h,
+        },
+        "data_and_secrets_posture": summary.data_and_secrets_posture.model_dump(),
+        "apim_and_acr_posture": summary.apim_and_acr_posture.model_dump(),
+        "runtime_network_posture": summary.runtime_network_posture.model_dump(),
+        "foundry_posture": summary.foundry_posture.model_dump(),
+        "aml_posture": summary.aml_posture.model_dump(),
+        "cognitive_services_posture": summary.cognitive_services_posture.model_dump(),
+        "policy_compliance": summary.policy_compliance.model_dump(),
+        "normalization_summary": {
+            "common_assets_count": len(assets),
+            "ai_passports_count": len(passports),
+            "assets_with_knowledge_sources": sum(1 for a in assets if a.knowledge_sources),
+            "assets_with_mcp_servers": sum(1 for a in assets if a.mcp_servers),
+            "sample_common_assets": sample_assets,
+            "sample_ai_passports": sample_passports,
+        },
+        "audit_files": {
+            "latest_json": _display_path(latest_json_path),
+            "jsonl": _display_path(jsonl_path),
+        },
+    }
+
+    sanitized_report, json_redactions = sanitize_evidence_payload(raw_report)
+    jsonl_events.append(
+        {
+            "event_type": "run_completed",
+            "timestamp": _utc_now_iso(),
+            "all_passed": all_passed,
+            "total_duration_ms": total_ms,
+            "json_redactions": json_redactions,
+        }
+    )
+    jsonl_redactions = _write_sanitized_jsonl(jsonl_path, jsonl_events)
+    sanitized_report["redaction_stats"] = {
+        "json_redactions": json_redactions,
+        "jsonl_redactions": jsonl_redactions,
+    }
+
+    latest_json_path.parent.mkdir(parents=True, exist_ok=True)
+    latest_json_path.write_text(json.dumps(sanitized_report, indent=2, default=str), encoding="utf-8")
+    return all_passed, sanitized_report
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run live Reader-only Azure 3-stage verification and emit redacted audit logs."
+    )
+    parser.add_argument(
+        "--canary",
+        action="store_true",
+        help="Send live benign canary requests to Function App, Foundry Agent, and HR Chat before scanning.",
+    )
+    parser.add_argument(
+        "--canary-wait",
+        type=float,
+        default=5.0,
+        help="Seconds to pause after canary calls before querying Log Analytics (default: 5.0).",
+    )
+    parser.add_argument("--env-file", help="Optional path to .env file.")
+    parser.add_argument("--output-json", help="Override path for latest JSON summary.")
+    parser.add_argument("--output-jsonl", help="Override path for timestamped JSONL audit stream.")
+    return parser
+
+
+def main() -> int:
+    args = _build_arg_parser().parse_args()
+    all_passed, report = run_verification(
+        run_canary=bool(args.canary),
+        canary_wait_seconds=float(args.canary_wait),
+        env_file=args.env_file,
+        output_json=Path(args.output_json) if args.output_json else None,
+        output_jsonl=Path(args.output_jsonl) if args.output_jsonl else None,
+    )
+
+    kpis = report["posture_summary_kpis"]
+    cov = report["coverage_verification"]
+    print(
+        f"Azure Real-Time Verification: {cov['passed_count']}/{cov['total_checks']} checks passed | "
+        f"workloads={kpis['total_workloads']} (native={kpis['native_count']}, shadow={kpis['shadow_count']}, "
+        f"agents={kpis['agent_count']}, risky={kpis['risky_count']}) | "
+        f"duration={report['total_duration_ms']}ms"
+    )
+    for chk in cov["checks"]:
+        mark = "PASS" if chk["passed"] else "FAIL"
+        print(f"  [{mark}] {chk['check']}: {chk['actual']}")
+    print(
+        f"Audit logs written:\n"
+        f"  - {report['audit_files']['latest_json']}\n"
+        f"  - {report['audit_files']['jsonl']}"
+    )
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
