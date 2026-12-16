@@ -24,6 +24,7 @@ from azure.mgmt.cognitiveservices import CognitiveServicesManagementClient
 from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
+from collectors import azure_dns_logs
 from collectors import azure_enrichers as enr
 from collectors import azure_optional, power_platform, purview_ai
 from collectors.azure_rest import (
@@ -610,6 +611,9 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         rg_filter = (
             f'\n    | where resourceGroup =~ "{safe_rg}"'
             ' or type =~ "microsoft.network/networkwatchers/flowlogs"'
+            ' or type =~ "microsoft.network/dnsresolverpolicies"'
+            ' or type =~ "microsoft.network/dnsresolverpolicies/virtualnetworklinks"'
+            ' or type =~ "microsoft.network/dnsresolverpolicies/dnssecurityrules"'
         )
     kql = f"""
     Resources
@@ -747,6 +751,8 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     application_gateways: list[dict[str, Any]] = []
     private_dns_zones: list[dict[str, Any]] = []
     dns_resolvers: list[dict[str, Any]] = []
+    dns_policy_rg_rows: list[dict[str, Any]] = []
+    network_interfaces: list[dict[str, Any]] = []
     key_vaults: list[dict[str, Any]] = []
     data_stores: list[dict[str, Any]] = []
     event_grid_topics: list[dict[str, Any]] = []
@@ -979,6 +985,16 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                         elif SECRET_ENV_NAME_PATTERN.search(s_name):
                             inline_secret_env_names.append(s_name)
 
+            nic_ids: list[str] = []
+            if rtype == "microsoft.compute/virtualmachines":
+                nic_ids = _unique_strs(
+                    [
+                        str(n.get("id") or "")
+                        for n in ((props.get("networkProfile") or {}).get("networkInterfaces") or [])
+                        if isinstance(n, dict)
+                    ]
+                )
+
             compute_apps.append(
                 {
                     "id": rid,
@@ -1002,6 +1018,8 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     ),
                     "ingress_external": ingress_external,
                     "vnet_subnet_id": vnet_subnet_id,
+                    "nic_ids": nic_ids,
+                    "private_ips": [],
                     "provisioning_state": str(props.get("provisioningState") or ""),
                     "created_at": created_at,
                     "updated_at": updated_at,
@@ -1208,6 +1226,25 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             )
 
         elif rtype == "microsoft.network/virtualnetworks":
+            subnet_details: list[dict[str, Any]] = []
+            for s in props.get("subnets") or []:
+                if not isinstance(s, dict):
+                    continue
+                raw_sprops = s.get("properties")
+                sprops: dict[str, Any] = raw_sprops if isinstance(raw_sprops, dict) else {}
+                s_prefixes = _unique_strs(
+                    [
+                        str(sprops.get("addressPrefix") or ""),
+                        *(str(p) for p in (sprops.get("addressPrefixes") or []) if p),
+                    ]
+                )
+                subnet_details.append(
+                    {
+                        "id": str(s.get("id") or ""),
+                        "name": str(s.get("name") or ""),
+                        "address_prefixes": s_prefixes,
+                    }
+                )
             vnets.append(
                 {
                     "id": rid,
@@ -1219,6 +1256,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "subnet_ids": _unique_strs(
                         [str(s.get("id") or "") for s in props.get("subnets") or [] if isinstance(s, dict)]
                     ),
+                    "subnets": subnet_details,
                     "tags": tags,
                 }
             )
@@ -1388,6 +1426,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "sku": str((props.get("sku") or {}).get("tier") or ""),
                     "threat_intel_mode": str(props.get("threatIntelMode") or ""),
                     "firewall_policy_id": str((props.get("firewallPolicy") or {}).get("id") or ""),
+                    "dns_proxy_enabled": azure_dns_logs.extract_firewall_dns_proxy_flag(props),
                     "tags": tags,
                 }
             )
@@ -1428,6 +1467,37 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "location": r.get("location", ""),
                     "resource_group": rg_name,
                     "vnet_id": str((props.get("virtualNetwork") or {}).get("id") or ""),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype in azure_dns_logs.DNS_RESOLVER_RESOURCE_TYPES:
+            dns_policy_rg_rows.append(r)
+
+        elif rtype == "microsoft.network/networkinterfaces":
+            nic_ips: list[str] = []
+            nic_subnets: list[str] = []
+            for ip_cfg in props.get("ipConfigurations") or []:
+                if not isinstance(ip_cfg, dict):
+                    continue
+                raw_ip_props = ip_cfg.get("properties")
+                ip_props: dict[str, Any] = raw_ip_props if isinstance(raw_ip_props, dict) else {}
+                priv_ip = str(ip_props.get("privateIPAddress") or "").strip()
+                if priv_ip:
+                    nic_ips.append(priv_ip)
+                s_id = str((ip_props.get("subnet") or {}).get("id") or "").strip()
+                if s_id:
+                    nic_subnets.append(s_id)
+            network_interfaces.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "virtual_machine_id": str((props.get("virtualMachine") or {}).get("id") or ""),
+                    "private_ips": _unique_strs(nic_ips),
+                    "subnet_ids": _unique_strs(nic_subnets),
                     "tags": tags,
                 }
             )
@@ -1627,6 +1697,31 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 }
             )
 
+    # Attach NIC private IPs and subnets onto matching VMs in compute_apps.
+    if network_interfaces:
+        nic_by_id = {str(n.get("id") or "").lower(): n for n in network_interfaces if n.get("id")}
+        nic_by_vm: dict[str, list[dict[str, Any]]] = {}
+        for nic in network_interfaces:
+            vm_ref = str(nic.get("virtual_machine_id") or "").lower()
+            if vm_ref:
+                nic_by_vm.setdefault(vm_ref, []).append(nic)
+        for app in compute_apps:
+            if app.get("type") != "microsoft.compute/virtualmachines":
+                continue
+            matched_nics = list(nic_by_vm.get(str(app.get("id") or "").lower(), []))
+            for nid in app.get("nic_ids") or []:
+                found = nic_by_id.get(str(nid).lower())
+                if found and found not in matched_nics:
+                    matched_nics.append(found)
+            app["private_ips"] = _unique_strs(
+                [ip for nic in matched_nics for ip in (nic.get("private_ips") or [])]
+            )
+            if not app.get("vnet_subnet_id"):
+                for nic in matched_nics:
+                    if nic.get("subnet_ids"):
+                        app["vnet_subnet_id"] = str(nic["subnet_ids"][0])
+                        break
+
     # ---- Stage 1b: ARM REST enrichment (parallel, per-subscription, telemetry on every call) ----
     discovered_subs = _unique_strs(
         [*sub_ids, *(_parse_sub_id(str(r.get("id") or ""), "") for r in rows)]
@@ -1672,6 +1767,37 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             f_alerts = pool.submit(enr.collect_defender_alerts, ctx)
             f_cost = pool.submit(enr.collect_cost_management, ctx)
             f_bots = pool.submit(_enrich_bot_services, ctx, bot_services)
+            has_dns_network_surface = bool(
+                vnets
+                or dns_resolvers
+                or private_dns_zones
+                or azure_firewalls
+                or dns_policy_rg_rows
+                or scope_mode != "rg"
+            )
+            f_dns_pol = (
+                pool.submit(
+                    azure_dns_logs.discover_dns_resolver_policies,
+                    rest_client=ctx.rest,
+                    mon_client=mon_clients.get(cfg.subscription_id) if not arm_token else None,
+                    subscription_ids=discovered_subs,
+                    resource_group=cfg.resource_group if scope_mode == "rg" else "",
+                    vnets=vnets,
+                    pre_fetched_rg_rows=dns_policy_rg_rows,
+                    telemetry_out=collector_telemetry,
+                    collector_errors=collector_errors,
+                )
+                if has_dns_network_surface
+                else None
+            )
+            f_fw_dns = pool.submit(
+                azure_dns_logs.enrich_azure_firewall_dns_logging,
+                azure_firewalls,
+                rest_client=ctx.rest,
+                mon_client=mon_clients.get(cfg.subscription_id) if not arm_token else None,
+                telemetry_out=collector_telemetry,
+                collector_errors=collector_errors,
+            )
             foundry_agents = f_agents.result()
             # Connections need the merged Foundry project list.
             f_conns = pool.submit(enr.collect_ai_connections, ctx, ai_accounts, foundry_projects, ml_workspaces)
@@ -1690,6 +1816,12 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             ai_connections = f_conns.result()
             f_bots.result()
             f_apim_pol.result()
+            dns_policy_result = (
+                f_dns_pol.result()
+                if f_dns_pol is not None
+                else {"policies": [], "domain_lists": [], "discovery_source": "none"}
+            )
+            f_fw_dns.result()
             if f_diag is not None:
                 f_diag.result()
         # Opt-in collectors needing roles above Reader (each is off unless its env flag is set).
@@ -1779,6 +1911,22 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "application_gateways": application_gateways,
         "private_dns_zones": private_dns_zones,
         "dns_resolvers": dns_resolvers,
+        "dns_resolver_policies": dns_policy_result["policies"],
+        "dns_resolver_domain_lists": dns_policy_result["domain_lists"],
+        "network_interfaces": network_interfaces,
+        "dns_posture_gaps": azure_dns_logs.detect_dns_posture_gaps(
+            {
+                "vnets": vnets,
+                "compute_apps": compute_apps,
+                "ai_accounts": ai_accounts,
+                "ml_workspaces": ml_workspaces,
+                "container_instances": container_instances,
+                "network_interfaces": network_interfaces,
+                "private_endpoints": private_endpoints,
+                "dns_resolver_policies": dns_policy_result["policies"],
+                "azure_firewalls": azure_firewalls,
+            }
+        ),
         "key_vaults": key_vaults,
         "data_stores": data_stores,
         "event_grid_topics": event_grid_topics,

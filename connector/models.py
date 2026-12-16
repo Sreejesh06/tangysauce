@@ -255,9 +255,13 @@ class RuntimeNetworkPosture(BaseModel):
     azure_firewall: NetworkComponentState = Field(default_factory=NetworkComponentState)
     application_gateway: NetworkComponentState = Field(default_factory=NetworkComponentState)
     private_dns: NetworkComponentState = Field(default_factory=NetworkComponentState)
+    dns_query_logs: NetworkComponentState = Field(default_factory=NetworkComponentState)
     vnet_flow_logs: NetworkComponentState = Field(default_factory=NetworkComponentState)
     private_endpoints: NetworkComponentState = Field(default_factory=NetworkComponentState)
     dns_signals: list[dict[str, Any]] = Field(default_factory=list)
+    dns_resolver_policies: list[dict[str, Any]] = Field(default_factory=list)
+    dns_posture_gaps: list[dict[str, Any]] = Field(default_factory=list)
+    dns_shadow_egress: list[dict[str, Any]] = Field(default_factory=list)
     firewall_signals: list[dict[str, Any]] = Field(default_factory=list)
     network_change_events: list[dict[str, Any]] = Field(default_factory=list)
 

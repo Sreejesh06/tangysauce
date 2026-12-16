@@ -12,6 +12,7 @@ import os
 import re
 from typing import Any
 
+from collectors.azure_dns_logs import attribute_dns_queries, build_unmatched_dns_shadow_workloads
 from collectors.purview_ai import attach_purview_ai_evidence
 from models import AgentSpanNode, DiscoveredWorkload, NetworkFlowRecord, RoleAssignmentInfo, TraceExecution
 from registry import (
@@ -215,6 +216,15 @@ def correlate_ai_inventory(
     nta_flows: list[NetworkFlowRecord] = net_flows.get("nta_flows", [])
     azfw_flows: list[NetworkFlowRecord] = net_flows.get("azfw_flows", [])
     all_net_flows = [*nta_flows, *azfw_flows]
+    dns_summaries: list[dict[str, Any]] = list(net_flows.get("dns_query_summaries") or [])
+    dns_attr: dict[str, Any] = attribute_dns_queries(dns_summaries, arm_data, net_flows) if dns_summaries else {
+        "attributed_by_workload": {},
+        "evidence_by_workload": {},
+        "unmatched_shadow_egress": [],
+        "unmatched_flows": [],
+    }
+    dns_flows_by_workload: dict[str, list[NetworkFlowRecord]] = dns_attr["attributed_by_workload"]
+    dns_evidence_by_workload: dict[str, list[dict[str, Any]]] = dns_attr["evidence_by_workload"]
     policy_by_rid = _build_policy_state_index(arm_data)
 
     foundry_projects = arm_data.get("foundry_projects", [])
@@ -693,7 +703,9 @@ def correlate_ai_inventory(
         )
         shadow_hits = _match_key(name, shadow_map)
         console_hits = _match_key(name, console_map)
-        flows = _match_key(name, egress_map)
+        dns_flows = _match_key(name, dns_flows_by_workload)
+        dns_evidence = _match_key(name, dns_evidence_by_workload)
+        flows = [*_match_key(name, egress_map), *dns_flows]
 
         env_names_list = [str(e) for e in (app.get("env_var_names") or [])]
         has_ai_env_hints = any(AI_ENV_HINT_PATTERN.search(e) for e in env_names_list)
@@ -712,6 +724,8 @@ def correlate_ai_inventory(
             sources.append("Console Logs")
         if flows or nta_flows:
             sources.append("Network / VNet Flow Logs")
+        if dns_flows:
+            sources.append("Azure DNS Query Logs")
         if activity_audit:
             sources.append("Azure Activity Log")
 
@@ -858,11 +872,21 @@ def correlate_ai_inventory(
                     "shadow_http_hits": shadow_hits[:10],
                     "console_ai_hits": console_hits[:10],
                     "network_flows": [f.model_dump() for f in combined_flows[:10]],
+                    **({"dns_query_evidence": dns_evidence[:10]} if dns_evidence else {}),
                     **({"activity_audit": activity_audit} if activity_audit else {}),
                 },
                 **gov,
             )
         )
+
+    # 2b. Unmatched DNS query source IPs become shadow egress workloads (NETFLOW_EGRESS pattern)
+    workloads.extend(
+        build_unmatched_dns_shadow_workloads(
+            dns_attr["unmatched_shadow_egress"],
+            arm_data,
+            used_ids=used_ids,
+        )
+    )
 
     pp_data = arm_data.get("power_platform")
     if isinstance(pp_data, dict):

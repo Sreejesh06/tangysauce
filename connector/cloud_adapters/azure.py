@@ -1261,10 +1261,11 @@ class AzureAdapter(CloudAdapter):
                 component_to_obs_state(rn.vnet_flow_logs.state),
                 rn.vnet_flow_logs.note,
             )
-            out["dns"] = (
-                component_to_obs_state(rn.private_dns.state),
-                rn.private_dns.note,
-            )
+            dns_comp = getattr(rn, "dns_query_logs", None)
+            if dns_comp is not None:
+                out["dns"] = (component_to_obs_state(dns_comp.state), dns_comp.note)
+            else:
+                out["dns"] = (component_to_obs_state(rn.private_dns.state), rn.private_dns.note)
         except AttributeError:
             pass
         ai_sig = self._ai_interaction_audit_signal_dict(summary)
@@ -1414,6 +1415,7 @@ class AzureAdapter(CloudAdapter):
                     summary.runtime_network_posture.azure_firewall.deployed_count > 0
                     or summary.runtime_network_posture.application_gateway.deployed_count > 0
                     or summary.runtime_network_posture.private_dns.deployed_count > 0
+                    or summary.runtime_network_posture.dns_query_logs.deployed_count > 0
                 ),
             },
             {
