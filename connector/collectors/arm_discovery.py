@@ -89,6 +89,110 @@ def _extract_system_metadata(row: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def _extract_pe_connections(props: dict[str, Any]) -> list[dict[str, str]]:
+    pe_conns: list[dict[str, str]] = []
+    for conn in props.get("privateEndpointConnections") or []:
+        if isinstance(conn, dict):
+            conn_props = conn.get("properties") or {}
+            state = conn_props.get("privateLinkServiceConnectionState") or {}
+            pe_conns.append(
+                {
+                    "id": str(conn.get("id") or ""),
+                    "name": str(conn.get("name") or ""),
+                    "status": str(state.get("status") or ""),
+                }
+            )
+        elif conn:
+            pe_conns.append({"id": str(conn), "name": "", "status": ""})
+    return pe_conns
+
+
+_INTERNET_TOKENS = frozenset({"*", "0.0.0.0/0", "::/0", "internet", "any"})
+
+
+def _rule_addr_is_internet(rule_props: dict[str, Any], field_base: str) -> bool:
+    values: list[str] = []
+    singular = rule_props.get(field_base)
+    plural = rule_props.get(f"{field_base}es")
+    if singular:
+        values.append(str(singular))
+    if isinstance(plural, list):
+        values.extend(str(v) for v in plural if v)
+    return any(v.strip().lower() in _INTERNET_TOKENS for v in values)
+
+
+def _rule_ports(rule_props: dict[str, Any]) -> list[str]:
+    ports: list[str] = []
+    p_single = rule_props.get("destinationPortRange")
+    p_multi = rule_props.get("destinationPortRanges")
+    if p_single:
+        ports.append(str(p_single).strip())
+    if isinstance(p_multi, list):
+        ports.extend(str(p).strip() for p in p_multi if p)
+    return [p for p in ports if p]
+
+
+def _ports_cover(port_specs: list[str], target_port: int) -> bool:
+    for spec in port_specs:
+        if spec == "*":
+            return True
+        lo, _, hi = spec.partition("-")
+        try:
+            if int(lo) <= target_port <= int(hi or lo):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _analyze_nsg_rules(props: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate NSG custom + default rules (priority order) for open inbound ports and outbound 443."""
+    combined: list[tuple[int, bool, dict[str, Any]]] = []
+    for is_custom, key in ((True, "securityRules"), (False, "defaultSecurityRules")):
+        rule_list = props.get(key)
+        if not isinstance(rule_list, list):
+            continue
+        for rule in rule_list:
+            if not isinstance(rule, dict):
+                continue
+            rprops = rule.get("properties") if isinstance(rule.get("properties"), dict) else {}
+            try:
+                prio = int(rprops.get("priority", 65500))
+            except (TypeError, ValueError):
+                prio = 65500
+            combined.append((prio, is_custom, rule))
+    combined.sort(key=lambda item: (item[0], 0 if item[1] else 1))
+
+    allows_outbound_443: bool | None = None
+    open_inbound_any_ports: list[str] = []
+    custom_outbound_deny_rules: list[str] = []
+    for _prio, is_custom, rule in combined:
+        rprops = rule.get("properties") if isinstance(rule.get("properties"), dict) else {}
+        direction = str(rprops.get("direction") or "").lower()
+        access = str(rprops.get("access") or "").lower()
+        proto = str(rprops.get("protocol") or "*").lower()
+        port_specs = _rule_ports(rprops)
+        if direction == "outbound":
+            if is_custom and access == "deny" and rule.get("name"):
+                custom_outbound_deny_rules.append(str(rule["name"]))
+            if (
+                allows_outbound_443 is None
+                and proto in ("*", "tcp")
+                and _rule_addr_is_internet(rprops, "destinationAddressPrefix")
+                and _ports_cover(port_specs, 443)
+            ):
+                allows_outbound_443 = access == "allow"
+        elif direction == "inbound" and access == "allow":
+            if _rule_addr_is_internet(rprops, "sourceAddressPrefix"):
+                open_inbound_any_ports.extend(port_specs or ["*"])
+
+    return {
+        "allows_internet_outbound_443": True if allows_outbound_443 is None else allows_outbound_443,
+        "open_inbound_any_ports": _unique_strs(open_inbound_any_ports),
+        "custom_outbound_deny_rules": _unique_strs(custom_outbound_deny_rules),
+    }
+
+
 def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     """Crawl Azure Resource Graph, AI deployments, diagnostics, security plans, and MI RBAC."""
     cred = cfg.build_credential()
@@ -240,6 +344,8 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     container_registries: list[dict[str, Any]] = []
     private_endpoints: list[dict[str, Any]] = []
     defender_pricings: list[dict[str, Any]] = []
+    storage_accounts: list[dict[str, Any]] = []
+    app_insights_components: list[dict[str, Any]] = []
 
     sec_type_list = format_kql_string_list(DISCOVERED_SECURITY_RESOURCE_TYPES)
     if sec_type_list:
@@ -636,7 +742,131 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 }
             )
 
+        elif rtype == "microsoft.operationalinsights/workspaces":
+            # customer_id (workspace GUID) is what LogsQueryClient needs for Stage 2/3 KQL.
+            workspaces.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "customer_id": str(props.get("customerId") or ""),
+                    "subscription_id": row_sub,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "retention_in_days": props.get("retentionInDays"),
+                    "daily_quota_gb": (props.get("workspaceCapping") or {}).get("dailyQuotaGb"),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.network/networkwatchers/flowlogs":
+            flow_logs.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "enabled": bool(props.get("enabled", False)),
+                    "target_resource_id": str(props.get("targetResourceId") or ""),
+                    "storage_id": str(props.get("storageId") or ""),
+                    "traffic_analytics_workspace_id": str(
+                        (((props.get("flowAnalyticsConfiguration") or {}).get("networkWatcherFlowAnalyticsConfiguration") or {}).get("workspaceResourceId"))
+                        or ""
+                    ),
+                }
+            )
+
+        elif rtype == "microsoft.network/virtualnetworks":
+            vnets.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "address_prefixes": list((props.get("addressSpace") or {}).get("addressPrefixes") or []),
+                    "subnet_ids": _unique_strs(
+                        [str(s.get("id") or "") for s in props.get("subnets") or [] if isinstance(s, dict)]
+                    ),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.network/networksecuritygroups":
+            sec_rules = props.get("securityRules")
+            nsgs.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "security_rules_count": len(sec_rules) if isinstance(sec_rules, list) else 0,
+                    **_analyze_nsg_rules(props),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.storage/storageaccounts":
+            storage_accounts.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "kind": kind_val,
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "allow_blob_public_access": bool(props.get("allowBlobPublicAccess", False)),
+                    "allow_shared_key_access": props.get("allowSharedKeyAccess", True) is not False,
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "minimum_tls_version": str(props.get("minimumTlsVersion") or ""),
+                    "https_only": bool(props.get("supportsHttpsTrafficOnly", True)),
+                    "private_endpoint_connections": _extract_pe_connections(props),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.insights/components":
+            app_insights_components.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "kind": kind_val,
+                    "app_id": str(props.get("AppId") or ""),
+                    "workspace_resource_id": str(props.get("WorkspaceResourceId") or ""),
+                    "disable_local_auth": bool(props.get("DisableLocalAuth", False)),
+                    "sampling_percentage": props.get("SamplingPercentage"),
+                    "retention_in_days": props.get("RetentionInDays"),
+                    "public_network_access_for_ingestion": str(
+                        props.get("publicNetworkAccessForIngestion") or "Enabled"
+                    ),
+                    "tags": tags,
+                }
+            )
+
+    # Diagnostic settings may route to workspaces outside the ARG scope (e.g. a central
+    # RG); keep their ARM ids so Stage 2/3 can report them even without a customer_id.
+    known_ws_ids = {w["id"].lower() for w in workspaces}
+    external_diag_ws = _unique_strs(
+        [
+            ws_id
+            for acct in ai_accounts
+            for ws_id in acct.get("diagnostic_workspace_ids") or []
+            if ws_id.lower() not in known_ws_ids
+        ]
+    )
+
     return {
+        "external_diagnostic_workspace_ids": external_diag_ws,
+        "storage_accounts": storage_accounts,
+        "app_insights_components": app_insights_components,
         "ai_accounts": ai_accounts,
         "foundry_projects": foundry_projects,
         "compute_apps": compute_apps,

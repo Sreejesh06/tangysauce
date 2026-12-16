@@ -659,6 +659,138 @@ def _extract_mcp_and_knowledge(
     return mcp_servers, knowledge
 
 
+def _host_of(url_or_host: str) -> str:
+    h = str(url_or_host or "").strip().lower()
+    if "://" in h:
+        h = h.split("://", 1)[1]
+    return h.split("/", 1)[0].split(":", 1)[0]
+
+
+def _deployment_guardrails(acct: dict[str, Any], model_filter: set[str] | None = None) -> list[dict[str, str]]:
+    """Guardrails actually attached to an account's deployments (deployment.raiPolicyName).
+
+    `rai_policies` on the account is the catalog of policies that *exist* (including the
+    built-in Microsoft.Default*/MAIDefault ones); only a deployment's raiPolicyName is
+    attached and enforced, so that is what we report.
+    """
+    out: list[dict[str, str]] = []
+    for dep in acct.get("deployments") or []:
+        pol = str(dep.get("rai_policy") or "").strip()
+        if not pol:
+            continue
+        dep_name = str(dep.get("name") or "")
+        model_name = str(dep.get("model_name") or "")
+        if model_filter is not None and not ({dep_name.lower(), model_name.lower()} & model_filter):
+            continue
+        out.append(
+            {
+                "type": "azure_rai_policy",
+                "name": pol,
+                "deployment": dep_name,
+                "model": model_name,
+                "account": str(acct.get("name") or ""),
+            }
+        )
+    return out
+
+
+def _build_ai_account_host_index(arm_data: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Map every hostname an AI account can be called on (endpoint host and the
+    `<subdomain>.*` aliases: openai.azure.com, services.ai.azure.com, ...) to the account."""
+    index: dict[str, dict[str, Any]] = {}
+    for acct in (arm_data or {}).get("ai_accounts") or []:
+        ep_host = _host_of(str(acct.get("endpoint") or ""))
+        if ep_host:
+            index[ep_host] = acct
+        sub = (ep_host.split(".", 1)[0] if ep_host else "") or str(acct.get("name") or "").lower()
+        if sub:
+            index.setdefault(f"label:{sub}", acct)
+    return index
+
+
+def _inherited_guardrails(
+    w: DiscoveredWorkload, host_index: dict[str, dict[str, Any]]
+) -> list[dict[str, str]]:
+    """Guardrails a calling workload inherits from the Azure AI accounts it egresses to."""
+    if not host_index:
+        return []
+    model_filter = {m.lower() for m in w.models if m} or None
+    out: list[dict[str, str]] = []
+    seen_accounts: set[str] = set()
+    for host in w.network_egress_hosts:
+        h = _host_of(host)
+        acct = host_index.get(h) or host_index.get(f"label:{h.split('.', 1)[0]}")
+        if not acct or not any(h.endswith(sfx) for sfx in _AZURE_AI_HOST_SUFFIXES):
+            continue
+        acct_id = str(acct.get("id") or "").lower()
+        if acct_id in seen_accounts:
+            continue
+        seen_accounts.add(acct_id)
+        matched = _deployment_guardrails(acct, model_filter)
+        # Model names in telemetry may not equal deployment names; if nothing matched,
+        # the call still went through this account, so every deployment's policy applies.
+        out.extend(matched or _deployment_guardrails(acct))
+    for g in out:
+        g["evidence"] = "egress_to_account"
+    return out
+
+
+_AZURE_AI_HOST_SUFFIXES = (
+    ".openai.azure.com",
+    ".cognitiveservices.azure.com",
+    ".services.ai.azure.com",
+    ".api.cognitive.microsoft.com",
+)
+
+_UPN_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_GUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _collect_known_upns(arm_data: dict[str, Any] | None, workloads: Iterable[DiscoveredWorkload]) -> dict[str, str]:
+    """alias (UPN local part, lowercased) -> UPN, from identities the scan itself observed
+    (ARM systemData.createdBy, Activity Log callers). Ambiguous aliases are dropped."""
+    seen: dict[str, set[str]] = {}
+
+    def _add(val: Any) -> None:
+        v = str(val or "").strip().lower()
+        if _UPN_RE.match(v):
+            seen.setdefault(v.split("@", 1)[0], set()).add(v)
+
+    for items in (arm_data or {}).values():
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    _add(item.get("created_by"))
+    for w in workloads:
+        raw = w.raw_evidence or {}
+        for key in ("arm_account", "arm_compute", "arm_ml_workspace", "arm_ml_endpoint"):
+            if isinstance(raw.get(key), dict):
+                _add(raw[key].get("created_by"))
+        audit = raw.get("activity_audit") or {}
+        _add(audit.get("created_by"))
+        _add(audit.get("caller"))
+    return {alias: next(iter(upns)) for alias, upns in seen.items() if len(upns) == 1}
+
+
+def _canonical_owner(raw: Any, known_upns: dict[str, str]) -> tuple[str | None, str]:
+    """Normalize an owner value to a lowercase UPN/email.
+
+    Returns (owner, how) where how is one of: upn, alias_resolved, principal_id, unresolved.
+    """
+    val = str(raw or "").strip()
+    if not val:
+        return None, "unresolved"
+    low = val.lower()
+    if _UPN_RE.match(low):
+        return low, "upn"
+    if _GUID_RE.match(low):
+        return low, "principal_id"
+    alias = low.split("\\", 1)[-1]
+    if alias in known_upns:
+        return known_upns[alias], "alias_resolved"
+    return val, "unresolved"
+
+
 def _compute_exposure(
     w: DiscoveredWorkload,
     arm_meta: dict[str, Any],
@@ -726,6 +858,8 @@ def normalize_posture(
         if r.get("login_server")
     }
     defender_pricings = list((arm_data or {}).get("defender_pricings") or [])
+    ai_host_index = _build_ai_account_host_index(arm_data)
+    known_upns = _collect_known_upns(arm_data, summary.workloads)
 
     assets: list[CommonAssetRecord] = []
     for w in summary.workloads:
@@ -793,11 +927,18 @@ def normalize_posture(
         audit_obj = raw.get("activity_audit") or {}
         audit_created_by = str(audit_obj.get("created_by") or "").strip() or None
         audit_caller = str(audit_obj.get("caller") or "").strip() or None
-        owner = (
-            reg.owner
-            if (reg and reg.owner)
-            else (tags.get("owner") or tags.get("Owner") or arm_meta.get("created_by") or audit_created_by or audit_caller)
-        )
+        owner_candidates = [
+            reg.owner if reg else None,
+            tags.get("owner") or tags.get("Owner"),
+            arm_meta.get("created_by"),
+            audit_created_by,
+            audit_caller,
+        ]
+        owner, owner_how = None, "unresolved"
+        for cand in owner_candidates:
+            owner, owner_how = _canonical_owner(cand, known_upns)
+            if owner:
+                break
         team = (
             reg.team
             if (reg and reg.team)
@@ -913,17 +1054,15 @@ def normalize_posture(
             external_egress_bytes_24h=ext_bytes,
         )
         guardrails: list[dict[str, str]] = []
-        for pol in arm_meta.get("rai_policies") or []:
-            guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
+        if raw.get("arm_account"):
+            guardrails.extend(_deployment_guardrails(arm_meta))
+        elif not is_gcp:
+            guardrails.extend(_inherited_guardrails(w, ai_host_index))
         for tpl in arm_meta.get("model_armor_templates") or []:
             guardrails.append({"type": "gcp_model_armor", "name": str(tpl)})
         for fs in arm_meta.get("model_armor_floor_settings") or []:
             if not any(g["name"] == str(fs) for g in guardrails):
                 guardrails.append({"type": "gcp_model_armor", "name": str(fs)})
-        for dep in arm_meta.get("deployments") or []:
-            pol = dep.get("rai_policy")
-            if pol and not any(g["name"] == pol for g in guardrails):
-                guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
 
         invocation_logging = InvocationLogging(
             app_insights_enabled=w.app_insights_enabled,
@@ -962,7 +1101,7 @@ def normalize_posture(
             ownership_sources.append("R05")
         field_evidence: dict[str, FieldProvenance] = {
             "identity": FieldProvenance(collected_by=["R01"], collected_at=summary.scanned_at, confidence="high"),
-            "ownership": FieldProvenance(collected_by=ownership_sources, collected_at=summary.scanned_at, confidence="medium" if owner else "low"),
+            "ownership": FieldProvenance(collected_by=ownership_sources, collected_at=summary.scanned_at, confidence="medium" if owner_how in ("upn", "alias_resolved") else "low"),
             "lifecycle": FieldProvenance(collected_by=[m for m in methods if m in {"R01", "R05", "R09", "R10"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
             "models": FieldProvenance(collected_by=["R01", "R02"] if w.is_native_azure_ai else [m for m in methods if m in {"R09", "R14", "O08"}] or ["R01"], collected_at=summary.scanned_at, confidence=confidence),
             "tools": FieldProvenance(collected_by=[m for m in methods if m in {"O02", "R12"}] or ["R01"], collected_at=summary.scanned_at, confidence="high" if w.tools_observed else "medium"),

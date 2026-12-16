@@ -57,6 +57,21 @@ def _provider_for_ai_account(acct: dict[str, Any]) -> str:
     }.get(cat, "azure.ai.openai")
 
 
+def _metrics_for_account(aoai_metrics: dict[str, Any], acct_id_low: str, total_ai_accounts: int) -> dict[str, Any]:
+    """Return AzureMetrics totals for one Cognitive Services account.
+
+    Uses the per-resource breakdown from the log miner. Only when no breakdown exists
+    (legacy payloads) and the scan holds a single account are the global totals
+    attributed to it; otherwise totals would be double counted across accounts.
+    """
+    by_resource = aoai_metrics.get("by_resource")
+    if isinstance(by_resource, dict) and by_resource:
+        return dict(by_resource.get(acct_id_low) or {})
+    if total_ai_accounts == 1:
+        return {k: v for k, v in aoai_metrics.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return {}
+
+
 def _extract_sub_and_rg(resource_id: str) -> tuple[str, str]:
     rid = str(resource_id or "")
     sub_m = re.search(r"/subscriptions/([^/]+)", rid, re.IGNORECASE)
@@ -150,13 +165,14 @@ def correlate_ai_inventory(
             or str(d.get("_ResourceId") or "").strip().lower() == acct_id_low
         ]
         acct_calls = sum(int(d.get("Calls") or 0) for d in acct_diag)
-        has_acct_diag_rows = any(str(d.get("_ResourceId") or "").strip().lower() == acct_id_low for d in aoai_diag)
-        apply_acct_metrics = total_ai_accounts == 1 or has_acct_diag_rows or bool(acct.get("diagnostic_settings_enabled"))
+        acct_metrics = _metrics_for_account(aoai_metrics, acct_id_low, total_ai_accounts)
+        if not acct_calls and acct_metrics.get("total_calls"):
+            acct_calls = int(acct_metrics["total_calls"])
 
         sources = ["ARM Resource Graph"]
         if acct.get("diagnostic_settings_enabled"):
             sources.append("AzureDiagnostics")
-        if acct_diag:
+        if acct_metrics:
             sources.append("AzureMetrics")
         if matched_projects:
             sources.append("Foundry Projects")
@@ -166,7 +182,7 @@ def correlate_ai_inventory(
         raw_ev: dict[str, Any] = {
             "arm_account": acct,
             "azure_diagnostics": acct_diag[:10],
-            "azure_metrics": aoai_metrics if apply_acct_metrics else {},
+            "azure_metrics": acct_metrics,
         }
         if matched_projects:
             raw_ev["foundry_projects"] = matched_projects
@@ -195,12 +211,12 @@ def correlate_ai_inventory(
                 is_native_azure_ai=True,
                 is_shadow_ai=False,
                 discovery_sources=sources,
-                models=models or ["gpt-4.1-mini"],
+                models=models,
                 providers=[_provider_for_ai_account(acct)],
                 app_insights_enabled=bool(acct.get("diagnostic_settings_enabled")),
                 local_auth_enabled=not bool(acct.get("disable_local_auth", False)),
-                tokens_in_24h=int(aoai_metrics.get("prompt_tokens") or 0) if apply_acct_metrics else 0,
-                tokens_out_24h=int(aoai_metrics.get("completion_tokens") or 0) if apply_acct_metrics else 0,
+                tokens_in_24h=int(acct_metrics.get("prompt_tokens") or 0),
+                tokens_out_24h=int(acct_metrics.get("completion_tokens") or 0),
                 call_count_24h=acct_calls,
                 raw_evidence=raw_ev,
             )
@@ -390,7 +406,7 @@ def correlate_ai_inventory(
                 is_native_azure_ai=True,
                 is_shadow_ai=False,
                 discovery_sources=ws_sources,
-                models=["azureml-workspace"],
+                models=[],
                 providers=["azure.machinelearning"],
                 managed_identity_roles=ws.get("roles", []),
                 app_insights_enabled=True,
