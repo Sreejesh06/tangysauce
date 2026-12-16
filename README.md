@@ -227,7 +227,7 @@ The lab deploys live workloads in `swedencentral` alongside Azure OpenAI, Micros
 | **3. Agent & Log X-Ray** | [BehaviorXrayView.jsx](./frontend/src/components/dashboard/BehaviorXrayView.jsx) | Reconstructed OTel span timelines grouped by `OperationId`, sub-agent handoffs, tool arguments/results, port-443 flow records, and raw cloud JSON evidence. |
 | **4. Topology** | [InteractiveFlowchart.jsx](./frontend/src/components/dashboard/InteractiveFlowchart.jsx), [FlowNodeInspector.jsx](./frontend/src/components/dashboard/FlowNodeInspector.jsx) | Interactive blast-radius canvas (pan, cursor-centered zoom, fit view) linking cloud scope, compute/model services, sub-agents, tools, RBAC/SA roles, and external AI gateways. |
 | **5. Registry & Passports** | [RegistryPassportsView.jsx](./frontend/src/components/dashboard/RegistryPassportsView.jsx) | Multi-cloud `All \| Azure \| GCP` AI asset inventory, 11-section AI Passports, 34-field Common Asset Records with provenance & SHA-256 prompt digests, Default/Client/Merged Runtime Policy YAML evaluation, CycloneDX 1.7 AI-BOM export, and 72h SLA Stakeholder Triage. |
-| **6. Azure Posture** | [AzureSurfaceView.jsx](./frontend/src/components/dashboard/AzureSurfaceView.jsx) | Microsoft Foundry projects/agents (with explicit opt-in data-plane status), Azure ML workspaces/models/endpoints, Cognitive Services kinds & usage-by-identity, Policy compliance & Defender status, tag-based shadow AI, runtime network (`active` / `configured` / `deployed_no_telemetry` / `not_deployed`), and Activity Log change feed. |
+| **6. Azure Posture** | [AzureSurfaceView.jsx](./frontend/src/components/dashboard/AzureSurfaceView.jsx) | Microsoft Foundry projects/agents (with explicit opt-in data-plane status), Azure ML workspaces/models/endpoints, Cognitive Services kinds & usage-by-identity, Data, Secrets & Storage Posture (Key Vaults, PostgreSQL Flexible / Cosmos DB, Storage Accounts, App Insights, Event Grid, Foundry/AML Connections), Azure Policy compliance & Defender status, tag-based shadow AI, Runtime Network, Function Apps & NSG Rule Posture (`active` / `configured` / `deployed_no_telemetry` / `not_deployed`), Real-Time Collector Telemetry (`stage`, `collector`, `api_or_table`, `duration_ms`, `row_count`, `status`), and Activity Log change feed. |
 | **7. GCP Posture** | [GCPSurfaceView.jsx](./frontend/src/components/dashboard/GCPSurfaceView.jsx) | Vertex AI (models, endpoints & request-response logging, pipelines, Agent Engine), Discovery Engine / Gemini Enterprise, Cloud Run & Functions + Artifact Registry hints, Document AI & API Keys, label-based shadow AI, runtime network (`active` / `deployed_no_telemetry` / `not_deployed` / `not_accessible`), Cloud Audit Logs, effective Org Policies, and SCC `not_accessible` notice. |
 | **Connect Cloud, Live Traffic & RBAC** | [ConnectAzureModal.jsx](./frontend/src/components/dashboard/ConnectAzureModal.jsx), [LiveTrafficDrawer.jsx](./frontend/src/components/dashboard/LiveTrafficDrawer.jsx), [CommandPaletteAndModals.jsx](./frontend/src/components/dashboard/CommandPaletteAndModals.jsx) | Multi-cloud **Connect cloud** onboarding (Azure `Reader` SP + secret expiry + GCP keyless Entra WIF), Demo Replay ($0/day) vs. Live toggle, scenario runner, `Cmd+K` palette, and live RBAC/WIF proof modal. |
 
@@ -274,12 +274,16 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 ```text
 .
 ├── .github/workflows/ci.yml    # Offline pytest, shell syntax checks, and Vite build verification
-├── docs/assets/banner.png      # Repository hero banner
+├── docs/
+│   ├── AZURE_CONNECTOR_DRIVE_AND_SCHEMA_REFERENCE.md  # Field-level Azure API, KQL, and UI schema reference
+│   └── assets/banner.png       # Repository hero banner
 ├── infra/                      # Azure Bicep templates + GCP WIF/lab scripts (infra/gcp/), cost budget alerts, deploy/teardown
 ├── workloads/                  # Azure AI apps (UC1–UC6 + azure_function) & GCP apps (workloads/gcp/) with OTel emitters
 ├── connector/                  # Multi-cloud policy registry, Azure & GCP WIF auth verifiers, collectors, normalizer, CLI
 ├── frontend/                   # React 19 + Vite + Tailwind Governance Studio (7 views, Azure|GCP|All switcher, Connect Cloud flow)
-├── scripts/build_package.sh    # Builds frontend bundle into connector static assets and packages wheel/sdist
+├── scripts/
+│   ├── build_package.sh        # Builds frontend bundle into connector static assets and packages wheel/sdist
+│   └── verify_azure_realtime.py # Live Azure Resource Graph, REST, and Log Analytics schema verification runner
 ├── tests/                      # 74+ offline unit, Azure & GCP collector, auth/WIF, registry, remediation, drift, API, and CLI tests
 ├── ARCHITECTURE_GUIDE.md       # Deep technical design guide and file-by-file Q&A
 ├── Dockerfile                  # Multi-stage React Studio + FastAPI Connector container image
@@ -294,12 +298,12 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/health` | Connector readiness and whether an initial live scan has completed |
+| `GET` | `/api/health` | Connector readiness, active `storage_backend` (`postgresql` \| `sqlite`), and whether an initial live scan has completed |
 | `GET` / `POST` | `/api/mode` | Inspect or switch between `live` Azure crawl and offline `demo` replay (`$0/day`) |
 | `GET` | `/api/identity` | Live proof of Azure `Reader` SP (`?cloud=azure\|gcp\|all`) and keyless GCP WIF verification |
-| `POST` | `/api/scan` | Trigger a fresh crawl (`?cloud=azure\|gcp\|all`), update posture, and record a SQLite snapshot |
+| `POST` | `/api/scan` | Trigger a fresh crawl (`?cloud=azure\|gcp\|all`), update posture, and record a scan snapshot |
 | `GET` | `/api/posture` | Return the latest in-memory posture summary (`?cloud=azure\|gcp\|all`) |
-| `GET` | `/api/azure-surface` | Return the expanded Azure surface summary (Foundry, AML, Cognitive Services, Policy, Tags, Network, Activity) |
+| `GET` | `/api/azure-surface` | Return the expanded Azure surface summary (Foundry, AML, Cognitive Services, Data & Secrets, Policy, Tags, Network/NSGs/Functions, Collector Telemetry, Activity) |
 | `GET` | `/api/gcp-surface` | Return the expanded GCP surface summary (Vertex, Discovery Engine, Cloud Run/Functions, AI Services, API Keys, Labels, Network, Audit, Org Policy, SCC) |
 | `GET` | `/api/workloads` | List all scored `DiscoveredWorkload` objects |
 | `GET` | `/api/workloads/{id}` | Return full OTel traces, port-443 flows, raw evidence, and findings for one workload |
@@ -310,7 +314,7 @@ Example GitHub Actions workflow step gating deployment on `Reader`-verified post
 | `GET` | `/api/capabilities` | Report supported discovery methods, Azure surfaces, framework layers, and optional data-plane status |
 | `GET` / `POST` | `/api/policies/evaluate` | Evaluate runtime behavior against Default, Client YAML, or Merged policy rules |
 | `POST` | `/api/remediate` | Synthesize Tier 2 advisory Azure CLI, Bicep IaC, and Python guardrail suggestions for human review |
-| `GET` | `/api/scans` | List recent scan metadata snapshots stored in SQLite |
+| `GET` | `/api/scans` | List recent scan metadata snapshots stored in PostgreSQL or SQLite |
 | `GET` | `/api/drift` | Compare baseline vs. current posture (supports `baseline_scan_id` and `current_scan_id`) |
 | `GET` | `/api/testcases` | List test scenarios and whether each endpoint URL is configured |
 | `POST` | `/api/run-testcase/{id}` | Execute one scenario against its live Azure workload URL (or replay in Demo mode) |
@@ -342,4 +346,4 @@ Remove the entire resource group, VNet flow log, and Service Principal in one co
 ./infra/teardown_lab.sh
 ```
 
-For deeper architectural walkthroughs and security controls, see [ARCHITECTURE_GUIDE.md](./ARCHITECTURE_GUIDE.md) and [SECURITY.md](./SECURITY.md).
+For deeper architectural walkthroughs, schema references, live Azure verification, and security controls, see [ARCHITECTURE_GUIDE.md](./ARCHITECTURE_GUIDE.md), [docs/AZURE_CONNECTOR_DRIVE_AND_SCHEMA_REFERENCE.md](./docs/AZURE_CONNECTOR_DRIVE_AND_SCHEMA_REFERENCE.md), [scripts/verify_azure_realtime.py](./scripts/verify_azure_realtime.py), and [SECURITY.md](./SECURITY.md).
