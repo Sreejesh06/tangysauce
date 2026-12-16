@@ -18,6 +18,14 @@ from config import ConnectorConfig, is_foundry_dataplane_enabled
 from models import (
     AMLPosture,
     AzureSecurityOpsPosture,
+    AWSAgentCorePosture,
+    AWSBedrockPosture,
+    AWSManagedAIPosture,
+    AWSComputePosture,
+    AWSNetworkComponentState,
+    AWSPosture,
+    AWSRuntimeNetworkPosture,
+    AWSSageMakerPosture,
     BenchmarkFinding,
     CognitiveServicesPosture,
     DataAndSecretsPosture,
@@ -43,6 +51,8 @@ from models import (
 )
 from registry import (
     ASI_CATALOG,
+    AWS_RULE_CATALOG,
+    SECRET_ENV_NAME_PATTERN,
     ATLAS_CATALOG,
     DANGEROUS_TOOL_KEYWORDS,
     HIGH_IMPACT_AGENT_TOOLS,
@@ -94,6 +104,238 @@ def _max_repeated_cycle_count(w: DiscoveredWorkload) -> int:
         if counts:
             max_repeat = max(max_repeat, max(counts.values()))
     return max_repeat
+
+
+_SECRET_ENV_EXEMPT_SUFFIXES = ("_ARN", "_NAME", "_ID", "_PATH", "_REGION", "_ENDPOINT")
+
+
+def _aws_finding(
+    rule_id: str,
+    title: str,
+    evidence: str,
+    cli: str,
+    *,
+    finding_type: str = "VERIFIED_MISCONFIG",
+    kind: str = "AWS_CLI",
+) -> BenchmarkFinding:
+    meta = AWS_RULE_CATALOG[rule_id]
+    return BenchmarkFinding(
+        rule_id=rule_id,
+        title=title,
+        severity=str(meta["severity"]),
+        passed=False,
+        owasp_llm=list(meta["owasp_llm"]),  # type: ignore[arg-type]
+        owasp_agentic=list(meta["owasp_agentic"]),  # type: ignore[arg-type]
+        mitre_atlas=list(meta["mitre_atlas"]),  # type: ignore[arg-type]
+        evidence=evidence,
+        remediation_cli=cli,
+        finding_type=finding_type,
+        remediation_kind=kind,
+        advisory_only=True,
+    )
+
+
+def _evaluate_aws_rules(w: DiscoveredWorkload, findings: list[BenchmarkFinding]) -> int:
+    """Evaluate A1-A14 for an AWS workload; returns the added risk score."""
+    raw = w.raw_evidence or {}
+    res = raw.get("aws_resource") or {}
+    region = w.location
+    score = 0
+    svc = w.service_kind.split(":", 1)[0]
+    rtype = w.service_kind.split(":", 1)[-1]
+
+    # A1: Bedrock model invocation logging verified OFF in the region
+    if raw.get("observes_bedrock") and raw.get("bedrock_invocation_logging_enabled") is False:
+        score += 16
+        findings.append(_aws_finding(
+            "A1-BEDROCK-INVOCATION-LOGGING-OFF", "Bedrock Model Invocation Logging Disabled",
+            f"`GetModelInvocationLoggingConfiguration` in {region} returned no CloudWatch/S3 destination; model inputs and outputs are not logged.",
+            f"aws bedrock put-model-invocation-logging-config --region {region} --logging-config file://logging.json",
+        ))
+
+    # A2: Bedrock agent without a guardrail
+    if svc == "bedrock" and rtype == "agent" and not res.get("has_guardrail"):
+        score += 22
+        findings.append(_aws_finding(
+            "A2-BEDROCK-NO-GUARDRAIL", "Bedrock Agent Without Guardrail",
+            f"Agent `{w.name}` has no `guardrailConfiguration`; prompts and responses are not filtered by Bedrock Guardrails.",
+            f"aws bedrock-agent update-agent --region {region} --agent-id {res.get('id', '<agent-id>')} --guardrail-configuration guardrailIdentifier=<guardrail-id>,guardrailVersion=DRAFT (plus the agent's existing required parameters)",
+        ))
+
+    # A3: Unencrypted AI endpoint / notebook (only when encryption is VERIFIED absent)
+    if (svc == "sagemaker" and rtype == "endpoint" and res.get("encrypted") is False) or (
+        svc == "sagemaker" and rtype == "notebook_instance" and not res.get("kms_key_id")
+    ):
+        score += 14
+        findings.append(_aws_finding(
+            "A3-UNENCRYPTED-AI-ENDPOINT", "SageMaker Resource Without Customer-Managed KMS Encryption",
+            f"SageMaker {rtype} `{w.name}` has no `KmsKeyId` configured.",
+            f"Recreate with a KMS key: aws sagemaker create-endpoint-config --endpoint-config-name <name> --kms-key-id <key-id> --region {region} ...",
+        ))
+
+    # A4: Publicly reachable AI endpoint
+    public_reasons: list[str] = []
+    if res.get("function_url_auth_type") == "NONE":
+        public_reasons.append("Lambda Function URL AuthType=NONE")
+    if res.get("direct_internet_access") == "Enabled":
+        public_reasons.append("SageMaker notebook DirectInternetAccess=Enabled")
+    if res.get("endpoint_public_access") is True:
+        public_reasons.append("EKS API endpoint publicly accessible")
+    if public_reasons:
+        score += 26
+        findings.append(_aws_finding(
+            "A4-PUBLIC-AI-ENDPOINT", f"Public AI Endpoint ({'; '.join(public_reasons)})",
+            f"`{w.name}` is reachable without IAM/VPC controls: {'; '.join(public_reasons)}.",
+            f"aws lambda update-function-url-config --function-name {w.name} --auth-type AWS_IAM --region {region}"
+            if "Lambda" in public_reasons[0] else "Restrict the endpoint to IAM auth / private VPC access.",
+        ))
+
+    # A5: Over-privileged execution role
+    priv = [r.role_name for r in w.managed_identity_roles if r.is_privileged]
+    if priv:
+        score += 26
+        role = next((r.scope for r in w.managed_identity_roles if r.is_privileged), "<role-arn>")
+        findings.append(_aws_finding(
+            "A5-OVERPRIV-EXECUTION-ROLE", f"Over-Privileged Execution Role ({', '.join(priv)})",
+            f"IAM `ListAttachedRolePolicies` verified `{role}` carries {', '.join(priv)} instead of least-privilege AI access.",
+            f"aws iam detach-role-policy --role-name {str(role).rsplit('/', 1)[-1]} --policy-arn arn:aws:iam::aws:policy/{priv[0]}",
+        ))
+
+    # A6: Stealth shadow AI egress (network metadata only; no app/audit corroboration)
+    if w.workload_kind == "STEALTH_SHADOW_LLM":
+        score += 30
+        hosts = ", ".join(w.network_egress_hosts[:3]) or "AI provider endpoint"
+        findings.append(_aws_finding(
+            "A6-STEALTH-SHADOW-EGRESS", "Uninstrumented Shadow AI Egress",
+            f"VPC Flow/DNS metadata shows traffic to {hosts} with zero application or CloudTrail telemetry. "
+            "Network metadata alone cannot confirm model invocation.",
+            "Route egress via a governed gateway/VPC endpoint and enable application logging; restrict the security group egress.",
+            finding_type="RISK_INDICATOR",
+        ))
+
+    # A7: CloudTrail not actively logging multi-region
+    if raw.get("cloudtrail_state") in ("unavailable", "partial"):
+        score += 10
+        findings.append(_aws_finding(
+            "A7-NO-CLOUDTRAIL", "No Active Multi-Region CloudTrail Trail",
+            f"CloudTrail visibility is `{raw.get('cloudtrail_state')}`; AI control-plane and invoke events cannot be audited.",
+            "aws cloudtrail create-trail --name aispm-audit --s3-bucket-name <bucket> --is-multi-region-trail && aws cloudtrail start-logging --name aispm-audit",
+        ))
+
+    # A8: VPC-attached workload without VPC Flow Logs
+    in_vpc = bool(res.get("vpc_id") or res.get("subnet_ids") or res.get("vpc_subnet_id"))
+    if in_vpc and raw.get("flow_logs_state") == "unavailable":
+        score += 10
+        findings.append(_aws_finding(
+            "A8-NO-VPC-FLOW-LOGS", "VPC-Attached AI Workload Without Flow Logs",
+            f"`{w.name}` runs in a VPC but no VPC Flow Logs deliver to CloudWatch; egress cannot be attributed.",
+            f"aws ec2 create-flow-logs --resource-type VPC --resource-ids {res.get('vpc_id', '<vpc-id>')} --traffic-type ALL --log-destination-type cloud-watch-logs --log-group-name <group> --deliver-logs-permission-arn <role-arn>",
+        ))
+
+    # A9: Shared Lambda ENI ambiguity
+    if raw.get("shared_eni_ids"):
+        score += 8
+        findings.append(_aws_finding(
+            "A9-SHARED-ENI-UNCERTAINTY", "Shared Lambda ENI Prevents Reliable Network Attribution",
+            f"ENI(s) {', '.join(str(e) for e in raw['shared_eni_ids'][:3])} are shared by several Lambda functions (mapping confidence 0.35, uncertain); flows cannot be attributed to `{w.name}`.",
+            "Give AI Lambdas dedicated subnets/security groups so each function has distinguishable ENIs.",
+            finding_type="RISK_INDICATOR",
+        ))
+
+    # A10: Untagged AI asset
+    if w.is_tag_shadow:
+        score += 14
+        findings.append(_aws_finding(
+            "A10-UNTAGGED-AI-ASSET", "Untagged AI Asset (Missing Governance Tags)",
+            f"Resource `{w.name}` has zero tags (missing: {', '.join(w.missing_governance_tags or ['owner', 'agent', 'repo'])}).",
+            f"aws resourcegroupstaggingapi tag-resources --resource-arn-list {w.resource_id} --tags owner=<owner>,agent={w.name},repo=<repo> --region {region}",
+        ))
+
+    # A11: Secret-like environment variable NAMES (values are never read)
+    env_names = list(res.get("env_var_names") or [])
+    for ct in res.get("containers") or []:
+        env_names += ct.get("env_var_names") or []
+    secret_names = sorted({n for n in env_names if SECRET_ENV_NAME_PATTERN.search(n) and not n.upper().endswith(_SECRET_ENV_EXEMPT_SUFFIXES)})
+    if secret_names:
+        score += 20
+        findings.append(_aws_finding(
+            "A11-SECRET-LIKE-ENV-NAMES", f"Secret-Like Environment Variables ({', '.join(secret_names[:4])})",
+            f"Environment variable NAMES ({', '.join(secret_names[:4])}) indicate credentials stored in plain configuration; values were not read.",
+            "Move secrets to AWS Secrets Manager / SSM SecureString and reference them at runtime.",
+            finding_type="RISK_INDICATOR",
+        ))
+
+    # A12: Knowledge-base bucket without default encryption
+    bad_buckets = [b["bucket"] for b in raw.get("kb_buckets") or [] if b.get("encrypted") is False]
+    if bad_buckets:
+        score += 14
+        findings.append(_aws_finding(
+            "A12-KB-BUCKET-UNENCRYPTED", f"Knowledge Base Bucket Without Encryption ({', '.join(bad_buckets)})",
+            f"S3 `GetBucketEncryption` shows no default encryption on {', '.join(bad_buckets)} (metadata only; no objects were read).",
+            f"aws s3api put-bucket-encryption --bucket {bad_buckets[0]} --server-side-encryption-configuration '{{\"Rules\":[{{\"ApplyServerSideEncryptionByDefault\":{{\"SSEAlgorithm\":\"aws:kms\"}}}}]}}'",
+        ))
+
+    # A13: Network behaviour anomalies
+    anomalies = raw.get("anomalies") or []
+    if anomalies:
+        score += 18
+        types = sorted({str(a.get("anomaly_type")) for a in anomalies})
+        findings.append(_aws_finding(
+            "A13-NETWORK-BEHAVIOUR-ANOMALY", f"Network Behaviour Anomalies ({', '.join(types)})",
+            "; ".join(str(a.get("observed_behaviour")) for a in anomalies[:3])
+            + " Flow metadata does not reveal payload contents; corroborate with application/audit logs.",
+            "Review the workload's security-group egress rules and destination ownership; enable Network Firewall egress filtering.",
+            finding_type="OBSERVED_EVENT",
+        ))
+
+    # A15/A16: AgentCore tool-call policy + network mode
+    if svc == "agentcore" and rtype == "gateway" and not res.get("policy_engine_arn"):
+        score += 22
+        findings.append(_aws_finding(
+            "A15-AGENTCORE-NO-POLICY-ENGINE", "AgentCore Gateway Without a Policy Engine",
+            f"Gateway `{w.name}` has no policy engine attached, so agent tool calls are not evaluated against policy.",
+            f"aws bedrock-agentcore-control create-policy-engine --name <engine> --region {region}  # then attach via update-gateway --policy-engine-configuration",
+        ))
+    if svc == "agentcore" and rtype == "runtime" and str(res.get("network_mode") or "").upper() == "PUBLIC":
+        score += 10
+        findings.append(_aws_finding(
+            "A16-AGENTCORE-PUBLIC-NETWORK", "AgentCore Runtime Uses Public Network Mode",
+            f"Runtime `{w.name}` networkMode=PUBLIC; outbound traffic is not confined to a VPC you control.",
+            f"aws bedrock-agentcore-control update-agent-runtime --agent-runtime-id {res.get('id', '<id>')} --network-configuration networkMode=VPC,networkModeConfig={{subnets=[<subnet>],securityGroups=[<sg>]}} (plus the runtime's existing required parameters)",
+        ))
+
+    # A17: SageMaker data capture verified OFF (invocation payloads unauditable)
+    if svc == "sagemaker" and rtype == "endpoint" and res.get("data_capture_enabled") is False:
+        score += 16
+        findings.append(_aws_finding(
+            "A17-SAGEMAKER-DATA-CAPTURE-OFF", "SageMaker Endpoint Data Capture Disabled",
+            f"Endpoint `{w.name}` has DataCaptureConfig.EnableCapture disabled, so inference requests/responses are not recorded.",
+            "Create a new endpoint config with DataCaptureConfig {EnableCapture: true, DestinationS3Uri: s3://<bucket>/capture} and update the endpoint.",
+        ))
+
+    # A22: IaC cross-check (only when IaC paths were scanned and no declaration matches)
+    if raw.get("iac_status") == "unmanaged":
+        score += 12
+        findings.append(_aws_finding(
+            "A22-UNMANAGED-AI-RESOURCE", "AI Resource Not Declared in Scanned IaC (Shadow Asset)",
+            f"`{w.name}` exists in AWS but no Terraform/CloudFormation/CDK declaration of the same kind and name was found in the scanned IaC paths.",
+            "Import it into IaC (e.g. `terraform import <address> <id>` or a CloudFormation resource import) so changes are reviewed, or decommission it if unauthorized.",
+            finding_type="RISK_INDICATOR",
+        ))
+
+    # A14: Honest unknowns - incomplete telemetry never yields a PASS
+    if raw.get("telemetry_incomplete"):
+        score += 10
+        gaps = (raw.get("telemetry_coverage") or {}).get("partial_failures") or []
+        findings.append(_aws_finding(
+            "A14-UNKNOWN-TELEMETRY-COVERAGE", "Incomplete Telemetry Coverage (Cannot Rule Out Risk)",
+            "Application logs and/or CloudTrail were not fully inspected"
+            + (f" ({'; '.join(str(g) for g in gaps[:3])})" if gaps else "")
+            + "; controls that depend on this telemetry are reported as NO LOGS, never PASS.",
+            "Associate a CloudWatch log group with the workload and grant logs:FilterLogEvents / cloudtrail:LookupEvents to the reader role.",
+            finding_type="RISK_INDICATOR",
+        ))
+    return score
 
 
 def evaluate_workload(
@@ -874,6 +1116,10 @@ def evaluate_workload(
                 )
             )
 
+    # AWS Rules A1-A14 (advisory-only AWS CLI remediation; nothing is ever auto-applied)
+    if w.cloud == "aws":
+        score += _evaluate_aws_rules(w, findings)
+
     # R10: Baseline Clear Within Observed Scope
     if not findings:
         score = SAFE_BASELINE_SCORE
@@ -996,7 +1242,9 @@ def _build_topology_graph(
         edge_map[key] = GraphEdge(source=source, target=target, label=label, risky=risky)
 
     for w in scored:
-        root_id = "gcp-root" if w.cloud == "gcp" else "sub-root"
+        root_id = {"gcp": "gcp-root", "aws": "aws-root"}.get(w.cloud, "sub-root")
+        if root_id == "aws-root" and "aws-root" not in seen_nodes:
+            add_node(GraphNode(id="aws-root", label="AWS Account", category="subscription", risk_level="SAFE", subtitle=str((w.raw_evidence or {}).get("account_id") or "aws-account")))
         if root_id == "gcp-root" and "gcp-root" not in seen_nodes:
             gcp_proj = str((w.raw_evidence or {}).get("project_id") or "gcp-project")
             add_node(
@@ -1022,7 +1270,11 @@ def _build_topology_graph(
         root_edge_label = (
             ("GCP AI" if w.workload_kind == "NATIVE_MODEL_SERVICE" else "VPC / Cloud Run")
             if w.cloud == "gcp"
-            else ("ARM" if w.is_native_azure_ai else "VNet / App")
+            else (
+                ("AWS AI" if w.workload_kind == "NATIVE_MODEL_SERVICE" else "VPC / Compute")
+                if w.cloud == "aws"
+                else ("ARM" if w.is_native_azure_ai else "VNet / App")
+            )
         )
         add_edge(root_id, w.id, root_edge_label, w.risk_score >= 70)
 
@@ -1810,6 +2062,166 @@ def _build_gcp_posture(
     )
 
 
+def _aws_state(raw: dict[str, Any] | None) -> AWSNetworkComponentState:
+    raw = raw or {}
+    state = str(raw.get("state") or "unavailable")
+    if state not in ("active", "partial", "unavailable"):
+        state = "unavailable"
+    return AWSNetworkComponentState(
+        state=state,  # type: ignore[arg-type]
+        deployed_count=int(raw.get("deployed_count") or 0),
+        telemetry_events=int(raw.get("telemetry_events") or 0),
+        resources=list(raw.get("resources") or [])[:25],
+        note=str(raw.get("note") or ""),
+    )
+
+
+def _aws_enforcement_findings(inv: dict[str, Any], net: dict[str, Any]) -> list[dict[str, Any]]:
+    """Account/region-level enforcement checks (not tied to a single workload). Verified-absent only, never inferred."""
+    out: list[dict[str, Any]] = []
+
+    def add(rule: str, severity: str, title: str, evidence: str, resource: str = "") -> None:
+        out.append({"rule": rule, "severity": severity, "title": title, "evidence": evidence, "resource": resource, "advisory_only": True})
+
+    for region, cfg in ((inv.get("bedrock") or {}).get("invocation_logging") or {}).items():
+        if cfg.get("enabled") is False:
+            add("A1-BEDROCK-INVOCATION-LOGGING-OFF", "HIGH", "Bedrock invocation logging disabled", f"GetModelInvocationLoggingConfiguration in {region} returned no destination.", region)
+    for ep in (inv.get("sagemaker") or {}).get("endpoints", []):
+        if ep.get("data_capture_enabled") is False:
+            add("A17-SAGEMAKER-DATA-CAPTURE-OFF", "HIGH", "SageMaker endpoint data capture disabled", f"{ep.get('name')} has EnableCapture=false.", str(ep.get("arn") or ""))
+    states = (net.get("component_states") or {})
+    if (states.get("vpc_flow_logs") or {}).get("state") == "unavailable":
+        add("A8-NO-VPC-FLOW-LOGS", "HIGH", "No VPC Flow Logs deliver to CloudWatch", "ec2:DescribeFlowLogs returned no active CloudWatch-delivering flow log.", "")
+    sg = inv.get("sagemaker") or {}
+    for mp in sg.get("model_packages", []):
+        if mp.get("approval_status") not in (None, "Approved"):
+            add("A18-MODEL-NOT-APPROVED", "MEDIUM", "Model package not approved", f"{mp.get('name')} approval status is {mp.get('approval_status')}.", str(mp.get("arn") or ""))
+        if mp.get("marketplace"):
+            add("A18-MODEL-NOT-APPROVED", "LOW", "Third-party (marketplace-sourced) model package", f"{mp.get('name')} is owned outside this account; confirm it is an approved vendor.", str(mp.get("arn") or ""))
+    for d in sg.get("domains", []):
+        if d.get("internet_exposed"):
+            add("A4-PUBLIC-AI-ENDPOINT", "MEDIUM", "SageMaker Studio domain allows public internet", f"Domain {d.get('name')} AppNetworkAccessType=PublicInternetOnly.", str(d.get("arn") or ""))
+    scheduled = {m.get("endpoint") for m in sg.get("monitoring_schedules", [])}
+    for ep in sg.get("endpoints", []):
+        if ep.get("name") not in scheduled and sg.get("monitoring_schedules") is not None:
+            add("A17-SAGEMAKER-DATA-CAPTURE-OFF", "LOW", "Endpoint has no Model Monitor schedule", f"{ep.get('name')} is not covered by any monitoring schedule.", str(ep.get("arn") or ""))
+    return out
+
+
+def _build_aws_posture(aws_data: dict[str, Any] | None, scored_aws: list[DiscoveredWorkload]) -> AWSPosture:
+    if not aws_data:
+        return AWSPosture(enabled=False)
+    inv = aws_data.get("inventory") or {}
+    br = inv.get("bedrock") or {}
+    sg = inv.get("sagemaker") or {}
+    net = aws_data.get("network") or {}
+    comps = net.get("component_states") or {}
+    classified = aws_data.get("classified") or {}
+    cands_by_id = {c["workload_id"]: c for c in aws_data.get("candidates") or []}
+
+    unknown = []
+    for wid, cls in classified.items():
+        if cls.get("classification") in ("unknown", "non_ai"):
+            c = cands_by_id.get(wid, {})
+            unknown.append(
+                {
+                    "workload_id": wid, "name": c.get("name", ""), "service": c.get("service", ""), "region": c.get("region", ""),
+                    "classification": cls.get("classification"), "reason": (cls.get("rationale") or [""])[0],
+                }
+            )
+    agents = list(br.get("agents") or [])
+    lambdas = list(inv.get("lambda") or [])
+    eps = list(sg.get("endpoints") or [])
+    jobs = [*(sg.get("training_jobs") or []), *(sg.get("processing_jobs") or [])]
+    assets = list(net.get("assets") or [])
+
+    return AWSPosture(
+        enabled=True,
+        account_id=str(aws_data.get("account_id") or ""),
+        regions=list(aws_data.get("regions") or []),
+        auth=dict(aws_data.get("auth") or {}),
+        bedrock=AWSBedrockPosture(
+            foundation_models_count=len(br.get("foundation_models") or []),
+            provisioned_throughputs_count=len(br.get("provisioned_throughputs") or []),
+            agents_count=len(agents),
+            guardrails_count=len(br.get("guardrails") or []),
+            knowledge_bases_count=len(br.get("knowledge_bases") or []),
+            agents_with_guardrail_count=sum(1 for a in agents if a.get("has_guardrail")),
+            invocation_logging=dict(br.get("invocation_logging") or {}),
+            agents=agents,
+            guardrails=list(br.get("guardrails") or []),
+            knowledge_bases=list(br.get("knowledge_bases") or []),
+            provisioned_throughputs=list(br.get("provisioned_throughputs") or []),
+        ),
+        sagemaker=AWSSageMakerPosture(
+            endpoints_count=len(eps),
+            models_count=len(sg.get("models") or []),
+            notebooks_count=len(sg.get("notebooks") or []),
+            jobs_count=len(jobs),
+            endpoints_encrypted_count=sum(1 for e in eps if e.get("encrypted")),
+            endpoints=eps, models=list(sg.get("models") or []), notebooks=list(sg.get("notebooks") or []), jobs=jobs,
+            pipelines=list(sg.get("pipelines") or []), domains=list(sg.get("domains") or []),
+            model_package_groups=list(sg.get("model_package_groups") or []), model_packages=list(sg.get("model_packages") or []),
+            monitoring_schedules=list(sg.get("monitoring_schedules") or []), lineage=list(sg.get("lineage") or []),
+        ),
+        compute=AWSComputePosture(
+            lambda_count=len(lambdas),
+            lambda_ai_count=sum(1 for w in scored_aws if w.resource_type == "AWS::Lambda::Function"),
+            ec2_count=len(inv.get("ec2") or []),
+            ecs_services_count=len(inv.get("ecs") or []),
+            eks_clusters_count=len(inv.get("eks") or []),
+            lambda_functions=lambdas, ec2_instances=list(inv.get("ec2") or []),
+            ecs_services=list(inv.get("ecs") or []), eks_clusters=list(inv.get("eks") or []),
+            s3_buckets_count=len(inv.get("s3") or []), s3_buckets=list(inv.get("s3") or []),
+        ),
+        runtime_network=AWSRuntimeNetworkPosture(
+            vpcs_count=int(net.get("vpcs_count") or 0),
+            enis_count=len(assets),
+            vpc_cidrs=list(net.get("vpc_cidrs") or []),
+            cloudtrail=_aws_state(comps.get("cloudtrail")),
+            vpc_flow_logs=_aws_state(comps.get("vpc_flow_logs")),
+            route53_resolver_logs=_aws_state(comps.get("route53_resolver_logs")),
+            network_firewall_logs=_aws_state(comps.get("network_firewall_logs")),
+            visibility_status=str(net.get("visibility_status") or "unavailable"),  # type: ignore[arg-type]
+            missing_sources=list(net.get("missing_sources") or []),
+            eni_correlations=assets[:200],
+            destinations=list(net.get("destinations") or [])[:100],
+            anomalies=list(net.get("anomalies") or [])[:100],
+            correlation_edges=list(net.get("correlation_edges") or [])[:100],
+        ),
+        agentcore=AWSAgentCorePosture(
+            runtimes_count=len(inv.get("agentcore", {}).get("runtimes", [])),
+            gateways_count=len(inv.get("agentcore", {}).get("gateways", [])),
+            memories_count=len(inv.get("agentcore", {}).get("memories", [])),
+            workload_identities_count=len(inv.get("agentcore", {}).get("workload_identities", [])),
+            policy_engines_count=len(inv.get("agentcore", {}).get("policy_engines", [])),
+            **{k: list(inv.get("agentcore", {}).get(k, [])) for k in ("runtimes", "gateways", "memories", "workload_identities", "policy_engines")},
+        ),
+        managed_ai=AWSManagedAIPosture(
+            services_count=len(inv.get("managed_ai") or []),
+            by_service=dict(Counter(str(r.get("service")) for r in inv.get("managed_ai") or [])),
+            resources=list(inv.get("managed_ai") or []),
+            q_applications=list((inv.get("amazon_q") or {}).get("applications", [])),
+            identity_center_instances=list((inv.get("amazon_q") or {}).get("identity_center_instances", [])),
+            marketplace=list(inv.get("marketplace") or []),
+        ),
+        enforcement_findings=[*_aws_enforcement_findings(inv, net), *list(net.get("control_findings") or []),
+                              *[{**f, "title": "Telemetry control configured but silent", "resource": f.get("scope", ""), "advisory_only": True}
+                                for f in (aws_data.get("integrations") or {}).get("telemetry_findings", []) if f.get("rule", "").endswith("SILENT")]],
+        integrations=dict(aws_data.get("integrations") or {}),
+        accounts=list(aws_data.get("accounts") or []),
+        iac=dict(aws_data.get("iac") or {}),
+        metrics=dict(aws_data.get("metrics") or {}),
+        insights=dict((aws_data.get("logs") or {}).get("insights") or {}),
+        network_controls=dict(net.get("controls") or {}),
+        classification_counts=dict(Counter(str(c.get("classification")) for c in classified.values())),
+        unknown_workloads=unknown,
+        tag_governance=_build_tag_governance_summary(scored_aws),
+        audit_feed=list((aws_data.get("logs") or {}).get("audit_events") or [])[:100],
+        collector_errors=list(aws_data.get("collector_errors") or []),
+    )
+
+
 def build_posture_summary(
     cfg: ConnectorConfig,
     identity: IdentityVerification,
@@ -1822,6 +2234,8 @@ def build_posture_summary(
     telemetry_out: list[dict[str, Any]] | None = None,
     repo_scan: dict[str, Any] | None = None,
     eventgrid_events: list[dict[str, Any]] | None = None,
+    aws_data: dict[str, Any] | None = None,
+    aws_identity: dict[str, Any] | None = None,
 ) -> PostureSummary:
     """Score all workloads and assemble executive KPIs, framework matrix, and blast-radius graph."""
     ai_accounts = (arm_data or {}).get("ai_accounts") or []
@@ -1880,11 +2294,15 @@ def build_posture_summary(
     azure_scored = [w for w in scored if w.cloud == "azure"]
     gcp_scored = [w for w in scored if w.cloud == "gcp"]
     gcp_posture = _build_gcp_posture(gcp_data, gcp_scored)
+    aws_scored = [w for w in scored if w.cloud == "aws"]
+    aws_posture = _build_aws_posture(aws_data, aws_scored)
     clouds_scanned = []
-    if arm_data is not None or azure_scored or not gcp_data:
+    if arm_data is not None or azure_scored or (not gcp_data and not aws_data):
         clouds_scanned.append("azure")
     if gcp_data is not None:
         clouds_scanned.append("gcp")
+    if aws_data is not None:
+        clouds_scanned.append("aws")
 
     return PostureSummary(
         scanned_at=datetime.now(timezone.utc).isoformat(),
@@ -1924,4 +2342,6 @@ def build_posture_summary(
         clouds_scanned=clouds_scanned,
         gcp_identity=gcp_identity or (gcp_posture.auth if gcp_posture.auth else None),
         gcp_posture=gcp_posture,
+        aws_identity=aws_identity or (aws_posture.auth if aws_posture.auth else None),
+        aws_posture=aws_posture,
     )

@@ -415,3 +415,149 @@ WORKLOAD_ENV_HINTS: dict[str, tuple[str, str]] = {
     "UC5_STEALTH_BOT_URL": ("ca-stealth-shadow-bot", "Stealth Shadow LLM"),
     "UC6_FOUNDRY_AGENT_URL": ("ca-foundry-agent", "Foundry Agent"),
 }
+
+
+# ---------------------------------------------------------------------------
+# 7. AWS Registry (`cloud="aws"`)
+# ---------------------------------------------------------------------------
+
+AWS_DEFAULT_REGIONS: tuple[str, ...] = ("us-east-1",)
+
+# Provider table used by the AWS Stage-3 network miner to attribute DNS/flow destinations.
+# `confidence_level` is the *registry* confidence in the domain->provider mapping; the network
+# miner still caps network/DNS-only matches at 0.45 (`suspected_ai_endpoint`) and only promotes
+# to `confirmed_ai_endpoint` when application or audit telemetry corroborates the provider.
+AWS_AI_PROVIDER_REGISTRY: tuple[dict[str, object], ...] = (
+    {
+        "provider_id": "aws-bedrock",
+        "provider_name": "AWS Bedrock",
+        "domain_patterns": ("bedrock-runtime.*.amazonaws.com", "bedrock-agent-runtime.*.amazonaws.com"),
+        "service_category": "managed_llm_platform",
+        "confidence_level": 0.90,
+    },
+    {
+        "provider_id": "aws-sagemaker",
+        "provider_name": "Amazon SageMaker",
+        "domain_patterns": ("runtime.sagemaker.*.amazonaws.com",),
+        "service_category": "managed_ml_inference",
+        "confidence_level": 0.90,
+    },
+    {
+        "provider_id": "openai",
+        "provider_name": "OpenAI",
+        "domain_patterns": ("api.openai.com",),
+        "service_category": "external_llm_api",
+        "confidence_level": 0.85,
+    },
+    {
+        "provider_id": "anthropic",
+        "provider_name": "Anthropic",
+        "domain_patterns": ("api.anthropic.com",),
+        "service_category": "external_llm_api",
+        "confidence_level": 0.85,
+    },
+    {
+        "provider_id": "google-gemini",
+        "provider_name": "Google Gemini",
+        "domain_patterns": ("generativelanguage.googleapis.com", "*-aiplatform.googleapis.com"),
+        "service_category": "external_llm_api",
+        "confidence_level": 0.85,
+    },
+    {
+        "provider_id": "azure-openai",
+        "provider_name": "Azure OpenAI",
+        "domain_patterns": ("*.openai.azure.com",),
+        "service_category": "external_llm_api",
+        "confidence_level": 0.85,
+    },
+    {
+        "provider_id": "cohere",
+        "provider_name": "Cohere",
+        "domain_patterns": ("api.cohere.ai", "api.cohere.com"),
+        "service_category": "external_llm_api",
+        "confidence_level": 0.85,
+    },
+    {
+        "provider_id": "huggingface",
+        "provider_name": "Hugging Face",
+        "domain_patterns": ("api-inference.huggingface.co", "router.huggingface.co"),
+        "service_category": "model_hub_inference",
+        "confidence_level": 0.80,
+    },
+    {
+        "provider_id": "replicate",
+        "provider_name": "Replicate",
+        "domain_patterns": ("api.replicate.com",),
+        "service_category": "external_llm_api",
+        "confidence_level": 0.85,
+    },
+)
+
+AWS_GENERIC_CLOUD_SUFFIXES: tuple[str, ...] = (
+    ".amazonaws.com",
+    ".amazonaws.com.cn",
+    ".googleapis.com",
+    ".azure.com",
+    ".cloudfront.net",
+)
+
+# Env var *names* (never values) that hint at AI configuration. WEAK evidence only.
+AWS_AI_ENV_HINTS: tuple[str, ...] = (
+    "OPENAI", "ANTHROPIC", "BEDROCK", "SAGEMAKER", "LANGCHAIN", "LANGGRAPH",
+    "OLLAMA", "HUGGINGFACE", "MCP_", "GROQ", "COHERE", "MISTRAL",
+    "LLM_", "EMBEDDING", "MODEL_ID", "PROMPT",
+)
+
+# Managed policies that make an AI workload's execution role over-privileged.
+AWS_PRIVILEGED_MANAGED_POLICIES: frozenset[str] = frozenset(
+    {
+        "AdministratorAccess",
+        "PowerUserAccess",
+        "IAMFullAccess",
+        "AmazonS3FullAccess",
+        "AmazonBedrockFullAccess",
+        "AmazonSageMakerFullAccess",
+        "AWSLambda_FullAccess",
+        "SecretsManagerReadWrite",
+    }
+)
+
+AWS_BEDROCK_INVOKE_EVENTS: frozenset[str] = frozenset(
+    {"InvokeModel", "InvokeModelWithResponseStream", "Converse", "ConverseStream", "InvokeAgent"}
+)
+AWS_SAGEMAKER_INVOKE_EVENTS: frozenset[str] = frozenset({"InvokeEndpoint", "InvokeEndpointAsync"})
+
+AWS_STANDARD_EGRESS_PORTS: frozenset[int] = frozenset({53, 80, 123, 443})
+AWS_EPHEMERAL_PORT_FLOOR = 1024
+AWS_UNUSUAL_PORT_CEILING = 49152
+AWS_MIN_BASELINE_SAMPLES = 3
+AWS_HIGH_VOLUME_BYTES = 50_000_000
+AWS_VOLUME_MAD_FLOOR_BYTES = 1_000_000
+AWS_DNS_LABEL_LEN_THRESHOLD = 36
+AWS_DNS_ENTROPY_THRESHOLD = 4.0
+
+# Benchmark rule catalog for AWS (A1-A14). Rules are evaluated in analyzer/benchmark_engine.py.
+AWS_RULE_CATALOG: dict[str, dict[str, object]] = {
+    "A1-BEDROCK-INVOCATION-LOGGING-OFF": {"severity": "MEDIUM", "owasp_llm": ["LLM02", "LLM06"], "owasp_agentic": ["ASI10"], "mitre_atlas": ["AML.T0040"]},
+    "A2-BEDROCK-NO-GUARDRAIL": {"severity": "HIGH", "owasp_llm": ["LLM01", "LLM02"], "owasp_agentic": ["ASI01"], "mitre_atlas": ["AML.T0051", "AML.T0054"]},
+    "A3-UNENCRYPTED-AI-ENDPOINT": {"severity": "MEDIUM", "owasp_llm": ["LLM02"], "owasp_agentic": ["ASI10"], "mitre_atlas": ["AML.T0057"]},
+    "A4-PUBLIC-AI-ENDPOINT": {"severity": "HIGH", "owasp_llm": ["LLM01", "LLM03"], "owasp_agentic": ["ASI01"], "mitre_atlas": ["AML.T0040"]},
+    "A5-OVERPRIV-EXECUTION-ROLE": {"severity": "CRITICAL", "owasp_llm": ["LLM03"], "owasp_agentic": ["ASI03"], "mitre_atlas": ["AML.T0012"]},
+    "A6-STEALTH-SHADOW-EGRESS": {"severity": "CRITICAL", "owasp_llm": ["LLM01", "LLM02"], "owasp_agentic": ["ASI04", "ASI10"], "mitre_atlas": ["AML.T0024", "AML.T0040"]},
+    "A7-NO-CLOUDTRAIL": {"severity": "MEDIUM", "owasp_llm": ["LLM06"], "owasp_agentic": ["ASI10"], "mitre_atlas": ["AML.T0040"]},
+    "A8-NO-VPC-FLOW-LOGS": {"severity": "MEDIUM", "owasp_llm": ["LLM06"], "owasp_agentic": ["ASI10"], "mitre_atlas": ["AML.T0040"]},
+    "A9-SHARED-ENI-UNCERTAINTY": {"severity": "MEDIUM", "owasp_llm": ["LLM06"], "owasp_agentic": ["ASI10"], "mitre_atlas": ["AML.T0040"]},
+    "A10-UNTAGGED-AI-ASSET": {"severity": "MEDIUM", "owasp_llm": ["LLM03"], "owasp_agentic": ["ASI10"], "mitre_atlas": ["AML.T0040"]},
+    "A11-SECRET-LIKE-ENV-NAMES": {"severity": "HIGH", "owasp_llm": ["LLM03"], "owasp_agentic": ["ASI03"], "mitre_atlas": ["AML.T0012"]},
+    "A12-KB-BUCKET-UNENCRYPTED": {"severity": "MEDIUM", "owasp_llm": ["LLM02", "LLM09"], "owasp_agentic": ["ASI06"], "mitre_atlas": ["AML.T0057"]},
+    "A13-NETWORK-BEHAVIOUR-ANOMALY": {"severity": "HIGH", "owasp_llm": ["LLM02", "LLM06"], "owasp_agentic": ["ASI04"], "mitre_atlas": ["AML.T0024"]},
+    "A14-UNKNOWN-TELEMETRY-COVERAGE": {"severity": "MEDIUM", "owasp_llm": ["LLM06"], "owasp_agentic": ["ASI10"], "mitre_atlas": ["AML.T0040"]},
+    "A15-AGENTCORE-NO-POLICY-ENGINE": {"severity": "HIGH", "owasp_llm": ["LLM03"], "owasp_agentic": ["ASI02", "ASI03"], "mitre_atlas": ["AML.T0012"]},
+    "A16-AGENTCORE-PUBLIC-NETWORK": {"severity": "MEDIUM", "owasp_llm": ["LLM03"], "owasp_agentic": ["ASI04"], "mitre_atlas": ["AML.T0040"]},
+    "A17-SAGEMAKER-DATA-CAPTURE-OFF": {"severity": "HIGH", "owasp_llm": ["LLM02", "LLM06"], "owasp_agentic": ["ASI10"], "mitre_atlas": ["AML.T0040"]},
+    "A19-VPC-ENDPOINT-NO-POLICY": {"severity": "MEDIUM", "owasp_llm": ["LLM03"], "owasp_agentic": ["ASI04"], "mitre_atlas": ["AML.T0040"]},
+    "A20-GUARDDUTY-AI-EGRESS-FINDING": {"severity": "HIGH", "owasp_llm": ["LLM02"], "owasp_agentic": ["ASI04", "ASI10"], "mitre_atlas": ["AML.T0024"]},
+    "A21-OPEN-EGRESS-SECURITY-GROUP": {"severity": "MEDIUM", "owasp_llm": ["LLM02"], "owasp_agentic": ["ASI04"], "mitre_atlas": ["AML.T0024"]},
+    "A22-UNMANAGED-AI-RESOURCE": {"severity": "MEDIUM", "owasp_llm": ["LLM03"], "owasp_agentic": ["ASI04", "ASI10"], "mitre_atlas": ["AML.T0010"]},
+    "A18-MODEL-NOT-APPROVED": {"severity": "HIGH", "owasp_llm": ["LLM03"], "owasp_agentic": ["ASI04"], "mitre_atlas": ["AML.T0010"]},
+}
