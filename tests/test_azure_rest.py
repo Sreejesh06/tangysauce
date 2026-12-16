@@ -177,3 +177,33 @@ def test_error_telemetry_marks_403_skipped():
     with _client(handler) as c, pytest.raises(AzureRestError):
         paginated_with_telemetry(c, "https://m/x", telemetry_out=tel, stage="s", collector="c", api_or_table="T", api_version="v")
     assert tel[0]["status"] == "skipped" and "AuthorizationFailed" in tel[0]["note"]
+
+
+def test_resource_graph_rest_client_uses_current_api_version_and_pages():
+    from types import SimpleNamespace
+
+    from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
+
+    from collectors.azure_rest import RESOURCE_GRAPH_API_VERSION, ResourceGraphRestClient
+
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append({"url": str(request.url), "body": body})
+        assert f"api-version={RESOURCE_GRAPH_API_VERSION}" in str(request.url)
+        if body["options"].get("$skipToken") == "t2":
+            return httpx.Response(200, json={"data": [{"id": "b"}]})
+        return httpx.Response(200, json={"data": [{"id": "a"}], "$skipToken": "t2"})
+
+    cred = SimpleNamespace(get_token=lambda *_a, **_k: SimpleNamespace(token="tok"))
+    client = ResourceGraphRestClient(cred, transport=httpx.MockTransport(handler))
+    first = client.resources(QueryRequest(query="Resources", subscriptions=["s1"], options=QueryRequestOptions(top=1000)))
+    second = client.resources(
+        QueryRequest(query="Resources", subscriptions=["s1"], options=QueryRequestOptions(top=1000, skip_token=first.skip_token))
+    )
+    assert RESOURCE_GRAPH_API_VERSION == "2024-04-01"
+    assert [r["id"] for r in first.data + second.data] == ["a", "b"]
+    assert second.skip_token is None
+    assert seen[0]["body"]["subscriptions"] == ["s1"]
+    assert seen[0]["body"]["options"] == {"resultFormat": "objectArray", "$top": 1000}

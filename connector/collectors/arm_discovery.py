@@ -20,12 +20,14 @@ from typing import Any
 from azure.mgmt.authorization import AuthorizationManagementClient
 from azure.mgmt.cognitiveservices import CognitiveServicesManagementClient
 from azure.mgmt.monitor import MonitorManagementClient
-from azure.mgmt.resourcegraph import ResourceGraphClient
 from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
 from collectors import azure_enrichers as enr
 from collectors import azure_optional
-from collectors.azure_rest import ARM_SCOPE, AzureRestClient, get_bearer_token
+from collectors.azure_rest import ARM_SCOPE, RESOURCE_GRAPH_API_VERSION, AzureRestClient, get_bearer_token
+# REST client at a current GA api-version; same .resources(QueryRequest) interface as the SDK,
+# whose query operation hardcodes 2021-03-01.
+from collectors.azure_rest import ResourceGraphRestClient as ResourceGraphClient
 from collectors.telemetry import record_telemetry
 from config import ConnectorConfig
 from models import RoleAssignmentInfo
@@ -40,10 +42,6 @@ from registry import (
     format_kql_string_list,
     get_external_ai_domains,
 )
-
-
-# The api-version azure-mgmt-resourcegraph 8.0.0 actually sends (not 2022-10-01).
-RESOURCE_GRAPH_API_VERSION = "2021-03-01"
 
 
 def _parse_rg(resource_id: str) -> str:
@@ -210,7 +208,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     cred = cfg.build_credential()
     rg_client = ResourceGraphClient(cred)
     cog_clients: dict[str, CognitiveServicesManagementClient] = {
-        cfg.subscription_id: CognitiveServicesManagementClient(cred, cfg.subscription_id)
+        cfg.subscription_id: CognitiveServicesManagementClient(cred, cfg.subscription_id, api_version=enr.API_VERSIONS["cognitive_services"])
     }
     mon_clients: dict[str, MonitorManagementClient] = {
         cfg.subscription_id: MonitorManagementClient(cred, cfg.subscription_id)
@@ -219,7 +217,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
 
     def _get_cog_client(sub_id: str) -> CognitiveServicesManagementClient:
         if sub_id not in cog_clients:
-            cog_clients[sub_id] = CognitiveServicesManagementClient(cred, sub_id)
+            cog_clients[sub_id] = CognitiveServicesManagementClient(cred, sub_id, api_version=enr.API_VERSIONS["cognitive_services"])
         return cog_clients[sub_id]
 
     def _get_mon_client(sub_id: str) -> MonitorManagementClient:

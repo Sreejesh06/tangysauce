@@ -378,7 +378,7 @@ def test_arm_discovery_expanded_surfaces(monkeypatch, sample_config):
             return SimpleNamespace(data=rows, skip_token=None)
 
     class FakeCogClient:
-        def __init__(self, _cred, _sub):
+        def __init__(self, _cred, _sub, **_kw):
             self.deployments = SimpleNamespace(list=self._list_deployments)
             self.rai_policies = SimpleNamespace(list=self._list_rai_policies)
 
@@ -827,7 +827,7 @@ def test_adr008_config_scopes_and_arg_pagination(monkeypatch, sample_config):
 
     monkeypatch.setattr(ConnectorConfig, "build_credential", lambda self: object())
     monkeypatch.setattr(arm_discovery, "ResourceGraphClient", PaginatedRGClient)
-    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s, **_kw: SimpleNamespace())
     monkeypatch.setattr(arm_discovery, "MonitorManagementClient", lambda _c, _s: SimpleNamespace())
     monkeypatch.setattr(arm_discovery, "AuthorizationManagementClient", lambda _c, _s: SimpleNamespace())
 
@@ -994,7 +994,7 @@ def test_adr012_ml_endpoints_subnet_flows_func_azfw_and_infra_wiring(monkeypatch
 
     monkeypatch.setattr(ConnectorConfig, "build_credential", lambda self: object())
     monkeypatch.setattr(arm_discovery, "ResourceGraphClient", FakeRGClient)
-    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s: SimpleNamespace())
+    monkeypatch.setattr(arm_discovery, "CognitiveServicesManagementClient", lambda _c, _s, **_kw: SimpleNamespace())
     monkeypatch.setattr(arm_discovery, "MonitorManagementClient", lambda _c, _s: SimpleNamespace())
     monkeypatch.setattr(
         arm_discovery,

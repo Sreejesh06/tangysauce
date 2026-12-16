@@ -84,7 +84,7 @@ class _FakeArg:
 
 
 class _FakeCog:
-    def __init__(self, _cred: Any, _sub: str) -> None:
+    def __init__(self, _cred: Any, _sub: str, **_kw: Any) -> None:
         dep = SimpleNamespace(
             name="gpt-41-mini",
             properties=SimpleNamespace(model=SimpleNamespace(name="gpt-4.1-mini", version="2025-04-14"), rai_policy_name="Custom-Strict"),

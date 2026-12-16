@@ -36,18 +36,21 @@ from collectors.telemetry import record_collector_error, record_telemetry
 
 T = TypeVar("T")
 
+# Latest stable versions reported by each provider's ARM metadata (checked 2026-12-16).
+# diagnostic_settings stays on 2021-05-01-preview: the only stable one is 2016-09-01.
+# apim, policy_insights, security_alerts and activity_log are already their latest stable.
 API_VERSIONS: dict[str, str] = {
     "diagnostic_settings": "2021-05-01-preview",
-    "web": "2023-12-01",
-    "cognitive_services": "2025-06-01",
-    "machine_learning": "2024-04-01",
+    "web": "2026-08-01",
+    "cognitive_services": "2026-11-01",
+    "machine_learning": "2026-11-01",
     "apim": "2024-05-01",
-    "security_assessments": "2021-06-01",
-    "security_pricings": "2024-01-01",
+    "security_assessments": "2025-05-04",
+    "security_pricings": "2026-07-01",
     "security_alerts": "2022-01-01",
     "policy_insights": "2024-10-01",
     "activity_log": "2015-04-01",
-    "cost_management": "2023-11-01",
+    "cost_management": "2026-08-01",
     "foundry_agents": "v1",
 }
 

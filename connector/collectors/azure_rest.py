@@ -23,6 +23,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
+from types import SimpleNamespace
 
 from collectors.telemetry import record_telemetry
 
@@ -340,3 +341,55 @@ def paginated_with_telemetry(
         note=f"stopped at safety ceiling of {res.pages} pages" if res.truncated else "",
     )
     return res
+
+
+RESOURCE_GRAPH_API_VERSION = "2024-04-01"
+
+
+class ResourceGraphRestClient:
+    """Azure Resource Graph over REST at a current GA api-version.
+
+    `azure-mgmt-resourcegraph` hardcodes api-version 2021-03-01 inside its query
+    operation, so it cannot be upgraded by configuration. This client keeps the SDK's
+    `.resources(QueryRequest)` interface (callers and test fakes are unchanged) and
+    returns an object with `.data` and `.skip_token`.
+    """
+
+    def __init__(self, cred: Any, *, transport: httpx.BaseTransport | None = None) -> None:
+        self._cred = cred
+        self._transport = transport
+        self._rest: AzureRestClient | None = None
+
+    def _client(self) -> AzureRestClient:
+        if self._rest is None:
+            token = get_bearer_token(self._cred, ARM_SCOPE)
+            if not token:
+                raise AzureRestError("could not acquire an ARM token for Resource Graph", 401)
+            self._rest = AzureRestClient(token, transport=self._transport)
+        return self._rest
+
+    def resources(self, query_request: Any) -> Any:
+        opts = getattr(query_request, "options", None)
+        options: dict[str, Any] = {"resultFormat": "objectArray"}
+        top = getattr(opts, "top", None)
+        skip = getattr(opts, "skip_token", None)
+        if top:
+            options["$top"] = int(top)
+        if skip:
+            options["$skipToken"] = str(skip)
+        body: dict[str, Any] = {"query": query_request.query, "options": options}
+        if getattr(query_request, "management_groups", None):
+            body["managementGroups"] = list(query_request.management_groups)
+        elif getattr(query_request, "subscriptions", None):
+            body["subscriptions"] = list(query_request.subscriptions)
+        url = f"{ARM_BASE}/providers/Microsoft.ResourceGraph/resources?api-version={RESOURCE_GRAPH_API_VERSION}"
+        payload = self._client().post_json(url, body)
+        data = payload.get("data")
+        if isinstance(data, dict) and "rows" in data:  # table format fallback
+            cols = [c.get("name") for c in data.get("columns") or []]
+            data = [dict(zip(cols, row)) for row in data.get("rows") or []]
+        return SimpleNamespace(data=list(data or []), skip_token=payload.get("$skipToken"))
+
+    def close(self) -> None:
+        if self._rest is not None:
+            self._rest.close()
