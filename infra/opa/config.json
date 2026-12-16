@@ -1,1 +1,23 @@
-{"aispm": {"config": {"approved_regions": ["us-east-1"], "approved_models": [], "approved_instances": ["ml.t3.medium", "ml.m5.large"]}}}
+{
+  "aispm": {
+    "config": {
+      "approved_regions": ["us-east-1"],
+      "approved_models": [],
+      "approved_instances": ["ml.t3.medium", "ml.m5.large"],
+      "azure_approved_locations": [
+        "swedencentral",
+        "eastus",
+        "eastus2",
+        "westus2",
+        "westeurope",
+        "northeurope",
+        "uaenorth"
+      ],
+      "required_tags": ["owner", "agent", "repo"],
+      "bicep_exemptions": {
+        "infra/main.bicep": "Intentional AI-SPM demo lab template with public endpoints, local key auth, and untagged Shadow AI resources for detection testing.",
+        "infra/coverage.bicep": "Intentional coverage lab template with public Azure ML registry for live collector verification."
+      }
+    }
+  }
+}
