@@ -30,6 +30,12 @@ KIND_ALIASES = {
     "sagemaker_notebook": "sagemaker_notebook", "notebook": "sagemaker_notebook",
     "bedrock_agent": "bedrock_agent", "agent": "bedrock_agent",
     "agentcore_runtime": "agentcore_runtime", "agentcore": "agentcore_runtime",
+    "cloud_run_service": "cloud_run_service", "cloud_run": "cloud_run_service",
+    "cloud_function": "cloud_function",
+    "vertex_endpoint": "vertex_endpoint", "vertex_model": "vertex_model",
+    "vertex_reasoning_engine": "vertex_reasoning_engine", "reasoning_engine": "vertex_reasoning_engine",
+    "discovery_engine": "discovery_engine", "discovery_agent": "discovery_agent",
+    "discovery_data_store": "discovery_data_store",
 }
 # Whitelisted SIEM fields per category. Anything else (notably prompt / completion text) is discarded.
 SIEM_FIELDS: dict[str, tuple[str, ...]] = {
@@ -272,5 +278,115 @@ def run_integrations(aws_data: dict[str, Any]) -> dict[str, Any] | None:
     if result["cnapp"] is None and result["siem"] is None and not errors:
         return None
     result["telemetry_assurance"] = verify_telemetry_controls(aws_data, result["siem"])
+    result["telemetry_findings"] = telemetry_findings(result["telemetry_assurance"])
+    return result
+
+
+# --------------------------------------------------------------------------- GCP CNAPP / SIEM (Phase D)
+def gcp_live_resources(gcp_data: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract comparable GCP AI resource tuples for CNAPP cross-checking."""
+    out: list[dict[str, str]] = []
+    vertex = gcp_data.get("vertex") or {}
+    de = gcp_data.get("discovery_engine") or {}
+    sl = gcp_data.get("serverless") or {}
+    for key, kind in (("endpoints", "vertex_endpoint"), ("models", "vertex_model"), ("reasoning_engines", "vertex_reasoning_engine")):
+        for r in vertex.get(key) or []:
+            out.append({"kind": kind, "name": str(r.get("name") or ""), "account_id": str(r.get("project_id") or "")})
+    for key, kind in (("engines", "discovery_engine"), ("agents", "discovery_agent"), ("data_stores", "discovery_data_store")):
+        for r in de.get(key) or []:
+            out.append({"kind": kind, "name": str(r.get("name") or ""), "account_id": str(r.get("project_id") or "")})
+    for key, kind in (("cloud_run_services", "cloud_run_service"), ("cloud_functions", "cloud_function")):
+        for r in sl.get(key) or []:
+            out.append({"kind": kind, "name": str(r.get("name") or ""), "account_id": str(r.get("project_id") or "")})
+    return [r for r in out if r["name"]]
+
+
+def cross_check_gcp_cnapp(gcp_data: dict[str, Any], cnapp: list[dict[str, Any]]) -> dict[str, Any]:
+    """Cross-check live GCP AI resources against SCC/CNAPP inventory."""
+    live = gcp_live_resources(gcp_data)
+    default_proj = str(((gcp_data.get("project_ids") or [""])[0]) or "")
+    live_keys = {(r["kind"], r["name"], r["account_id"] or default_proj) for r in live}
+    cnapp_keys = {(c["kind"], c["name"], c["account_id"] or default_proj) for c in cnapp}
+    return {
+        "cnapp_count": len(cnapp),
+        "live_count": len(live),
+        "matched": sum(1 for k in live_keys if k in cnapp_keys),
+        "in_live_only": [{"kind": k[0], "name": k[1], "project_id": k[2]} for k in sorted(live_keys - cnapp_keys)],
+        "in_cnapp_only": [{"kind": k[0], "name": k[1], "project_id": k[2]} for k in sorted(cnapp_keys - live_keys)],
+        "items": cnapp,
+    }
+
+
+def verify_gcp_telemetry_controls(gcp_data: dict[str, Any], siem: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """Verify Vertex request-response logging, Gemini ObservabilityConfig, Data Access audit logs, and Flow/DNS logs."""
+    out: list[dict[str, str]] = []
+    vertex = gcp_data.get("vertex") or {}
+    de = gcp_data.get("discovery_engine") or {}
+    logs = gcp_data.get("logs") or {}
+    net = gcp_data.get("network") or {}
+
+    endpoints = vertex.get("endpoints") or []
+    unlogged = [str(e.get("name") or "") for e in endpoints if not e.get("request_response_logging_enabled")]
+    if endpoints:
+        out.append({
+            "control": "vertex_request_response_logging",
+            "state": "off" if unlogged else "on",
+            "scope": ", ".join(unlogged) if unlogged else "all endpoints",
+            "evidence": f"{len(unlogged)}/{len(endpoints)} Vertex endpoints have request-response logging disabled" if unlogged else "All Vertex endpoints have request-response logging enabled",
+        })
+
+    engines = de.get("engines") or []
+    if engines:
+        obs_on = bool(de.get("usage_audit_logging_enabled"))
+        out.append({
+            "control": "gemini_observability_config",
+            "state": "on" if obs_on else "off",
+            "scope": f"{len(engines)} engine(s)",
+            "evidence": "Gemini Enterprise ObservabilityConfig usage audit logging is enabled" if obs_on else "Gemini Enterprise ObservabilityConfig usage audit logging is disabled",
+        })
+
+    da_map = logs.get("data_access_logging_enabled") or {}
+    if da_map:
+        missing_da = [svc for svc, ok in da_map.items() if not ok]
+        out.append({
+            "control": "gcp_data_access_audit_logs",
+            "state": "off" if missing_da else "on",
+            "scope": ", ".join(missing_da) if missing_da else "all AI services",
+            "evidence": f"Data Access audit logs disabled for: {', '.join(missing_da)}" if missing_da else "Data Access audit logs enabled",
+        })
+
+    comp = net.get("component_states") or {}
+    for key, ctrl in (("vpc_flow_logs", "gcp_vpc_flow_logs"), ("cloud_dns_logs", "gcp_cloud_dns_logs")):
+        st = comp.get(key) or {}
+        if st:
+            state = "on" if st.get("state") == "active" else ("off" if st.get("state") in ("unavailable", "not_deployed") else "silent")
+            out.append({"control": ctrl, "state": state, "scope": "network", "evidence": str(st.get("note") or st.get("state") or "")})
+
+    if siem is not None:
+        counts = siem.get("counts") or {}
+        if not counts.get("bedrock_invocation") and not counts.get("cloudtrail"):
+            out.append({"control": "gcp_siem_event_flow", "state": "silent", "scope": "siem", "evidence": "Configured SIEM adapter returned 0 GCP AI/audit events"})
+    return out
+
+
+def run_gcp_integrations(gcp_data: dict[str, Any]) -> dict[str, Any] | None:
+    """Run configured GCP CNAPP/SIEM adapters (`GCP_CNAPP_*`, `GCP_SIEM_*`)."""
+    errors: list[dict[str, str]] = []
+    result: dict[str, Any] = {"cnapp": None, "siem": None, "errors": errors}
+    try:
+        cn = adapter_from_env("GCP_CNAPP")
+        if cn is not None:
+            result["cnapp"] = cross_check_gcp_cnapp(gcp_data, cn.fetch_inventory())
+    except Exception as exc:  # noqa: BLE001
+        errors.append({"integration": "gcp_cnapp", "error": type(exc).__name__ + ": " + str(exc)[:120]})
+    try:
+        si = adapter_from_env("GCP_SIEM")
+        if si is not None:
+            result["siem"] = ingest_siem({cat: si.fetch_events(cat) for cat in SIEM_FIELDS})
+    except Exception as exc:  # noqa: BLE001
+        errors.append({"integration": "gcp_siem", "error": type(exc).__name__ + ": " + str(exc)[:120]})
+    if result["cnapp"] is None and result["siem"] is None and not errors:
+        return None
+    result["telemetry_assurance"] = verify_gcp_telemetry_controls(gcp_data, result["siem"])
     result["telemetry_findings"] = telemetry_findings(result["telemetry_assurance"])
     return result
