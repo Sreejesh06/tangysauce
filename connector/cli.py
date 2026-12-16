@@ -234,7 +234,7 @@ def _cmd_verify_identity(args: argparse.Namespace) -> int:
             print(f"[GCP]   Auth Mode               : {gcp_identity.get('auth_mode', '')}")
             print(f"[GCP]   Reader SA               : {gcp_identity.get('reader_sa', '')}")
             print(f"[GCP]   WIF Audience            : {gcp_identity.get('wif_audience', '')}")
-            print(f"[GCP]   Assigned Roles          : {', '.join(gcp_identity.get('assigned_roles') or []) or 'none'}")
+            print(f"[GCP]   Assigned Roles          : {', '.join(str(r.get('role', r)) if isinstance(r, dict) else str(r) for r in (gcp_identity.get('assigned_roles') or [])) or 'none'}")
             print(f"[GCP]   Zero Write Verified     : {gcp_identity.get('zero_write_permissions_verified')}")
             print(f"[GCP]   User-Managed SA Keys    : {gcp_identity.get('user_managed_sa_keys_count')}")
             print(f"[GCP]   Least-Privilege Reader  : {gcp_identity.get('is_least_privilege_reader')}")
