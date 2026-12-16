@@ -36,7 +36,7 @@ from analyzer.benchmark_engine import build_posture_summary  # noqa: E402
 from analyzer.correlator import correlate_ai_inventory  # noqa: E402
 from auth_verifier import verify_reader_only_access  # noqa: E402
 from collectors.app_log_miner import mine_application_logs  # noqa: E402
-from collectors.arm_discovery import discover_control_plane  # noqa: E402
+from collectors.arm_discovery import apply_cost_metric_fallback, discover_control_plane  # noqa: E402
 from collectors.network_flow_miner import mine_network_flows  # noqa: E402
 from collectors.repo_scanner import scan_repository_ai_inventory  # noqa: E402
 from config import ConnectorConfig, load_env  # noqa: E402
@@ -340,14 +340,15 @@ def _evaluate_coverage(
         },
         {
             "check": "cost_management_ai_spend",
-            "expected": "status in (collected, empty, rbac_required, unsupported_offer) with 0 errors",
+            "expected": "status in (collected, empty, rbac_required, unsupported_offer, degraded[429 -> metric fallback])",
             "actual": (
                 f"status={(arm_data.get('cost_management') or {}).get('status')}, "
                 f"ai_30d={(arm_data.get('cost_management') or {}).get('total_ai_spend_30d')}, "
-                f"rows={len((arm_data.get('cost_management') or {}).get('by_service') or [])}"
+                f"rows={len((arm_data.get('cost_management') or {}).get('by_service') or [])}, "
+                f"metric_fallback={(arm_data.get('cost_management') or {}).get('fallback_estimated_ai_spend')}"
             ),
             "passed": (arm_data.get("cost_management") or {}).get("status")
-            in ("collected", "empty", "rbac_required", "unsupported_offer"),
+            in ("collected", "empty", "rbac_required", "unsupported_offer", "degraded"),
             "samples": ((arm_data.get("cost_management") or {}).get("by_service") or [])[:5],
         },
         {
@@ -493,6 +494,7 @@ def run_verification(
     print("[3/5] Running Stage 2 (mine_application_logs)...", flush=True)
     t0 = time.perf_counter()
     app_logs = mine_application_logs(cfg, ws_ids, telemetry_out=collector_telemetry)
+    apply_cost_metric_fallback(arm_data, app_logs)
     stage2_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     stage2_counts = {
         "aoai_diag_summary": len(app_logs.get("aoai_diag_summary") or []),

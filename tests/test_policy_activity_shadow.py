@@ -178,7 +178,7 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
         if "AzureMetrics" in kql:
             return [
                 {"MetricName": "ProcessedPromptTokens", "ResourceId": aoai_id.lower(), "Total": 900},
-                {"MetricName": "GeneratedCompletionTokens", "ResourceId": aoai_id.lower(), "Total": 300},
+                {"MetricName": "GeneratedTokens", "ResourceId": aoai_id.lower(), "Total": 300},
             ]
         return []
 

@@ -214,6 +214,72 @@ def _normalize_role_name(raw: str) -> str:
     return WORKLOAD_ROLE_ALIASES.get(val, raw.strip())
 
 
+# Azure Monitor platform metrics for Microsoft.CognitiveServices/accounts, as exported to
+# AzureMetrics. The OpenAI-era names and the Foundry Models names coexist on the same
+# account, so each canonical key lists its aliases and takes the max (never the sum).
+# Note: "GeneratedCompletionTokens" is not an Azure metric; GeneratedTokens is.
+AOAI_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "prompt_tokens": ("ProcessedPromptTokens", "InputTokens"),
+    "completion_tokens": ("GeneratedTokens", "OutputTokens"),
+    "total_tokens": ("TotalTokens",),
+    "token_transactions": ("TokenTransaction",),
+    "total_calls": ("TotalCalls", "ModelRequests"),
+    "successful_calls": ("SuccessfulCalls",),
+    "blocked_calls": ("BlockedCalls",),
+    "client_errors": ("ClientErrors",),
+    "server_errors": ("ServerErrors",),
+    "estimated_cost": ("FoundryModelEstimatedCost",),
+}
+_METRIC_NAME_TO_KEY: dict[str, str] = {
+    alias: key for key, aliases in AOAI_METRIC_ALIASES.items() for alias in aliases
+}
+AOAI_METRICS_WINDOW_HOURS = 24
+AOAI_METRICS_KQL = f"""
+AzureMetrics
+| where TimeGenerated > ago({AOAI_METRICS_WINDOW_HOURS}h)
+| where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
+| where MetricName in ({format_kql_string_list(tuple(_METRIC_NAME_TO_KEY))})
+| extend ResourceId = tolower(tostring(_ResourceId))
+| summarize Total = sum(Total) by MetricName, ResourceId
+"""
+
+
+def _merge_metric_row(
+    metrics_by_resource: dict[str, dict[str, float]], row: dict[str, Any]
+) -> None:
+    """Record one (resource, metric) total. A resource that streams to several workspaces
+    reports the same series in each, so keep the max per metric rather than summing."""
+    name = str(row.get("MetricName") or "")
+    if name not in _METRIC_NAME_TO_KEY:
+        return
+    rid = str(row.get("ResourceId") or "").strip().lower()
+    try:
+        val = float(row.get("Total") or 0)
+    except (TypeError, ValueError):
+        return
+    per_metric = metrics_by_resource.setdefault(rid, {})
+    per_metric[name] = max(per_metric.get(name, 0.0), val)
+
+
+def _finalize_metrics(metrics_by_resource: dict[str, dict[str, float]]) -> dict[str, Any]:
+    """Collapse aliases per resource (max), then total across resources (sum)."""
+    by_resource: dict[str, dict[str, float]] = {}
+    totals: dict[str, float] = {key: 0.0 for key in AOAI_METRIC_ALIASES}
+    for rid, per_metric in metrics_by_resource.items():
+        canon: dict[str, float] = {}
+        for key, aliases in AOAI_METRIC_ALIASES.items():
+            vals = [per_metric[a] for a in aliases if a in per_metric]
+            if vals:
+                canon[key] = max(vals)
+                totals[key] += canon[key]
+        if canon:
+            by_resource[rid] = {k: (round(v, 4) if k == "estimated_cost" else int(v)) for k, v in canon.items()}
+    out: dict[str, Any] = {k: (round(v, 4) if k == "estimated_cost" else int(v)) for k, v in totals.items()}
+    out["by_resource"] = by_resource
+    out["window_hours"] = AOAI_METRICS_WINDOW_HOURS
+    return out
+
+
 def mine_application_logs(
     cfg: ConnectorConfig,
     workspace_ids: list[str],
@@ -229,14 +295,7 @@ def mine_application_logs(
     )
 
     aoai_diag_summary: list[dict[str, Any]] = []
-    aoai_metrics: dict[str, Any] = {
-        "prompt_tokens": 0,
-        "completion_tokens": 0,
-        "total_calls": 0,
-        "successful_calls": 0,
-        "token_transactions": 0,
-        "by_resource": {},
-    }
+    metrics_by_resource: dict[str, dict[str, float]] = {}
     traces_by_workload: dict[str, list[TraceExecution]] = {}
     shadow_http_hits: dict[str, list[dict[str, Any]]] = {}
     console_ai_hits: dict[str, list[dict[str, Any]]] = {}
@@ -271,47 +330,17 @@ def mine_application_logs(
             )
         )
 
-        metrics_kql = """
-        AzureMetrics
-        | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
-        | where MetricName in ("ProcessedPromptTokens", "GeneratedCompletionTokens", "TotalCalls", "SuccessfulCalls", "TokenTransaction")
-        | extend ResourceId = tolower(tostring(_ResourceId))
-        | summarize Total = sum(Total) by MetricName, ResourceId
-        """
-        metric_key_map = {
-            "ProcessedPromptTokens": "prompt_tokens",
-            "GeneratedCompletionTokens": "completion_tokens",
-            "TotalCalls": "total_calls",
-            "SuccessfulCalls": "successful_calls",
-            "TokenTransaction": "token_transactions",
-        }
         for m in execute_kql_with_telemetry(
             run_kql,
             client,
             ws_id,
-            metrics_kql,
+            AOAI_METRICS_KQL,
             telemetry_out=telemetry_out,
             stage="app_logs",
             collector="aoai_metrics",
             table_name="AzureMetrics",
         ):
-            val = int(m.get("Total") or 0)
-            rid = str(m.get("ResourceId") or "").strip().lower()
-            metric_key = metric_key_map.get(str(m.get("MetricName") or ""))
-            if metric_key:
-                aoai_metrics[metric_key] += val
-                if rid:
-                    entry = aoai_metrics["by_resource"].setdefault(
-                        rid,
-                        {
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "total_calls": 0,
-                            "successful_calls": 0,
-                            "token_transactions": 0,
-                        },
-                    )
-                    entry[metric_key] += val
+            _merge_metric_row(metrics_by_resource, m)
 
         # 2. OTel GenAI spans from workspace-based App Insights (`AppDependencies` + `AppRequests`)
         otel_kql = f"""
@@ -630,6 +659,7 @@ def mine_application_logs(
                 }
             )
 
+    aoai_metrics = _finalize_metrics(metrics_by_resource)
     return {
         "aoai_diag_summary": aoai_diag_summary,
         "aoai_metrics": aoai_metrics,

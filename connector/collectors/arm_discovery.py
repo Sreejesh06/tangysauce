@@ -1332,6 +1332,35 @@ _COST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _COST_CACHE_TTL_SECONDS = 900.0
 
 
+def apply_cost_metric_fallback(arm_data: dict[str, Any], app_logs: dict[str, Any]) -> None:
+    """When Cost Management is degraded (e.g. HTTP 429), attach the Reader-visible
+    FoundryModelEstimatedCost metric total from Stage 2 as the spend estimate."""
+    cost = arm_data.get("cost_management")
+    if not isinstance(cost, dict) or cost.get("status") != "degraded":
+        return
+    metrics = (app_logs or {}).get("aoai_metrics") or {}
+    cost["fallback_estimated_ai_spend"] = float(metrics.get("estimated_cost") or 0.0)
+    cost["fallback_window_hours"] = int(metrics.get("window_hours") or 24)
+    cost["fallback_by_resource"] = {
+        rid: vals.get("estimated_cost")
+        for rid, vals in (metrics.get("by_resource") or {}).items()
+        if vals.get("estimated_cost")
+    }
+
+
+def _retry_after_seconds(exc: Exception) -> int | None:
+    headers = getattr(getattr(exc, "response", None), "headers", None) or getattr(exc, "headers", None) or {}
+    for key in ("Retry-After", "x-ms-ratelimit-microsoft.costmanagement-entity-retry-after",
+                "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after"):
+        val = headers.get(key) if hasattr(headers, "get") else None
+        if val:
+            try:
+                return int(float(val))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
 def _collect_cost_management_ai_spend(
     arm_token: str | None,
     subscription_id: str,
@@ -1474,13 +1503,18 @@ def _collect_cost_management_ai_spend(
                 start_ts=t0,
                 note="rate_limited: Azure Cost Management API throttled (HTTP 429); retries after cooldown",
             )
+            # Degraded, not failed: the scan continues and spend falls back to the
+            # Reader-visible FoundryModelEstimatedCost metric (aoai_metrics.estimated_cost).
             return {
-                "status": "rate_limited",
+                "status": "degraded",
+                "reason": "rate_limited_429",
+                "retry_after_seconds": _retry_after_seconds(exc),
+                "fallback": "azure_monitor_metric:FoundryModelEstimatedCost",
                 "currency": "USD",
                 "total_ai_spend_30d": 0.0,
                 "total_subscription_spend_30d": 0.0,
                 "by_service": [],
-                "note": "Azure Cost Management API throttled (HTTP 429); cached/retried automatically on next scan window.",
+                "note": "Azure Cost Management API throttled (HTTP 429); using FoundryModelEstimatedCost metric until the next scan window.",
             }
         if exc.status_code in (401, 403):
             _record_telemetry(

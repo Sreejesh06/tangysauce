@@ -29,7 +29,7 @@ from analyzer.policy_engine import PolicyMode, evaluate_runtime_policies
 from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
-from collectors.arm_discovery import discover_control_plane
+from collectors.arm_discovery import apply_cost_metric_fallback, discover_control_plane
 from collectors.network_flow_miner import mine_network_flows
 from collectors.repo_scanner import scan_repository_ai_inventory
 from config import ConnectorConfig, DEFAULT_DATA_DIR, GCPConfig, ROOT_DIR, is_gcp_configured
@@ -213,6 +213,7 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
             app_logs = mine_application_logs(cfg, ws_ids, telemetry_out=collector_telemetry)
         else:
             app_logs = mine_application_logs(cfg, ws_ids)
+        apply_cost_metric_fallback(arm_data, app_logs)
         if "telemetry_out" in inspect.signature(mine_network_flows).parameters:
             net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts, telemetry_out=collector_telemetry)
         else:

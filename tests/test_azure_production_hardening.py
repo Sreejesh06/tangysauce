@@ -459,7 +459,7 @@ def test_kql_table_not_present_classification_and_azure_metrics_expansion(monkey
                 cols = ["MetricName", "ResourceId", "Total"]
                 rows = [
                     ["ProcessedPromptTokens", "/subscriptions/s/accounts/aoai1", 1000],
-                    ["GeneratedCompletionTokens", "/subscriptions/s/accounts/aoai1", 250],
+                    ["GeneratedTokens", "/subscriptions/s/accounts/aoai1", 250],
                     ["TotalCalls", "/subscriptions/s/accounts/aoai1", 42],
                     ["SuccessfulCalls", "/subscriptions/s/accounts/aoai1", 40],
                     ["TokenTransaction", "/subscriptions/s/accounts/aoai1", 1250],

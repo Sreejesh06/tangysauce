@@ -165,7 +165,7 @@ def test_cost_management_403_and_429_graceful_without_error(monkeypatch):
 
     monkeypatch.setattr(arm_discovery, "arm_post_json", _throttle)
     cost_429 = arm_discovery._collect_cost_management_ai_spend("tok", "sub-429", errors, telemetry)
-    assert cost_429["status"] == "rate_limited"
+    assert cost_429["status"] == "degraded" and cost_429["reason"] == "rate_limited_429"
     assert errors == []
     assert any(t["collector"] == "cost_management" and t["status"] == "skipped" for t in telemetry)
 
