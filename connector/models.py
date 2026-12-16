@@ -122,7 +122,7 @@ class DiscoveredWorkload(BaseModel):
     resource_type: str
     location: str
     workload_kind: str  # NATIVE_MODEL_SERVICE | NON_AGENT_LLM_APP | SINGLE_AGENT | MULTI_AGENT_SYSTEM | STEALTH_SHADOW_LLM
-    cloud: str = "azure"
+    cloud: str = "azure"  # azure | aws | gcp
     is_agent: bool = False
     is_multi_agent: bool = False
     is_native_azure_ai: bool = False
@@ -146,7 +146,6 @@ class DiscoveredWorkload(BaseModel):
     risk_level: str = "SAFE"  # SAFE | GUARDED | HIGH | CRITICAL
     findings: list[BenchmarkFinding] = Field(default_factory=list)
     # Governance context (populated by `analyzer.correlator.apply_governance_context`)
-    cloud: str = "azure"  # azure | gcp
     service_kind: str = ""  # e.g. OpenAI, AIServices, FoundryProject, ContainerApp, APIM
     tags: dict[str, str] = Field(default_factory=dict)
     missing_governance_tags: list[str] = Field(default_factory=list)  # subset of owner | agent | repo
