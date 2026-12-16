@@ -496,4 +496,67 @@ Verified live via `.venv/bin/python scripts/verify_azure_realtime.py --canary` (
 | **Opt-In Entra Graph, ACR SBOM & AKS GPU** | `R036`, `R116`, `R118`, `R137` | `connector/collectors/azure_optional.py` (`CONNECTOR_ENABLE_GRAPH_IDENTITY`, `CONNECTOR_ENABLE_ACR_SBOM`, `CONNECTOR_ENABLE_AKS_K8S`) | Cleanly `disabled_by_default` under pure `Reader` (zero errors); unit-tested for full collection & `rbac_required` states |
 | **Deployable Control & CI Gate Packs** | `R025–R029` (`Control`) | `infra/opa/azure_ai_guardrails.rego`, `infra/control/azure_ai_policies.bicep` (deployed live in `Audit` mode as `aispm-ai-policies-audit`), `infra/control/quarantine_function/function_app.py` (dry-run by default) | **`aispm-ai-policies-audit` deployed live (`Succeeded`)**, producing **`25` evaluated Azure Policy states** in `PolicyInsights` |
 
+---
+
+## (f) Expanded Reader Surfaces, Policy/Cost Correlation & Live Wave 2 Verification
+
+### 1. Six Expanded ARM Types & Reader Endpoints
+
+| ARM Type | Collector List & Target Posture | Extracted Fields / Enrichment | Boundary Note |
+| :--- | :--- | :--- | :--- |
+| `microsoft.purview/accounts` | `purview_accounts` -> `DataAndSecretsPosture` | `public_network_access`, `endpoints`, `diagnostic_settings_enabled`, `tags`, `note` | **DSPM for AI data-plane** requires `Purview Data Reader` (above `Reader`) |
+| `microsoft.botservice/botservices` | `bot_services` -> `GatewayAndRegistryPosture` (+ `SINGLE_AGENT`, `asset_type="bot_service"`) | `endpoint`, `msa_app_id`, `msa_app_type`, `disable_local_auth`, `public_network_access`, `app_insights_key_configured` (bool), `channels` via `GET {rid}/channels?api-version=2022-09-15` | 403/404 isolated cleanly in `bot_service_channels` |
+| `microsoft.logic/workflows` | `logic_apps` -> `GatewayAndRegistryPosture` (+ `SINGLE_AGENT`, `asset_type="workflow_agent"` when `references_ai=True`) | `state`, `access_endpoint`, recursive read-only scan (`_scan_logic_app_ai_refs`) of `properties.definition` & `properties.parameters` for `openai.azure.com`, `services.ai.azure.com`, `cognitiveservices.azure.com`, external AI domains, and `mcp` | Never reads secret values |
+| `microsoft.databricks/workspaces` | `databricks_workspaces` -> `DataAndSecretsPosture` (+ `NATIVE_MODEL_SERVICE`) | `workspace_url`, `public_network_access`, `enable_no_public_ip`, `required_nsg_rules`, `managed_resource_group_id`, `sku`, `diagnostic_settings_enabled` | Control-plane only |
+| `microsoft.synapse/workspaces` | `synapse_workspaces` -> `DataAndSecretsPosture` (+ `NATIVE_MODEL_SERVICE`) | `connectivity_endpoints`, `managed_virtual_network`, `public_network_access`, `roles`, `diagnostic_settings_enabled` | Control-plane only |
+| `microsoft.containerinstance/containergroups` | `container_instances` -> `GatewayAndRegistryPosture` & injected into `compute_apps` | `container_images`, `env_var_names` (`SECRET_ENV_NAME_PATTERN` / `AI_ENV_HINT_PATTERN`), `ip_type`, `ip_address`, `subnet_ids` | Never reads secret values |
+
+### 2. APIM AI-Gateway Policies, Defender/Sentinel Join, Cost Attribution & AML Promotion
+
+- **APIM AI-Gateway Policy Parser (`_enrich_apim_gateways` + `R16-APIM-AI-POLICY-GAP`):**
+  - Queries `GET {rid}/policies/policy?api-version=2024-05-01&format=rawxml` and per-API `GET {rid}/apis/{api_name}/policies/policy?api-version=2024-05-01&format=rawxml` (`404` treated as no policy at that scope, zero `collector_errors`).
+  - Razor-tolerant `_parse_apim_policy_xml()` strips `@(...)` expressions and detects `token_limit_enabled` (`azure-openai-token-limit` / `llm-token-limit`), `content_safety_enabled` (`azure-openai-content-safety` / `llm-content-safety`), `emit_token_metric_enabled`, `semantic_cache_enabled`, `rate_limit_enabled`, `jwt_auth_enabled`, and `managed_identity_backend_enabled` without storing headers or keys.
+  - Exposes `global_policy`, per-API `policy`, `ai_gateway_controls`, and `unprotected_ai_apis`; missing token-limit/content-safety policies on AI APIs trigger `R16-APIM-AI-POLICY-GAP` (`VERIFIED_MISCONFIG`, `MEDIUM`) and attach to `CommonAssetRecord.guardrails_attached`.
+- **Defender Alerts & Sentinel Incidents Asset Join (`R17-ACTIVE-DEFENDER-ALERT`):**
+  - Merges ARM `Microsoft.Security/alerts` (`2022-01-01`), `SecurityAlert` KQL (`168h`, `ResourceId`/`_ResourceId`/`SystemAlertId`), and `SecurityIncident` KQL (`168h`, `AlertIds`) onto matching `DiscoveredWorkload`, `CommonAssetRecord`, and `AIPassport` (`security_alerts`, `sentinel_incidents`), triggering `R17-ACTIVE-DEFENDER-ALERT` (`OBSERVED_EVENT`, `CRITICAL`/`HIGH`).
+- **Cost Management 2-Dimension Per-Asset Attribution & Metric Fallback:**
+  - Queries `POST /subscriptions/<SUBSCRIPTION_ID>/providers/Microsoft.CostManagement/query?api-version=2023-11-01` grouped by `ResourceId` and `ServiceName` (`ActualCost`, 30d window, 15m TTL cache), populating `by_resource`, `by_asset`, `PostureSummary.cost_by_asset`, `PostureSummary.total_actual_cost_30d`, and `actual_cost_30d` / `cost_currency` / `cost_source` on `CommonAssetRecord` and `AIPassport`.
+  - When Cost Management throttles (`HTTP 429` -> `status="degraded"`), `apply_cost_metric_fallback()` derives per-resource `FoundryModelEstimatedCost` spend from Stage 2 `AzureMetrics` without double-counting sub-resources (`ML_MODEL`, `ML_TRAINING_JOB`, Foundry projects).
+- **AML First-Class Promotion & `R15` Fix:**
+  - `ml_models` emit `workload_kind="ML_MODEL"` (`asset_type="model"`), and `ml_jobs` emit `workload_kind="ML_TRAINING_JOB"` (`asset_type="training_job"`), exempted from `R9-DARK-AI-BLINDSPOT` and non-service KPI counts; `R15-AML-NO-DRIFT-MONITOR` evaluates once per AML workspace.
+- **Multi-Format & Remote Repo Scanner (`connector/collectors/repo_scanner.py`):**
+  - `parse_bicep_text`, `parse_arm_template_json`, `TERRAFORM_AZURE_TYPE_MAP` (`.tf` / `.tf.json`), `_scan_github_repos` (`CONNECTOR_GITHUB_REPOS`), and `_scan_azure_devops_repos` (`CONNECTOR_ADO_REPOS`, `api-version=7.1`) with a 15-minute TTL cache in `discover_remote_iac_declarations()`, merged into `discover_iac_declarations()` and logged as `repo_scanner` telemetry.
+
+### 3. Explicit `out_of_scope_above_reader` Boundaries (`GET /api/capabilities`)
+
+| Surface | Cloud | Required Permission | Reader Boundary |
+| :--- | :---: | :--- | :--- |
+| **Microsoft Copilot Studio, Power Platform, Power Automate & Agent 365** | `azure` | Power Platform / Microsoft 365 Admin API | Not exposed via Azure Resource Manager `Reader` (`DataActions: []`). |
+| **Microsoft Purview DSPM for AI Data-Plane** | `azure` | `Purview Data Reader` | ARM `Reader` discovers `Microsoft.Purview/accounts` control-plane posture only. |
+| **GKE Pod & In-Cluster Workload Inspection** | `gcp` | In-cluster Kubernetes RBAC (`pods`/`deployments` viewer) | Cloud Asset Inventory `Viewer` discovers GKE control-plane clusters only. |
+| **Gemini for Google Workspace** | `gcp` | Google Workspace Admin SDK | Not exposed via GCP Project or Organization `Viewer` IAM. |
+
+### 4. Wave 2 Live Verification Run (`29 / 29` Checks PASS)
+
+Executed live against `<RESOURCE_GROUP>` on `2026-12-16T15:38:56Z`:
+
+```bash
+CONNECTOR_GITHUB_REPOS=Tarunvoff/cloud-discovery .venv/bin/python scripts/verify_azure_realtime.py
+```
+
+- **Audit Logs (gitignored, zero secret leaks):**
+  - `logs/azure_realtime_verification_latest.json` (`225K`)
+  - `logs/azure_realtime_verification_20261216T153642Z.jsonl` (`58K`)
+- **Duration & Telemetry:** `133,954.91 ms` (`identity`: `1,380.19 ms`, `stage1_control_plane`: `71,285.23 ms`, `stage2_app_logs`: `31,655.60 ms`, `stage3_network_flows`: `29,425.08 ms`, `correlation`: `3.99 ms`, `posture_summary`: `172.26 ms`, `normalization`: `28.95 ms`), `33` `collector_telemetry` rows, `collector_errors = 0`, `telemetry_errors = 0`.
+- **KPIs:** `org_risk_score = 45`, `total_workloads = 15` (`native = 11`, `shadow = 5`, `agents = 3`, `multi_agent = 1`, `safe = 3`, `risky = 5`), `common_assets = 15`, `ai_passports = 15`, `total_tokens_24h = 24,081`, `external_egress_bytes_24h = 17,028`, `total_actual_cost_30d = 0.002 USD` (via `FoundryModelEstimatedCost` fallback across `2` assets after Cost Management `HTTP 429` throttle).
+- **Newly Verified Live Checks (alongside all `18` baseline checks):**
+  - `apim_policies_and_controls`: `apim_policies` `ok` (`gateways=1, checked=2`), `global_policy.present=true` (`forward-request`), `azure-openai-gateway` flagged in `unprotected_ai_apis` (`apis_with_policy_count=0`).
+  - `cost_management_per_asset`: `status=degraded` (`HTTP 429`), `by_asset=2` (`foundry-aispm-d0c1d4`: `0.0017 USD`, `aoai-aispm-d0c1d4`: `0.0003 USD`, `total_actual_cost_30d=0.002 USD`).
+  - `defender_and_sentinel_join`: `defender_pricings` `ok` (`18` plans, `AI=Standard`), `defender_alerts` `empty` (`0`), `SecurityAlert` `empty` (`0`), `SecurityIncident` `empty` (`0`); join plumbing verified across all `15` assets.
+  - `aml_model_first_class_promotion`: `aispm-risk-classifier` promoted (`workload_kind="ML_MODEL"`, `asset_type="model"`, `knowledge_sources=["srch-aispm-d0c1d4", "conn-mlw-search"]`, `R15` count `<= 1`).
+  - `expanded_arm_types_and_zero_errors`: All 6 expanded ARM types registered and queried (`0` deployed in `<RESOURCE_GROUP>`, `collector_errors=0`, `bot_service_channels` `skipped`).
+  - `repo_scanner_populated`: `repo_scanner` `ok` (`bicep=4`, `ai_sdks_detected=["google-genai", "langchain", "openai"]`; private `CONNECTOR_GITHUB_REPOS` cleanly skipped with HTTP 404 when `GITHUB_TOKEN` is unset).
+  - `capabilities_out_of_scope_boundaries`: `4` boundaries present on `build_capabilities_report()`.
+
+
 

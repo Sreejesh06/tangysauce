@@ -41,8 +41,9 @@ from collectors.network_flow_miner import mine_network_flows  # noqa: E402
 from collectors.repo_scanner import scan_repository_ai_inventory  # noqa: E402
 from config import ConnectorConfig, load_env  # noqa: E402
 from eventgrid_handler import EventGridEventStore  # noqa: E402
-from normalizer import build_passports, normalize_posture  # noqa: E402
+from normalizer import build_capabilities_report, build_passports, normalize_posture  # noqa: E402
 from redactor import sanitize_evidence_payload  # noqa: E402
+from registry import DISCOVERED_ARM_RESOURCE_TYPES  # noqa: E402
 
 
 def _utc_now_iso() -> str:
@@ -158,6 +159,7 @@ def _evaluate_coverage(
     assets: list[Any],
     passports: list[Any],
     telemetry: list[dict[str, Any]],
+    capabilities: Any = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Verify Reader-only posture, expected RG resource types, enrichments, and telemetry hygiene."""
     compute_apps = arm_data.get("compute_apps") or []
@@ -168,6 +170,37 @@ def _evaluate_coverage(
     kv_list = arm_data.get("key_vaults") or []
     nsg_list = arm_data.get("nsgs") or []
     ai_conns = arm_data.get("ai_connections") or []
+    apim_gws = getattr(summary.apim_and_acr_posture, "apim_gateways", []) or []
+    sec_ops = getattr(summary, "security_ops_posture", None)
+    cost_mgmt = getattr(sec_ops, "cost_management", {}) if sec_ops else {}
+    repo_scan = getattr(sec_ops, "repo_scan", {}) if sec_ops else {}
+
+    tel_by_collector: dict[str, list[dict[str, Any]]] = {}
+    for t in telemetry:
+        tel_by_collector.setdefault(str(t.get("collector") or ""), []).append(t)
+
+    ml_model_workloads = [w for w in summary.workloads if w.workload_kind == "ML_MODEL"]
+    ml_model_assets = [a for a in assets if a.asset_type == "model"]
+    r15_counts = [
+        sum(1 for f in w.findings if f.rule_id == "R15-AML-NO-DRIFT-MONITOR")
+        for w in summary.workloads
+    ]
+
+    expected_new_arm_types = (
+        "microsoft.purview/accounts",
+        "microsoft.botservice/botservices",
+        "microsoft.logic/workflows",
+        "microsoft.databricks/workspaces",
+        "microsoft.synapse/workspaces",
+        "microsoft.containerinstance/containergroups",
+    )
+    missing_new_types = [t for t in expected_new_arm_types if t not in DISCOVERED_ARM_RESOURCE_TYPES]
+
+    gh_env_set = bool(os.getenv("CONNECTOR_GITHUB_REPOS", "").strip())
+    gh_token_set = bool(os.getenv("GITHUB_TOKEN", "").strip())
+    gh_scanned = list(repo_scan.get("github_repos_scanned") or [])
+    out_of_scope = list(getattr(capabilities, "out_of_scope_above_reader", []) or [])
+    oos_surfaces = " | ".join(str(x.get("surface") or "") for x in out_of_scope).lower()
 
     checks: list[dict[str, Any]] = [
         {
@@ -389,6 +422,152 @@ def _evaluate_coverage(
             ),
             "samples": [a.name for a in assets[:8]],
         },
+        {
+            "check": "apim_policies_and_controls",
+            "expected": "apim_policies telemetry ran & gateways expose global_policy/ai_gateway_controls/per-API policy",
+            "actual": (
+                f"telemetry={[t.get('status') for t in tel_by_collector.get('apim_policies', [])]}, "
+                f"gateways={len(apim_gws)}, apis_with_policy_key={sum(1 for g in apim_gws for a in g.get('apis', []) if 'policy' in a)}"
+            ),
+            "passed": (
+                any(t.get("status") in ("ok", "empty") for t in tel_by_collector.get("apim_policies", []))
+                and len(apim_gws) >= 1
+                and all(
+                    isinstance(g.get("global_policy"), dict)
+                    and isinstance(g.get("ai_gateway_controls"), dict)
+                    and isinstance(g.get("unprotected_ai_apis"), list)
+                    and all("policy" in a for a in g.get("apis", []))
+                    for g in apim_gws
+                )
+            ),
+            "samples": [
+                {
+                    "name": g.get("name"),
+                    "ai_gateway_controls": g.get("ai_gateway_controls"),
+                    "unprotected_ai_apis": g.get("unprotected_ai_apis"),
+                }
+                for g in apim_gws[:3]
+            ],
+        },
+        {
+            "check": "cost_management_per_asset",
+            "expected": "cost_management ran cleanly with by_resource/by_asset or fallback schema",
+            "actual": (
+                f"status={cost_mgmt.get('status')}, by_service={len(cost_mgmt.get('by_service') or [])}, "
+                f"by_asset={len(summary.cost_by_asset or [])}, total_actual_cost_30d={summary.total_actual_cost_30d}"
+            ),
+            "passed": (
+                bool(tel_by_collector.get("cost_management"))
+                and all(t.get("status") != "error" for t in tel_by_collector.get("cost_management", []))
+                and cost_mgmt.get("status") in ("collected", "degraded", "empty", "unsupported_offer", "rbac_required", "disabled", "skipped")
+                and isinstance(summary.cost_by_asset, list)
+            ),
+            "samples": (summary.cost_by_asset or [])[:5],
+        },
+        {
+            "check": "defender_and_sentinel_join",
+            "expected": "defender_alerts / SecurityAlert / SecurityIncident ran cleanly and joined onto assets",
+            "actual": (
+                f"arm_alerts={len(arm_data.get('defender_alerts') or [])}, "
+                f"sec_ops_alerts={getattr(sec_ops, 'defender_alerts_count', 0)}, "
+                f"sentinel_incidents={getattr(sec_ops, 'sentinel_incidents_count', 0)}"
+            ),
+            "passed": (
+                all(
+                    bool(tel_by_collector.get(cname))
+                    and all(t.get("status") != "error" for t in tel_by_collector.get(cname, []))
+                    for cname in ("defender_alerts", "defender_security_alerts_kql", "sentinel_incidents_kql")
+                )
+                and sec_ops is not None
+                and all(isinstance(a.security_alerts, list) and isinstance(a.sentinel_incidents, list) for a in assets)
+            ),
+            "samples": [
+                t
+                for cname in ("defender_alerts", "defender_security_alerts_kql", "sentinel_incidents_kql")
+                for t in tel_by_collector.get(cname, [])
+            ],
+        },
+        {
+            "check": "aml_model_first_class_promotion",
+            "expected": "ML_MODEL workload + asset_type='model' (aispm-risk-classifier) and R15 max once per workload",
+            "actual": (
+                f"ml_models={len(ml_model_workloads)}, model_assets={len(ml_model_assets)}, "
+                f"max_r15_per_workload={max(r15_counts or [0])}"
+            ),
+            "passed": (
+                len(ml_model_workloads) >= 1
+                and len(ml_model_assets) >= 1
+                and max(r15_counts or [0]) <= 1
+                and any("aispm-risk-classifier" in w.name for w in ml_model_workloads)
+            ),
+            "samples": [{"id": a.asset_id, "name": a.name, "asset_type": a.asset_type} for a in ml_model_assets[:5]],
+        },
+        {
+            "check": "expanded_arm_types_and_zero_errors",
+            "expected": "All 6 expanded ARM types registered & queried with 0 collector_errors",
+            "actual": (
+                f"missing_types={len(missing_new_types)}, collector_errors={len(arm_data.get('collector_errors') or [])}, "
+                f"bot_tel={[t.get('status') for t in tel_by_collector.get('bot_service_channels', [])]}"
+            ),
+            "passed": (
+                not missing_new_types
+                and len(arm_data.get("collector_errors") or []) == 0
+                and bool(tel_by_collector.get("bot_service_channels"))
+                and hasattr(summary.data_and_secrets_posture, "purview_accounts")
+                and hasattr(summary.data_and_secrets_posture, "databricks_workspaces")
+                and hasattr(summary.data_and_secrets_posture, "synapse_workspaces")
+                and hasattr(summary.apim_and_acr_posture, "bot_services")
+                and hasattr(summary.apim_and_acr_posture, "logic_apps")
+                and hasattr(summary.apim_and_acr_posture, "container_instances")
+            ),
+            "samples": list(expected_new_arm_types),
+        },
+        {
+            "check": "repo_scanner_populated",
+            "expected": "repo_scanner telemetry ok, bicep_files_count > 0, github_repos_scanned >= 1 when authenticated",
+            "actual": (
+                f"status={repo_scan.get('status')}, bicep={repo_scan.get('bicep_files_count', 0)}, "
+                f"tf={repo_scan.get('terraform_files_count', 0)}, "
+                f"gh_repos={len(gh_scanned)}"
+                + (" (GITHUB_TOKEN unset; private repo skipped cleanly)" if (gh_env_set and not gh_token_set and not gh_scanned) else "")
+                + f", ado_repos={len(repo_scan.get('ado_repos_scanned') or [])}"
+            ),
+            "passed": (
+                any(t.get("status") == "ok" for t in tel_by_collector.get("repo_scanner", []))
+                and repo_scan.get("status") == "scanned"
+                and int(repo_scan.get("bicep_files_count") or 0) > 0
+                and (not (gh_env_set and gh_token_set) or len(gh_scanned) >= 1)
+            ),
+            "samples": [
+                {
+                    "repo": r.get("repo"),
+                    "files_scanned": r.get("files_scanned"),
+                    "ai_sdks": r.get("ai_sdks"),
+                    "bicep_resources": len(r.get("bicep_resources") or []),
+                    "terraform_resources": len(r.get("terraform_resources") or []),
+                }
+                for r in gh_scanned[:3]
+            ]
+            or [
+                {
+                    "local_bicep_files": repo_scan.get("bicep_files_count", 0),
+                    "local_ai_sdks": repo_scan.get("ai_sdks_detected", []),
+                    "github_repos_configured": gh_env_set,
+                    "github_token_present": gh_token_set,
+                }
+            ],
+        },
+        {
+            "check": "capabilities_out_of_scope_boundaries",
+            "expected": "out_of_scope_above_reader documents Copilot Studio/Power Platform & Purview DSPM boundaries",
+            "actual": f"count={len(out_of_scope)}",
+            "passed": (
+                len(out_of_scope) >= 4
+                and "copilot studio" in oos_surfaces
+                and "purview" in oos_surfaces
+            ),
+            "samples": out_of_scope,
+        },
     ]
 
     all_passed = all(bool(c["passed"]) for c in checks)
@@ -546,11 +725,39 @@ def run_verification(
     corr_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t0 = time.perf_counter()
+    repo_t0 = time.perf_counter()
     repo_scan_data = scan_repository_ai_inventory()
-    try:
-        eg_events = EventGridEventStore().list_recent(limit=50)
-    except Exception:
+    collector_telemetry.append(
+        {
+            "stage": "repo_scan",
+            "collector": "repo_scanner",
+            "api_or_table": "local+github+ado",
+            "api_version": "v1",
+            "status": "ok" if repo_scan_data.get("status") == "scanned" else "empty",
+            "duration_ms": round(max(0.0, (time.perf_counter() - repo_t0) * 1000.0), 2),
+            "row_count": (
+                len(repo_scan_data.get("ai_sdks_detected") or [])
+                + len(repo_scan_data.get("github_repos_scanned") or [])
+                + len(repo_scan_data.get("ado_repos_scanned") or [])
+            ),
+            "note": (
+                f"bicep={repo_scan_data.get('bicep_files_count', 0)}, "
+                f"tf={repo_scan_data.get('terraform_files_count', 0)}, "
+                f"gh={len(repo_scan_data.get('github_repos_scanned') or [])}, "
+                f"ado={len(repo_scan_data.get('ado_repos_scanned') or [])}"
+            ),
+        }
+    )
+    jsonl_events.append({"event_type": "collector_telemetry", "timestamp": _utc_now_iso(), "data": collector_telemetry[-1]})
+    db_url = os.getenv("CONNECTOR_DATABASE_URL", "").strip() or os.getenv("DATABASE_URL", "").strip()
+    is_pg = db_url.startswith(("postgres://", "postgresql://"))
+    if is_pg:
         eg_events = []
+    else:
+        try:
+            eg_events = EventGridEventStore().list_recent(limit=50)
+        except Exception:
+            eg_events = []
     summary = build_posture_summary(
         cfg,
         identity,
@@ -567,6 +774,11 @@ def run_verification(
     t0 = time.perf_counter()
     assets = normalize_posture(summary, arm_data=arm_data)
     passports = build_passports(summary, assets)
+    capabilities = build_capabilities_report(
+        summary,
+        arm_data=arm_data,
+        storage_backend="postgresql" if is_pg else "sqlite",
+    )
     norm_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     jsonl_events.append(
@@ -586,11 +798,20 @@ def run_verification(
     )
 
     # 6. Coverage Verification
-    all_passed, checks = _evaluate_coverage(identity, arm_data, summary, assets, passports, collector_telemetry)
+    all_passed, checks = _evaluate_coverage(
+        identity,
+        arm_data,
+        summary,
+        assets,
+        passports,
+        collector_telemetry,
+        capabilities=capabilities,
+    )
     for chk in checks:
         jsonl_events.append({"event_type": "coverage_check", "timestamp": _utc_now_iso(), "data": chk})
 
     sample_assets = [a.model_dump() for a in assets[:6]]
+    ml_model_samples = [a.model_dump() for a in assets if a.asset_type == "model"][:3]
     sample_passports = [p.model_dump() for p in passports[:6]]
     for sa in sample_assets:
         jsonl_events.append({"event_type": "common_asset_sample", "timestamp": _utc_now_iso(), "data": sa})
@@ -642,13 +863,19 @@ def run_verification(
         "foundry_posture": summary.foundry_posture.model_dump(),
         "aml_posture": summary.aml_posture.model_dump(),
         "cognitive_services_posture": summary.cognitive_services_posture.model_dump(),
+        "security_ops_posture": summary.security_ops_posture.model_dump(),
+        "cost_by_asset": list(summary.cost_by_asset or []),
+        "total_actual_cost_30d": summary.total_actual_cost_30d,
+        "out_of_scope_above_reader": list(capabilities.out_of_scope_above_reader or []),
         "policy_compliance": summary.policy_compliance.model_dump(),
         "normalization_summary": {
             "common_assets_count": len(assets),
             "ai_passports_count": len(passports),
             "assets_with_knowledge_sources": sum(1 for a in assets if a.knowledge_sources),
             "assets_with_mcp_servers": sum(1 for a in assets if a.mcp_servers),
+            "ml_model_assets_count": sum(1 for a in assets if a.asset_type == "model"),
             "sample_common_assets": sample_assets,
+            "sample_ml_model_assets": ml_model_samples,
             "sample_ai_passports": sample_passports,
         },
         "audit_files": {

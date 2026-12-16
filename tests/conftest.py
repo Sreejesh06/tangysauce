@@ -44,6 +44,12 @@ def isolate_workspace_dotenv(tmp_path, monkeypatch):
         "CONNECTOR_CLIENT_SECRET_EXPIRES",
         "DATABASE_URL",
         "CONNECTOR_DATABASE_URL",
+        "CONNECTOR_GITHUB_REPOS",
+        "GITHUB_TOKEN",
+        "CONNECTOR_ADO_REPOS",
+        "ADO_PAT",
+        "ADO_BEARER_TOKEN",
+        "GCP_BILLING_BQ_TABLE",
     ):
         monkeypatch.delenv(var, raising=False)
 

@@ -453,6 +453,36 @@ def test_discover_gcp_isolates_failing_collectors(monkeypatch):
     )
     monkeypatch.setattr(
         gcp_pkg,
+        "collect_artifact_analysis",
+        lambda _cfg, _tok, **_kw: {
+            "status": "empty",
+            "occurrences_count": 0,
+            "vulnerable_images_count": 0,
+            "critical_total": 0,
+            "high_total": 0,
+            "images": {},
+            "vulnerable_images": [],
+            "note": "empty",
+            "collector_errors": [],
+        },
+    )
+    monkeypatch.setattr(
+        gcp_pkg,
+        "collect_gcp_billing",
+        lambda _cfg, _tok: {
+            "status": "billing_info_only",
+            "projects": [],
+            "bq_export_status": "not_configured",
+            "currency": "USD",
+            "total_cost_30d": None,
+            "by_service": [],
+            "by_resource": {},
+            "note": "ok",
+            "collector_errors": [],
+        },
+    )
+    monkeypatch.setattr(
+        gcp_pkg,
         "collect_serverless",
         lambda _cfg, _tok, **_kw: {
             "cloud_run_services": [],
@@ -482,6 +512,9 @@ def test_discover_gcp_isolates_failing_collectors(monkeypatch):
     assert result["cloud"] == "gcp"
     assert result["vertex"]["models"] == [{"name": "m1"}]
     assert result["org_policies"]["status"] == "unavailable"
+    assert result["gke_clusters"] == []
+    assert result["artifact_analysis"]["status"] == "empty"
+    assert result["billing"]["status"] == "billing_info_only"
     assert any(err["collector"] == "gcp.asset_inventory" for err in result["collector_errors"])
 
 
@@ -495,4 +528,7 @@ def test_discover_gcp_handles_auth_failure_cleanly(monkeypatch):
     assert result["cloud"] == "gcp"
     assert result["auth"]["is_least_privilege_reader"] is False
     assert result["scc_status"]["status"] == "not_accessible"
+    assert result["gke_clusters"] == []
+    assert result["artifact_analysis"]["status"] == "rbac_or_api_required"
+    assert result["billing"]["status"] == "rbac_or_api_required"
     assert any(err["collector"] == "gcp.auth" for err in result["collector_errors"])
