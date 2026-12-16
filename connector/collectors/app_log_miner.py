@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextvars
 import json
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -22,6 +23,7 @@ from azure.core.exceptions import HttpResponseError
 from azure.mgmt.monitor import MonitorManagementClient
 from azure.monitor.query import LogsQueryClient, LogsQueryStatus
 
+from collectors.telemetry import record_telemetry
 from config import ConnectorConfig
 from models import AgentSpanNode, TraceExecution
 from registry import (
@@ -199,6 +201,34 @@ _METRIC_NAME_TO_KEY: dict[str, str] = {
     alias: key for key, aliases in AOAI_METRIC_ALIASES.items() for alias in aliases
 }
 AOAI_METRICS_WINDOW_HOURS = 24
+LOG_ANALYTICS_API = "azure-monitor-query LogsQueryClient"
+
+SECURITY_ALERTS_KQL = """
+SecurityAlert
+| where TimeGenerated > ago(168h)
+| summarize arg_max(TimeGenerated, *) by SystemAlertId
+| project TimeGenerated, AlertName, AlertType, AlertSeverity, Status, ProductName, CompromisedEntity, Tactics, ResourceId
+| order by TimeGenerated desc
+| take 200
+"""
+
+SENTINEL_INCIDENTS_KQL = """
+SecurityIncident
+| where TimeGenerated > ago(168h)
+| summarize arg_max(TimeGenerated, *) by IncidentNumber
+| project TimeGenerated, IncidentNumber, Title, Severity, Status, Classification, Owner = tostring(Owner.assignedTo)
+| order by TimeGenerated desc
+| take 200
+"""
+
+STORAGE_BLOB_KQL = """
+StorageBlobLogs
+| where TimeGenerated > ago(24h)
+| summarize Calls = count(), BytesRead = sum(tolong(ResponseBodySize)), BytesWritten = sum(tolong(RequestBodySize)), LastSeen = max(TimeGenerated)
+    by AccountName, OperationName, AuthenticationType, CallerIpAddress, RequesterObjectId = tostring(column_ifexists("RequesterObjectId", ""))
+| order by Calls desc
+| take 200
+"""
 AOAI_METRICS_KQL = f"""
 AzureMetrics
 | where TimeGenerated > ago({AOAI_METRICS_WINDOW_HOURS}h)
@@ -245,7 +275,12 @@ def _finalize_metrics(metrics_by_resource: dict[str, dict[str, float]]) -> dict[
     return out
 
 
-def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dict[str, Any]:
+def mine_application_logs(
+    cfg: ConnectorConfig,
+    workspace_ids: list[str],
+    *,
+    telemetry_out: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Query Log Analytics workspaces for Azure OpenAI diagnostics, OTel GenAI spans, and console AI hits."""
     cred = cfg.build_credential()
     client = LogsQueryClient(cred)
@@ -262,8 +297,30 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
     console_ai_hits: dict[str, list[dict[str, Any]]] = {}
     activity_by_resource: dict[str, dict[str, Any]] = {}
     apim_llm_summary: list[dict[str, Any]] = []
+    security_alerts_kql: list[dict[str, Any]] = []
+    sentinel_incidents_kql: list[dict[str, Any]] = []
+    storage_blob_access: list[dict[str, Any]] = []
     permission_warnings: list[str] = []
     ctx_token = _PERMISSION_WARNINGS_CTX.set(permission_warnings)
+
+    def _q(ws_id: str, kql: str, collector: str, table: str, hours: int = 24) -> list[dict[str, Any]]:
+        """run_kql + one telemetry row per (workspace, query)."""
+        t0 = time.perf_counter()
+        warn_before = len(permission_warnings)
+        rows = run_kql(client, ws_id, kql, hours=hours) if hours != 24 else run_kql(client, ws_id, kql)
+        denied = len(permission_warnings) > warn_before
+        record_telemetry(
+            telemetry_out,
+            stage="app_logs",
+            collector=collector,
+            api_or_table=table,
+            api_version=LOG_ANALYTICS_API,
+            status="skipped" if denied else ("ok" if rows else "empty"),
+            start_ts=t0,
+            row_count=len(rows),
+            note=f"workspace={ws_id[:8]}... window={hours}h" + (" permission denied" if denied else ""),
+        )
+        return rows
     try:
         scope_mode = (getattr(cfg, "scope_mode", "rg") or "rg").lower()
         target_subs = (
@@ -292,9 +349,9 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             | summarize Calls = count(), Errors = countif(toint(ResultSignature) >= 400) by OperationName, Category, _ResourceId
             | take 25
             """
-            aoai_diag_summary.extend(run_kql(client, ws_id, aoai_diag_kql))
+            aoai_diag_summary.extend(_q(ws_id, aoai_diag_kql, "aoai_diagnostics", "AzureDiagnostics"))
 
-            for m in run_kql(client, ws_id, AOAI_METRICS_KQL):
+            for m in _q(ws_id, AOAI_METRICS_KQL, "aoai_metrics", "AzureMetrics"):
                 _merge_metric_row(metrics_by_resource, m)
 
             # 2. OTel GenAI spans from workspace-based App Insights (`AppDependencies` + `AppRequests`)
@@ -328,7 +385,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             | order by TimeGenerated asc
             | take 500
             """
-            span_rows = run_kql(client, ws_id, otel_kql)
+            span_rows = _q(ws_id, otel_kql, "otel_genai_spans", "AppDependencies+AppRequests")
 
             grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for row in span_rows:
@@ -445,7 +502,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             | order by TimeGenerated desc
             | take 200
             """
-            for row in run_kql(client, ws_id, ca_logs_kql):
+            for row in _q(ws_id, ca_logs_kql, "containerapp_console", "ContainerAppConsoleLogs_CL"):
                 app = str(row.get("AppName") or "").strip()
                 line = str(row.get("LogLine") or "")
                 if not app:
@@ -466,7 +523,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             | order by TimeGenerated desc
             | take 100
             """
-            for row in run_kql(client, ws_id, web_logs_kql):
+            for row in _q(ws_id, web_logs_kql, "appservice_console", "AppServiceConsoleLogs"):
                 rid = str(row.get("ResourceId") or "")
                 app = rid.rsplit("/", 1)[-1] if rid else "app-contract-shadow"
                 line = str(row.get("Line") or "")
@@ -484,7 +541,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             | order by TimeGenerated desc
             | take 100
             """
-            for row in run_kql(client, ws_id, func_logs_kql):
+            for row in _q(ws_id, func_logs_kql, "function_logs", "FunctionAppLogs"):
                 rid = str(row.get("ResourceId") or "")
                 app = str(row.get("AppName") or "").strip() or (rid.rsplit("/", 1)[-1] if rid else str(row.get("FunctionName") or ""))
                 line = str(row.get("Line") or "")
@@ -499,7 +556,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             | summarize Calls = count(), PromptTokens = sum(toint(column_ifexists("PromptTokens", 0))), CompletionTokens = sum(toint(column_ifexists("CompletionTokens", 0))) by DeploymentName = tostring(column_ifexists("DeploymentName", "")), ModelName = tostring(column_ifexists("ModelName", "")), ResourceId = tolower(tostring(_ResourceId))
             | take 100
             """
-            apim_llm_summary.extend(run_kql(client, ws_id, apim_llm_kql))
+            apim_llm_summary.extend(_q(ws_id, apim_llm_kql, "apim_llm_logs", "ApiManagementGatewayLlmLog"))
 
             # 4. Control-plane activity audit (`AzureActivity`, 7-day lookback)
             activity_kql = """
@@ -513,7 +570,7 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
             | summarize LastEvent = max(TimeGenerated), Caller = take_any(Caller), Operations = make_set(OpVal, 10) by ResourceId
             | take 500
             """
-            for row in run_kql(client, ws_id, activity_kql, hours=168):
+            for row in _q(ws_id, activity_kql, "azure_activity_kql", "AzureActivity", hours=168):
                 rid = str(row.get("ResourceId") or "").strip().lower()
                 if not rid:
                     continue
@@ -532,6 +589,54 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
                     ops = [str(raw_ops)] if raw_ops else []
 
                 _merge_activity_entry(activity_by_resource, rid, last_event, caller, ops)
+
+            # 5. Defender for Cloud alerts exported to the workspace (incl. Defender for AI)
+            for row in _q(ws_id, SECURITY_ALERTS_KQL, "security_alerts_kql", "SecurityAlert", hours=168):
+                security_alerts_kql.append(
+                    {
+                        "time_generated_utc": str(row.get("TimeGenerated") or ""),
+                        "alert_display_name": str(row.get("AlertName") or ""),
+                        "alert_type": str(row.get("AlertType") or ""),
+                        "severity": str(row.get("AlertSeverity") or ""),
+                        "status": str(row.get("Status") or ""),
+                        "product_name": str(row.get("ProductName") or ""),
+                        "compromised_entity": str(row.get("CompromisedEntity") or ""),
+                        "resource_id": str(row.get("ResourceId") or "").lower(),
+                        "intent": str(row.get("Tactics") or ""),
+                        "source": "law_security_alert",
+                    }
+                )
+
+            # 6. Microsoft Sentinel incidents (latest state per incident)
+            for row in _q(ws_id, SENTINEL_INCIDENTS_KQL, "sentinel_incidents_kql", "SecurityIncident", hours=168):
+                sentinel_incidents_kql.append(
+                    {
+                        "time_generated_utc": str(row.get("TimeGenerated") or ""),
+                        "incident_number": str(row.get("IncidentNumber") or ""),
+                        "title": str(row.get("Title") or ""),
+                        "severity": str(row.get("Severity") or ""),
+                        "status": str(row.get("Status") or ""),
+                        "classification": str(row.get("Classification") or ""),
+                        "owner": str(row.get("Owner") or ""),
+                        "source": "law_sentinel_incident",
+                    }
+                )
+
+            # 7. Storage data-plane access (who reads/writes RAG / training data, and how)
+            for row in _q(ws_id, STORAGE_BLOB_KQL, "storage_blob_access_kql", "StorageBlobLogs"):
+                storage_blob_access.append(
+                    {
+                        "account_name": str(row.get("AccountName") or ""),
+                        "operation_name": str(row.get("OperationName") or ""),
+                        "authentication_type": str(row.get("AuthenticationType") or ""),
+                        "caller_ip": str(row.get("CallerIpAddress") or ""),
+                        "requester_object_id": str(row.get("RequesterObjectId") or ""),
+                        "calls": int(row.get("Calls") or 0),
+                        "bytes_read": int(row.get("BytesRead") or 0),
+                        "bytes_written": int(row.get("BytesWritten") or 0),
+                        "last_seen": str(row.get("LastSeen") or ""),
+                    }
+                )
     finally:
         _PERMISSION_WARNINGS_CTX.reset(ctx_token)
 
@@ -544,6 +649,9 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         "console_ai_hits": console_ai_hits,
         "activity_by_resource": activity_by_resource,
         "apim_llm_summary": apim_llm_summary,
+        "security_alerts_kql": security_alerts_kql,
+        "sentinel_incidents_kql": sentinel_incidents_kql,
+        "storage_blob_access": storage_blob_access,
     }
     if permission_warnings:
         result["permission_warnings"] = list(dict.fromkeys(permission_warnings))

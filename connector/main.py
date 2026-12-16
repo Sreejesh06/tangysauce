@@ -21,15 +21,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from aibom import build_cyclonedx_aibom
-from analyzer.benchmark_engine import build_posture_summary
-from analyzer.correlator import correlate_ai_inventory
 from analyzer.drift_tracker import compare_posture_snapshots
 from analyzer.policy_engine import PolicyMode, evaluate_runtime_policies
 from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
-from collectors.app_log_miner import mine_application_logs
-from collectors.arm_discovery import discover_control_plane
-from collectors.network_flow_miner import mine_network_flows
 from config import ConnectorConfig, ROOT_DIR
 from gcp_auth_verifier import verify_gcp_readonly_access
 from gcp_config import GCPConnectorConfig
@@ -42,7 +37,7 @@ from normalizer import (
     build_passports,
     normalize_posture,
 )
-from provider_contract import GCPProviderAdapter
+from provider_contract import AzureProviderAdapter, GCPProviderAdapter
 from registry import WORKLOAD_ENV_HINTS
 from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest
 
@@ -109,20 +104,13 @@ def _execute_live_scan_unlocked() -> PostureSummary:
         summary = adapter.build_summary(cfg, identity, correlated, arm_data=cp_data)
     else:
         cfg = ConnectorConfig.from_env()
-        identity = verify_reader_only_access(cfg)
-        arm_data = discover_control_plane(cfg)
+        adapter = AzureProviderAdapter()
+        identity = adapter.verify_identity(cfg)
+        arm_data, app_logs, net_flows = adapter.collect(cfg)
         _last_arm_data = arm_data
         _last_platform = "azure"
-        ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
-        aoai_hosts = [
-            acct.get("endpoint", "").replace("https://", "").rstrip("/")
-            for acct in arm_data.get("ai_accounts", [])
-        ]
-
-        app_logs = mine_application_logs(cfg, ws_ids)
-        net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
-        correlated = correlate_ai_inventory(arm_data, app_logs, net_flows)
-        summary = build_posture_summary(cfg, identity, correlated, arm_data=arm_data)
+        correlated = adapter.correlate(arm_data, app_logs, net_flows)
+        summary = adapter.build_summary(cfg, identity, correlated, arm_data=arm_data)
     _live_posture = summary
     get_history_store().record_scan(summary)
     _invalidate_normalized_cache()

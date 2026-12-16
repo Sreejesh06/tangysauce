@@ -129,7 +129,7 @@ def test_discovery_emits_log_analytics_workspace_with_customer_id(fake_azure_sdk
 def test_adapter_collect_passes_real_workspace_ids_to_log_stages(fake_azure_sdk, monkeypatch):
     """Only Stage 2/3 are stubbed: the workspace ids must come from real Stage 1 parsing."""
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(provider_contract, "mine_application_logs", lambda _c, ws: seen.setdefault("logs", ws) and {})
+    monkeypatch.setattr(provider_contract, "mine_application_logs", lambda _c, ws, **_kw: seen.setdefault("logs", ws) and {})
     monkeypatch.setattr(provider_contract, "mine_network_flows", lambda _c, ws, hosts: seen.update(net=ws, hosts=hosts) or {})
     provider_contract.AzureProviderAdapter().collect(fake_azure_sdk)
     assert seen["logs"] == [LAW_GUID]

@@ -70,7 +70,7 @@ def test_azure_provider_adapter_contract_and_invariants(
     monkeypatch.setattr(
         provider_contract,
         "mine_application_logs",
-        lambda _cfg, ws_ids: deepcopy(app_logs) if ws_ids == [ws_id] else {},
+        lambda _cfg, ws_ids, **_kw: deepcopy(app_logs) if ws_ids == [ws_id] else {},
     )
     monkeypatch.setattr(
         provider_contract,

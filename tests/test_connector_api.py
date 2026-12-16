@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 
 import pytest
+
+import provider_contract
 from fastapi.testclient import TestClient
 
 import main as connector_main
@@ -63,9 +65,10 @@ def isolated_api_client(
 
     monkeypatch.setattr(connector_main.ConnectorConfig, "from_env", classmethod(lambda cls: sample_config))
     monkeypatch.setattr(connector_main, "verify_reader_only_access", lambda _cfg: sample_identity)
-    monkeypatch.setattr(connector_main, "discover_control_plane", fake_discover_control_plane)
-    monkeypatch.setattr(connector_main, "mine_application_logs", lambda _cfg, _ws: deepcopy(logs_base))
-    monkeypatch.setattr(connector_main, "mine_network_flows", fake_mine_network_flows)
+    monkeypatch.setattr(provider_contract, "verify_reader_only_access", lambda _cfg: sample_identity)
+    monkeypatch.setattr(provider_contract, "discover_control_plane", fake_discover_control_plane)
+    monkeypatch.setattr(provider_contract, "mine_application_logs", lambda _cfg, _ws, **_kw: deepcopy(logs_base))
+    monkeypatch.setattr(provider_contract, "mine_network_flows", fake_mine_network_flows)
     monkeypatch.setattr(connector_main, "_live_posture", None)
 
     test_store = ScanHistoryStore(db_path=tmp_path / "api_history.sqlite3", max_history=20)

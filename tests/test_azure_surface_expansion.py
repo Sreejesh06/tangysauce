@@ -563,6 +563,9 @@ def test_app_log_miner_azure_activity(monkeypatch, sample_config):
         "console_ai_hits",
         "activity_by_resource",
         "apim_llm_summary",
+        "security_alerts_kql",
+        "sentinel_incidents_kql",
+        "storage_blob_access",
     }
     assert len(seen_activity_queries) == 2
     for kql, hours in seen_activity_queries:

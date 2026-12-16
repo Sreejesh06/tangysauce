@@ -20,6 +20,7 @@ from analyzer.gcp_correlator import correlate_gcp_inventory
 from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import discover_control_plane
+from collectors.azure_enrichers import apply_cost_metric_fallback
 from collectors.gcp_discovery import discover_gcp_control_plane
 from collectors.gcp_log_miner import mine_gcp_logs
 from collectors.gcp_network_miner import mine_gcp_network_flows
@@ -140,13 +141,16 @@ class AzureProviderAdapter:
         return verify_reader_only_access(cfg)
 
     def collect(self, cfg: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Stage 1 -> 2 -> 3. All per-call telemetry ends up in arm_data["collector_telemetry"]."""
         arm_data = discover_control_plane(cfg)
+        telemetry: list[dict[str, Any]] = arm_data.setdefault("collector_telemetry", [])
         ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
         aoai_hosts = [
             acct.get("endpoint", "").replace("https://", "").rstrip("/")
             for acct in arm_data.get("ai_accounts", [])
         ]
-        app_logs = mine_application_logs(cfg, ws_ids)
+        app_logs = mine_application_logs(cfg, ws_ids, telemetry_out=telemetry)
+        apply_cost_metric_fallback(arm_data, app_logs)
         net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
         return arm_data, app_logs, net_flows
 
