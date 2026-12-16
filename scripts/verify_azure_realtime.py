@@ -572,14 +572,14 @@ def _evaluate_coverage(
                 all(
                     bool(tel_by_collector.get(cname))
                     and all(t.get("status") != "error" for t in tel_by_collector.get(cname, []))
-                    for cname in ("defender_alerts", "defender_security_alerts_kql", "sentinel_incidents_kql")
+                    for cname in ("defender_alerts", "security_alerts_kql", "sentinel_incidents_kql")
                 )
                 and sec_ops is not None
                 and all(isinstance(a.security_alerts, list) and isinstance(a.sentinel_incidents, list) for a in assets)
             ),
             "samples": [
                 t
-                for cname in ("defender_alerts", "defender_security_alerts_kql", "sentinel_incidents_kql")
+                for cname in ("defender_alerts", "security_alerts_kql", "sentinel_incidents_kql")
                 for t in tel_by_collector.get(cname, [])
             ],
         },
