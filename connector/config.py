@@ -125,17 +125,24 @@ class ConnectorConfig:
     subscription_id: str
     resource_group: str
     location: str
+    subscription_ids: tuple[str, ...] = ()
+    management_group_id: str = ""
 
     @classmethod
     def from_env(cls) -> "ConnectorConfig":
         load_env()
+        sub_id = os.environ["CONNECTOR_SUBSCRIPTION_ID"]
+        raw_subs = os.getenv("CONNECTOR_SUBSCRIPTION_IDS", "").strip()
+        parsed_subs = tuple(s.strip() for s in raw_subs.split(",") if s.strip()) if raw_subs else (sub_id,)
         return cls(
             tenant_id=os.environ["CONNECTOR_TENANT_ID"],
             client_id=os.environ["CONNECTOR_CLIENT_ID"],
             client_secret=os.environ["CONNECTOR_CLIENT_SECRET"],
-            subscription_id=os.environ["CONNECTOR_SUBSCRIPTION_ID"],
+            subscription_id=sub_id,
             resource_group=os.getenv("AZURE_RESOURCE_GROUP", "rg-aispm-demo"),
             location=os.getenv("AZURE_LOCATION", "uaenorth"),
+            subscription_ids=parsed_subs,
+            management_group_id=os.getenv("CONNECTOR_MANAGEMENT_GROUP_ID", "").strip(),
         )
 
     def build_credential(self) -> ClientSecretCredential:

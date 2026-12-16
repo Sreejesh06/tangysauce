@@ -38,6 +38,13 @@ EXTERNAL_AI_DOMAINS = DEFAULT_EXTERNAL_AI_DOMAINS
 
 NATIVE_AZURE_AI_SUFFIX = ".openai.azure.com"
 NATIVE_AZURE_AI_KQL_TOKEN = "openai.azure.com"
+NATIVE_AZURE_AI_KQL_TOKENS: tuple[str, ...] = (
+    "openai.azure.com",
+    "services.ai.azure.com",
+    "cognitiveservices.azure.com",
+    "inference.ai.azure.com",
+    "models.ai.azure.com",
+)
 CONSOLE_LOG_EXTRA_MARKERS: tuple[str, ...] = ("shadow-contract-app", "NETFLOW_EGRESS")
 DEFAULT_EXTERNAL_SHADOW_MODEL = "openai/gpt-oss-20b"
 
@@ -114,6 +121,11 @@ DISCOVERED_ARM_RESOURCE_TYPES: tuple[str, ...] = (
     "microsoft.containerregistry/registries",
     "microsoft.network/privateendpoints",
     "microsoft.security/pricings",
+    "microsoft.keyvault/vaults",
+    "microsoft.dbforpostgresql/flexibleservers",
+    "microsoft.documentdb/databaseaccounts",
+    "microsoft.eventgrid/systemtopics",
+    "microsoft.eventgrid/topics",
 )
 
 COGNITIVE_SERVICE_KIND_MAP: dict[str, str] = {

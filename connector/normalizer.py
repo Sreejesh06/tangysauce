@@ -316,6 +316,50 @@ def _extract_mcp_and_knowledge(
             if sname and sname not in seen_ks:
                 seen_ks.add(sname)
                 knowledge.append({"name": sname, "kind": "azure_ai_search"})
+
+        raw_arm = w.raw_evidence or {}
+        arm_meta = raw_arm.get("arm_account") or raw_arm.get("arm_compute") or {}
+        workload_rid = str(w.resource_id or arm_meta.get("id") or "").lower()
+        account_rid = str(arm_meta.get("account_id") or "").lower()
+        for conn in arm_data.get("ai_connections") or []:
+            cname = str(conn.get("name") or "")
+            if not cname:
+                continue
+            parent_id = str(conn.get("parent_resource_id") or "").lower()
+            is_shared = bool(conn.get("is_shared_to_all", False))
+            belongs = (
+                (workload_rid and parent_id == workload_rid)
+                or (account_rid and parent_id == account_rid)
+                or (workload_rid and parent_id and workload_rid.startswith(f"{parent_id}/"))
+                or (is_shared and w.workload_kind == "NATIVE_MODEL_SERVICE")
+            )
+            if not belongs:
+                continue
+            category = str(conn.get("category") or "ai_connection")
+            target = str(conn.get("target") or "")
+            auth_type = str(conn.get("auth_type") or "")
+            if "mcp" in f"{cname} {category} {target}".lower():
+                if cname not in seen_mcp:
+                    seen_mcp.add(cname)
+                    mcp_servers.append(
+                        {
+                            "name": cname,
+                            "transport": "ai_connection",
+                            "target": target,
+                            "auth_type": auth_type,
+                            "verified": True,
+                        }
+                    )
+            elif cname not in seen_ks:
+                seen_ks.add(cname)
+                knowledge.append(
+                    {
+                        "name": cname,
+                        "kind": category,
+                        "target": target,
+                        "auth_type": auth_type,
+                    }
+                )
     return mcp_servers, knowledge
 
 
@@ -477,12 +521,30 @@ def normalize_posture(
 
         # Cloud placement & guardrails
         ext_bytes = sum(f.bytes_tx + f.bytes_rx for f in w.network_flows if f.is_external_ai)
+        nsgs_list = list((arm_data or {}).get("nsgs") or [])
+        wl_rg = str(arm_meta.get("resource_group") or "").lower()
+        relevant_nsgs = [
+            n for n in nsgs_list if not wl_rg or str(n.get("resource_group") or "").lower() == wl_rg
+        ] or nsgs_list
         network_placement = {
             "fqdn": arm_meta.get("fqdn") or arm_meta.get("endpoint") or "",
             "vnet_subnet_id": arm_meta.get("vnet_subnet_id") or "",
             "private_endpoints": arm_meta.get("private_endpoint_connections") or [],
             "egress_hosts": w.network_egress_hosts,
             "external_egress_bytes_24h": ext_bytes,
+            "easy_auth_enabled": arm_meta.get("easy_auth_enabled"),
+            "easy_auth_unauthenticated_action": arm_meta.get("easy_auth_unauthenticated_action") or "",
+            "nsg_allows_internet_outbound_443": (
+                all(bool(n.get("allows_internet_outbound_443", True)) for n in relevant_nsgs)
+                if relevant_nsgs
+                else None
+            ),
+            "nsg_open_inbound_any_ports": sorted(
+                {str(p) for n in relevant_nsgs for p in (n.get("open_inbound_any_ports") or [])}
+            ),
+            "nsg_custom_outbound_deny_rules": sorted(
+                {str(r) for n in relevant_nsgs for r in (n.get("custom_outbound_deny_rules") or [])}
+            ),
         }
         guardrails: list[dict[str, str]] = []
         for pol in arm_meta.get("rai_policies") or []:
@@ -499,6 +561,12 @@ def normalize_posture(
             "tokens_in_24h": w.tokens_in_24h,
             "tokens_out_24h": w.tokens_out_24h,
             "call_count_24h": w.call_count_24h,
+            "runtime_stack": arm_meta.get("runtime_stack") or "",
+            "function_names": list(arm_meta.get("function_names") or []),
+            "diagnostic_destinations": list(
+                arm_meta.get("diagnostic_destinations") or arm_meta.get("diagnostic_workspace_ids") or []
+            ),
+            "appsettings_blocked_for_reader": bool(arm_meta.get("appsettings_blocked_for_reader", False)),
         }
         iac_source = {
             "iac_matched": iac_matched,
@@ -720,6 +788,7 @@ def build_passports(
                     "has_privileged_role": bool(priv_roles),
                     "credential_refs": asset.credential_refs,
                     "embedded_secret_flag": asset.embedded_secret_flag,
+                    "easy_auth_enabled": asset.network_placement.get("easy_auth_enabled"),
                 },
                 tools_and_mcp=tools_section,
                 data_access={
@@ -729,6 +798,8 @@ def build_passports(
                     "external_egress_hosts": w.network_egress_hosts,
                     "external_egress_bytes_24h": asset.network_placement.get("external_egress_bytes_24h", 0),
                     "exposure": asset.exposure,
+                    "nsg_allows_internet_outbound_443": asset.network_placement.get("nsg_allows_internet_outbound_443"),
+                    "nsg_open_inbound_any_ports": asset.network_placement.get("nsg_open_inbound_any_ports", []),
                 },
                 context_and_memory={
                     "prompts_ref": asset.prompts_ref,

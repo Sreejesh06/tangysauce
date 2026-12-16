@@ -219,6 +219,7 @@ class RuntimeNetworkPosture(BaseModel):
     vnets_count: int = 0
     nsgs_count: int = 0
     private_endpoints_count: int = 0
+    nsgs: list[dict[str, Any]] = Field(default_factory=list)
     azure_firewall: NetworkComponentState = Field(default_factory=NetworkComponentState)
     application_gateway: NetworkComponentState = Field(default_factory=NetworkComponentState)
     private_dns: NetworkComponentState = Field(default_factory=NetworkComponentState)
@@ -232,6 +233,17 @@ class GatewayAndRegistryPosture(BaseModel):
     apim_gateways: list[dict[str, Any]] = Field(default_factory=list)
     container_registries: list[dict[str, Any]] = Field(default_factory=list)
     function_apps_count: int = 0
+    compute_apps: list[dict[str, Any]] = Field(default_factory=list)
+    function_apps: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DataAndSecretsPosture(BaseModel):
+    key_vaults: list[dict[str, Any]] = Field(default_factory=list)
+    storage_accounts: list[dict[str, Any]] = Field(default_factory=list)
+    data_stores: list[dict[str, Any]] = Field(default_factory=list)
+    app_insights_components: list[dict[str, Any]] = Field(default_factory=list)
+    event_grid_topics: list[dict[str, Any]] = Field(default_factory=list)
+    ai_connections: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class GCPVertexPosture(BaseModel):
@@ -366,7 +378,9 @@ class PostureSummary(BaseModel):
     tag_governance: TagGovernanceSummary = Field(default_factory=TagGovernanceSummary)
     runtime_network_posture: RuntimeNetworkPosture = Field(default_factory=RuntimeNetworkPosture)
     apim_and_acr_posture: GatewayAndRegistryPosture = Field(default_factory=GatewayAndRegistryPosture)
+    data_and_secrets_posture: DataAndSecretsPosture = Field(default_factory=DataAndSecretsPosture)
     collector_errors: list[dict[str, str]] = Field(default_factory=list)
+    collector_telemetry: list[dict[str, Any]] = Field(default_factory=list)
     clouds_scanned: list[str] = Field(default_factory=lambda: ["azure"])
     gcp_identity: dict[str, Any] | None = None
     gcp_posture: GCPPosture = Field(default_factory=GCPPosture)

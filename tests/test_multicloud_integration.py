@@ -176,7 +176,7 @@ def _sample_gcp_data() -> dict:
         },
         "logs": {
             "audit_events": [
-                {"timestamp": "2026-12-15T15:00:00Z", "caller": "sreejesh@truvanai.com", "method": "CreateEndpoint"}
+                {"timestamp": "2026-12-15T15:00:00Z", "caller": "reader@example.com", "method": "CreateEndpoint"}
             ],
             "data_access_logging_enabled": {
                 "aiplatform.googleapis.com": False,

@@ -8,6 +8,7 @@ holds the latest live scan only in memory, and serves the React UI.
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 import threading
@@ -170,18 +171,26 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
     net_flows: dict[str, Any] | None = None
     correlated = []
 
+    collector_telemetry: list[dict[str, Any]] = []
     if run_azure:
         cfg = ConnectorConfig.from_env()
         identity = verify_reader_only_access(cfg)
         arm_data = discover_control_plane(cfg)
         _last_arm_data = arm_data
+        collector_telemetry.extend(arm_data.get("collector_telemetry") or [])
         ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
         aoai_hosts = [
             acct.get("endpoint", "").replace("https://", "").rstrip("/")
             for acct in arm_data.get("ai_accounts", [])
         ]
-        app_logs = mine_application_logs(cfg, ws_ids)
-        net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
+        if "telemetry_out" in inspect.signature(mine_application_logs).parameters:
+            app_logs = mine_application_logs(cfg, ws_ids, telemetry_out=collector_telemetry)
+        else:
+            app_logs = mine_application_logs(cfg, ws_ids)
+        if "telemetry_out" in inspect.signature(mine_network_flows).parameters:
+            net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts, telemetry_out=collector_telemetry)
+        else:
+            net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
         correlated.extend(correlate_ai_inventory(arm_data, app_logs, net_flows))
     else:
         _last_arm_data = None
@@ -216,6 +225,7 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
         net_flows=net_flows,
         gcp_data=gcp_data,
         gcp_identity=gcp_identity,
+        telemetry_out=collector_telemetry,
     )
     _live_posture = summary
     get_history_store(demo=False).record_scan(summary)
@@ -604,7 +614,9 @@ def get_azure_surface_posture() -> dict:
         "tag_governance": summary.tag_governance.model_dump(),
         "runtime_network_posture": summary.runtime_network_posture.model_dump(),
         "apim_and_acr_posture": summary.apim_and_acr_posture.model_dump(),
+        "data_and_secrets_posture": summary.data_and_secrets_posture.model_dump(),
         "collector_errors": summary.collector_errors,
+        "collector_telemetry": summary.collector_telemetry,
     }
 
 

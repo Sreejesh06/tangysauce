@@ -238,11 +238,11 @@ def test_postgres_history_and_registry_stores_round_trip(monkeypatch, sample_con
 
     triaged = rstore.apply_triage(
         "ca-pg-3",
-        RegistryTriageRequest(action="APPROVE", owner="sreejesh@truvanai.com", team="sec"),
+        RegistryTriageRequest(action="APPROVE", owner="reader@example.com", team="sec"),
         s3,
     )
     assert triaged.validation_status == "APPROVED_AI"
-    assert triaged.owner == "sreejesh@truvanai.com"
+    assert triaged.owner == "reader@example.com"
     assert fake_conn.committed is True
 
 

@@ -93,7 +93,7 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
                 {
                     "eventDataId": "ev-1",
                     "eventTimestamp": "2026-12-15T12:00:00Z",
-                    "caller": "sreejesh@truvanai.com",
+                    "caller": "reader@example.com",
                     "operationName": {"value": "Microsoft.CognitiveServices/accounts/write"},
                     "status": {"value": "Succeeded"},
                     "resourceId": lang_id,
@@ -103,7 +103,7 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
                 {
                     "eventDataId": "ev-2",
                     "eventTimestamp": "2026-12-15T12:01:00Z",
-                    "caller": "sreejesh@truvanai.com",
+                    "caller": "reader@example.com",
                     "operationName": {"value": "Microsoft.Authorization/roleAssignments/write"},
                     "status": {"value": "Succeeded"},
                     "resourceId": f"{aoai_id}/providers/Microsoft.Authorization/roleAssignments/ba31eeb2-5470-4739-b78a-e1d7068799a0",
@@ -113,7 +113,7 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
                 {
                     "eventDataId": "ev-3",
                     "eventTimestamp": "2026-12-15T12:02:00Z",
-                    "caller": "sreejesh@truvanai.com",
+                    "caller": "reader@example.com",
                     "operationName": {"value": "Microsoft.Authorization/roleAssignments/write"},
                     "status": {"value": "Succeeded"},
                     "resourceId": f"{aoai_id}/providers/Microsoft.Authorization/roleAssignments/dfce8889-3c49-474b-ba35-916268f97222",
@@ -230,4 +230,4 @@ def test_cognitive_kinds_per_account_metrics_policy_activity_and_tag_shadow(
     assert role_rows[0]["account_name"] == "aoai-main"
     assert role_rows[0]["call_count"] == 2
     assert summary.activity_feed_source == "arm_activity_log"
-    assert summary.activity_feed[0]["caller"] == "sreejesh@truvanai.com"
+    assert summary.activity_feed[0]["caller"] == "reader@example.com"

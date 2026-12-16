@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import re
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -21,12 +22,13 @@ from azure.mgmt.authorization import AuthorizationManagementClient
 from azure.mgmt.cognitiveservices import CognitiveServicesManagementClient
 from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.resourcegraph import ResourceGraphClient
-from azure.mgmt.resourcegraph.models import QueryRequest
+from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
 from collectors.azure_rest import (
     ARM_SCOPE,
     AzureRestError,
     FOUNDRY_DATAPLANE_SCOPE,
+    arm_get_json,
     arm_get_paginated,
     arm_post_json,
     get_bearer_token,
@@ -84,7 +86,48 @@ def _extract_system_metadata(row: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
-def _list_diagnostics_safe(mon_client: MonitorManagementClient, resource_id: str) -> tuple[bool, list[str]]:
+def _is_expected_404(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 404:
+        return True
+    msg = str(exc).lower()
+    return "http 404" in msg or "(404)" in msg or "resourcenotfound" in msg
+
+
+def _record_telemetry(
+    telemetry_out: list[dict[str, Any]] | None,
+    *,
+    stage: str,
+    collector: str,
+    api_or_table: str,
+    api_version: str,
+    status: str,
+    start_ts: float,
+    row_count: int = 0,
+    note: str = "",
+) -> None:
+    if telemetry_out is None:
+        return
+    telemetry_out.append(
+        {
+            "stage": stage,
+            "collector": collector,
+            "api_or_table": api_or_table,
+            "api_version": api_version,
+            "status": status,
+            "duration_ms": round(max(0.0, (time.perf_counter() - start_ts) * 1000.0), 2),
+            "row_count": int(row_count),
+            "note": note[:240],
+        }
+    )
+
+
+def _list_diagnostics_safe(
+    mon_client: MonitorManagementClient,
+    resource_id: str,
+    collector_errors: list[dict[str, str]] | None = None,
+    collector_name: str = "diagnostic_settings",
+) -> tuple[bool, list[str]]:
     try:
         diags = list(mon_client.diagnostic_settings.list(resource_id))
         ws_ids = _unique_strs(
@@ -98,7 +141,9 @@ def _list_diagnostics_safe(mon_client: MonitorManagementClient, resource_id: str
             ]
         )
         return len(diags) > 0, ws_ids
-    except Exception:
+    except Exception as exc:
+        if collector_errors is not None:
+            _record_collector_error(collector_errors, collector_name, resource_id, exc)
         return False, []
 
 
@@ -108,6 +153,8 @@ def _record_collector_error(
     resource_id: str,
     exc: Exception,
 ) -> None:
+    if _is_expected_404(exc):
+        return
     collector_errors.append(
         {
             "collector": collector,
@@ -115,6 +162,306 @@ def _record_collector_error(
             "error": str(exc)[:240],
         }
     )
+
+
+def _extract_pe_connections(props: dict[str, Any]) -> list[dict[str, str]]:
+    pe_conns: list[dict[str, str]] = []
+    for conn in props.get("privateEndpointConnections") or []:
+        if isinstance(conn, dict):
+            conn_props = conn.get("properties") or {}
+            state = conn_props.get("privateLinkServiceConnectionState") or {}
+            pe_conns.append(
+                {
+                    "id": str(conn.get("id") or ""),
+                    "name": str(conn.get("name") or ""),
+                    "status": str(state.get("status") or ""),
+                }
+            )
+        elif conn:
+            pe_conns.append({"id": str(conn), "name": "", "status": ""})
+    return pe_conns
+
+
+def _rule_addr_is_internet(rule_props: dict[str, Any], field_base: str) -> bool:
+    values: list[str] = []
+    singular = rule_props.get(field_base)
+    plural = rule_props.get(f"{field_base}es")
+    if singular:
+        values.append(str(singular))
+    if isinstance(plural, list):
+        values.extend(str(v) for v in plural if v)
+    internet_tokens = {"*", "0.0.0.0/0", "::/0", "internet", "any"}
+    return any(v.strip().lower() in internet_tokens for v in values)
+
+
+def _rule_ports(rule_props: dict[str, Any]) -> list[str]:
+    ports: list[str] = []
+    p_single = rule_props.get("destinationPortRange")
+    p_multi = rule_props.get("destinationPortRanges")
+    if p_single:
+        ports.append(str(p_single).strip())
+    if isinstance(p_multi, list):
+        ports.extend(str(p).strip() for p in p_multi if p)
+    return [p for p in ports if p]
+
+
+def _ports_cover(port_specs: list[str], target_port: int) -> bool:
+    for spec in port_specs:
+        if spec == "*":
+            return True
+        if "-" in spec:
+            parts = spec.split("-", 1)
+            try:
+                if int(parts[0]) <= target_port <= int(parts[1]):
+                    return True
+            except ValueError:
+                continue
+        else:
+            try:
+                if int(spec) == target_port:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def _analyze_nsg_rules(props: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate NSG custom + default rules for open inbound ports and outbound 443 posture."""
+    custom_rules = props.get("securityRules") if isinstance(props.get("securityRules"), list) else []
+    default_rules = props.get("defaultSecurityRules") if isinstance(props.get("defaultSecurityRules"), list) else []
+
+    combined: list[tuple[int, bool, dict[str, Any]]] = []
+    for is_custom, rule_list in ((True, custom_rules), (False, default_rules)):
+        for rule in rule_list:
+            if not isinstance(rule, dict):
+                continue
+            rprops = rule.get("properties") if isinstance(rule.get("properties"), dict) else {}
+            try:
+                prio = int(rprops.get("priority", 65500))
+            except (TypeError, ValueError):
+                prio = 65500
+            combined.append((prio, is_custom, rule))
+    combined.sort(key=lambda item: (item[0], 0 if item[1] else 1))
+
+    allows_outbound_443: bool | None = None
+    open_inbound_any_ports: list[str] = []
+    custom_outbound_deny_rules: list[str] = []
+
+    for _prio, is_custom, rule in combined:
+        rprops = rule.get("properties") if isinstance(rule.get("properties"), dict) else {}
+        direction = str(rprops.get("direction") or "").lower()
+        access = str(rprops.get("access") or "").lower()
+        proto = str(rprops.get("protocol") or "*").lower()
+        port_specs = _rule_ports(rprops)
+
+        if direction == "outbound":
+            if is_custom and access == "deny":
+                rname = str(rule.get("name") or "")
+                if rname:
+                    custom_outbound_deny_rules.append(rname)
+            if (
+                allows_outbound_443 is None
+                and proto in ("*", "tcp")
+                and _rule_addr_is_internet(rprops, "destinationAddressPrefix")
+                and _ports_cover(port_specs, 443)
+            ):
+                allows_outbound_443 = access == "allow"
+        elif direction == "inbound" and access == "allow":
+            if _rule_addr_is_internet(rprops, "sourceAddressPrefix"):
+                open_inbound_any_ports.extend(port_specs or ["*"])
+
+    return {
+        "allows_internet_outbound_443": True if allows_outbound_443 is None else allows_outbound_443,
+        "open_inbound_any_ports": _unique_strs(open_inbound_any_ports),
+        "custom_outbound_deny_rules": _unique_strs(custom_outbound_deny_rules),
+    }
+
+
+def _enrich_web_sites(
+    arm_token: str | None,
+    compute_apps: list[dict[str, Any]],
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]],
+) -> None:
+    """Enrich App Service / Function Apps via Reader-allowed ARM endpoints."""
+    web_apps = [app for app in compute_apps if app.get("type") == "microsoft.web/sites"]
+    for app in compute_apps:
+        app.setdefault("runtime_stack", "")
+        app.setdefault("function_names", [])
+        app.setdefault("easy_auth_enabled", None)
+        app.setdefault("easy_auth_unauthenticated_action", "")
+        app.setdefault("diagnostic_settings_enabled", False)
+        app.setdefault("diagnostic_destinations", [])
+        is_web = app.get("type") == "microsoft.web/sites"
+        app["appsettings_blocked_for_reader"] = is_web
+        if is_web:
+            # POST .../config/appsettings/list requires Microsoft.Web/sites/config/list/Action (above Reader).
+            app["appsettings_reader_note"] = (
+                "POST .../config/appsettings/list blocked under Reader RBAC; "
+                "using GET config/web, functions, and authsettingsV2 instead."
+            )
+
+    if not arm_token or not web_apps:
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="web_sites_enrichment",
+            api_or_table="Microsoft.Web/sites/config/web",
+            api_version="2023-12-01",
+            status="skipped" if not web_apps else "skipped",
+            start_ts=time.perf_counter(),
+            row_count=0,
+            note="No web/function apps or no ARM token",
+        )
+        return
+
+    t0 = time.perf_counter()
+    enriched_count = 0
+    for app in web_apps:
+        rid = str(app.get("id") or "")
+        if not rid:
+            continue
+        try:
+            cfg_payload = arm_get_json(f"{ARM_BASE}{rid}/config/web?api-version=2023-12-01", arm_token)
+            cprops = cfg_payload.get("properties") if isinstance(cfg_payload.get("properties"), dict) else cfg_payload
+            linux_fx = str(cprops.get("linuxFxVersion") or "")
+            win_fx = str(cprops.get("windowsFxVersion") or "")
+            stack_parts = [
+                linux_fx,
+                win_fx,
+                f"python:{cprops['pythonVersion']}" if cprops.get("pythonVersion") else "",
+                f"node:{cprops['nodeVersion']}" if cprops.get("nodeVersion") else "",
+                f"dotnet:{cprops['netFrameworkVersion']}" if cprops.get("netFrameworkVersion") and not linux_fx else "",
+                f"java:{cprops['javaVersion']}" if cprops.get("javaVersion") else "",
+            ]
+            stack = next((p for p in stack_parts if p), "")
+            if stack:
+                app["runtime_stack"] = stack
+            if linux_fx and linux_fx not in app.get("container_images", []):
+                app.setdefault("container_images", []).append(linux_fx)
+            enriched_count += 1
+        except Exception as exc:
+            _record_collector_error(collector_errors, "web_site_config", rid, exc)
+
+        if app.get("is_function_app"):
+            try:
+                fn_items = arm_get_paginated(
+                    f"{ARM_BASE}{rid}/functions?api-version=2023-12-01",
+                    arm_token,
+                    max_pages=2,
+                )
+                fn_names = [
+                    str(fn.get("name") or "").rsplit("/", 1)[-1]
+                    for fn in fn_items
+                    if fn.get("name")
+                ]
+                app["function_names"] = _unique_strs(fn_names)
+            except Exception as exc:
+                _record_collector_error(collector_errors, "web_site_functions", rid, exc)
+
+        try:
+            auth_payload = arm_get_json(f"{ARM_BASE}{rid}/authsettingsV2?api-version=2023-12-01", arm_token)
+            aprops = auth_payload.get("properties") if isinstance(auth_payload.get("properties"), dict) else auth_payload
+            platform = aprops.get("platform") if isinstance(aprops.get("platform"), dict) else {}
+            global_val = aprops.get("globalValidation") if isinstance(aprops.get("globalValidation"), dict) else {}
+            if "enabled" in platform:
+                app["easy_auth_enabled"] = bool(platform.get("enabled"))
+            app["easy_auth_unauthenticated_action"] = str(global_val.get("unauthenticatedClientAction") or "")
+        except Exception as exc:
+            _record_collector_error(collector_errors, "web_site_authsettings", rid, exc)
+
+    _record_telemetry(
+        telemetry_out,
+        stage="control_plane",
+        collector="web_sites_enrichment",
+        api_or_table="Microsoft.Web/sites/config/web+functions+authsettingsV2",
+        api_version="2023-12-01",
+        status="ok" if enriched_count else "empty",
+        start_ts=t0,
+        row_count=enriched_count,
+        note=f"web_apps={len(web_apps)}",
+    )
+
+
+def _enrich_ai_connections(
+    arm_token: str | None,
+    ai_accounts: list[dict[str, Any]],
+    foundry_projects: list[dict[str, Any]],
+    ml_workspaces: list[dict[str, Any]],
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collect AI Hub/Foundry/AML connection metadata (never secret values)."""
+    connections: list[dict[str, Any]] = []
+    if not arm_token:
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="ai_connections",
+            api_or_table="connections",
+            api_version="2025-06-01",
+            status="skipped",
+            start_ts=time.perf_counter(),
+            row_count=0,
+            note="No ARM token available",
+        )
+        return connections
+
+    t0 = time.perf_counter()
+    targets: list[tuple[str, str, str]] = []
+    for acct in ai_accounts:
+        rid = str(acct.get("id") or "")
+        kind = str(acct.get("kind") or "").lower()
+        if rid and (acct.get("allow_project_management") or kind in ("aiservices", "foundry")):
+            targets.append((rid, str(acct.get("name") or ""), "2025-06-01"))
+    for proj in foundry_projects:
+        rid = str(proj.get("id") or "")
+        if rid:
+            targets.append((rid, str(proj.get("name") or ""), "2025-06-01"))
+    for ws in ml_workspaces:
+        rid = str(ws.get("id") or "")
+        if rid:
+            targets.append((rid, str(ws.get("name") or ""), "2024-04-01"))
+
+    seen_ids: set[str] = set()
+    for parent_id, parent_name, api_ver in targets:
+        url = f"{ARM_BASE}{parent_id}/connections?api-version={api_ver}"
+        try:
+            items = arm_get_paginated(url, arm_token, max_pages=2)
+            for item in items:
+                props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                conn_id = str(item.get("id") or f"{parent_id}/connections/{item.get('name', '')}")
+                dedup_key = conn_id.lower()
+                if dedup_key in seen_ids:
+                    continue
+                seen_ids.add(dedup_key)
+                connections.append(
+                    {
+                        "id": conn_id,
+                        "name": str(item.get("name") or conn_id.rsplit("/", 1)[-1]),
+                        "parent_resource_id": parent_id,
+                        "parent_name": parent_name,
+                        "category": str(props.get("category") or ""),
+                        "target": str(props.get("target") or ""),
+                        "auth_type": str(props.get("authType") or ""),
+                        "is_shared_to_all": bool(props.get("isSharedToAll", False)),
+                    }
+                )
+        except Exception as exc:
+            _record_collector_error(collector_errors, "ai_connections", parent_id, exc)
+
+    _record_telemetry(
+        telemetry_out,
+        stage="control_plane",
+        collector="ai_connections",
+        api_or_table="connections",
+        api_version="2025-06-01/2024-04-01",
+        status="ok" if connections else "empty",
+        start_ts=t0,
+        row_count=len(connections),
+        note=f"parents={len(targets)}",
+    )
+    return connections
 
 
 def _parse_foundry_project_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -726,47 +1073,113 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     mon_client = MonitorManagementClient(cred, cfg.subscription_id)
     auth_client = AuthorizationManagementClient(cred, cfg.subscription_id)
 
+    collector_telemetry: list[dict[str, Any]] = []
+    collector_errors: list[dict[str, str]] = []
+
     arm_type_list = format_kql_string_list(DISCOVERED_ARM_RESOURCE_TYPES)
     kql = f"""
     Resources
     | where type in~ ({arm_type_list})
     | project id, name, type, location, resourceGroup, kind, sku, identity, tags, properties, systemData
     """
-    resp = rg_client.resources(QueryRequest(subscriptions=[cfg.subscription_id], query=kql))
-    rows: list[dict[str, Any]] = list(resp.data or [])
+    target_subs = list(cfg.subscription_ids or ((cfg.subscription_id,) if cfg.subscription_id else ()))
+    rg_req_base: dict[str, Any] = {"query": kql}
+    if cfg.management_group_id:
+        rg_req_base["management_groups"] = [cfg.management_group_id]
+    else:
+        rg_req_base["subscriptions"] = target_subs
 
-    # Build role assignment index keyed by principal_id across subscription (with RG fallback)
+    rows: list[dict[str, Any]] = []
+    skip_token: str | None = None
+    seen_tokens: set[str] = set()
+    rg_t0 = time.perf_counter()
+    rg_pages = 0
+    while True:
+        page_kwargs = dict(rg_req_base)
+        if skip_token:
+            page_kwargs["options"] = QueryRequestOptions(skip_token=skip_token)
+        resp = rg_client.resources(QueryRequest(**page_kwargs))
+        rows.extend(list(resp.data or []))
+        rg_pages += 1
+        next_token = getattr(resp, "skip_token", None)
+        if not next_token or str(next_token) in seen_tokens:
+            break
+        seen_tokens.add(str(next_token))
+        skip_token = str(next_token)
+
+    _record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="resource_graph",
+        api_or_table="Resources",
+        api_version="2022-10-01",
+        status="ok" if rows else "empty",
+        start_ts=rg_t0,
+        row_count=len(rows),
+        note=(
+            f"mg={cfg.management_group_id}, pages={rg_pages}"
+            if cfg.management_group_id
+            else f"subs={len(target_subs)}, pages={rg_pages}"
+        ),
+    )
+
+    discovered_subs: list[str] = list(target_subs)
+    for r in rows:
+        rid_str = str(r.get("id") or "")
+        m_sub = re.search(r"/subscriptions/([^/]+)", rid_str, re.IGNORECASE)
+        if m_sub and m_sub.group(1) not in discovered_subs:
+            discovered_subs.append(m_sub.group(1))
+    if not discovered_subs and cfg.subscription_id:
+        discovered_subs = [cfg.subscription_id]
+
+    # Build role assignment index keyed by principal_id across discovered subscriptions (with RG fallback)
     role_by_principal: dict[str, list[RoleAssignmentInfo]] = {}
     role_name_cache = dict(KNOWN_ROLE_NAMES)
-    sub_scope = f"/subscriptions/{cfg.subscription_id}"
-    rg_scope = f"{sub_scope}/resourceGroups/{cfg.resource_group}"
-    for candidate_scope in (sub_scope, rg_scope):
-        try:
-            assignments = list(auth_client.role_assignments.list_for_scope(candidate_scope))
-            for ra in assignments:
-                pid = str(ra.principal_id or "")
-                if not pid:
-                    continue
-                rdef_id = str(ra.role_definition_id or "")
-                rguid = rdef_id.rsplit("/", 1)[-1]
-                if rguid not in role_name_cache:
-                    try:
-                        rd = auth_client.role_definitions.get_by_id(rdef_id)
-                        role_name_cache[rguid] = rd.role_name or rguid
-                    except Exception:
-                        role_name_cache[rguid] = rguid
-                rname = role_name_cache[rguid]
-                role_by_principal.setdefault(pid, []).append(
-                    RoleAssignmentInfo(
-                        role_name=rname,
-                        role_guid=rguid,
-                        scope=str(ra.scope or ""),
-                        is_privileged=rname in PRIVILEGED_ROLES,
+    rbac_t0 = time.perf_counter()
+    rbac_count = 0
+    for sub_id in discovered_subs[:10]:
+        sub_scope = f"/subscriptions/{sub_id}"
+        candidate_scopes = (sub_scope, f"{sub_scope}/resourceGroups/{cfg.resource_group}") if sub_id == cfg.subscription_id and cfg.resource_group else (sub_scope,)
+        for candidate_scope in candidate_scopes:
+            try:
+                assignments = list(auth_client.role_assignments.list_for_scope(candidate_scope))
+                for ra in assignments:
+                    pid = str(ra.principal_id or "")
+                    if not pid:
+                        continue
+                    rdef_id = str(ra.role_definition_id or "")
+                    rguid = rdef_id.rsplit("/", 1)[-1]
+                    if rguid not in role_name_cache:
+                        try:
+                            rd = auth_client.role_definitions.get_by_id(rdef_id)
+                            role_name_cache[rguid] = rd.role_name or rguid
+                        except Exception as exc:
+                            _record_collector_error(collector_errors, "role_definitions", rdef_id, exc)
+                            role_name_cache[rguid] = rguid
+                    rname = role_name_cache[rguid]
+                    role_by_principal.setdefault(pid, []).append(
+                        RoleAssignmentInfo(
+                            role_name=rname,
+                            role_guid=rguid,
+                            scope=str(ra.scope or ""),
+                            is_privileged=rname in PRIVILEGED_ROLES,
+                        )
                     )
-                )
-            break
-        except Exception:
-            continue
+                    rbac_count += 1
+                break
+            except Exception as exc:
+                _record_collector_error(collector_errors, "role_assignments", candidate_scope, exc)
+                continue
+    _record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="rbac_assignments",
+        api_or_table="Microsoft.Authorization/roleAssignments",
+        api_version="2022-04-01",
+        status="ok" if rbac_count else "empty",
+        start_ts=rbac_t0,
+        row_count=rbac_count,
+    )
 
     ai_accounts: list[dict[str, Any]] = []
     foundry_projects: list[dict[str, Any]] = []
@@ -787,7 +1200,11 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     container_registries: list[dict[str, Any]] = []
     private_endpoints: list[dict[str, Any]] = []
     defender_pricings: list[dict[str, Any]] = []
-    collector_errors: list[dict[str, str]] = []
+    storage_accounts: list[dict[str, Any]] = []
+    app_insights_components: list[dict[str, Any]] = []
+    key_vaults: list[dict[str, Any]] = []
+    data_stores: list[dict[str, Any]] = []
+    event_grid_topics: list[dict[str, Any]] = []
 
     for r in rows:
         rtype = str(r.get("type", "")).lower()
@@ -819,8 +1236,8 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                             "rai_policy": getattr(d.properties, "rai_policy_name", "Microsoft.DefaultV2"),
                         }
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                _record_collector_error(collector_errors, "cognitiveservices_deployments", rid, exc)
             try:
                 listed_policies = cog_client.rai_policies.list(rg_name, r["name"])
                 rai_policies = _unique_strs(
@@ -829,43 +1246,19 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                         for rp in listed_policies
                     ]
                 )
-            except Exception:
+            except Exception as exc:
+                _record_collector_error(collector_errors, "cognitiveservices_rai_policies", rid, exc)
                 rai_policies = []
             if not rai_policies:
                 rai_policies = _unique_strs([str(d.get("rai_policy") or "") for d in deployments])
 
-            try:
-                diags = list(mon_client.diagnostic_settings.list(rid))
-                diag_enabled = len(diags) > 0
-                diag_workspace_ids = _unique_strs(
-                    [
-                        str(
-                            getattr(d, "workspace_id", None)
-                            or (d.get("workspace_id") if isinstance(d, dict) else "")
-                            or ""
-                        )
-                        for d in diags
-                    ]
-                )
-            except Exception:
-                pass
+            diag_enabled, diag_workspace_ids = _list_diagnostics_safe(
+                mon_client, rid, collector_errors, "cognitiveservices_diagnostics"
+            )
 
             raw_kind = kind_val or "OpenAI"
             service_category = COGNITIVE_SERVICE_KIND_MAP.get(raw_kind.lower(), raw_kind.lower())
-            pe_conns: list[dict[str, str]] = []
-            for conn in props.get("privateEndpointConnections") or []:
-                if isinstance(conn, dict):
-                    conn_props = conn.get("properties") or {}
-                    state = conn_props.get("privateLinkServiceConnectionState") or {}
-                    pe_conns.append(
-                        {
-                            "id": str(conn.get("id") or ""),
-                            "name": str(conn.get("name") or ""),
-                            "status": str(state.get("status") or ""),
-                        }
-                    )
-                elif conn:
-                    pe_conns.append({"id": str(conn), "name": "", "status": ""})
+            pe_conns = _extract_pe_connections(props)
 
             ai_accounts.append(
                 {
@@ -961,6 +1354,9 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                         elif SECRET_ENV_NAME_PATTERN.search(s_name):
                             inline_secret_env_names.append(s_name)
 
+            compute_diag_enabled, compute_diag_ws = _list_diagnostics_safe(
+                mon_client, rid, collector_errors, "compute_diagnostics"
+            )
             compute_apps.append(
                 {
                     "id": rid,
@@ -985,6 +1381,15 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "ingress_external": ingress_external,
                     "vnet_subnet_id": vnet_subnet_id,
                     "provisioning_state": str(props.get("provisioningState") or ""),
+                    "diagnostic_settings_enabled": compute_diag_enabled,
+                    "diagnostic_destinations": compute_diag_ws,
+                    "runtime_stack": str((props.get("siteConfig") or {}).get("linuxFxVersion") or "")
+                    if rtype == "microsoft.web/sites"
+                    else "",
+                    "function_names": [],
+                    "easy_auth_enabled": None,
+                    "easy_auth_unauthenticated_action": "",
+                    "appsettings_blocked_for_reader": rtype == "microsoft.web/sites",
                     "created_at": created_at,
                     "updated_at": updated_at,
                     "created_by": created_by,
@@ -1162,6 +1567,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
 
         elif rtype == "microsoft.network/networksecuritygroups":
             sec_rules = props.get("securityRules") or []
+            nsg_analysis = _analyze_nsg_rules(props)
             nsgs.append(
                 {
                     "id": rid,
@@ -1169,6 +1575,131 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "resource_group": rg_name,
                     "location": r.get("location", ""),
                     "security_rules_count": len(sec_rules) if isinstance(sec_rules, list) else 0,
+                    "allows_internet_outbound_443": nsg_analysis["allows_internet_outbound_443"],
+                    "open_inbound_any_ports": nsg_analysis["open_inbound_any_ports"],
+                    "custom_outbound_deny_rules": nsg_analysis["custom_outbound_deny_rules"],
+                }
+            )
+
+        elif rtype == "microsoft.storage/storageaccounts":
+            st_diag_ok, _ = _list_diagnostics_safe(mon_client, rid, collector_errors, "storage_diagnostics")
+            storage_accounts.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "allow_blob_public_access": bool(props.get("allowBlobPublicAccess", False)),
+                    "allow_shared_key_access": props.get("allowSharedKeyAccess", True) is not False,
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "minimum_tls_version": str(props.get("minimumTlsVersion") or ""),
+                    "https_only": bool(props.get("supportsHttpsTrafficOnly", True)),
+                    "private_endpoint_connections": _extract_pe_connections(props),
+                    "diagnostic_settings_enabled": st_diag_ok,
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.insights/components":
+            app_insights_components.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "kind": kind_val,
+                    "app_id": str(props.get("AppId") or ""),
+                    "workspace_resource_id": str(props.get("WorkspaceResourceId") or ""),
+                    "disable_local_auth": bool(props.get("DisableLocalAuth", False)),
+                    "sampling_percentage": props.get("SamplingPercentage"),
+                    "retention_in_days": props.get("RetentionInDays"),
+                    "public_network_access_for_ingestion": str(
+                        props.get("publicNetworkAccessForIngestion") or "Enabled"
+                    ),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.keyvault/vaults":
+            kv_diag_ok, _ = _list_diagnostics_safe(mon_client, rid, collector_errors, "keyvault_diagnostics")
+            key_vaults.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "sku": str(((props.get("sku") or {}).get("name")) or ""),
+                    "vault_uri": str(props.get("vaultUri") or ""),
+                    "enable_rbac_authorization": bool(props.get("enableRbacAuthorization", False)),
+                    "enable_purge_protection": bool(props.get("enablePurgeProtection", False)),
+                    "enable_soft_delete": props.get("enableSoftDelete", True) is not False,
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "private_endpoint_connections": _extract_pe_connections(props),
+                    "diagnostic_settings_enabled": kv_diag_ok,
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.dbforpostgresql/flexibleservers":
+            pg_diag_ok, _ = _list_diagnostics_safe(mon_client, rid, collector_errors, "postgresql_diagnostics")
+            auth_cfg = props.get("authConfig") if isinstance(props.get("authConfig"), dict) else {}
+            net_cfg = props.get("network") if isinstance(props.get("network"), dict) else {}
+            data_stores.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "store_type": "postgresql_flexible",
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "version": str(props.get("version") or ""),
+                    "public_network_access": str(
+                        net_cfg.get("publicNetworkAccess") or props.get("publicNetworkAccess") or "Enabled"
+                    ),
+                    "ssl_enforcement": "Enabled",
+                    "entra_auth_enabled": str(auth_cfg.get("activeDirectoryAuth") or "").lower() == "enabled",
+                    "local_auth_disabled": str(auth_cfg.get("passwordAuth") or "").lower() == "disabled",
+                    "diagnostic_settings_enabled": pg_diag_ok,
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.documentdb/databaseaccounts":
+            cosmos_diag_ok, _ = _list_diagnostics_safe(mon_client, rid, collector_errors, "cosmosdb_diagnostics")
+            disable_local = bool(props.get("disableLocalAuth", False))
+            api_props = props.get("apiProperties") if isinstance(props.get("apiProperties"), dict) else {}
+            data_stores.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "store_type": "cosmosdb",
+                    "sku": str(props.get("databaseAccountOfferType") or ""),
+                    "version": str(api_props.get("serverVersion") or kind_val or ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "ssl_enforcement": "Enabled",
+                    "entra_auth_enabled": disable_local,
+                    "local_auth_disabled": disable_local,
+                    "diagnostic_settings_enabled": cosmos_diag_ok,
+                    "tags": tags,
+                }
+            )
+
+        elif rtype in ("microsoft.eventgrid/systemtopics", "microsoft.eventgrid/topics"):
+            event_grid_topics.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "topic_kind": "system_topic" if rtype.endswith("/systemtopics") else "topic",
+                    "source": str(props.get("source") or ""),
+                    "topic_type": str(props.get("topicType") or ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "disable_local_auth": bool(props.get("disableLocalAuth", False)),
+                    "tags": tags,
                 }
             )
 
@@ -1224,16 +1755,96 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             )
 
     arm_token = get_bearer_token(cred, ARM_SCOPE)
+
+    foundry_t0 = time.perf_counter()
     foundry_projects, foundry_agents, foundry_dp_opt_in = _enrich_foundry_projects_and_agents(
         cred, arm_token, ai_accounts, foundry_projects, collector_errors
     )
-    aml_details = _enrich_aml_workspaces(mon_client, arm_token, ml_workspaces, collector_errors)
-    _enrich_apim_gateways(mon_client, arm_token, apim_gateways, collector_errors)
-    _enrich_container_registries(
-        mon_client, arm_token, cfg.subscription_id, container_registries, compute_apps, collector_errors
+    _record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="foundry_discovery",
+        api_or_table="projects+agents",
+        api_version="2025-06-01/v2",
+        status="ok" if (foundry_projects or foundry_agents) else "empty",
+        start_ts=foundry_t0,
+        row_count=len(foundry_projects) + len(foundry_agents),
+        note=f"dataplane_opt_in={foundry_dp_opt_in}",
     )
-    policy_compliance = _collect_policy_compliance(arm_token, cfg.subscription_id, collector_errors)
-    arm_activity_events = _collect_arm_activity_log(arm_token, cfg.subscription_id, collector_errors)
+
+    aml_t0 = time.perf_counter()
+    aml_details = _enrich_aml_workspaces(mon_client, arm_token, ml_workspaces, collector_errors)
+    _record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="aml_discovery",
+        api_or_table="onlineEndpoints+batchEndpoints+models+jobs",
+        api_version="2024-04-01",
+        status="ok" if ml_workspaces else "empty",
+        start_ts=aml_t0,
+        row_count=len(aml_details["online_endpoints"]) + len(aml_details["models"]) + len(aml_details["jobs"]),
+        note=f"workspaces={len(ml_workspaces)}",
+    )
+
+    apim_t0 = time.perf_counter()
+    _enrich_apim_gateways(mon_client, arm_token, apim_gateways, collector_errors)
+    _record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="apim_discovery",
+        api_or_table="apis+backends+diagnostics",
+        api_version="2024-05-01",
+        status="ok" if apim_gateways else "empty",
+        start_ts=apim_t0,
+        row_count=len(apim_gateways),
+    )
+
+    acr_t0 = time.perf_counter()
+    primary_sub = discovered_subs[0] if discovered_subs else cfg.subscription_id
+    _enrich_container_registries(
+        mon_client, arm_token, primary_sub, container_registries, compute_apps, collector_errors
+    )
+    _record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="acr_discovery",
+        api_or_table="assessments+container_images",
+        api_version="2021-06-01",
+        status="ok" if container_registries else "empty",
+        start_ts=acr_t0,
+        row_count=len(container_registries),
+    )
+
+    _enrich_web_sites(arm_token, compute_apps, collector_errors, collector_telemetry)
+    ai_connections = _enrich_ai_connections(
+        arm_token, ai_accounts, foundry_projects, ml_workspaces, collector_errors, collector_telemetry
+    )
+
+    pol_t0 = time.perf_counter()
+    policy_compliance = _collect_policy_compliance(arm_token, primary_sub, collector_errors)
+    _record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="policy_insights",
+        api_or_table="Microsoft.PolicyInsights/policyStates/latest/queryResults",
+        api_version="2024-10-01",
+        status="ok" if policy_compliance.get("states") else str(policy_compliance.get("status") or "empty"),
+        start_ts=pol_t0,
+        row_count=len(policy_compliance.get("states") or []),
+    )
+
+    act_t0 = time.perf_counter()
+    arm_activity_events = _collect_arm_activity_log(arm_token, primary_sub, collector_errors)
+    _record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="arm_activity_log",
+        api_or_table="Microsoft.Insights/eventtypes/management/values",
+        api_version="2015-04-01",
+        status="ok" if arm_activity_events else "empty",
+        start_ts=act_t0,
+        row_count=len(arm_activity_events),
+    )
 
     return {
         "ai_accounts": ai_accounts,
@@ -1261,7 +1872,14 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "container_registries": container_registries,
         "private_endpoints": private_endpoints,
         "defender_pricings": defender_pricings,
+        "storage_accounts": storage_accounts,
+        "app_insights_components": app_insights_components,
+        "key_vaults": key_vaults,
+        "data_stores": data_stores,
+        "event_grid_topics": event_grid_topics,
+        "ai_connections": ai_connections,
         "policy_compliance": policy_compliance,
         "arm_activity_events": arm_activity_events,
         "collector_errors": collector_errors,
+        "collector_telemetry": collector_telemetry,
     }

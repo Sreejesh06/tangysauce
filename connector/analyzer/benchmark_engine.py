@@ -19,6 +19,7 @@ from models import (
     AMLPosture,
     BenchmarkFinding,
     CognitiveServicesPosture,
+    DataAndSecretsPosture,
     DiscoveredWorkload,
     FoundryPosture,
     FoundryProjectSummary,
@@ -1281,6 +1282,7 @@ def _build_runtime_network_posture(
         vnets_count=len(vnets),
         nsgs_count=len(nsgs),
         private_endpoints_count=len(pes),
+        nsgs=nsgs,
         azure_firewall=_component_state(
             firewalls,
             len(fw_signals),
@@ -1316,11 +1318,44 @@ def _build_runtime_network_posture(
 
 
 def _build_gateway_and_registry_posture(arm_data: dict[str, Any]) -> GatewayAndRegistryPosture:
-    func_count = sum(1 for c in (arm_data.get("compute_apps") or []) if c.get("is_function_app"))
+    compute_apps = [
+        {
+            "id": str(c.get("id") or ""),
+            "name": str(c.get("name") or ""),
+            "type": str(c.get("type") or ""),
+            "kind": str(c.get("kind") or ""),
+            "is_function_app": bool(c.get("is_function_app", False)),
+            "location": str(c.get("location") or ""),
+            "resource_group": str(c.get("resource_group") or ""),
+            "fqdn": str(c.get("fqdn") or ""),
+            "runtime_stack": str(c.get("runtime_stack") or ""),
+            "function_names": list(c.get("function_names") or []),
+            "easy_auth_enabled": c.get("easy_auth_enabled"),
+            "easy_auth_unauthenticated_action": str(c.get("easy_auth_unauthenticated_action") or ""),
+            "diagnostic_settings_enabled": bool(c.get("diagnostic_settings_enabled", False)),
+            "diagnostic_destinations": list(c.get("diagnostic_destinations") or []),
+            "appsettings_blocked_for_reader": bool(c.get("appsettings_blocked_for_reader", False)),
+        }
+        for c in (arm_data.get("compute_apps") or [])
+    ]
+    function_apps = [c for c in compute_apps if c["is_function_app"]]
     return GatewayAndRegistryPosture(
         apim_gateways=list(arm_data.get("apim_gateways") or []),
         container_registries=list(arm_data.get("container_registries") or []),
-        function_apps_count=func_count,
+        function_apps_count=len(function_apps),
+        compute_apps=compute_apps,
+        function_apps=function_apps,
+    )
+
+
+def _build_data_and_secrets_posture(arm_data: dict[str, Any]) -> DataAndSecretsPosture:
+    return DataAndSecretsPosture(
+        key_vaults=list(arm_data.get("key_vaults") or []),
+        storage_accounts=list(arm_data.get("storage_accounts") or []),
+        data_stores=list(arm_data.get("data_stores") or []),
+        app_insights_components=list(arm_data.get("app_insights_components") or []),
+        event_grid_topics=list(arm_data.get("event_grid_topics") or []),
+        ai_connections=list(arm_data.get("ai_connections") or []),
     )
 
 
@@ -1557,6 +1592,7 @@ def build_posture_summary(
     net_flows: dict[str, Any] | None = None,
     gcp_data: dict[str, Any] | None = None,
     gcp_identity: dict[str, Any] | None = None,
+    telemetry_out: list[dict[str, Any]] | None = None,
 ) -> PostureSummary:
     """Score all workloads and assemble executive KPIs, framework matrix, and blast-radius graph."""
     ai_accounts = (arm_data or {}).get("ai_accounts") or []
@@ -1650,7 +1686,11 @@ def build_posture_summary(
         tag_governance=_build_tag_governance_summary(azure_scored),
         runtime_network_posture=_build_runtime_network_posture(arm_dict, net_flows),
         apim_and_acr_posture=_build_gateway_and_registry_posture(arm_dict),
+        data_and_secrets_posture=_build_data_and_secrets_posture(arm_dict),
         collector_errors=list(arm_dict.get("collector_errors") or []),
+        collector_telemetry=list(
+            telemetry_out if telemetry_out is not None else (arm_dict.get("collector_telemetry") or [])
+        ),
         clouds_scanned=clouds_scanned,
         gcp_identity=gcp_identity or (gcp_posture.auth if gcp_posture.auth else None),
         gcp_posture=gcp_posture,

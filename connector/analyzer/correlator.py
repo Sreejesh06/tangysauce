@@ -25,11 +25,31 @@ from registry import (
 
 
 def _match_key(resource_name: str, mapping: dict[str, list[Any]]) -> list[Any]:
-    if resource_name in mapping:
-        return list(mapping[resource_name])
-    out: list[Any] = []
+    """Match resource names to telemetry buckets: exact wins, prefix needs delimiter, never matches scanner app."""
+    clean_name = (resource_name or "").strip()
+    low_name = clean_name.lower()
+    if not low_name:
+        return []
+    self_app = os.getenv("AISPM_SELF_APP_NAME", DEFAULT_SCANNER_APP_NAME).strip().lower()
+    if self_app and (low_name == self_app or low_name.startswith(f"{self_app}-")):
+        return []
+
+    if clean_name in mapping:
+        return list(mapping[clean_name])
     for k, vals in mapping.items():
-        if k and (resource_name.startswith(k) or k.startswith(resource_name)):
+        if k and k.strip().lower() == low_name:
+            return list(vals)
+
+    out: list[Any] = []
+    delimiters = ("-", "_", "/")
+    for k, vals in mapping.items():
+        low_k = (k or "").strip().lower()
+        if not low_k or (self_app and (low_k == self_app or low_k.startswith(f"{self_app}-"))):
+            continue
+        if any(
+            low_name.startswith(f"{low_k}{d}") or low_k.startswith(f"{low_name}{d}")
+            for d in delimiters
+        ):
             out.extend(vals)
     return out
 
@@ -126,9 +146,13 @@ def correlate_ai_inventory(
         if acct_rid_low in metrics_by_rid:
             tok_in = int(metrics_by_rid[acct_rid_low].get("prompt_tokens") or 0)
             tok_out = int(metrics_by_rid[acct_rid_low].get("completion_tokens") or 0)
+            if acct_calls == 0:
+                acct_calls = int(metrics_by_rid[acct_rid_low].get("total_calls") or 0)
         elif not metrics_by_rid and len(ai_accounts) == 1 and is_llm_kind:
             tok_in = int(aoai_metrics.get("prompt_tokens") or 0)
             tok_out = int(aoai_metrics.get("completion_tokens") or 0)
+            if acct_calls == 0:
+                acct_calls = int(aoai_metrics.get("total_calls") or 0)
         else:
             tok_in = 0
             tok_out = 0
@@ -137,7 +161,7 @@ def correlate_ai_inventory(
         sources = ["ARM Resource Graph"]
         if diag_enabled:
             sources.append("AzureDiagnostics")
-        if acct_diag or tok_in or tok_out:
+        if acct_diag or tok_in or tok_out or acct_calls:
             sources.append("AzureMetrics")
 
         tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
@@ -453,18 +477,29 @@ def correlate_ai_inventory(
                 missing_governance_tags=comp_missing_tags,
                 is_tag_shadow=comp_untagged,
                 policy_compliance_state=policy_by_rid.get(comp_rid.lower(), "Unknown"),
+                diagnostic_settings_enabled=app.get("diagnostic_settings_enabled"),
                 raw_evidence={
                     "arm_compute": {
                         "id": comp_rid,
                         "type": app["type"],
                         "kind": comp_kind,
+                        "resource_group": app.get("resource_group", ""),
                         "is_function_app": bool(app.get("is_function_app")),
                         "fqdn": app.get("fqdn"),
+                        "ingress_external": app.get("ingress_external"),
+                        "vnet_subnet_id": app.get("vnet_subnet_id", ""),
                         "principal_id": app.get("principal_id"),
                         "env_var_names": app.get("env_var_names"),
                         "secret_ref_env_names": app.get("secret_ref_env_names", []),
                         "inline_secret_env_names": app.get("inline_secret_env_names", []),
                         "container_images": app.get("container_images", []),
+                        "runtime_stack": app.get("runtime_stack", ""),
+                        "function_names": list(app.get("function_names") or []),
+                        "easy_auth_enabled": app.get("easy_auth_enabled"),
+                        "easy_auth_unauthenticated_action": app.get("easy_auth_unauthenticated_action", ""),
+                        "diagnostic_settings_enabled": bool(app.get("diagnostic_settings_enabled", app_insights_ok)),
+                        "diagnostic_destinations": list(app.get("diagnostic_destinations") or []),
+                        "appsettings_blocked_for_reader": bool(app.get("appsettings_blocked_for_reader", False)),
                         "tags": comp_tags,
                         "roles": [r.model_dump() for r in app.get("roles", [])],
                     },

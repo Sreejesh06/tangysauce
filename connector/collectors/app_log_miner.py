@@ -12,10 +12,12 @@ to execute KQL queries via `LogsQueryClient` against:
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
+import time
 from datetime import timedelta
-from typing import Any
+from typing import Any, Callable
 
 from azure.core.exceptions import HttpResponseError
 from azure.monitor.query import LogsQueryClient, LogsQueryStatus
@@ -24,17 +26,71 @@ from config import ConnectorConfig
 from models import AgentSpanNode, TraceExecution
 from registry import (
     CONSOLE_LOG_EXTRA_MARKERS,
-    EXTERNAL_AI_DOMAINS,
-    NATIVE_AZURE_AI_KQL_TOKEN,
+    NATIVE_AZURE_AI_KQL_TOKENS,
     RUNAWAY_SPAN_THRESHOLD,
     WORKLOAD_ROLE_ALIASES,
     format_kql_string_list,
     get_external_ai_domains,
 )
 
+_MISSING_TABLE_MARKERS = (
+    "sem0100",
+    "semantic error",
+    "failed to resolve table",
+    "could not be resolved",
+    "table or scalar expression",
+    "badargument",
+    "not found",
+)
 
-def run_kql(client: LogsQueryClient, workspace_id: str, kql: str, hours: int = 24) -> list[dict[str, Any]]:
-    """Run a KQL query safely; missing or unpopulated tables return [] instead of crashing."""
+
+def is_missing_kql_table_error(exc: Exception) -> bool:
+    """Return True when Log Analytics indicates a table does not exist yet in the workspace."""
+    parts = [str(exc), str(getattr(exc, "message", "") or ""), str(getattr(exc, "error", "") or "")]
+    combined = " ".join(parts).lower()
+    return any(marker in combined for marker in _MISSING_TABLE_MARKERS)
+
+
+def _append_kql_telemetry(
+    telemetry_out: list[dict[str, Any]] | None,
+    *,
+    stage: str,
+    collector: str,
+    table_name: str,
+    status: str,
+    start_ts: float,
+    row_count: int = 0,
+    note: str = "",
+) -> None:
+    if telemetry_out is None:
+        return
+    telemetry_out.append(
+        {
+            "stage": stage,
+            "collector": collector,
+            "api_or_table": table_name,
+            "api_version": "logs-v1",
+            "status": status,
+            "duration_ms": round(max(0.0, (time.perf_counter() - start_ts) * 1000.0), 2),
+            "row_count": int(row_count),
+            "note": note[:240],
+        }
+    )
+
+
+def run_kql(
+    client: LogsQueryClient,
+    workspace_id: str,
+    kql: str,
+    hours: int = 24,
+    *,
+    telemetry_out: list[dict[str, Any]] | None = None,
+    stage: str = "telemetry",
+    collector: str = "log_analytics",
+    table_name: str = "",
+) -> list[dict[str, Any]]:
+    """Run a KQL query safely; distinguish unprovisioned tables from real query errors in telemetry."""
+    start_ts = time.perf_counter()
     try:
         resp = client.query_workspace(
             workspace_id=workspace_id,
@@ -43,13 +99,113 @@ def run_kql(client: LogsQueryClient, workspace_id: str, kql: str, hours: int = 2
         )
         tables = resp.tables if resp.status == LogsQueryStatus.SUCCESS else getattr(resp, "partial_data", [])
         if not tables:
+            _append_kql_telemetry(
+                telemetry_out,
+                stage=stage,
+                collector=collector,
+                table_name=table_name or collector,
+                status="empty",
+                start_ts=start_ts,
+                row_count=0,
+            )
             return []
         table = tables[0]
         cols = [c.name if hasattr(c, "name") else str(c) for c in table.columns]
-        return [dict(zip(cols, row)) for row in table.rows]
-    except HttpResponseError:
+        rows = [dict(zip(cols, row)) for row in table.rows]
+        _append_kql_telemetry(
+            telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name or collector,
+            status="ok" if rows else "empty",
+            start_ts=start_ts,
+            row_count=len(rows),
+        )
+        return rows
+    except HttpResponseError as exc:
+        status = "table_not_present" if is_missing_kql_table_error(exc) else "error"
+        _append_kql_telemetry(
+            telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name or collector,
+            status=status,
+            start_ts=start_ts,
+            row_count=0,
+            note=str(exc),
+        )
         return []
-    except Exception:
+    except Exception as exc:
+        status = "table_not_present" if is_missing_kql_table_error(exc) else "error"
+        _append_kql_telemetry(
+            telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name or collector,
+            status=status,
+            start_ts=start_ts,
+            row_count=0,
+            note=str(exc),
+        )
+        return []
+
+
+def execute_kql_with_telemetry(
+    run_fn: Callable[..., list[dict[str, Any]]],
+    client: LogsQueryClient,
+    workspace_id: str,
+    kql: str,
+    *,
+    hours: int = 24,
+    telemetry_out: list[dict[str, Any]] | None = None,
+    stage: str = "telemetry",
+    collector: str = "log_analytics",
+    table_name: str = "",
+) -> list[dict[str, Any]]:
+    """Invoke `run_fn` preserving 3/4-arg test doubles while emitting telemetry when requested."""
+    if telemetry_out is None:
+        return run_fn(client, workspace_id, kql) if hours == 24 else run_fn(client, workspace_id, kql, hours=hours)
+
+    params = inspect.signature(run_fn).parameters
+    if "telemetry_out" in params:
+        return run_fn(
+            client,
+            workspace_id,
+            kql,
+            hours=hours,
+            telemetry_out=telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name,
+        )
+
+    start_ts = time.perf_counter()
+    try:
+        if hours != 24 and "hours" in params:
+            rows = run_fn(client, workspace_id, kql, hours=hours)
+        else:
+            rows = run_fn(client, workspace_id, kql)
+        _append_kql_telemetry(
+            telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name or collector,
+            status="ok" if rows else "empty",
+            start_ts=start_ts,
+            row_count=len(rows),
+        )
+        return rows
+    except Exception as exc:
+        _append_kql_telemetry(
+            telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name or collector,
+            status="table_not_present" if is_missing_kql_table_error(exc) else "error",
+            start_ts=start_ts,
+            row_count=0,
+            note=str(exc),
+        )
         return []
 
 
@@ -58,20 +214,27 @@ def _normalize_role_name(raw: str) -> str:
     return WORKLOAD_ROLE_ALIASES.get(val, raw.strip())
 
 
-def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dict[str, Any]:
+def mine_application_logs(
+    cfg: ConnectorConfig,
+    workspace_ids: list[str],
+    telemetry_out: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Query Log Analytics workspaces for Azure OpenAI diagnostics, OTel GenAI spans, and console AI hits."""
     cred = cfg.build_credential()
     client = LogsQueryClient(cred)
     ext_domains = get_external_ai_domains()
-    otel_targets_kql = format_kql_string_list((*ext_domains, NATIVE_AZURE_AI_KQL_TOKEN))
+    otel_targets_kql = format_kql_string_list((*ext_domains, *NATIVE_AZURE_AI_KQL_TOKENS))
     log_markers_kql = format_kql_string_list(
-        (*ext_domains, NATIVE_AZURE_AI_KQL_TOKEN, *CONSOLE_LOG_EXTRA_MARKERS)
+        (*ext_domains, *NATIVE_AZURE_AI_KQL_TOKENS, *CONSOLE_LOG_EXTRA_MARKERS)
     )
 
     aoai_diag_summary: list[dict[str, Any]] = []
     aoai_metrics: dict[str, Any] = {
         "prompt_tokens": 0,
         "completion_tokens": 0,
+        "total_calls": 0,
+        "successful_calls": 0,
+        "token_transactions": 0,
         "by_resource": {},
     }
     traces_by_workload: dict[str, list[TraceExecution]] = {}
@@ -92,29 +255,60 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         | summarize Calls = count(), Errors = countif(toint(ResultSignature) >= 400) by OperationName, Category, _ResourceId, CallerIp, Identity
         | take 50
         """
-        aoai_diag_summary.extend(run_kql(client, ws_id, aoai_diag_kql))
+        aoai_diag_summary.extend(
+            execute_kql_with_telemetry(
+                run_kql,
+                client,
+                ws_id,
+                aoai_diag_kql,
+                telemetry_out=telemetry_out,
+                stage="app_logs",
+                collector="aoai_diagnostics",
+                table_name="AzureDiagnostics",
+            )
+        )
 
         metrics_kql = """
         AzureMetrics
         | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
-        | where MetricName in ("ProcessedPromptTokens", "GeneratedCompletionTokens")
+        | where MetricName in ("ProcessedPromptTokens", "GeneratedCompletionTokens", "TotalCalls", "SuccessfulCalls", "TokenTransaction")
         | extend ResourceId = tolower(tostring(_ResourceId))
         | summarize Total = sum(Total) by MetricName, ResourceId
         """
-        for m in run_kql(client, ws_id, metrics_kql):
+        metric_key_map = {
+            "ProcessedPromptTokens": "prompt_tokens",
+            "GeneratedCompletionTokens": "completion_tokens",
+            "TotalCalls": "total_calls",
+            "SuccessfulCalls": "successful_calls",
+            "TokenTransaction": "token_transactions",
+        }
+        for m in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            metrics_kql,
+            telemetry_out=telemetry_out,
+            stage="app_logs",
+            collector="aoai_metrics",
+            table_name="AzureMetrics",
+        ):
             val = int(m.get("Total") or 0)
             rid = str(m.get("ResourceId") or "").strip().lower()
-            metric_name = m.get("MetricName")
-            if metric_name == "ProcessedPromptTokens":
-                aoai_metrics["prompt_tokens"] += val
+            metric_key = metric_key_map.get(str(m.get("MetricName") or ""))
+            if metric_key:
+                aoai_metrics[metric_key] += val
                 if rid:
-                    entry = aoai_metrics["by_resource"].setdefault(rid, {"prompt_tokens": 0, "completion_tokens": 0})
-                    entry["prompt_tokens"] += val
-            elif metric_name == "GeneratedCompletionTokens":
-                aoai_metrics["completion_tokens"] += val
-                if rid:
-                    entry = aoai_metrics["by_resource"].setdefault(rid, {"prompt_tokens": 0, "completion_tokens": 0})
-                    entry["completion_tokens"] += val
+                    entry = aoai_metrics["by_resource"].setdefault(
+                        rid,
+                        {
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_calls": 0,
+                            "successful_calls": 0,
+                            "token_transactions": 0,
+                        },
+                    )
+                    entry[metric_key] += val
 
         # 2. OTel GenAI spans from workspace-based App Insights (`AppDependencies` + `AppRequests`)
         otel_kql = f"""
@@ -144,7 +338,16 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         | order by TimeGenerated asc
         | take 500
         """
-        span_rows = run_kql(client, ws_id, otel_kql)
+        span_rows = execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            otel_kql,
+            telemetry_out=telemetry_out,
+            stage="app_logs",
+            collector="otel_genai_spans",
+            table_name="AppDependencies+AppRequests",
+        )
 
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in span_rows:
@@ -221,7 +424,16 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         | order by TimeGenerated desc
         | take 200
         """
-        for row in run_kql(client, ws_id, ca_logs_kql):
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            ca_logs_kql,
+            telemetry_out=telemetry_out,
+            stage="app_logs",
+            collector="container_app_console",
+            table_name="ContainerAppConsoleLogs_CL",
+        ):
             app = str(row.get("AppName") or "").strip()
             line = str(row.get("LogLine") or "")
             if not app:
@@ -242,7 +454,16 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         | order by TimeGenerated desc
         | take 100
         """
-        for row in run_kql(client, ws_id, web_logs_kql):
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            web_logs_kql,
+            telemetry_out=telemetry_out,
+            stage="app_logs",
+            collector="app_service_console",
+            table_name="AppServiceConsoleLogs",
+        ):
             rid = str(row.get("ResourceId") or "")
             app = rid.rsplit("/", 1)[-1] if rid else "app-contract-shadow"
             line = str(row.get("Line") or "")
@@ -263,7 +484,17 @@ def mine_application_logs(cfg: ConnectorConfig, workspace_ids: list[str]) -> dic
         | summarize LastEvent = max(TimeGenerated), Caller = take_any(Caller), Operations = make_set(OpVal, 10) by ResourceId
         | take 500
         """
-        for row in run_kql(client, ws_id, activity_kql, hours=168):
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            activity_kql,
+            hours=168,
+            telemetry_out=telemetry_out,
+            stage="app_logs",
+            collector="azure_activity_kql",
+            table_name="AzureActivity",
+        ):
             rid = str(row.get("ResourceId") or "").strip().lower()
             if not rid:
                 continue
