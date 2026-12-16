@@ -24,6 +24,7 @@ from azure.mgmt.resourcegraph import ResourceGraphClient
 from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
 from collectors import azure_enrichers as enr
+from collectors import azure_optional
 from collectors.azure_rest import ARM_SCOPE, AzureRestClient, get_bearer_token
 from collectors.telemetry import record_telemetry
 from config import ConnectorConfig
@@ -1112,6 +1113,14 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             ai_connections = f_conns.result()
             if f_diag is not None:
                 f_diag.result()
+        # Opt-in collectors needing roles above Reader (each is off unless its env flag is set).
+        entra_identity = azure_optional.collect_entra_identity_posture(
+            cred, cfg.tenant_id, collector_telemetry, collector_errors=collector_errors
+        )
+        acr_sbom = azure_optional.collect_acr_sbom_inspection(
+            cred, cfg.tenant_id, container_registries, collector_telemetry, collector_errors=collector_errors
+        )
+        aks_gpu = azure_optional.collect_aks_gpu_workloads(aks_clusters, collector_telemetry)
     finally:
         if rest is not None:
             rest.close()
@@ -1157,6 +1166,9 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     return {
         "subscription_ids": discovered_subs,
         "foundry_agents": foundry_agents,
+        "entra_identity": entra_identity,
+        "acr_sbom": acr_sbom,
+        "aks_gpu": aks_gpu,
         "foundry_dataplane_opt_in": enr.is_foundry_dataplane_enabled(),
         "ml_registries": ml_registries,
         "ml_batch_endpoints": aml["batch_endpoints"],
