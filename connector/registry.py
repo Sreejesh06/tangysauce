@@ -126,6 +126,39 @@ DISCOVERED_ARM_RESOURCE_TYPES: tuple[str, ...] = (
     "microsoft.documentdb/databaseaccounts",
     "microsoft.eventgrid/systemtopics",
     "microsoft.eventgrid/topics",
+    "microsoft.purview/accounts",
+    "microsoft.botservice/botservices",
+    "microsoft.logic/workflows",
+    "microsoft.databricks/workspaces",
+    "microsoft.synapse/workspaces",
+    "microsoft.containerinstance/containergroups",
+)
+
+OUT_OF_SCOPE_ABOVE_READER: tuple[dict[str, str], ...] = (
+    {
+        "surface": "Microsoft Copilot Studio, Power Platform, Power Automate & Agent 365",
+        "cloud": "azure",
+        "required_permission": "Power Platform / Microsoft 365 Admin API",
+        "reader_boundary": "Not exposed via Azure Resource Manager Reader (DataActions: []).",
+    },
+    {
+        "surface": "Microsoft Purview DSPM for AI Data-Plane",
+        "cloud": "azure",
+        "required_permission": "Purview Data Reader",
+        "reader_boundary": "ARM Reader discovers Microsoft.Purview/accounts control-plane posture only.",
+    },
+    {
+        "surface": "GKE Pod & In-Cluster Workload Inspection",
+        "cloud": "gcp",
+        "required_permission": "In-cluster Kubernetes RBAC (pods/deployments viewer)",
+        "reader_boundary": "Cloud Asset Inventory Viewer discovers GKE control-plane clusters only.",
+    },
+    {
+        "surface": "Gemini for Google Workspace",
+        "cloud": "gcp",
+        "required_permission": "Google Workspace Admin SDK",
+        "reader_boundary": "Not exposed via GCP Project or Organization Viewer IAM.",
+    },
 )
 
 COGNITIVE_SERVICE_KIND_MAP: dict[str, str] = {

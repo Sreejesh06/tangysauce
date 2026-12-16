@@ -511,7 +511,20 @@ def mine_application_logs(
         | extend RP = toupper(iff(isnotempty(tostring(column_ifexists("ResourceProviderValue", ""))), tostring(column_ifexists("ResourceProviderValue", "")), tostring(column_ifexists("ResourceProvider", "")))),
                  OpVal = iff(isnotempty(tostring(column_ifexists("OperationNameValue", ""))), tostring(column_ifexists("OperationNameValue", "")), tostring(column_ifexists("OperationName", ""))),
                  ResourceId = tolower(tostring(_ResourceId))
-        | where RP in ("MICROSOFT.COGNITIVESERVICES", "MICROSOFT.MACHINELEARNINGSERVICES", "MICROSOFT.APP", "MICROSOFT.WEB", "MICROSOFT.AUTHORIZATION", "MICROSOFT.NETWORK")
+        | where RP in (
+            "MICROSOFT.COGNITIVESERVICES",
+            "MICROSOFT.MACHINELEARNINGSERVICES",
+            "MICROSOFT.APP",
+            "MICROSOFT.WEB",
+            "MICROSOFT.AUTHORIZATION",
+            "MICROSOFT.NETWORK",
+            "MICROSOFT.PURVIEW",
+            "MICROSOFT.BOTSERVICE",
+            "MICROSOFT.LOGIC",
+            "MICROSOFT.DATABRICKS",
+            "MICROSOFT.SYNAPSE",
+            "MICROSOFT.CONTAINERINSTANCE"
+        )
         | where isnotempty(ResourceId)
         | summarize LastEvent = max(TimeGenerated), Caller = take_any(Caller), Operations = make_set(OpVal, 10) by ResourceId
         | take 500
@@ -564,7 +577,10 @@ def mine_application_logs(
         sec_alerts_kql = """
         SecurityAlert
         | where TimeGenerated > ago(168h)
-        | project TimeGenerated, AlertName, AlertSeverity, Status, ProductName, CompromisedEntity, Tactics
+        | extend ResourceId = tostring(column_ifexists("ResourceId", "")),
+                 AltResourceId = tostring(column_ifexists("_ResourceId", "")),
+                 SystemAlertId = tostring(column_ifexists("SystemAlertId", ""))
+        | project TimeGenerated, AlertName, AlertSeverity, Status, ProductName, CompromisedEntity, Tactics, ResourceId, AltResourceId, SystemAlertId
         | order by TimeGenerated desc
         | take 50
         """
@@ -587,6 +603,8 @@ def mine_application_logs(
                     "status": str(row.get("Status") or ""),
                     "product_name": str(row.get("ProductName") or ""),
                     "compromised_entity": str(row.get("CompromisedEntity") or ""),
+                    "resource_id": str(row.get("ResourceId") or row.get("AltResourceId") or ""),
+                    "system_alert_id": str(row.get("SystemAlertId") or ""),
                     "intent": str(row.get("Tactics") or ""),
                     "source": "law_security_alert",
                 }
@@ -597,7 +615,8 @@ def mine_application_logs(
         SecurityIncident
         | where TimeGenerated > ago(168h)
         | summarize arg_max(TimeGenerated, *) by IncidentNumber
-        | project TimeGenerated, IncidentNumber, Title, Severity, Status, Classification, Owner
+        | extend AlertIds = column_ifexists("AlertIds", dynamic([]))
+        | project TimeGenerated, IncidentNumber, Title, Severity, Status, Classification, Owner, AlertIds
         | order by TimeGenerated desc
         | take 50
         """
@@ -612,6 +631,17 @@ def mine_application_logs(
             collector="sentinel_incidents_kql",
             table_name="SecurityIncident",
         ):
+            raw_alert_ids = row.get("AlertIds") or []
+            if isinstance(raw_alert_ids, str):
+                try:
+                    parsed_ids = json.loads(raw_alert_ids)
+                    alert_ids = [str(x) for x in parsed_ids if x] if isinstance(parsed_ids, list) else []
+                except ValueError:
+                    alert_ids = [raw_alert_ids] if raw_alert_ids else []
+            elif isinstance(raw_alert_ids, (list, tuple, set)):
+                alert_ids = [str(x) for x in raw_alert_ids if x]
+            else:
+                alert_ids = []
             sentinel_incidents_kql.append(
                 {
                     "time_generated_utc": str(row.get("TimeGenerated") or ""),
@@ -621,6 +651,7 @@ def mine_application_logs(
                     "status": str(row.get("Status") or ""),
                     "classification": str(row.get("Classification") or ""),
                     "owner": str(row.get("Owner") or ""),
+                    "alert_ids": alert_ids,
                     "source": "law_sentinel_incident",
                 }
             )

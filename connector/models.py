@@ -128,6 +128,11 @@ class DiscoveredWorkload(BaseModel):
     is_tag_shadow: bool = False
     policy_compliance_state: str = "Unknown"
     diagnostic_settings_enabled: bool | None = None
+    security_alerts: list[dict[str, Any]] = Field(default_factory=list)
+    sentinel_incidents: list[dict[str, Any]] = Field(default_factory=list)
+    actual_cost_30d: float | None = None
+    cost_currency: str = "USD"
+    cost_source: str = ""
 
 
 class FoundryProjectSummary(BaseModel):
@@ -238,6 +243,9 @@ class GatewayAndRegistryPosture(BaseModel):
     function_apps_count: int = 0
     compute_apps: list[dict[str, Any]] = Field(default_factory=list)
     function_apps: list[dict[str, Any]] = Field(default_factory=list)
+    bot_services: list[dict[str, Any]] = Field(default_factory=list)
+    logic_apps: list[dict[str, Any]] = Field(default_factory=list)
+    container_instances: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DataAndSecretsPosture(BaseModel):
@@ -248,6 +256,9 @@ class DataAndSecretsPosture(BaseModel):
     event_grid_topics: list[dict[str, Any]] = Field(default_factory=list)
     ai_connections: list[dict[str, Any]] = Field(default_factory=list)
     storage_blob_access_summary: list[dict[str, Any]] = Field(default_factory=list)
+    purview_accounts: list[dict[str, Any]] = Field(default_factory=list)
+    databricks_workspaces: list[dict[str, Any]] = Field(default_factory=list)
+    synapse_workspaces: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class AzureSecurityOpsPosture(BaseModel):
@@ -339,6 +350,9 @@ class GCPPosture(BaseModel):
         "note": "Security Command Center requires organization-level IAM permissions.",
         "findings": [],
     })
+    artifact_analysis: dict[str, Any] = Field(default_factory=dict)
+    billing: dict[str, Any] = Field(default_factory=dict)
+    gke_clusters: list[dict[str, Any]] = Field(default_factory=list)
     collector_errors: list[dict[str, str]] = Field(default_factory=list)
 
 
@@ -398,6 +412,8 @@ class PostureSummary(BaseModel):
     apim_and_acr_posture: GatewayAndRegistryPosture = Field(default_factory=GatewayAndRegistryPosture)
     data_and_secrets_posture: DataAndSecretsPosture = Field(default_factory=DataAndSecretsPosture)
     security_ops_posture: AzureSecurityOpsPosture = Field(default_factory=AzureSecurityOpsPosture)
+    cost_by_asset: list[dict[str, Any]] = Field(default_factory=list)
+    total_actual_cost_30d: float | None = None
     collector_errors: list[dict[str, str]] = Field(default_factory=list)
     collector_telemetry: list[dict[str, Any]] = Field(default_factory=list)
     clouds_scanned: list[str] = Field(default_factory=lambda: ["azure"])

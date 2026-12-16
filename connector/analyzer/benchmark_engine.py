@@ -248,37 +248,7 @@ def evaluate_workload(
             )
         )
 
-    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
-    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
-        arm_acct = w.raw_evidence.get("arm_account") or {}
-        active_eps = [
-            str(ep.get("name") or "")
-            for ep in (arm_acct.get("online_endpoints") or [])
-            if ep.get("deployments")
-        ]
-        monitors = arm_acct.get("model_monitors") or []
-        if active_eps and not monitors:
-            score += 12
-            findings.append(
-                BenchmarkFinding(
-                    rule_id="R15-AML-NO-DRIFT-MONITOR",
-                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
-                    severity="MEDIUM",
-                    passed=False,
-                    owasp_llm=["LLM06"],
-                    owasp_agentic=["ASI10"],
-                    mitre_atlas=["AML.T0040"],
-                    evidence=(
-                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
-                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
-                    ),
-                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
-                    finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
-                    advisory_only=True,
-                )
-            )
-    elif w.local_auth_enabled and w.cloud == "azure":
+    if w.local_auth_enabled and w.cloud == "azure":
         score += 28
         findings.append(
             BenchmarkFinding(
@@ -296,37 +266,6 @@ def evaluate_workload(
                 advisory_only=True,
             )
         )
-
-    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
-    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
-        arm_acct = w.raw_evidence.get("arm_account") or {}
-        active_eps = [
-            str(ep.get("name") or "")
-            for ep in (arm_acct.get("online_endpoints") or [])
-            if ep.get("deployments")
-        ]
-        monitors = arm_acct.get("model_monitors") or []
-        if active_eps and not monitors:
-            score += 12
-            findings.append(
-                BenchmarkFinding(
-                    rule_id="R15-AML-NO-DRIFT-MONITOR",
-                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
-                    severity="MEDIUM",
-                    passed=False,
-                    owasp_llm=["LLM06"],
-                    owasp_agentic=["ASI10"],
-                    mitre_atlas=["AML.T0040"],
-                    evidence=(
-                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
-                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
-                    ),
-                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
-                    finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
-                    advisory_only=True,
-                )
-            )
 
     # R5: Unvalidated Multi-Agent Handoffs Indicator
     if w.is_multi_agent:
@@ -458,7 +397,7 @@ def evaluate_workload(
         )
 
     # R9: Telemetry Blindspot (Verified Missing App Insights Instrumentation)
-    if not w.app_insights_enabled and w.workload_kind != "NATIVE_MODEL_SERVICE":
+    if not w.app_insights_enabled and w.workload_kind not in ("NATIVE_MODEL_SERVICE", "ML_MODEL", "ML_TRAINING_JOB"):
         score += 46
         has_disable_flag = "DISABLE_APP_INSIGHTS" in env_var_names
         has_conn_str = "APPLICATIONINSIGHTS_CONNECTION_STRING" in env_var_names
@@ -505,37 +444,6 @@ def evaluate_workload(
             )
         )
 
-    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
-    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
-        arm_acct = w.raw_evidence.get("arm_account") or {}
-        active_eps = [
-            str(ep.get("name") or "")
-            for ep in (arm_acct.get("online_endpoints") or [])
-            if ep.get("deployments")
-        ]
-        monitors = arm_acct.get("model_monitors") or []
-        if active_eps and not monitors:
-            score += 12
-            findings.append(
-                BenchmarkFinding(
-                    rule_id="R15-AML-NO-DRIFT-MONITOR",
-                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
-                    severity="MEDIUM",
-                    passed=False,
-                    owasp_llm=["LLM06"],
-                    owasp_agentic=["ASI10"],
-                    mitre_atlas=["AML.T0040"],
-                    evidence=(
-                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
-                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
-                    ),
-                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
-                    finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
-                    advisory_only=True,
-                )
-            )
-
     # R11: Explicit No-Diagnostic-Logging Check on Native AI / ML Services
     if w.workload_kind == "NATIVE_MODEL_SERVICE" and w.diagnostic_settings_enabled is False:
         score += 14
@@ -562,37 +470,6 @@ def evaluate_workload(
             )
         )
 
-    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
-    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
-        arm_acct = w.raw_evidence.get("arm_account") or {}
-        active_eps = [
-            str(ep.get("name") or "")
-            for ep in (arm_acct.get("online_endpoints") or [])
-            if ep.get("deployments")
-        ]
-        monitors = arm_acct.get("model_monitors") or []
-        if active_eps and not monitors:
-            score += 12
-            findings.append(
-                BenchmarkFinding(
-                    rule_id="R15-AML-NO-DRIFT-MONITOR",
-                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
-                    severity="MEDIUM",
-                    passed=False,
-                    owasp_llm=["LLM06"],
-                    owasp_agentic=["ASI10"],
-                    mitre_atlas=["AML.T0040"],
-                    evidence=(
-                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
-                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
-                    ),
-                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
-                    finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
-                    advisory_only=True,
-                )
-            )
-
     # R12: Tag-Based Shadow AI Detection (Untagged Azure AI Resource)
     if w.is_tag_shadow and w.cloud == "azure":
         score += 20
@@ -616,37 +493,6 @@ def evaluate_workload(
                 advisory_only=True,
             )
         )
-
-    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
-    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
-        arm_acct = w.raw_evidence.get("arm_account") or {}
-        active_eps = [
-            str(ep.get("name") or "")
-            for ep in (arm_acct.get("online_endpoints") or [])
-            if ep.get("deployments")
-        ]
-        monitors = arm_acct.get("model_monitors") or []
-        if active_eps and not monitors:
-            score += 12
-            findings.append(
-                BenchmarkFinding(
-                    rule_id="R15-AML-NO-DRIFT-MONITOR",
-                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
-                    severity="MEDIUM",
-                    passed=False,
-                    owasp_llm=["LLM06"],
-                    owasp_agentic=["ASI10"],
-                    mitre_atlas=["AML.T0040"],
-                    evidence=(
-                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
-                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
-                    ),
-                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
-                    finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
-                    advisory_only=True,
-                )
-            )
 
     # R13: Azure Policy Non-Compliance
     if w.policy_compliance_state.lower() == "noncompliant":
@@ -729,7 +575,71 @@ def evaluate_workload(
                 )
             )
 
-    # GCP Rules G1–G6
+    # R16: APIM AI Gateway Missing Token-Limit or Content-Safety Policy
+    if w.resource_type.lower() == "microsoft.apimanagement/service":
+        arm_gw = w.raw_evidence.get("arm_account") or {}
+        controls = arm_gw.get("ai_gateway_controls") or {}
+        unprotected = arm_gw.get("unprotected_ai_apis") or []
+        if unprotected or (
+            arm_gw.get("ai_routes_detected")
+            and not (controls.get("token_limit_enabled") or controls.get("content_safety_enabled"))
+        ):
+            score += 14
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R16-APIM-AI-POLICY-GAP",
+                    title=(
+                        f"APIM AI Gateway Missing Token-Limit or Content-Safety Policy"
+                        f"{' (' + ', '.join(unprotected[:3]) + ')' if unprotected else ''}"
+                    ),
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06", "LLM01"],
+                    owasp_agentic=["ASI02"],
+                    mitre_atlas=["AML.T0034"],
+                    evidence=(
+                        f"APIM gateway `{w.name}` exposes AI routes without `azure-openai-token-limit`/`llm-token-limit` "
+                        "or `azure-openai-content-safety`/`llm-content-safety` policy enforcement."
+                    ),
+                    remediation_cli=f"az apim api policy create --resource-group {rg} --service-name {w.name} --api-id <ai-api-id> --policy-file llm-guardrails.xml",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
+    # R17: Active Defender Alert or Sentinel Incident on AI Workload
+    if w.security_alerts or w.sentinel_incidents:
+        all_sevs = [
+            str(item.get("severity") or "").lower()
+            for item in (*w.security_alerts, *w.sentinel_incidents)
+        ]
+        is_crit = any(s in ("critical", "high") for s in all_sevs)
+        score += 24 if is_crit else 18
+        findings.append(
+            BenchmarkFinding(
+                rule_id="R17-ACTIVE-DEFENDER-ALERT",
+                title=(
+                    f"Active Security Alert/Incident ({len(w.security_alerts)} alert(s), "
+                    f"{len(w.sentinel_incidents)} incident(s))"
+                ),
+                severity="CRITICAL" if is_crit else "HIGH",
+                passed=False,
+                owasp_llm=["LLM01", "LLM02"],
+                owasp_agentic=["ASI03", "ASI10"],
+                mitre_atlas=["AML.T0040", "AML.T0051"],
+                evidence=(
+                    f"Defender for Cloud / Microsoft Sentinel reported {len(w.security_alerts)} alert(s) and "
+                    f"{len(w.sentinel_incidents)} incident(s) correlated with `{w.name}`."
+                ),
+                remediation_cli=f"az security alert list --query \"[?contains(properties.compromisedEntity, '{w.name}')]\"",
+                finding_type="OBSERVED_EVENT",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
+            )
+        )
+
+    # GCP Rules G1–G7
     if w.cloud == "gcp":
         gcp_res = w.raw_evidence.get("gcp_resource") or {}
         data_access_map = w.raw_evidence.get("data_access_logging_enabled") or {}
@@ -868,6 +778,32 @@ def evaluate_workload(
                     mitre_atlas=["AML.T0040"],
                     evidence=f"Project IAM `auditConfigs` shows `DATA_READ`/`DATA_WRITE` logging is disabled for `{svc_key}`.",
                     remediation_cli=f"Enable DATA_READ and DATA_WRITE audit log configs for {svc_key} on project {project_id}.",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
+        # G7: Container Image Critical CVE via Artifact Analysis
+        img_vulns = gcp_res.get("image_vulnerabilities") or {}
+        crit_cnt = int(img_vulns.get("critical_count") or 0)
+        if crit_cnt > 0:
+            score += 25
+            top_cves = ", ".join(str(c) for c in (img_vulns.get("top_cves") or [])[:5])
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="G7-IMAGE-CRITICAL-CVE",
+                    title=f"Container Image Has {crit_cnt} Critical CVE(s)",
+                    severity="CRITICAL",
+                    passed=False,
+                    owasp_llm=["LLM05"],
+                    owasp_agentic=["ASI04"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Container Analysis reported {crit_cnt} critical vulnerability occurrence(s) on `{w.name}`"
+                        f"{f' ({top_cves})' if top_cves else ''}."
+                    ),
+                    remediation_cli=f"gcloud artifacts docker images list-vulnerabilities {img_vulns.get('resource_uri', '<image-uri>')} --project={project_id}",
                     finding_type="VERIFIED_MISCONFIG",
                     remediation_kind="AZURE_CLI",
                     advisory_only=True,
@@ -1536,6 +1472,9 @@ def _build_gateway_and_registry_posture(arm_data: dict[str, Any]) -> GatewayAndR
         function_apps_count=len(function_apps),
         compute_apps=compute_apps,
         function_apps=function_apps,
+        bot_services=list(arm_data.get("bot_services") or []),
+        logic_apps=list(arm_data.get("logic_apps") or []),
+        container_instances=list(arm_data.get("container_instances") or []),
     )
 
 
@@ -1551,6 +1490,9 @@ def _build_data_and_secrets_posture(
         event_grid_topics=list(arm_data.get("event_grid_topics") or []),
         ai_connections=list(arm_data.get("ai_connections") or []),
         storage_blob_access_summary=list((app_logs or {}).get("storage_blob_access") or [])[:50],
+        purview_accounts=list(arm_data.get("purview_accounts") or []),
+        databricks_workspaces=list(arm_data.get("databricks_workspaces") or []),
+        synapse_workspaces=list(arm_data.get("synapse_workspaces") or []),
     )
 
 
@@ -1806,6 +1748,9 @@ def _build_gcp_posture(
                 "findings": [],
             }
         ),
+        artifact_analysis=dict(gcp_data.get("artifact_analysis") or {}),
+        billing=dict(gcp_data.get("billing") or {}),
+        gke_clusters=list(gcp_data.get("gke_clusters") or []),
         collector_errors=list(gcp_data.get("collector_errors") or []),
     )
 
@@ -1854,7 +1799,11 @@ def build_posture_summary(
     ):
         for cid, cname in catalog:
             failing = sorted({w.name for w in scored for f in w.findings if not f.passed and cid in getattr(f, attr)})
-            passing = [w.name for w in scored if w.name not in failing and w.workload_kind != "NATIVE_MODEL_SERVICE"]
+            passing = [
+                w.name
+                for w in scored
+                if w.name not in failing and w.workload_kind not in ("NATIVE_MODEL_SERVICE", "ML_MODEL", "ML_TRAINING_JOB")
+            ]
             status = "FAIL" if failing else "PASS"
             matrix.append(
                 FrameworkControlStatus(
@@ -1872,7 +1821,7 @@ def build_posture_summary(
 
     total_tokens = sum(w.tokens_in_24h + w.tokens_out_24h for w in scored)
     ext_bytes = sum(f.bytes_tx + f.bytes_rx for w in scored for f in w.network_flows if f.is_external_ai)
-    non_service = [w for w in scored if w.workload_kind != "NATIVE_MODEL_SERVICE"]
+    non_service = [w for w in scored if w.workload_kind not in ("NATIVE_MODEL_SERVICE", "ML_MODEL", "ML_TRAINING_JOB")]
     avg_risk = round(sum(w.risk_score for w in scored) / max(len(scored), 1))
 
     arm_dict = arm_data or {}
@@ -1885,6 +1834,33 @@ def build_posture_summary(
         clouds_scanned.append("azure")
     if gcp_data is not None:
         clouds_scanned.append("gcp")
+
+    cost_mgmt = arm_dict.get("cost_management") or {}
+    cost_by_asset: list[dict[str, Any]] = list(cost_mgmt.get("by_asset") or [])
+    for rid, centry in (gcp_posture.billing.get("by_resource") or {}).items():
+        if isinstance(centry, dict):
+            cost_by_asset.append(
+                {
+                    "resource_id": str(rid),
+                    "asset_name": str(rid).rsplit("/", 1)[-1],
+                    "resource_group": "",
+                    "service_name": str(centry.get("service") or "GCP AI"),
+                    "actual_cost_30d": float(centry.get("cost_30d") or 0.0),
+                    "currency": str(centry.get("currency") or "USD"),
+                    "is_ai_related": True,
+                    "source": str(centry.get("source") or "gcp_billing_bq_export"),
+                }
+            )
+    cost_by_asset.sort(key=lambda x: -float(x.get("actual_cost_30d") or 0.0))
+
+    az_spend = cost_mgmt.get("total_ai_spend_30d") if cost_mgmt.get("status") in ("collected", "empty") else (
+        cost_mgmt.get("fallback_estimated_ai_spend") if cost_mgmt.get("status") == "degraded" else None
+    )
+    gcp_spend = gcp_posture.billing.get("total_cost_30d")
+    if az_spend is not None or gcp_spend is not None:
+        total_actual_cost_30d: float | None = round(float(az_spend or 0.0) + float(gcp_spend or 0.0), 4)
+    else:
+        total_actual_cost_30d = None
 
     return PostureSummary(
         scanned_at=datetime.now(timezone.utc).isoformat(),
@@ -1917,6 +1893,8 @@ def build_posture_summary(
         apim_and_acr_posture=_build_gateway_and_registry_posture(arm_dict),
         data_and_secrets_posture=_build_data_and_secrets_posture(arm_dict, app_logs),
         security_ops_posture=_build_security_ops_posture(arm_dict, app_logs, repo_scan, eventgrid_events),
+        cost_by_asset=cost_by_asset[:50],
+        total_actual_cost_30d=total_actual_cost_30d,
         collector_errors=list(arm_dict.get("collector_errors") or []),
         collector_telemetry=list(
             telemetry_out if telemetry_out is not None else (arm_dict.get("collector_telemetry") or [])

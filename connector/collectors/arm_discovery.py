@@ -41,10 +41,12 @@ from collectors.azure_rest import (
 from config import ConnectorConfig, is_cost_management_enabled, is_foundry_dataplane_enabled
 from models import RoleAssignmentInfo
 from registry import (
+    AI_ENV_HINT_PATTERN,
     AI_PACKAGE_HINTS,
     COGNITIVE_SERVICE_KIND_MAP,
     DISCOVERED_ARM_RESOURCE_TYPES,
     KNOWN_ROLE_NAMES,
+    NATIVE_AZURE_AI_KQL_TOKENS,
     PRIVILEGED_ROLES,
     SECRET_ENV_NAME_PATTERN,
     format_kql_string_list,
@@ -63,6 +65,12 @@ ACTIVITY_TRACKED_PROVIDERS = {
     "MICROSOFT.AUTHORIZATION",
     "MICROSOFT.POLICYINSIGHTS",
     "MICROSOFT.CONTAINERREGISTRY",
+    "MICROSOFT.PURVIEW",
+    "MICROSOFT.BOTSERVICE",
+    "MICROSOFT.LOGIC",
+    "MICROSOFT.DATABRICKS",
+    "MICROSOFT.SYNAPSE",
+    "MICROSOFT.CONTAINERINSTANCE",
 }
 
 
@@ -845,13 +853,207 @@ def _enrich_aml_workspaces(
     }
 
 
+def _scan_logic_app_ai_refs(props: dict[str, Any]) -> list[str]:
+    """Recursively scan Logic App definition/parameters URIs and action types (never secrets)."""
+    tokens = (*NATIVE_AZURE_AI_KQL_TOKENS, *get_external_ai_domains(), "mcp", "azureopenai", "openai")
+    hits: list[str] = []
+    seen: set[str] = set()
+    secret_key_markers = ("secret", "password", "apikey", "api_key", "token", "authorization", "connectionstring")
+
+    def _walk(node: Any, parent_key: str = "") -> None:
+        if len(hits) >= 25:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                ks = str(k)
+                klow = ks.lower()
+                # Skip secret-bearing keys when inspecting literal values
+                if any(sm in klow for sm in secret_key_markers) and isinstance(v, str):
+                    continue
+                if klow in ("type", "uri", "host", "endpoint", "connectionname", "apiid", "path"):
+                    if isinstance(v, str):
+                        vlow = v.lower()
+                        for tok in tokens:
+                            if tok in vlow and tok not in seen:
+                                seen.add(tok)
+                                hits.append(tok)
+                _walk(v, klow)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item, parent_key)
+        elif isinstance(node, str) and (
+            parent_key in ("uri", "host", "endpoint", "type", "path", "operationid")
+            or node.startswith("http://")
+            or node.startswith("https://")
+        ):
+            nlow = node.lower()
+            for tok in tokens:
+                if tok in nlow and tok not in seen:
+                    seen.add(tok)
+                    hits.append(tok)
+
+    _walk(props.get("definition"))
+    _walk(props.get("parameters"))
+    return hits
+
+
+def _enrich_bot_services(
+    arm_token: str | None,
+    bot_services: list[dict[str, Any]],
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]],
+) -> None:
+    """List Bot Service channels via Reader-allowed ARM endpoint, isolating 403/404 cleanly."""
+    t0 = time.perf_counter()
+    if not arm_token or not bot_services:
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="bot_service_channels",
+            api_or_table="Microsoft.BotService/botServices/channels",
+            api_version="2022-09-15",
+            status="skipped",
+            start_ts=t0,
+            row_count=0,
+            note="No bot services or no ARM token",
+        )
+        return
+
+    channels_total = 0
+    for bot in bot_services:
+        rid = str(bot.get("id") or "")
+        if not rid:
+            continue
+        url = f"{ARM_BASE}{rid}/channels?api-version=2022-09-15"
+        try:
+            items = arm_get_paginated(url, arm_token, max_pages=1)
+            ch_names = _unique_strs(
+                [
+                    str(
+                        ((it.get("properties") or {}).get("channelName"))
+                        or it.get("name", "").rsplit("/", 1)[-1]
+                        or ""
+                    )
+                    for it in items
+                ]
+            )
+            bot["channels"] = ch_names
+            channels_total += len(ch_names)
+        except AzureRestError as exc:
+            if exc.status_code in (401, 403, 404):
+                continue
+            _record_collector_error(collector_errors, "bot_service_channels", rid, exc)
+        except Exception as exc:
+            _record_collector_error(collector_errors, "bot_service_channels", rid, exc)
+
+    _record_telemetry(
+        telemetry_out,
+        stage="control_plane",
+        collector="bot_service_channels",
+        api_or_table="Microsoft.BotService/botServices/channels",
+        api_version="2022-09-15",
+        status="ok" if channels_total else "empty",
+        start_ts=t0,
+        row_count=channels_total,
+        note=f"bots={len(bot_services)}",
+    )
+
+
+def _strip_razor_blocks(text: str) -> str:
+    """Replace `@(...)` Razor expressions and XML comments without touching element names."""
+    no_comments = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    out: list[str] = []
+    i = 0
+    n = len(no_comments)
+    while i < n:
+        if no_comments[i] == "@" and i + 1 < n and no_comments[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if no_comments[j] == "(":
+                    depth += 1
+                elif no_comments[j] == ")":
+                    depth -= 1
+                j += 1
+            out.append("razor_expr")
+            i = j
+            continue
+        out.append(no_comments[i])
+        i += 1
+    return "".join(out)
+
+
+def _parse_apim_policy_xml(xml_text: str) -> dict[str, Any]:
+    """Parse APIM raw XML policy safely (Razor-tolerant; never stores headers or secret values)."""
+    clean_text = str(xml_text or "").strip()
+    if not clean_text:
+        return {
+            "present": False,
+            "token_limit_enabled": False,
+            "content_safety_enabled": False,
+            "emit_token_metric_enabled": False,
+            "semantic_cache_enabled": False,
+            "rate_limit_enabled": False,
+            "jwt_auth_enabled": False,
+            "managed_identity_backend_enabled": False,
+            "policy_elements": [],
+        }
+
+    sanitized = _strip_razor_blocks(clean_text)
+    raw_tags = re.findall(r"<\s*([a-zA-Z0-9_:-]+)(?=[\s/>])", sanitized)
+    structural = {"policies", "inbound", "backend", "outbound", "on-error", "base"}
+    elements = _unique_strs(
+        [t.rsplit(":", 1)[-1].lower() for t in raw_tags if t.rsplit(":", 1)[-1].lower() not in structural]
+    )
+    tag_set = set(elements)
+
+    return {
+        "present": True,
+        "token_limit_enabled": bool(tag_set & {"azure-openai-token-limit", "llm-token-limit"}),
+        "content_safety_enabled": bool(tag_set & {"azure-openai-content-safety", "llm-content-safety"}),
+        "emit_token_metric_enabled": bool(tag_set & {"azure-openai-emit-token-metric", "llm-emit-token-metric"}),
+        "semantic_cache_enabled": bool(tag_set & {"azure-openai-semantic-cache-lookup", "llm-semantic-cache-lookup"}),
+        "rate_limit_enabled": bool(tag_set & {"rate-limit", "rate-limit-by-key", "quota", "quota-by-key"}),
+        "jwt_auth_enabled": bool(tag_set & {"validate-jwt", "validate-azure-ad-token"}),
+        "managed_identity_backend_enabled": "authentication-managed-identity" in tag_set,
+        "policy_elements": elements[:40],
+    }
+
+
+def _fetch_apim_policy_safe(
+    url: str,
+    arm_token: str,
+    collector_errors: list[dict[str, str]],
+    rid: str,
+) -> dict[str, Any]:
+    """Fetch rawxml APIM policy; HTTP 404 simply means no policy configured at that scope."""
+    try:
+        payload = arm_get_json(url, arm_token)
+        props = payload.get("properties") if isinstance(payload.get("properties"), dict) else payload
+        xml_val = str(props.get("value") or payload.get("value") or "")
+        return _parse_apim_policy_xml(xml_val)
+    except AzureRestError as exc:
+        if exc.status_code == 404:
+            return _parse_apim_policy_xml("")
+        _record_collector_error(collector_errors, "apim_policies", rid, exc)
+        return _parse_apim_policy_xml("")
+    except Exception as exc:
+        _record_collector_error(collector_errors, "apim_policies", rid, exc)
+        return _parse_apim_policy_xml("")
+
+
 def _enrich_apim_gateways(
     mon_client: MonitorManagementClient,
     arm_token: str | None,
     apim_gateways: list[dict[str, Any]],
     collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]] | None = None,
 ) -> None:
     ext_domains = get_external_ai_domains()
+    policy_t0 = time.perf_counter()
+    policies_checked = 0
+    policies_present = 0
+
     for gw in apim_gateways:
         rid = str(gw.get("id") or "")
         diag_ok, diag_ws_ids = _list_diagnostics_safe(mon_client, rid)
@@ -861,6 +1063,19 @@ def _enrich_apim_gateways(
         gw["backends"] = []
         gw["diagnostics"] = []
         gw["ai_routes_detected"] = False
+        gw["global_policy"] = _parse_apim_policy_xml("")
+        gw["ai_gateway_controls"] = {
+            "token_limit_enabled": False,
+            "content_safety_enabled": False,
+            "emit_token_metric_enabled": False,
+            "semantic_cache_enabled": False,
+            "rate_limit_enabled": False,
+            "jwt_auth_enabled": False,
+            "managed_identity_backend_enabled": False,
+            "has_global_policy": False,
+            "apis_with_policy_count": 0,
+        }
+        gw["unprotected_ai_apis"] = []
         if not arm_token or not rid:
             continue
 
@@ -880,6 +1095,7 @@ def _enrich_apim_gateways(
                         "path": api_path,
                         "subscription_required": bool(props.get("subscriptionRequired", True)),
                         "is_ai_api": is_ai_api,
+                        "policy": _parse_apim_policy_xml(""),
                     }
                 )
         except Exception as exc:
@@ -922,6 +1138,74 @@ def _enrich_apim_gateways(
             ]
         except Exception as exc:
             _record_collector_error(collector_errors, "apim_diagnostics", rid, exc)
+
+        global_pol = _fetch_apim_policy_safe(
+            f"{ARM_BASE}{rid}/policies/policy?api-version=2024-05-01&format=rawxml",
+            arm_token,
+            collector_errors,
+            rid,
+        )
+        policies_checked += 1
+        if global_pol.get("present"):
+            policies_present += 1
+        gw["global_policy"] = global_pol
+
+        controls = gw["ai_gateway_controls"]
+        controls["has_global_policy"] = bool(global_pol.get("present"))
+        control_keys = (
+            "token_limit_enabled",
+            "content_safety_enabled",
+            "emit_token_metric_enabled",
+            "semantic_cache_enabled",
+            "rate_limit_enabled",
+            "jwt_auth_enabled",
+            "managed_identity_backend_enabled",
+        )
+        for ck in control_keys:
+            if global_pol.get(ck):
+                controls[ck] = True
+
+        unprotected: list[str] = []
+        apis_with_policy = 0
+        for api_entry in gw["apis"]:
+            api_name = str(api_entry.get("name") or "")
+            if not api_name:
+                continue
+            api_pol = _fetch_apim_policy_safe(
+                f"{ARM_BASE}{rid}/apis/{quote(api_name, safe='')}/policies/policy?api-version=2024-05-01&format=rawxml",
+                arm_token,
+                collector_errors,
+                f"{rid}/apis/{api_name}",
+            )
+            policies_checked += 1
+            if api_pol.get("present"):
+                policies_present += 1
+                apis_with_policy += 1
+            api_entry["policy"] = api_pol
+            for ck in control_keys:
+                if api_pol.get(ck):
+                    controls[ck] = True
+
+            eff_token_limit = bool(api_pol.get("token_limit_enabled") or global_pol.get("token_limit_enabled"))
+            eff_content_safety = bool(api_pol.get("content_safety_enabled") or global_pol.get("content_safety_enabled"))
+            if api_entry.get("is_ai_api") and not (eff_token_limit or eff_content_safety):
+                unprotected.append(api_name)
+
+        controls["apis_with_policy_count"] = apis_with_policy
+        gw["unprotected_ai_apis"] = unprotected
+
+    if telemetry_out is not None:
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="apim_policies",
+            api_or_table="Microsoft.ApiManagement/service/policies",
+            api_version="2024-05-01",
+            status="ok" if policies_present else ("empty" if apim_gateways else "skipped"),
+            start_ts=policy_t0,
+            row_count=policies_present,
+            note=f"gateways={len(apim_gateways)}, checked={policies_checked}",
+        )
 
 
 def _enrich_container_registries(
@@ -1248,6 +1532,14 @@ def _collect_defender_alerts(
         items = arm_get_paginated(url, arm_token, max_pages=2)
         for item in items[:100]:
             props = item.get("properties") or {}
+            assoc_rid = str(props.get("associatedResource") or props.get("resourceId") or "").strip()
+            if not assoc_rid:
+                for ident in props.get("resourceIdentifiers") or []:
+                    if isinstance(ident, dict):
+                        cand = str(ident.get("azureResourceId") or ident.get("$id") or "").strip()
+                        if cand:
+                            assoc_rid = cand
+                            break
             alerts.append(
                 {
                     "id": str(item.get("id") or ""),
@@ -1257,6 +1549,7 @@ def _collect_defender_alerts(
                     "status": str(props.get("status") or ""),
                     "product_name": str(props.get("productName") or ""),
                     "compromised_entity": str(props.get("compromisedEntity") or ""),
+                    "resource_id": assoc_rid,
                     "time_generated_utc": str(props.get("timeGeneratedUtc") or ""),
                     "intent": str(props.get("intent") or ""),
                     "source": "arm_defender_alerts",
@@ -1341,11 +1634,33 @@ def apply_cost_metric_fallback(arm_data: dict[str, Any], app_logs: dict[str, Any
     metrics = (app_logs or {}).get("aoai_metrics") or {}
     cost["fallback_estimated_ai_spend"] = float(metrics.get("estimated_cost") or 0.0)
     cost["fallback_window_hours"] = int(metrics.get("window_hours") or 24)
-    cost["fallback_by_resource"] = {
-        rid: vals.get("estimated_cost")
-        for rid, vals in (metrics.get("by_resource") or {}).items()
-        if vals.get("estimated_cost")
-    }
+    fallback_by_res: dict[str, float] = {}
+    by_resource: dict[str, dict[str, Any]] = {}
+    by_asset: list[dict[str, Any]] = []
+    for rid, vals in (metrics.get("by_resource") or {}).items():
+        est = vals.get("estimated_cost")
+        if not est:
+            continue
+        rid_low = str(rid).strip().lower()
+        est_f = round(float(est), 4)
+        fallback_by_res[rid_low] = est_f
+        rec = {
+            "resource_id": rid_low,
+            "asset_name": rid_low.rsplit("/", 1)[-1] if rid_low else "",
+            "resource_group": _parse_rg(rid_low),
+            "service_name": "Azure OpenAI / Foundry",
+            "actual_cost_30d": est_f,
+            "cost_30d": est_f,
+            "currency": str(cost.get("currency") or "USD"),
+            "is_ai_related": True,
+            "source": "azure_monitor_metric:FoundryModelEstimatedCost",
+        }
+        by_resource[rid_low] = rec
+        by_asset.append(rec)
+    by_asset.sort(key=lambda x: (-float(x["actual_cost_30d"]), x["asset_name"]))
+    cost["fallback_by_resource"] = fallback_by_res
+    cost["by_resource"] = by_resource
+    cost["by_asset"] = by_asset[:50]
 
 
 def _retry_after_seconds(exc: Exception) -> int | None:
@@ -1380,10 +1695,26 @@ def _collect_cost_management_ai_spend(
             start_ts=t0,
             note="disabled_by_config",
         )
-        return {"status": "disabled", "currency": "USD", "total_ai_spend_30d": 0.0, "total_subscription_spend_30d": 0.0, "by_service": []}
+        return {
+            "status": "disabled",
+            "currency": "USD",
+            "total_ai_spend_30d": 0.0,
+            "total_subscription_spend_30d": 0.0,
+            "by_service": [],
+            "by_resource": {},
+            "by_asset": [],
+        }
 
     if not arm_token:
-        return {"status": "skipped", "currency": "USD", "total_ai_spend_30d": 0.0, "total_subscription_spend_30d": 0.0, "by_service": []}
+        return {
+            "status": "skipped",
+            "currency": "USD",
+            "total_ai_spend_30d": 0.0,
+            "total_subscription_spend_30d": 0.0,
+            "by_service": [],
+            "by_resource": {},
+            "by_asset": [],
+        }
 
     cached = _COST_CACHE.get(subscription_id)
     now_mono = time.monotonic()
@@ -1414,9 +1745,10 @@ def _collect_cost_management_ai_spend(
         "dataset": {
             "granularity": "None",
             "aggregation": {"totalCost": {"name": "Cost", "function": "Sum"}},
+            # Azure Cost Management permits at most 2 grouping dimensions per query.
             "grouping": [
+                {"type": "Dimension", "name": "ResourceId"},
                 {"type": "Dimension", "name": "ServiceName"},
-                {"type": "Dimension", "name": "ResourceGroupName"},
             ],
         },
     }
@@ -1425,7 +1757,8 @@ def _collect_cost_management_ai_spend(
         props = payload.get("properties") if isinstance(payload.get("properties"), dict) else payload
         cols = [str((c or {}).get("name") or "") for c in (props.get("columns") or [])]
         rows = props.get("rows") or []
-        by_service: list[dict[str, Any]] = []
+        by_service_agg: dict[tuple[str, str], dict[str, Any]] = {}
+        by_resource: dict[str, dict[str, Any]] = {}
         total_sub = 0.0
         total_ai = 0.0
         currency = "USD"
@@ -1434,26 +1767,49 @@ def _collect_cost_management_ai_spend(
                 continue
             rec = dict(zip(cols, row))
             cost_val = float(rec.get("Cost") or rec.get("PreTaxCost") or row[0] or 0.0)
-            svc = str(rec.get("ServiceName") or (row[1] if len(row) > 1 else "") or "")
-            rg = str(rec.get("ResourceGroupName") or (row[2] if len(row) > 2 else "") or "")
+            res_id = str(rec.get("ResourceId") or "").strip()
+            svc = str(rec.get("ServiceName") or (row[1] if len(row) > 1 and "ServiceName" in cols[1:2] else "") or "")
+            if not svc and len(row) > 2 and not res_id:
+                svc = str(row[1] or "")
+            rg = str(rec.get("ResourceGroupName") or _parse_rg(res_id) or "")
             if rec.get("Currency"):
                 currency = str(rec["Currency"])
             elif len(row) > 3 and isinstance(row[-1], str) and len(row[-1]) == 3:
                 currency = row[-1]
-            is_ai = any(k in svc.lower() for k in _AI_COST_SERVICE_KEYWORDS)
+            is_ai = any(k in f"{svc} {res_id}".lower() for k in _AI_COST_SERVICE_KEYWORDS)
             total_sub += cost_val
             if is_ai:
                 total_ai += cost_val
-            by_service.append(
-                {
+            svc_key = (svc, rg)
+            if svc_key not in by_service_agg:
+                by_service_agg[svc_key] = {
                     "service_name": svc,
                     "resource_group": rg,
-                    "cost_30d": round(cost_val, 4),
+                    "cost_30d": 0.0,
                     "currency": currency,
                     "is_ai_related": is_ai,
                 }
-            )
-        by_service.sort(key=lambda x: (-x["cost_30d"], x["service_name"]))
+            by_service_agg[svc_key]["cost_30d"] = round(by_service_agg[svc_key]["cost_30d"] + cost_val, 4)
+            if res_id:
+                rid_low = res_id.lower()
+                if rid_low not in by_resource:
+                    by_resource[rid_low] = {
+                        "resource_id": rid_low,
+                        "asset_name": rid_low.rsplit("/", 1)[-1],
+                        "resource_group": rg,
+                        "service_name": svc,
+                        "actual_cost_30d": 0.0,
+                        "cost_30d": 0.0,
+                        "currency": currency,
+                        "is_ai_related": is_ai,
+                        "source": "azure_cost_management",
+                    }
+                updated_cost = round(float(by_resource[rid_low]["actual_cost_30d"]) + cost_val, 4)
+                by_resource[rid_low]["actual_cost_30d"] = updated_cost
+                by_resource[rid_low]["cost_30d"] = updated_cost
+
+        by_service = sorted(by_service_agg.values(), key=lambda x: (-x["cost_30d"], x["service_name"]))
+        by_asset = sorted(by_resource.values(), key=lambda x: (-float(x["actual_cost_30d"]), x["asset_name"]))
         _record_telemetry(
             telemetry_out,
             stage="control_plane",
@@ -1463,7 +1819,7 @@ def _collect_cost_management_ai_spend(
             status="ok" if by_service else "empty",
             start_ts=t0,
             row_count=len(by_service),
-            note=f"ai_spend_30d={round(total_ai, 2)} {currency}, total_30d={round(total_sub, 2)} {currency}",
+            note=f"ai_spend_30d={round(total_ai, 2)} {currency}, total_30d={round(total_sub, 2)} {currency}, assets={len(by_asset)}",
         )
         result = {
             "status": "collected" if by_service else "empty",
@@ -1471,7 +1827,9 @@ def _collect_cost_management_ai_spend(
             "total_ai_spend_30d": round(total_ai, 4),
             "total_subscription_spend_30d": round(total_sub, 4),
             "by_service": by_service[:50],
-            "note": f"30-day ActualCost queried via Microsoft.CostManagement ({len(by_service)} service/RG rows).",
+            "by_resource": by_resource,
+            "by_asset": by_asset[:50],
+            "note": f"30-day ActualCost queried via Microsoft.CostManagement ({len(by_service)} service/RG rows, {len(by_asset)} assets).",
         }
         _COST_CACHE[subscription_id] = (now_mono, result)
         return result
@@ -1514,6 +1872,8 @@ def _collect_cost_management_ai_spend(
                 "total_ai_spend_30d": 0.0,
                 "total_subscription_spend_30d": 0.0,
                 "by_service": [],
+                "by_resource": {},
+                "by_asset": [],
                 "note": "Azure Cost Management API throttled (HTTP 429); using FoundryModelEstimatedCost metric until the next scan window.",
             }
         if exc.status_code in (401, 403):
@@ -1533,6 +1893,8 @@ def _collect_cost_management_ai_spend(
                 "total_ai_spend_30d": 0.0,
                 "total_subscription_spend_30d": 0.0,
                 "by_service": [],
+                "by_resource": {},
+                "by_asset": [],
                 "note": "Grant built-in Cost Management Reader role to query Azure Cost Management AI/GPU spend.",
             }
         if exc.status_code in (400, 404, 422):
@@ -1552,6 +1914,8 @@ def _collect_cost_management_ai_spend(
                 "total_ai_spend_30d": 0.0,
                 "total_subscription_spend_30d": 0.0,
                 "by_service": [],
+                "by_resource": {},
+                "by_asset": [],
                 "note": f"Subscription offer does not support Cost Management Query API (HTTP {exc.status_code}).",
             }
         _record_collector_error(collector_errors, "cost_management", subscription_id, exc)
@@ -1711,6 +2075,12 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     key_vaults: list[dict[str, Any]] = []
     data_stores: list[dict[str, Any]] = []
     event_grid_topics: list[dict[str, Any]] = []
+    purview_accounts: list[dict[str, Any]] = []
+    bot_services: list[dict[str, Any]] = []
+    logic_apps: list[dict[str, Any]] = []
+    databricks_workspaces: list[dict[str, Any]] = []
+    synapse_workspaces: list[dict[str, Any]] = []
+    container_instances: list[dict[str, Any]] = []
 
     for r in rows:
         rtype = str(r.get("type", "")).lower()
@@ -2260,6 +2630,221 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 }
             )
 
+        elif rtype == "microsoft.purview/accounts":
+            pv_diag_ok, pv_diag_ws = _list_diagnostics_safe(mon_client, rid, collector_errors, "purview_diagnostics")
+            endpoints = props.get("endpoints") if isinstance(props.get("endpoints"), dict) else {}
+            purview_accounts.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "endpoints": {str(k): str(v) for k, v in endpoints.items() if v},
+                    "diagnostic_settings_enabled": pv_diag_ok,
+                    "diagnostic_workspace_ids": pv_diag_ws,
+                    "tags": tags,
+                    "note": "Control-plane Purview metadata via ARM Reader; DSPM for AI data-plane requires Purview Data Reader.",
+                }
+            )
+
+        elif rtype == "microsoft.botservice/botservices":
+            bot_diag_ok, bot_diag_ws = _list_diagnostics_safe(mon_client, rid, collector_errors, "bot_diagnostics")
+            bot_services.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "kind": kind_val,
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "endpoint": str(props.get("endpoint") or ""),
+                    "msa_app_id": str(props.get("msaAppId") or ""),
+                    "msa_app_type": str(props.get("msaAppType") or ""),
+                    "disable_local_auth": bool(props.get("disableLocalAuth", False)),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "app_insights_key_configured": bool(
+                        props.get("developerAppInsightKey") or props.get("developerAppInsightsApplicationId")
+                    ),
+                    "channels": [],
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "diagnostic_settings_enabled": bot_diag_ok,
+                    "diagnostic_workspace_ids": bot_diag_ws,
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.logic/workflows":
+            la_diag_ok, la_diag_ws = _list_diagnostics_safe(mon_client, rid, collector_errors, "logicapp_diagnostics")
+            ai_refs = _scan_logic_app_ai_refs(props)
+            logic_apps.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "state": str(props.get("state") or ""),
+                    "access_endpoint": str(props.get("accessEndpoint") or ""),
+                    "ai_references": ai_refs,
+                    "references_ai": bool(ai_refs),
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "diagnostic_settings_enabled": la_diag_ok,
+                    "diagnostic_workspace_ids": la_diag_ws,
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.databricks/workspaces":
+            db_diag_ok, db_diag_ws = _list_diagnostics_safe(mon_client, rid, collector_errors, "databricks_diagnostics")
+            db_params = props.get("parameters") if isinstance(props.get("parameters"), dict) else {}
+            no_pub_ip = bool(((db_params.get("enableNoPublicIp") or {}).get("value")) if isinstance(db_params.get("enableNoPublicIp"), dict) else False)
+            req_nsg = str(props.get("requiredNsgRules") or "")
+            databricks_workspaces.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "workspace_url": str(props.get("workspaceUrl") or ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "enable_no_public_ip": no_pub_ip,
+                    "required_nsg_rules": req_nsg,
+                    "managed_resource_group_id": str(props.get("managedResourceGroupId") or ""),
+                    "diagnostic_settings_enabled": db_diag_ok,
+                    "diagnostic_workspace_ids": db_diag_ws,
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.synapse/workspaces":
+            syn_diag_ok, syn_diag_ws = _list_diagnostics_safe(mon_client, rid, collector_errors, "synapse_diagnostics")
+            conn_eps = props.get("connectivityEndpoints") if isinstance(props.get("connectivityEndpoints"), dict) else {}
+            synapse_workspaces.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "connectivity_endpoints": {str(k): str(v) for k, v in conn_eps.items() if v},
+                    "managed_virtual_network": str(props.get("managedVirtualNetwork") or ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "diagnostic_settings_enabled": syn_diag_ok,
+                    "diagnostic_workspace_ids": syn_diag_ws,
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.containerinstance/containergroups":
+            aci_diag_ok, aci_diag_ws = _list_diagnostics_safe(mon_client, rid, collector_errors, "aci_diagnostics")
+            aci_images: list[str] = []
+            aci_envs: list[str] = []
+            aci_inline_secrets: list[str] = []
+            aci_ai_envs: list[str] = []
+            for ctr in props.get("containers") or []:
+                if not isinstance(ctr, dict):
+                    continue
+                img = str((ctr.get("properties") or ctr).get("image") or "")
+                if img:
+                    aci_images.append(img)
+                env_list = (ctr.get("properties") or ctr).get("environmentVariables") or []
+                for ev in env_list:
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_name = str(ev.get("name") or "").strip()
+                    if not ev_name:
+                        continue
+                    aci_envs.append(ev_name)
+                    if SECRET_ENV_NAME_PATTERN.search(ev_name) and not ev.get("secureValue") is None:
+                        aci_inline_secrets.append(ev_name)
+                    elif SECRET_ENV_NAME_PATTERN.search(ev_name) and ev.get("value") is not None:
+                        aci_inline_secrets.append(ev_name)
+                    if AI_ENV_HINT_PATTERN.search(ev_name):
+                        aci_ai_envs.append(ev_name)
+            ip_obj = props.get("ipAddress") if isinstance(props.get("ipAddress"), dict) else {}
+            ip_type = str(ip_obj.get("type") or "")
+            subnet_ids = [
+                str(s.get("id") or "")
+                for s in (props.get("subnetIds") or [])
+                if isinstance(s, dict) and s.get("id")
+            ]
+            aci_entry = {
+                "id": rid,
+                "name": r["name"],
+                "type": rtype,
+                "resource_group": rg_name,
+                "location": r.get("location", ""),
+                "container_images": _unique_strs(aci_images),
+                "env_var_names": _unique_strs(aci_envs),
+                "inline_secret_env_names": _unique_strs(aci_inline_secrets),
+                "ai_env_hints": _unique_strs(aci_ai_envs),
+                "ip_type": ip_type,
+                "ip_address": str(ip_obj.get("ip") or ""),
+                "subnet_ids": subnet_ids,
+                "principal_id": principal_id,
+                "roles": role_by_principal.get(principal_id, []),
+                "diagnostic_settings_enabled": aci_diag_ok,
+                "diagnostic_destinations": aci_diag_ws,
+                "tags": tags,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "created_by": created_by,
+            }
+            container_instances.append(aci_entry)
+            compute_apps.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "kind": kind_val or "containerinstance",
+                    "is_function_app": False,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "fqdn": str(ip_obj.get("fqdn") or ip_obj.get("ip") or ""),
+                    "tags": tags,
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "env_var_names": aci_entry["env_var_names"],
+                    "secret_ref_env_names": [],
+                    "inline_secret_env_names": aci_entry["inline_secret_env_names"],
+                    "container_images": aci_entry["container_images"],
+                    "has_app_insights_env": "APPLICATIONINSIGHTS_CONNECTION_STRING" in aci_entry["env_var_names"],
+                    "ingress_external": ip_type.lower() == "public" if ip_type else None,
+                    "vnet_subnet_id": subnet_ids[0] if subnet_ids else "",
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "diagnostic_settings_enabled": aci_diag_ok,
+                    "diagnostic_destinations": aci_diag_ws,
+                    "runtime_stack": aci_entry["container_images"][0] if aci_entry["container_images"] else "",
+                    "function_names": [],
+                    "easy_auth_enabled": None,
+                    "easy_auth_unauthenticated_action": "",
+                    "appsettings_blocked_for_reader": False,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
     arm_token = get_bearer_token(cred, ARM_SCOPE)
 
     foundry_t0 = time.perf_counter()
@@ -2293,7 +2878,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     )
 
     apim_t0 = time.perf_counter()
-    _enrich_apim_gateways(mon_client, arm_token, apim_gateways, collector_errors)
+    _enrich_apim_gateways(mon_client, arm_token, apim_gateways, collector_errors, collector_telemetry)
     _record_telemetry(
         collector_telemetry,
         stage="control_plane",
@@ -2304,6 +2889,8 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         start_ts=apim_t0,
         row_count=len(apim_gateways),
     )
+
+    _enrich_bot_services(arm_token, bot_services, collector_errors, collector_telemetry)
 
     acr_t0 = time.perf_counter()
     primary_sub = discovered_subs[0] if discovered_subs else cfg.subscription_id
@@ -2400,6 +2987,12 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "key_vaults": key_vaults,
         "data_stores": data_stores,
         "event_grid_topics": event_grid_topics,
+        "purview_accounts": purview_accounts,
+        "bot_services": bot_services,
+        "logic_apps": logic_apps,
+        "databricks_workspaces": databricks_workspaces,
+        "synapse_workspaces": synapse_workspaces,
+        "container_instances": container_instances,
         "ai_connections": ai_connections,
         "policy_compliance": policy_compliance,
         "arm_activity_events": arm_activity_events,

@@ -136,6 +136,11 @@ class CommonAssetRecord(BaseModel):
     missing_governance_tags: list[str] = Field(default_factory=list)
     is_tag_shadow: bool = False
     policy_compliance_state: str = "Unknown"
+    security_alerts: list[dict[str, Any]] = Field(default_factory=list)
+    sentinel_incidents: list[dict[str, Any]] = Field(default_factory=list)
+    actual_cost_30d: float | None = None
+    cost_currency: str = "USD"
+    cost_source: str = ""
 
 
 class AIPassport(BaseModel):
@@ -172,6 +177,7 @@ class ConnectorCapabilitiesReport(BaseModel):
     gcp_surfaces_covered: list[dict[str, Any]] = Field(default_factory=list)
     framework_pieces: list[dict[str, str]]
     optional_dataplanes: list[dict[str, Any]] = Field(default_factory=list)
+    out_of_scope_above_reader: list[dict[str, str]] = Field(default_factory=list)
 
 
 def _estimate_cost_usd(models: Iterable[str], tokens_in: int, tokens_out: int) -> tuple[float, str]:
@@ -207,6 +213,15 @@ def _risk_tier_from_level(risk_level: str) -> str:
 
 
 def _asset_type_from_workload(w: DiscoveredWorkload) -> str:
+    sk = str(w.service_kind or "").strip()
+    if sk in ("AMLModel", "VertexModel") or w.workload_kind == "ML_MODEL":
+        return "model"
+    if w.workload_kind == "ML_TRAINING_JOB":
+        return "training_job"
+    if sk == "AzureBot":
+        return "bot_service"
+    if sk == "LogicApp":
+        return "workflow_agent"
     return {
         "NATIVE_MODEL_SERVICE": "model_service",
         "MULTI_AGENT_SYSTEM": "multi_agent_system",
@@ -554,6 +569,31 @@ def normalize_posture(
             if pol and not any(g["name"] == pol for g in guardrails):
                 guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
 
+        apim_gateways = (arm_data or {}).get("apim_gateways") or (
+            [arm_meta] if w.resource_type.lower() == "microsoft.apimanagement/service" else []
+        )
+        for gw in apim_gateways:
+            if not isinstance(gw, dict):
+                continue
+            gw_name = str(gw.get("name") or "apim")
+            controls = gw.get("ai_gateway_controls") if isinstance(gw.get("ai_gateway_controls"), dict) else {}
+            if not controls:
+                continue
+            if w.resource_type.lower() == "microsoft.apimanagement/service" or gw.get("ai_routes_detected"):
+                for flag_key, label in (
+                    ("token_limit_enabled", "llm-token-limit"),
+                    ("content_safety_enabled", "llm-content-safety"),
+                    ("emit_token_metric_enabled", "llm-emit-token-metric"),
+                    ("semantic_cache_enabled", "llm-semantic-cache-lookup"),
+                    ("rate_limit_enabled", "rate-limit"),
+                    ("jwt_auth_enabled", "validate-jwt"),
+                    ("managed_identity_backend_enabled", "authentication-managed-identity"),
+                ):
+                    if controls.get(flag_key):
+                        g_name = f"{gw_name}:{label}"
+                        if not any(g["name"] == g_name for g in guardrails):
+                            guardrails.append({"type": "apim_ai_gateway", "name": g_name})
+
         invocation_logging = {
             "app_insights_enabled": w.app_insights_enabled,
             "diagnostic_settings_enabled": bool(arm_meta.get("diagnostic_settings_enabled", w.app_insights_enabled)),
@@ -643,6 +683,11 @@ def normalize_posture(
                 missing_governance_tags=list(w.missing_governance_tags),
                 is_tag_shadow=w.is_tag_shadow,
                 policy_compliance_state=w.policy_compliance_state,
+                security_alerts=list(w.security_alerts),
+                sentinel_incidents=list(w.sentinel_incidents),
+                actual_cost_30d=w.actual_cost_30d,
+                cost_currency=w.cost_currency,
+                cost_source=w.cost_source,
             )
         )
 
@@ -822,6 +867,9 @@ def build_passports(
                     "call_count_24h": w.call_count_24h,
                     "estimated_daily_cost_usd": cost_usd,
                     "pricing_source": pricing_source,
+                    "actual_cost_30d": asset.actual_cost_30d,
+                    "cost_currency": asset.cost_currency,
+                    "cost_source": asset.cost_source,
                 },
                 latency=latency,
                 risk={
@@ -834,6 +882,8 @@ def build_passports(
                     "owasp_agentic": sorted({c for f in failing for c in f.owasp_agentic}),
                     "mitre_atlas": sorted({c for f in failing for c in f.mitre_atlas}),
                     "policy_compliance_state": asset.policy_compliance_state,
+                    "security_alerts_count": len(asset.security_alerts),
+                    "sentinel_incidents_count": len(asset.sentinel_incidents),
                 },
                 telemetry_sources=list(dict.fromkeys([*w.discovery_sources, *asset.collected_by])),
             )
@@ -926,6 +976,34 @@ def build_capabilities_report(
                 or summary.runtime_network_posture.private_dns.deployed_count > 0
             ),
         },
+        {
+            "surface": "Azure Bot Service, Logic Apps & Container Instances",
+            "resource_type": "microsoft.botservice/botservices",
+            "active_in_scan": (
+                len(summary.apim_and_acr_posture.bot_services) > 0
+                or len(summary.apim_and_acr_posture.logic_apps) > 0
+                or len(summary.apim_and_acr_posture.container_instances) > 0
+            ),
+        },
+        {
+            "surface": "Microsoft Purview, Databricks & Synapse Workspaces",
+            "resource_type": "microsoft.purview/accounts",
+            "active_in_scan": (
+                len(summary.data_and_secrets_posture.purview_accounts) > 0
+                or len(summary.data_and_secrets_posture.databricks_workspaces) > 0
+                or len(summary.data_and_secrets_posture.synapse_workspaces) > 0
+            ),
+        },
+        {
+            "surface": "Defender Alerts, Sentinel Incidents & Cost Management",
+            "resource_type": "microsoft.security/alerts",
+            "active_in_scan": (
+                summary.security_ops_posture.defender_alerts_count > 0
+                or summary.security_ops_posture.sentinel_incidents_count > 0
+                or len(summary.cost_by_asset) > 0
+                or bool((summary.security_ops_posture.cost_management or {}).get("by_service"))
+            ),
+        },
     ]
 
     dp_enabled = summary.foundry_posture.dataplane_opt_in_enabled or is_foundry_dataplane_enabled()
@@ -980,6 +1058,15 @@ def build_capabilities_report(
                 gcp_posture.runtime_network.vpcs_count > 0 or len(gcp_posture.audit_feed) > 0
             ),
         },
+        {
+            "surface": "GCP Artifact Analysis CVEs, Billing & GKE Control Plane",
+            "resource_type": "containeranalysis.googleapis.com/Occurrence",
+            "active_in_scan": gcp_posture.enabled and (
+                bool(gcp_posture.artifact_analysis.get("occurrences_count"))
+                or bool(gcp_posture.billing.get("projects"))
+                or len(gcp_posture.gke_clusters) > 0
+            ),
+        },
     ]
 
     gcp_id = summary.gcp_identity or (gcp_posture.auth if gcp_posture.auth else None)
@@ -1008,4 +1095,5 @@ def build_capabilities_report(
         gcp_surfaces_covered=gcp_surfaces,
         framework_pieces=_FRAMEWORK_PIECES,
         optional_dataplanes=optional_dataplanes,
+        out_of_scope_above_reader=list(getattr(registry, "OUT_OF_SCOPE_ABOVE_READER", ())),
     )

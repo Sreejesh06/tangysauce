@@ -344,6 +344,217 @@ def correlate_ai_inventory(
             )
         )
 
+    # 1e. Azure Bot Services, AI-Referencing Logic Apps, Databricks, Synapse, and AML Models/Jobs
+    for bot in arm_data.get("bot_services", []):
+        bot_name = str(bot.get("name") or "")
+        if not bot_name:
+            continue
+        bot_rid = str(bot.get("id") or "")
+        diag_enabled = bot.get("diagnostic_settings_enabled")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
+            bot.get("tags"), has_explicit_tags_field="tags" in bot
+        )
+        sources = ["ARM Resource Graph"]
+        if bot.get("channels"):
+            sources.append("Azure Bot Service API")
+        if diag_enabled:
+            sources.append("AzureDiagnostics")
+        workloads.append(
+            DiscoveredWorkload(
+                id=bot_name,
+                name=bot_name,
+                resource_id=bot_rid,
+                resource_type=str(bot.get("type") or "microsoft.botservice/botservices"),
+                location=str(bot.get("location") or ""),
+                workload_kind="SINGLE_AGENT",
+                is_agent=True,
+                is_multi_agent=False,
+                is_native_azure_ai=True,
+                is_shadow_ai=is_untagged,
+                discovery_sources=sources,
+                models=[],
+                providers=["azure.botservice"],
+                tools_observed=list(bot.get("channels") or []),
+                managed_identity_roles=bot.get("roles", []),
+                app_insights_enabled=bool(bot.get("app_insights_key_configured") or diag_enabled),
+                local_auth_enabled=not bool(bot.get("disable_local_auth", False)),
+                service_kind="AzureBot",
+                service_category="azure_bot_service",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                policy_compliance_state=policy_by_rid.get(bot_rid.lower(), "Unknown"),
+                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
+                raw_evidence={"arm_account": bot},
+            )
+        )
+
+    for la in arm_data.get("logic_apps", []):
+        la_name = str(la.get("name") or "")
+        if not la_name or not la.get("references_ai"):
+            continue
+        la_rid = str(la.get("id") or "")
+        diag_enabled = la.get("diagnostic_settings_enabled")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
+            la.get("tags"), has_explicit_tags_field="tags" in la
+        )
+        sources = ["ARM Resource Graph", "Logic Apps Definition Scan"]
+        if diag_enabled:
+            sources.append("AzureDiagnostics")
+        workloads.append(
+            DiscoveredWorkload(
+                id=la_name,
+                name=la_name,
+                resource_id=la_rid,
+                resource_type=str(la.get("type") or "microsoft.logic/workflows"),
+                location=str(la.get("location") or ""),
+                workload_kind="SINGLE_AGENT",
+                is_agent=True,
+                is_multi_agent=False,
+                is_native_azure_ai=True,
+                is_shadow_ai=is_untagged,
+                discovery_sources=sources,
+                models=[],
+                providers=["azure.logic_apps"],
+                tools_observed=list(la.get("ai_references") or []),
+                managed_identity_roles=la.get("roles", []),
+                app_insights_enabled=bool(diag_enabled) if diag_enabled is not None else False,
+                service_kind="LogicApp",
+                service_category="logic_app_ai",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                policy_compliance_state=policy_by_rid.get(la_rid.lower(), "Unknown"),
+                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
+                raw_evidence={"arm_account": la},
+            )
+        )
+
+    for db in arm_data.get("databricks_workspaces", []):
+        db_name = str(db.get("name") or "")
+        if not db_name:
+            continue
+        db_rid = str(db.get("id") or "")
+        diag_enabled = db.get("diagnostic_settings_enabled")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
+            db.get("tags"), has_explicit_tags_field="tags" in db
+        )
+        workloads.append(
+            DiscoveredWorkload(
+                id=db_name,
+                name=db_name,
+                resource_id=db_rid,
+                resource_type=str(db.get("type") or "microsoft.databricks/workspaces"),
+                location=str(db.get("location") or ""),
+                workload_kind="NATIVE_MODEL_SERVICE",
+                is_native_azure_ai=True,
+                is_shadow_ai=is_untagged,
+                discovery_sources=["ARM Resource Graph"] + (["AzureDiagnostics"] if diag_enabled else []),
+                providers=["azure.databricks"],
+                app_insights_enabled=bool(diag_enabled) if diag_enabled is not None else True,
+                service_kind="DatabricksWorkspace",
+                service_category="azure_databricks",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                policy_compliance_state=policy_by_rid.get(db_rid.lower(), "Unknown"),
+                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
+                raw_evidence={"arm_account": db},
+            )
+        )
+
+    for syn in arm_data.get("synapse_workspaces", []):
+        syn_name = str(syn.get("name") or "")
+        if not syn_name:
+            continue
+        syn_rid = str(syn.get("id") or "")
+        diag_enabled = syn.get("diagnostic_settings_enabled")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(
+            syn.get("tags"), has_explicit_tags_field="tags" in syn
+        )
+        workloads.append(
+            DiscoveredWorkload(
+                id=syn_name,
+                name=syn_name,
+                resource_id=syn_rid,
+                resource_type=str(syn.get("type") or "microsoft.synapse/workspaces"),
+                location=str(syn.get("location") or ""),
+                workload_kind="NATIVE_MODEL_SERVICE",
+                is_native_azure_ai=True,
+                is_shadow_ai=is_untagged,
+                discovery_sources=["ARM Resource Graph"] + (["AzureDiagnostics"] if diag_enabled else []),
+                providers=["azure.synapse"],
+                managed_identity_roles=syn.get("roles", []),
+                app_insights_enabled=bool(diag_enabled) if diag_enabled is not None else True,
+                service_kind="SynapseWorkspace",
+                service_category="azure_synapse",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                policy_compliance_state=policy_by_rid.get(syn_rid.lower(), "Unknown"),
+                diagnostic_settings_enabled=bool(diag_enabled) if diag_enabled is not None else None,
+                raw_evidence={"arm_account": syn},
+            )
+        )
+
+    ws_lookup = {str(w.get("name") or ""): w for w in arm_data.get("ml_workspaces", []) if w.get("name")}
+    for mod in arm_data.get("ml_models") or []:
+        mod_name = str(mod.get("name") or "")
+        if not mod_name:
+            continue
+        ws_name = str(mod.get("workspace") or "")
+        ws_meta = ws_lookup.get(ws_name) or {}
+        wid = f"aml-model--{ws_name}--{mod_name}" if ws_name else f"aml-model--{mod_name}"
+        ws_rid = str(ws_meta.get("id") or "")
+        mod_rid = str(mod.get("id") or (f"{ws_rid}/models/{mod_name}" if ws_rid else wid))
+        workloads.append(
+            DiscoveredWorkload(
+                id=wid,
+                name=mod_name,
+                resource_id=mod_rid,
+                resource_type="microsoft.machinelearningservices/workspaces/models",
+                location=str(mod.get("location") or ws_meta.get("location") or ""),
+                workload_kind="ML_MODEL",
+                is_native_azure_ai=True,
+                discovery_sources=["Azure ML ARM API"],
+                models=[mod_name],
+                providers=["azure.machinelearning"],
+                app_insights_enabled=True,
+                service_kind="AMLModel",
+                service_category="aml_model",
+                raw_evidence={"arm_account": {**mod, "workspace_id": ws_rid}},
+            )
+        )
+
+    for job in arm_data.get("ml_jobs") or []:
+        job_name = str(job.get("name") or "")
+        if not job_name:
+            continue
+        ws_name = str(job.get("workspace") or "")
+        ws_meta = ws_lookup.get(ws_name) or {}
+        job_type = str(job.get("job_type") or "")
+        wid = f"aml-job--{ws_name}--{job_name}" if ws_name else f"aml-job--{job_name}"
+        ws_rid = str(ws_meta.get("id") or "")
+        job_rid = str(job.get("id") or (f"{ws_rid}/jobs/{job_name}" if ws_rid else wid))
+        workloads.append(
+            DiscoveredWorkload(
+                id=wid,
+                name=job_name,
+                resource_id=job_rid,
+                resource_type="microsoft.machinelearningservices/workspaces/jobs",
+                location=str(job.get("location") or ws_meta.get("location") or ""),
+                workload_kind="ML_TRAINING_JOB",
+                is_native_azure_ai=True,
+                discovery_sources=["Azure ML ARM API"],
+                models=[],
+                providers=["azure.machinelearning"],
+                app_insights_enabled=True,
+                service_kind=job_type or "AMLJob",
+                service_category="aml_job",
+                raw_evidence={"arm_account": {**job, "workspace_id": ws_rid}},
+            )
+        )
+
     # 2. Compute Workloads (Container Apps, App Services, Function Apps, VMs) correlated with logs & flows
     self_app_name = os.getenv("AISPM_SELF_APP_NAME", DEFAULT_SCANNER_APP_NAME).strip().lower()
     ext_domains = get_external_ai_domains()
@@ -510,7 +721,80 @@ def correlate_ai_inventory(
             )
         )
 
+    _attach_azure_secops_and_cost(workloads, arm_data, app_logs)
     return workloads
+
+
+def _attach_azure_secops_and_cost(
+    workloads: list[DiscoveredWorkload],
+    arm_data: dict[str, Any],
+    app_logs: dict[str, Any],
+) -> None:
+    """Attach Defender alerts, Sentinel incidents, and non-duplicated 30d actual spend per workload."""
+    arm_alerts = list(arm_data.get("defender_alerts") or [])
+    kql_alerts = list((app_logs or {}).get("security_alerts_kql") or [])
+    seen_alert_keys: set[tuple[str, str, str]] = set()
+    all_alerts: list[dict[str, Any]] = []
+    for a in [*arm_alerts, *kql_alerts]:
+        key = (
+            str(a.get("system_alert_id") or a.get("id") or ""),
+            str(a.get("alert_display_name") or ""),
+            str(a.get("time_generated_utc") or ""),
+        )
+        if key not in seen_alert_keys:
+            seen_alert_keys.add(key)
+            all_alerts.append(a)
+
+    sentinel_incidents = list((app_logs or {}).get("sentinel_incidents_kql") or [])
+    cost_mgmt = arm_data.get("cost_management") or {}
+    cost_by_res: dict[str, dict[str, Any]] = cost_mgmt.get("by_resource") or {}
+
+    for w in workloads:
+        w_rid_low = str(w.resource_id or "").strip().lower()
+        w_name_low = str(w.name or "").strip().lower()
+
+        matched_alerts: list[dict[str, Any]] = []
+        matched_alert_ids: set[str] = set()
+        for a in all_alerts:
+            a_rid_low = str(a.get("resource_id") or "").strip().lower()
+            entity_low = str(a.get("compromised_entity") or "").strip().lower()
+            entity_host = entity_low.split(".", 1)[0] if entity_low else ""
+            title_low = str(a.get("alert_display_name") or "").lower()
+            is_match = False
+            if w_rid_low and a_rid_low and (a_rid_low == w_rid_low):
+                is_match = True
+            elif w_name_low and (
+                entity_low == w_name_low
+                or entity_host == w_name_low
+                or w_name_low in entity_low
+                or w_name_low in title_low
+            ):
+                is_match = True
+            if is_match:
+                matched_alerts.append(a)
+                for id_key in (a.get("system_alert_id"), a.get("id"), a.get("name")):
+                    if id_key:
+                        matched_alert_ids.add(str(id_key).lower())
+        w.security_alerts = matched_alerts
+
+        matched_incidents: list[dict[str, Any]] = []
+        for inc in sentinel_incidents:
+            inc_alert_ids = {str(x).lower() for x in (inc.get("alert_ids") or []) if x}
+            inc_title_low = str(inc.get("title") or "").lower()
+            if (inc_alert_ids & matched_alert_ids) or (w_name_low and w_name_low in inc_title_low):
+                matched_incidents.append(inc)
+        w.sentinel_incidents = matched_incidents
+
+        # Prevent double-counting parent workspace/account spend onto sub-resources (models/jobs/projects)
+        is_subresource = (
+            w.workload_kind in ("ML_MODEL", "ML_TRAINING_JOB")
+            or w.resource_type.lower() == "microsoft.cognitiveservices/accounts/projects"
+        )
+        if not is_subresource and w_rid_low and w_rid_low in cost_by_res:
+            centry = cost_by_res[w_rid_low]
+            w.actual_cost_30d = float(centry.get("actual_cost_30d") or centry.get("cost_30d") or 0.0)
+            w.cost_currency = str(centry.get("currency") or cost_mgmt.get("currency") or "USD")
+            w.cost_source = str(centry.get("source") or "azure_cost_management")
 
 
 def _coerce_trace(item: Any) -> TraceExecution | None:
@@ -665,6 +949,37 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
             )
         )
 
+    # Promote Vertex jobs/pipelines to first-class ML_TRAINING_JOB workloads
+    for job in vertex.get("jobs_and_pipelines") or []:
+        jname = str(job.get("name") or "")
+        if not jname:
+            continue
+        pid = str(job.get("project_id") or default_pid)
+        jrid = str(job.get("id") or f"projects/{pid}/locations/{job.get('location', 'us-central1')}/trainingPipelines/{jname}")
+        tags_dict, missing_tags, is_untagged = evaluate_tag_hygiene(job.get("labels"), has_explicit_tags_field=True)
+        workloads.append(
+            DiscoveredWorkload(
+                id=f"gcp-job-{jname}",
+                name=jname,
+                resource_id=jrid,
+                resource_type=str(job.get("asset_type") or "aiplatform.googleapis.com/TrainingPipeline"),
+                location=str(job.get("location") or "us-central1"),
+                workload_kind="ML_TRAINING_JOB",
+                cloud="gcp",
+                is_shadow_ai=is_untagged,
+                discovery_sources=["Cloud Asset Inventory", "Vertex AI API"],
+                models=[],
+                providers=["gcp.vertex_ai"],
+                app_insights_enabled=True,
+                service_kind="VertexJob",
+                service_category="vertex_job",
+                tags=tags_dict,
+                missing_governance_tags=missing_tags,
+                is_tag_shadow=is_untagged,
+                raw_evidence={"project_id": pid, "gcp_resource": job},
+            )
+        )
+
     # 2. Discovery Engine / Gemini Enterprise
     de = gcp_data.get("discovery_engine") or {}
     de_agents = list(de.get("agents") or [])
@@ -706,6 +1021,27 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
     serverless = gcp_data.get("serverless") or {}
     raw_run_services = [dict(s) for s in (serverless.get("cloud_run_services") or []) if isinstance(s, dict)]
     raw_functions = [dict(f) for f in (serverless.get("cloud_functions") or []) if isinstance(f, dict)]
+    aa_images: dict[str, dict[str, Any]] = (gcp_data.get("artifact_analysis") or {}).get("images") or {}
+
+    def _canonical_img(uri: str) -> str:
+        clean = str(uri or "").strip().lower()
+        for prefix in ("https://", "http://"):
+            if clean.startswith(prefix):
+                clean = clean[len(prefix):]
+        if "@sha256:" in clean:
+            clean = clean.split("@sha256:", 1)[0]
+        elif ":" in clean.rsplit("/", 1)[-1]:
+            clean = clean.rsplit(":", 1)[0]
+        return clean
+
+    for sdict in (*raw_run_services, *raw_functions):
+        if sdict.get("image_vulnerabilities") or not aa_images:
+            continue
+        for img in sdict.get("container_images") or []:
+            matched = aa_images.get(str(img)) or aa_images.get(_canonical_img(str(img)))
+            if matched:
+                sdict["image_vulnerabilities"] = matched
+                break
 
     fn_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     fn_by_name: dict[str, dict[str, Any]] = {}
@@ -935,6 +1271,12 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
             )
         )
 
+    # Attach GCP Billing per-resource cost when available (avoiding double-count on jobs)
+    gcp_billing = gcp_data.get("billing") or {}
+    gcp_cost_by_res: dict[str, dict[str, Any]] = {
+        str(k).lower(): v for k, v in (gcp_billing.get("by_resource") or {}).items() if isinstance(v, dict)
+    }
+
     # Ensure unique DiscoveredWorkload.id across all GCP resources
     unique_workloads: list[DiscoveredWorkload] = []
     seen_ids: set[str] = set()
@@ -942,6 +1284,13 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
         if w.id in seen_ids:
             continue
         seen_ids.add(w.id)
+        if w.workload_kind not in ("ML_MODEL", "ML_TRAINING_JOB"):
+            rid_low = str(w.resource_id or "").strip().lower()
+            if rid_low and rid_low in gcp_cost_by_res:
+                centry = gcp_cost_by_res[rid_low]
+                w.actual_cost_30d = float(centry.get("cost_30d") or centry.get("actual_cost_30d") or 0.0)
+                w.cost_currency = str(centry.get("currency") or gcp_billing.get("currency") or "USD")
+                w.cost_source = str(centry.get("source") or "gcp_billing_bq_export")
         unique_workloads.append(w)
 
     return unique_workloads

@@ -12,6 +12,7 @@ import inspect
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -243,7 +244,29 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
             identity = _gcp_identity_placeholder(gcp_cfg, gcp_identity)
 
     assert cfg is not None and identity is not None
+    repo_t0 = time.perf_counter()
     repo_scan_data = scan_repository_ai_inventory()
+    collector_telemetry.append(
+        {
+            "stage": "repo_scan",
+            "collector": "repo_scanner",
+            "api_or_table": "local+github+ado",
+            "api_version": "v1",
+            "status": "ok" if repo_scan_data.get("status") == "scanned" else "empty",
+            "duration_ms": round(max(0.0, (time.perf_counter() - repo_t0) * 1000.0), 2),
+            "row_count": (
+                len(repo_scan_data.get("ai_sdks_detected") or [])
+                + len(repo_scan_data.get("github_repos_scanned") or [])
+                + len(repo_scan_data.get("ado_repos_scanned") or [])
+            ),
+            "note": (
+                f"bicep={repo_scan_data.get('bicep_files_count', 0)}, "
+                f"tf={repo_scan_data.get('terraform_files_count', 0)}, "
+                f"gh={len(repo_scan_data.get('github_repos_scanned') or [])}, "
+                f"ado={len(repo_scan_data.get('ado_repos_scanned') or [])}"
+            ),
+        }
+    )
     recent_eg_events = get_eventgrid_store(demo=False).list_recent(limit=50)
     summary = build_posture_summary(
         cfg,
@@ -647,6 +670,8 @@ def get_azure_surface_posture() -> dict:
         "apim_and_acr_posture": summary.apim_and_acr_posture.model_dump(),
         "data_and_secrets_posture": summary.data_and_secrets_posture.model_dump(),
         "security_ops_posture": summary.security_ops_posture.model_dump(),
+        "cost_by_asset": summary.cost_by_asset,
+        "total_actual_cost_30d": summary.total_actual_cost_30d,
         "collector_errors": summary.collector_errors,
         "collector_telemetry": summary.collector_telemetry,
     }

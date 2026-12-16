@@ -20,7 +20,14 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 import registry
-from collectors.repo_scanner import discover_terraform_declarations
+import os
+from collectors.repo_scanner import (
+    _SKIP_DIRS as _REPO_SKIP_DIRS,
+    discover_remote_iac_declarations,
+    discover_terraform_declarations,
+    parse_arm_template_json,
+    parse_bicep_text,
+)
 from config import DEFAULT_DATA_DIR, ROOT_DIR
 from db import StorageBackend, adapt_sql, is_postgres_url, open_db_connection, resolve_database_url
 from models import DiscoveredWorkload, PostureSummary
@@ -96,55 +103,11 @@ def _build_bicep_name_pattern(template_name: str) -> str:
 
 
 def _parse_bicep_file(bicep_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
-    declarations: dict[str, dict[str, str]] = {}
     try:
         rel_path = str(bicep_path.relative_to(root_dir))
     except ValueError:
         rel_path = str(bicep_path)
-
-    lines = bicep_path.read_text(encoding="utf-8").splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        m = _BICEP_RESOURCE_HEADER_RE.match(line)
-        if not m:
-            i += 1
-            continue
-
-        symbol = m.group(1)
-        rtype = m.group(2)
-        start_line = i + 1
-
-        # Collect block until balanced braces close
-        brace_depth = line.count("{") - line.count("}")
-        block_lines = [line]
-        j = i + 1
-        while j < len(lines) and (brace_depth > 0 or "{" not in "".join(block_lines)):
-            nxt = lines[j]
-            block_lines.append(nxt)
-            brace_depth += nxt.count("{") - nxt.count("}")
-            j += 1
-
-        template_name = ""
-        for blk_line in block_lines[1:]:
-            nm = _BICEP_NAME_RE.match(blk_line)
-            if nm:
-                template_name = nm.group(1)
-                break
-
-        if template_name:
-            declarations[template_name] = {
-                "symbol": symbol,
-                "resource_type": rtype.lower(),
-                "template_name": template_name,
-                "name_pattern": _build_bicep_name_pattern(template_name),
-                "source": f"{rel_path}:{start_line}",
-                "bicep_file": rel_path,
-            }
-
-        i = max(j, i + 1)
-
-    return declarations
+    return parse_bicep_text(bicep_path.read_text(encoding="utf-8", errors="ignore"), rel_path)
 
 
 def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
@@ -208,11 +171,27 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
                 pass
 
     declarations: dict[str, dict[str, str]] = {}
-    infra_dir = Path(root_dir) / "infra"
-    if infra_dir.is_dir():
-        for bicep_file in sorted(infra_dir.glob("*.bicep")):
-            declarations.update(_parse_bicep_file(bicep_file, Path(root_dir)))
-    declarations.update(discover_terraform_declarations(Path(root_dir)))
+    base = Path(root_dir)
+    if base.is_dir():
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in _REPO_SKIP_DIRS]
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                try:
+                    rel = str(fpath.relative_to(base))
+                except ValueError:
+                    rel = str(fpath)
+                if fname.endswith(".bicep"):
+                    declarations.update(_parse_bicep_file(fpath, base))
+                elif fname.endswith(".json") and fname not in ("package.json", "package-lock.json", "tsconfig.json"):
+                    try:
+                        declarations.update(
+                            parse_arm_template_json(fpath.read_text(encoding="utf-8", errors="ignore"), rel)
+                        )
+                    except OSError:
+                        continue
+    declarations.update(discover_terraform_declarations(base))
+    declarations.update(discover_remote_iac_declarations())
     return declarations
 
 
