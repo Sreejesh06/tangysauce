@@ -319,64 +319,73 @@ def _collect_org_policies(
     return ("available" if items else "empty"), items
 
 
+SCC_AI_RESOURCE_MARKERS: tuple[str, ...] = ("aiplatform.googleapis.com", "discoveryengine.googleapis.com", "generativelanguage.googleapis.com", "run.googleapis.com", "cloudfunctions.googleapis.com")
+SCC_NETWORK_CATEGORY_TOKENS: tuple[str, ...] = ("FIREWALL", "EGRESS", "OPEN_", "VPC", "NETWORK", "DNS", "FLOW_LOG", "PUBLIC_IP", "PRIVATE_GOOGLE_ACCESS")
+
+
+def _classify_scc_finding(f: dict[str, str]) -> str:
+    """'ai' | 'network' | 'other' from resource name / category only (no finding payload is retained)."""
+    res, cat = f.get("resource_name", "").lower(), f.get("category", "").upper()
+    if any(m in res for m in SCC_AI_RESOURCE_MARKERS) or "VERTEX" in cat or "DISCOVERY_ENGINE" in cat or "GEMINI" in cat:
+        return "ai"
+    if any(t in cat for t in SCC_NETWORK_CATEGORY_TOKENS) or "compute.googleapis.com" in res:
+        return "network"
+    return "other"
+
+
 def _check_scc_status(
     org_id: str,
     token: str,
     collector_errors: list[dict[str, str]],
 ) -> dict[str, Any]:
-    if not org_id:
+    """Active SCC findings (organization scope), split into AI and network/egress groups.
+
+    Only name/category/severity/state/resourceName are kept. Requires SCC (Premium for most detectors); a 403 is reported as
+    `not_accessible`, never as "no findings".
+    """
+    if not org_id:  # unchanged contract: SCC is organization-level; a project-scope reader makes no call
         return {
             "status": "not_accessible",
             "scope": "project",
-            "note": (
-                "Security Command Center is an organization-level service; "
-                "project-scope reader has no organization IAM read access."
-            ),
+            "note": "Security Command Center is an organization-level service; project-scope reader has no organization IAM read access.",
             "findings": [],
         }
-
-    url = f"https://securitycenter.googleapis.com/v1/organizations/{org_id}/sources/-/findings"
-    try:
-        rows = gcp_get_paginated(
-            url,
-            token,
-            list_key="listFindingsResults",
-            params={"pageSize": 50},
-            max_pages=2,
-        )
-        findings = [
-            {
-                "name": str((row.get("finding") or {}).get("name") or ""),
-                "category": str((row.get("finding") or {}).get("category") or ""),
-                "severity": str((row.get("finding") or {}).get("severity") or ""),
-                "state": str((row.get("finding") or {}).get("state") or ""),
-                "resource_name": str((row.get("finding") or {}).get("resourceName") or ""),
-            }
-            for row in rows
-            if isinstance(row, dict)
-        ]
-        return {
-            "status": "available",
-            "scope": f"organizations/{org_id}",
-            "note": f"Retrieved {len(findings)} Security Command Center findings at organization scope.",
-            "findings": findings,
-        }
-    except Exception as exc:
-        record_collector_error(
-            collector_errors,
-            "gcp.asset_inventory.scc",
-            f"organizations/{org_id}",
-            exc,
-        )
-        return {
-            "status": "not_accessible",
-            "scope": f"organizations/{org_id}",
-            "note": (
-                "Security Command Center findings are not accessible with current IAM permissions "
-                f"on organizations/{org_id}."
-            ),
-            "findings": [],
-        }
+    scopes = [f"organizations/{org_id}"]
+    rows: list[dict[str, Any]] = []
+    denied: list[str] = []
+    for scope in scopes:
+        try:
+            rows += gcp_get_paginated(
+                f"https://securitycenter.googleapis.com/v1/{scope}/sources/-/findings", token, list_key="listFindingsResults",
+                params={"pageSize": 100, "filter": 'state="ACTIVE"'}, max_pages=4,
+            )
+        except Exception as exc:
+            record_collector_error(collector_errors, "gcp.asset_inventory.scc", scope, exc)
+            denied.append(scope)
+    if denied and len(denied) == len(scopes):
+        return {"status": "not_accessible", "scope": scopes[0] if len(scopes) == 1 else "projects", "findings": [],
+                "note": f"Security Command Center findings are not accessible with current IAM permissions on {', '.join(denied)}."}
+    findings: list[dict[str, str]] = []
+    for row in rows:
+        fd = row.get("finding") or {} if isinstance(row, dict) else {}
+        findings.append({"name": str(fd.get("name") or ""), "category": str(fd.get("category") or ""), "severity": str(fd.get("severity") or ""),
+                         "state": str(fd.get("state") or ""), "resource_name": str(fd.get("resourceName") or "")})
+    by_sev: dict[str, int] = {}
+    by_cat: dict[str, int] = {}
+    for f in findings:
+        by_sev[f["severity"] or "UNSPECIFIED"] = by_sev.get(f["severity"] or "UNSPECIFIED", 0) + 1
+        by_cat[f["category"] or "UNSPECIFIED"] = by_cat.get(f["category"] or "UNSPECIFIED", 0) + 1
+    groups = {"ai": [], "network": []}
+    for f in findings:
+        g = _classify_scc_finding(f)
+        if g in groups:
+            groups[g].append(f)
+    return {
+        "status": "available", "scope": scopes[0] if len(scopes) == 1 else "projects",
+        "note": f"Retrieved {len(findings)} active Security Command Center finding(s) ({len(groups['ai'])} AI, {len(groups['network'])} network/egress)"
+                + (f"; {len(denied)} scope(s) not accessible." if denied else "."),
+        "findings": findings, "ai_findings": groups["ai"], "network_findings": groups["network"], "by_severity": by_sev, "by_category": by_cat,
+    }
 
 
 def collect_asset_inventory(cfg: Any, token: str) -> dict[str, Any]:
