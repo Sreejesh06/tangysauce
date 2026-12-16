@@ -125,7 +125,9 @@ export default function AWSSurfaceView({ posture, initialSection = 'ALL', onOpen
   const aws = posture?.aws_posture || null
   const auth = aws?.auth || posture?.aws_identity || null
   const bedrock = aws?.bedrock || {}
+  const agentcore = aws?.agentcore || {}
   const sm = aws?.sagemaker || {}
+  const managedAi = aws?.managed_ai || {}
   const compute = aws?.compute || {}
   const net = aws?.runtime_network || {}
   const counts = aws?.classification_counts || {}
@@ -226,10 +228,10 @@ export default function AWSSurfaceView({ posture, initialSection = 'ALL', onOpen
           </div>
           <ul className="mt-1.5 list-disc space-y-0.5 pl-5 text-[#E6C76A]">
             {permErrors.slice(0, 6).map((p, i) => (
-              <li key={`p${i}`}>{p.service}: {p.error_code}</li>
+              <li key={`p${i}`}>{p.operation || p.service}{p.region ? ` (${p.region})` : ''}: {p.error_code || p.message}</li>
             ))}
             {errors.slice(0, 4).map((e, i) => (
-              <li key={`e${i}`}>{e.operation || e.service}: {e.error_code || e.message}</li>
+              <li key={`e${i}`}>{e.operation || e.service || e.collector}{e.resource_id ? ` (${e.resource_id})` : ''}: {e.error_code || e.message || e.error}</li>
             ))}
           </ul>
         </div>
@@ -261,6 +263,34 @@ export default function AWSSurfaceView({ posture, initialSection = 'ALL', onOpen
               { key: 'prompts_ref', label: 'Prompt ref (hash only)' },
             ]}
           />
+          {(bedrock.guardrails || []).length > 0 && (
+            <div className="mt-4">
+              <Table
+                empty=""
+                rows={bedrock.guardrails}
+                columns={[
+                  { key: 'name', label: 'Guardrail' },
+                  { key: 'id', label: 'ID' },
+                  { key: 'status', label: 'Status' },
+                  { key: 'region', label: 'Region' },
+                ]}
+              />
+            </div>
+          )}
+          {(agentcore.memories || []).length > 0 && (
+            <div className="mt-4">
+              <Table
+                empty=""
+                rows={agentcore.memories}
+                columns={[
+                  { key: 'id', label: 'AgentCore Memory' },
+                  { key: 'status', label: 'Status' },
+                  { key: 'region', label: 'Region' },
+                  { key: 'created_at', label: 'Created' },
+                ]}
+              />
+            </div>
+          )}
           {(bedrock.knowledge_bases || []).length > 0 && (
             <div className="mt-4">
               <Table
@@ -288,6 +318,77 @@ export default function AWSSurfaceView({ posture, initialSection = 'ALL', onOpen
               { key: 'status', label: 'Status' },
               { key: 'encrypted', label: 'KMS', render: (r) => yesNo(r.encrypted) },
               { key: 'dc', label: 'Data capture', render: (r) => yesNo(r.data_capture_enabled) },
+              { key: 'region', label: 'Region' },
+            ]}
+          />
+          {(sm.notebooks || []).length > 0 && (
+            <div className="mt-4">
+              <Table
+                empty=""
+                rows={sm.notebooks}
+                columns={[
+                  { key: 'name', label: 'Notebook instance' },
+                  { key: 'status', label: 'Status' },
+                  { key: 'direct_internet_access', label: 'Direct internet' },
+                  { key: 'kms', label: 'KMS', render: (r) => r.kms_key_id ? 'Yes' : 'No' },
+                  { key: 'region', label: 'Region' },
+                ]}
+              />
+            </div>
+          )}
+          {(sm.models || []).length > 0 && (
+            <div className="mt-4">
+              <Table
+                empty=""
+                rows={sm.models}
+                columns={[
+                  { key: 'name', label: 'Model' },
+                  { key: 'region', label: 'Region' },
+                  { key: 'created_at', label: 'Created' },
+                ]}
+              />
+            </div>
+          )}
+          {(sm.pipelines || []).length > 0 && (
+            <div className="mt-4">
+              <Table
+                empty=""
+                rows={sm.pipelines}
+                columns={[
+                  { key: 'name', label: 'Pipeline' },
+                  { key: 'region', label: 'Region' },
+                  { key: 'created_at', label: 'Created' },
+                ]}
+              />
+            </div>
+          )}
+          {(sm.model_package_groups || []).length > 0 && (
+            <div className="mt-4">
+              <Table
+                empty=""
+                rows={sm.model_package_groups}
+                columns={[
+                  { key: 'name', label: 'Model package group' },
+                  { key: 'status', label: 'Status' },
+                  { key: 'region', label: 'Region' },
+                ]}
+              />
+            </div>
+          )}
+        </SectionCard>
+      )}
+
+      {(section === 'ALL') && (managedAi.resources || []).length > 0 && (
+        <SectionCard id="aws-managed-ai" title="Managed AI Services & Amazon Q" icon={Sparkles} iconColor="text-[#529CCA]"
+          subtitle="Comprehend, Rekognition, Textract, Transcribe, Translate, Polly, Lex, Kendra, Personalize, Fraud Detector">
+          <Table
+            empty="No Managed AI resources discovered."
+            rows={managedAi.resources || []}
+            columns={[
+              { key: 'service', label: 'Service' },
+              { key: 'resource_type', label: 'Type' },
+              { key: 'name', label: 'Resource' },
+              { key: 'status', label: 'Status', render: (r) => r.status || '—' },
               { key: 'region', label: 'Region' },
             ]}
           />

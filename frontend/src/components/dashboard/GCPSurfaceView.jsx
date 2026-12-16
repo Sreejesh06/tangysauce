@@ -1050,6 +1050,76 @@ export default function GCPSurfaceView({
                 </div>
               )}
             </div>
+
+            {/* Egress Controls (NGFW / SWP / DNS Response) & Monitoring Metrics */}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="studio-well rounded-xl p-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#F0F0EF]">
+                    AI Egress Controls (NGFW · SWP · DNS Response)
+                  </span>
+                  <span className="font-mono text-[10.5px] text-[#9B9A97]">
+                    {(gcp?.egress_controls?.ngfw_policies || []).length} NGFW · {(gcp?.egress_controls?.dns_response_policies || []).length} DNS
+                  </span>
+                </div>
+                <div className="space-y-1.5 text-[11px] text-[#9B9A97]">
+                  {Object.entries(gcp?.egress_controls?.component_states || {}).map(([k, st]) => (
+                    <div key={k} className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5">
+                      <span className="font-mono text-[#E6E6E5]">{k}</span>
+                      <span className="text-right text-[10.5px]">{st?.note || st?.state || '—'}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="studio-well rounded-xl p-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#F0F0EF]">
+                    Cloud Monitoring AI Metrics &amp; Observability
+                  </span>
+                  <span className="font-mono text-[10.5px] text-[#9B9A97]">
+                    {(gcp?.metrics?.series || []).length} series
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#9B9A97]">
+                  Metrics status: <span className="font-mono text-[#E6E6E5]">{gcp?.metrics?.status || 'unavailable'}</span>
+                  {' · '}Observability entries: <span className="font-mono text-[#E6E6E5]">{(gcp?.observability || []).length}</span>
+                  {' · '}Privacy review flags: <span className="font-mono text-[#E6E6E5]">{(gcp?.privacy_review_resources || []).length}</span>
+                </p>
+                {(gcp?.privacy_review_resources || []).length > 0 && (
+                  <p className="mt-1.5 font-mono text-[10.5px] text-[#F2C94C]">
+                    Privacy review: {gcp.privacy_review_resources.join(', ')}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Flow Attribution, Classification Evidence, SCC Findings & Quarantine Readiness */}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="studio-well rounded-xl p-3.5">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#F0F0EF]">VPC Flow Attribution</span>
+                  <span className="font-mono text-[10.5px] text-[#9B9A97]">
+                    attributed: {gcp?.flow_attribution?.attributed ?? 0} · ambiguous: {gcp?.flow_attribution?.ambiguous ?? 0} · unattributed: {gcp?.flow_attribution?.unattributed ?? 0}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#9B9A97]">
+                  SCC status: <span className="font-mono text-[#E6E6E5]">{gcp?.scc_status?.status || 'not_accessible'}</span>
+                  {' · '}Findings: <span className="font-mono text-[#E6E6E5]">{(gcp?.scc_status?.findings || []).length}</span>
+                </p>
+              </div>
+              <div className="studio-well rounded-xl p-3.5">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#F0F0EF]">Controls, Classification &amp; Integrations</span>
+                  <span className="font-mono text-[10.5px] text-[#9B9A97]">
+                    {(gcp?.enforcement_findings || []).length} policy finding(s)
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#9B9A97]">
+                  CNAPP/SIEM: <span className="font-mono text-[#E6E6E5]">{gcp?.integrations?.cnapp || gcp?.integrations?.siem ? 'configured' : 'standby (dry_run)'}</span>
+                  {' · '}Quarantine gate: <span className="font-mono text-[#4DAB9A]">separation-of-duties + fingerprint</span>
+                </p>
+              </div>
+            </div>
           </div>
         </SectionCard>
       )}
