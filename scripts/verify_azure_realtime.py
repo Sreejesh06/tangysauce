@@ -9,7 +9,10 @@ expected resource types, enrichments, and telemetry hygiene.
 Writes a redacted JSON summary and JSONL audit stream under `logs/`.
 Exit code 0 only when every check passes.
 
-    python scripts/verify_azure_realtime.py [--env-file PATH] [--checks-only]
+    python scripts/verify_azure_realtime.py [--env-file PATH] [--extended base,network,firewall]
+
+`--extended` adds field-level checks for the resources `infra/coverage.bicep` deploys,
+one group per deploy phase; each check compares parsed fields with what Bicep set.
 """
 
 from __future__ import annotations
@@ -56,6 +59,91 @@ def _check(name: str, expected: str, actual: Any, passed: bool, samples: Any = N
     return {"check": name, "expected": expected, "actual": actual, "passed": bool(passed), "samples": samples or []}
 
 
+OPTIONAL_OK_STATUSES = {"collected", "empty", "not_deployed", "rbac_required"}
+OPTIONAL_FLAGS = {
+    "foundry_agents": "CONNECTOR_ENABLE_FOUNDRY_DATAPLANE",
+    "entra_identity": "CONNECTOR_ENABLE_GRAPH_IDENTITY",
+    "acr_sbom": "CONNECTOR_ENABLE_ACR_SBOM",
+    "aks_gpu": "CONNECTOR_ENABLE_AKS_K8S",
+}
+
+
+def optional_collector_statuses(arm: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Status and note of each opt-in collector, and whether its env flag is on."""
+    out: dict[str, dict[str, Any]] = {}
+    for key, flag in OPTIONAL_FLAGS.items():
+        enabled = os.getenv(flag, "").strip().lower() in ("1", "true", "yes", "on")
+        if key == "foundry_agents":
+            projects = arm.get("foundry_projects") or []
+            statuses = sorted({str(p.get("agent_discovery_status")) for p in projects}) or ["empty"]
+            status = "collected" if "collected" in statuses else statuses[0]
+            note = "; ".join(sorted({str(p.get("agent_discovery_note") or "") for p in projects}))
+        else:
+            res = arm.get(key) or {}
+            status, note = str(res.get("status") or "missing"), str(res.get("note") or "")
+        out[key] = {"enabled": enabled, "status": status, "note": note}
+    return out
+
+
+
+EXTENDED_GROUPS = ("base", "network", "firewall")
+
+
+def _first(items: list[dict[str, Any]], pred: Any) -> dict[str, Any] | None:
+    return next((x for x in items if pred(x)), None)
+
+
+def extended_coverage_checks(arm: dict[str, Any], groups: set[str]) -> list[dict[str, Any]]:
+    """Checks for the coverage lab (infra/coverage.bicep), one group per deploy phase.
+
+    Each check finds the resource and asserts the fields the collector parsed match
+    what the template set, so a passing check proves the parser against the live API.
+    """
+    checks: list[dict[str, Any]] = []
+    if "base" in groups:
+        vm = _first(arm.get("compute_apps") or [], lambda a: a.get("type") == "microsoft.compute/virtualmachines")
+        checks.append(_check("ext_virtual_machine", "VM found with a system-assigned identity",
+                             vm and {"name": vm["name"], "principal_id": bool(vm.get("principal_id"))},
+                             bool(vm and vm.get("principal_id")), [vm["name"]] if vm else []))
+        reg = _first(arm.get("ml_registries") or [], lambda r: True)
+        checks.append(_check("ext_aml_registry", "AML registry found, public_network_access=Enabled",
+                             reg and {"name": reg["name"], "public_network_access": reg.get("public_network_access")},
+                             bool(reg and str(reg.get("public_network_access")) == "Enabled"), [reg["name"]] if reg else []))
+        cos = _first(arm.get("data_stores") or [], lambda d: d.get("store_type") == "cosmosdb")
+        checks.append(_check("ext_cosmos_db", "Cosmos DB found, local_auth_disabled=True, public_network_access=Disabled",
+                             cos and {k: cos.get(k) for k in ("name", "local_auth_disabled", "public_network_access")},
+                             bool(cos and cos.get("local_auth_disabled") is True
+                                  and str(cos.get("public_network_access")) == "Disabled"),
+                             [cos["name"]] if cos else []))
+        res = _first(arm.get("dns_resolvers") or [], lambda r: True)
+        checks.append(_check("ext_dns_resolver", "DNS resolver found with its VNet id",
+                             res and {"name": res["name"], "vnet": res.get("vnet_id", "").rsplit("/", 1)[-1]},
+                             bool(res and res.get("vnet_id")), [res["name"]] if res else []))
+    if "network" in groups:
+        aks = _first(arm.get("aks_clusters") or [], lambda c: True)
+        checks.append(_check("ext_aks_cluster", "AKS found, OIDC issuer and workload identity on, version set",
+                             aks and {k: aks.get(k) for k in ("name", "kubernetes_version", "oidc_issuer_enabled",
+                                                              "workload_identity_enabled", "private_cluster")},
+                             bool(aks and aks.get("oidc_issuer_enabled") and aks.get("workload_identity_enabled")
+                                  and aks.get("kubernetes_version")),
+                             [aks["name"]] if aks else []))
+        agw = _first(arm.get("application_gateways") or [], lambda g: True)
+        checks.append(_check("ext_application_gateway", "App Gateway found, sku=Standard_v2, 1 listener, WAF off",
+                             agw and {k: agw.get(k) for k in ("name", "sku", "http_listeners_count", "waf_enabled")},
+                             bool(agw and agw.get("sku") == "Standard_v2" and agw.get("http_listeners_count") == 1
+                                  and agw.get("waf_enabled") is False),
+                             [agw["name"]] if agw else []))
+    if "firewall" in groups:
+        fw = _first(arm.get("azure_firewalls") or [], lambda f: True)
+        checks.append(_check("ext_azure_firewall", "Firewall found, sku=Basic, threat intel Alert, policy attached",
+                             fw and {k: fw.get(k) for k in ("name", "sku", "threat_intel_mode")}
+                             | {"policy": bool(fw.get("firewall_policy_id"))},
+                             bool(fw and fw.get("sku") == "Basic" and fw.get("threat_intel_mode") == "Alert"
+                                  and fw.get("firewall_policy_id")),
+                             [fw["name"]] if fw else []))
+    return checks
+
+
 def evaluate_coverage(
     identity: Any,
     arm: dict[str, Any],
@@ -64,7 +152,7 @@ def evaluate_coverage(
     passports: list[Any],
     repo_scan: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """The 22 lab coverage checks, computed from collected data (no summary-only fields)."""
+    """The 22 lab coverage checks (plus optional_collectors when an opt-in flag is set)."""
     n = lambda key: len(arm.get(key) or [])  # noqa: E731
     names = lambda key, k=5: [x.get("name") for x in (arm.get(key) or [])[:k]]  # noqa: E731
     apps = arm.get("compute_apps") or []
@@ -83,7 +171,7 @@ def evaluate_coverage(
     tel_errors = [t for t in telemetry if t.get("status") == "error"]
     secret_like = [c for c in conns if any(k in c for k in ("credentials", "key", "secret", "password"))]
 
-    return [
+    checks = [
         _check("rbac_reader_only", "Reader role, DataActions == []",
                f"reader={identity.is_least_privilege_reader}, data_actions={len(identity.data_actions)}",
                identity.is_least_privilege_reader and not identity.data_actions,
@@ -140,9 +228,21 @@ def evaluate_coverage(
                and all(a.redaction_applied for a in assets),
                [a.name for a in assets[:8]]),
     ]
+    optional = optional_collector_statuses(arm)
+    if any(o["enabled"] for o in optional.values()):
+        # An opt-in collector passes when it either collected or reported a clean,
+        # actionable status (role missing, nothing deployed); never a raw failure.
+        checks.append(_check(
+            "optional_collectors", f"each enabled collector status in {sorted(OPTIONAL_OK_STATUSES)}",
+            ", ".join(f"{k}={v['status']}" for k, v in optional.items()),
+            all(v["status"] in OPTIONAL_OK_STATUSES for v in optional.values() if v["enabled"]),
+            {k: v["note"] for k, v in optional.items()}))
+    return checks
 
 
-def run_verification(env_file: str | None = None, out_dir: Path | None = None) -> tuple[bool, dict[str, Any]]:
+def run_verification(
+    env_file: str | None = None, out_dir: Path | None = None, extended: set[str] | None = None
+) -> tuple[bool, dict[str, Any]]:
     if env_file:
         os.environ["AISPM_ENV_FILE"] = env_file
     load_env(Path(env_file) if env_file else None)
@@ -169,6 +269,7 @@ def run_verification(env_file: str | None = None, out_dir: Path | None = None) -
     passports = build_passports(summary, assets)
     repo_scan = timed("repo_scan", _repo_scan)
     checks = evaluate_coverage(identity, arm, summary, assets, passports, repo_scan)
+    checks += extended_coverage_checks(arm, extended or set())
     all_passed = all(c["passed"] for c in checks)
 
     stage_ms: dict[str, float] = {}
@@ -191,6 +292,7 @@ def run_verification(env_file: str | None = None, out_dir: Path | None = None) -
             "total_checks": len(checks),
             "checks": checks,
         },
+        "optional_collectors": optional_collector_statuses(arm),
         "posture_kpis": {
             "org_risk_score": summary.org_risk_score,
             "total_workloads": summary.total_workloads,
@@ -216,8 +318,15 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Read-only live Azure verification of the AI-SPM connector.")
     ap.add_argument("--env-file", help="Path to the .env with the Reader service principal.")
     ap.add_argument("--out-dir", help="Directory for audit output (default: logs/).")
+    ap.add_argument("--extended", default="",
+                    help=f"Comma list of coverage-lab groups to check too: {', '.join(EXTENDED_GROUPS)} (or 'all').")
     args = ap.parse_args()
-    ok, rep = run_verification(args.env_file, Path(args.out_dir) if args.out_dir else None)
+    groups = {g.strip() for g in args.extended.split(",") if g.strip()}
+    if "all" in groups:
+        groups = set(EXTENDED_GROUPS)
+    if unknown := groups - set(EXTENDED_GROUPS):
+        ap.error(f"unknown --extended group(s): {', '.join(sorted(unknown))}")
+    ok, rep = run_verification(args.env_file, Path(args.out_dir) if args.out_dir else None, groups)
     cov, k = rep["coverage_verification"], rep["posture_kpis"]
     print(
         f"Azure Real-Time Verification: {cov['passed_count']}/{cov['total_checks']} checks passed | "

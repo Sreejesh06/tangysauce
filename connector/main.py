@@ -11,6 +11,8 @@ from __future__ import annotations
 import os
 import sys
 import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -46,10 +48,21 @@ from normalizer import (
     normalize_posture,
 )
 from provider_contract import AzureProviderAdapter, GCPProviderAdapter
+from redactor import install_access_log_redaction
 from registry import WORKLOAD_ENV_HINTS
 from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest
 
-app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0")
+install_access_log_redaction()
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # Again at startup: uvicorn configures its loggers after this module is imported.
+    install_access_log_redaction()
+    yield
+
+
+app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

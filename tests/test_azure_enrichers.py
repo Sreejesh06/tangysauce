@@ -188,6 +188,26 @@ def test_foundry_agents_are_opt_in(monkeypatch):
     assert not any("/agents" in c for c in calls)
 
 
+def test_foundry_agents_403_is_rbac_required_not_error(monkeypatch):
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/agents"):
+            return httpx.Response(403, json={"error": {"code": "PermissionDenied"}})
+        return httpx.Response(200, json={"value": [{"id": f"{RG}/providers/Microsoft.CognitiveServices/accounts/f/projects/p",
+                                                    "name": "f/p", "properties": {"endpoints": {"AI Foundry API": "https://f.services.ai.azure.com/api/projects/p"}}}]})
+
+    monkeypatch.setenv("CONNECTOR_ENABLE_FOUNDRY_DATAPLANE", "1")
+    monkeypatch.setattr(enr, "get_bearer_token", lambda _c, _s: "dp-tok")
+    real_client = enr.AzureRestClient
+    monkeypatch.setattr(enr, "AzureRestClient", lambda tok: real_client(tok, transport=httpx.MockTransport(handler), sleep=lambda _s: None))
+    projects: list[dict[str, Any]] = []
+    acct = {"id": f"{RG}/providers/Microsoft.CognitiveServices/accounts/f", "name": "f", "kind": "AIServices"}
+    ctx = _ctx(handler)
+    assert enr.enrich_foundry_projects_and_agents(ctx, [acct], projects) == []
+    assert projects[0]["agent_discovery_status"] == "rbac_required"
+    assert "Azure AI User" in projects[0]["agent_discovery_note"]
+    assert ctx.errors == []
+
+
 def test_aml_endpoints_deployments_data_collection_and_job_sample():
     def handler(req: httpx.Request) -> httpx.Response:
         p = req.url.path

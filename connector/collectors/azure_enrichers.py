@@ -510,7 +510,16 @@ def enrich_foundry_projects_and_agents(
         try:
             raw = dp.get_paginated(f"{ep}/agents?api-version={API_VERSIONS['foundry_agents']}").items
         except AzureRestError as exc:
-            proj["agent_discovery_status"] = "rbac_required" if exc.status_code in (401, 403) else "error"
+            if exc.status_code in (401, 403):
+                # Missing data-plane role is an expected state for an opt-in collector,
+                # not a failure: report it on the project, as the Entra collector does.
+                proj["agent_discovery_status"] = "rbac_required"
+                proj["agent_discovery_note"] = (
+                    f"HTTP {exc.status_code}: grant a Foundry data-plane reader role "
+                    "(for example Azure AI User) on the project to list agents."
+                )
+                return []
+            proj["agent_discovery_status"] = "error"
             proj["agent_discovery_note"] = f"HTTP {exc.status_code} {exc.error_code}".strip()
             record_collector_error(ctx.errors, "foundry_agents", proj["id"], exc)
             return []

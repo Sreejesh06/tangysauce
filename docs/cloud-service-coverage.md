@@ -7,7 +7,8 @@ Status as of 2026-12-16, branch `feat/azure-common-asset-model`.
 
 | Mark | Meaning |
 | --- | --- |
-| Live | Built and verified against the Azure lab with `scripts/verify_azure_realtime.py` (22/22, Reader-only). |
+| Live | Built and verified against the Azure lab with `scripts/verify_azure_realtime.py`, Reader-only: 22/22 core checks, plus `--extended` field checks against the coverage lab (`infra/coverage.bicep`). |
+| Live (coverage lab) | As Live, verified against a resource from `infra/coverage.bicep` that is deployed for the check and then removed (`infra/teardown_coverage.sh`), because it is billed per hour. |
 | Built | Built and covered by offline tests; not present in the lab or not live-verified. |
 | Opt-in | Built, off by default; needs a role above Reader and an env flag. |
 
@@ -45,7 +46,7 @@ Everything the connector does is **read-only**. No collector creates, changes or
 | Azure ML workspaces (incl. hub-based Foundry) | Live | id, name, kind, is_foundry, public_network_access, hbi_workspace, hub_resource_id, principal_id, roles, diagnostic_settings_enabled, tags | Resource Graph `machinelearningservices/workspaces` |
 | AML online endpoints + deployments | Live | auth_mode, scoring_uri, public_network_access, traffic, deployments (model, instance_type, data_collection_enabled) | Resource Graph + REST `onlineEndpoints`, `deployments` (2026-11-01) |
 | AML batch endpoints, models, jobs, model monitors | Live | batch endpoints, models (latest_version), last 25 active jobs (type, status, compute), monitor schedules (signals) | REST `batchEndpoints`, `models`, `jobs?$top=25`, `schedules` |
-| AML registries | Built | id, name, public_network_access, provisioning_state | Resource Graph `machinelearningservices/registries` |
+| AML registries | Live (coverage lab) | id, name, public_network_access, provisioning_state | Resource Graph `machinelearningservices/registries` |
 | Azure AI Search | Live | sku, public_network_access, disable_local_auth, semantic_search, provisioning_state | Resource Graph `search/searchservices` |
 
 ### 2.2 Where AI runs
@@ -54,8 +55,8 @@ Everything the connector does is **read-only**. No collector creates, changes or
 | --- | --- | --- | --- |
 | Container Apps | Live | fqdn, ingress_external, container_images, env var **names** (plain / secret-ref / inline-secret), has_app_insights_env, managed identity + roles, vnet | Resource Graph `app/containerapps` |
 | App Service and Functions | Live | same as above + is_function_app, runtime_stack, function_names, Easy Auth on/off | Resource Graph `web/sites` + REST `config/web`, `functions`, `authsettingsV2` (2026-08-01) |
-| Virtual machines | Built | name, identity + roles, location, tags | Resource Graph `compute/virtualmachines` |
-| AKS clusters | Built | kubernetes_version, fqdn, private_cluster, OIDC issuer, workload identity, identity + roles | Resource Graph `containerservice/managedclusters` |
+| Virtual machines | Live (coverage lab) | name, identity + roles, location, tags | Resource Graph `compute/virtualmachines` |
+| AKS clusters | Live (coverage lab) | kubernetes_version, fqdn, private_cluster, OIDC issuer, workload identity, identity + roles | Resource Graph `containerservice/managedclusters` |
 | AKS GPU / ML pods | Opt-in | gpu_pods, ml_pods per cluster | Kubernetes API, flag `CONNECTOR_ENABLE_AKS_K8S`, needs cluster read RBAC |
 
 ### 2.3 Gateways, registries and events
@@ -66,7 +67,7 @@ Everything the connector does is **read-only**. No collector creates, changes or
 | Container Registry | Live | login_server, sku, admin_user_enabled, public_network_access, observed images, AI package hints, Defender vulnerability assessments | Resource Graph + REST `Microsoft.Security/assessments` (2025-05-04) |
 | ACR image SBOM | Opt-in | images inspected, ML images, packages from image config | ACR data plane (OCI manifests), flag `CONNECTOR_ENABLE_ACR_SBOM`, needs AcrPull |
 | Event Grid topics / system topics | Live | topic_kind, source, topic_type, public_network_access, disable_local_auth | Resource Graph `eventgrid/topics`, `systemtopics` |
-| Event Grid webhook (inbound) | Built | Receives resource events and triggers a rescan; validation handshake, CloudEvents, shared secret | `POST /api/events/eventgrid` (someone with write access creates the subscription) |
+| Event Grid webhook (inbound) | Live | Receives resource events and triggers a rescan; validation handshake, CloudEvents, shared secret | `POST /api/events/eventgrid` (someone with write access creates the subscription; `infra/deploy_eventgrid_test.sh` sets up a test one). Prefer the `X-EventGrid-Secret` header (a secret delivery attribute). `?code=` still works; the connector masks it (and other secret-like query parameters) in its access log |
 
 ### 2.4 Data and secrets
 
@@ -75,7 +76,7 @@ Everything the connector does is **read-only**. No collector creates, changes or
 | Storage accounts | Live | kind, sku, allow_blob_public_access, allow_shared_key_access, public_network_access, minimum_tls_version, https_only, private endpoints | Resource Graph `storage/storageaccounts` |
 | Key Vault | Live | sku, vault_uri, RBAC mode, purge protection, soft delete, public_network_access, private endpoints, diagnostic settings | Resource Graph `keyvault/vaults` + REST diagnosticSettings |
 | PostgreSQL flexible server | Live | sku, version, public_network_access, Entra auth, local auth disabled, state | Resource Graph `dbforpostgresql/flexibleservers` |
-| Cosmos DB | Built | same shape as Postgres | Resource Graph `documentdb/databaseaccounts` |
+| Cosmos DB | Live | same shape as Postgres | Resource Graph `documentdb/databaseaccounts` |
 
 ### 2.5 Network
 
@@ -84,9 +85,9 @@ Everything the connector does is **read-only**. No collector creates, changes or
 | Virtual networks | Live | address_prefixes, subnet_ids | Resource Graph `network/virtualnetworks` |
 | Network security groups | Live | rule count + rule analysis (internet outbound 443 allowed, etc.) | Resource Graph `network/networksecuritygroups` |
 | Private endpoints | Live | subnet_id, target_resource_ids | Resource Graph `network/privateendpoints` |
-| Private DNS zones, DNS resolvers | Live / Built | record set count; resolver vnet | Resource Graph |
+| Private DNS zones, DNS resolvers | Live | record set count; resolver vnet | Resource Graph |
 | Flow logs | Live | enabled, target, storage, traffic-analytics workspace | Resource Graph `networkwatchers/flowlogs` (fetched across `NetworkWatcherRG` in RG scope) |
-| Azure Firewall, Application Gateway | Built | sku, threat-intel mode, policy; WAF enabled, listener count | Resource Graph |
+| Azure Firewall, Application Gateway | Live (coverage lab) | sku, threat-intel mode, policy; WAF enabled, listener count | Resource Graph |
 
 ### 2.6 Observability, security and governance
 
@@ -179,6 +180,14 @@ All GCP collectors are **Built**: implemented with 16 offline tests (`tests/test
 | Prompt and completion text | Sensitive content. We keep counts, tokens and a hash; GenAI spans are redacted. |
 | Data inside Storage, Cosmos DB, Postgres, BigQuery | Customer data. We read the resource configuration only. |
 | Foundry / AML connection credentials | Secrets. Connections are metadata only. |
+
+**Lab notes (lab subscription, swedencentral).**
+
+| What | Note |
+| --- | --- |
+| Coverage lab | `infra/deploy_coverage.sh` with `base`, `network`, then `firewall`, then `scripts/verify_azure_realtime.py --extended base,network,firewall`, then `infra/teardown_coverage.sh`. Phases exist because the subscription allows 3 public IPs: AKS and Application Gateway take one each, Firewall Basic takes two. |
+| VM sizes | B-series sizes were blocked or out of capacity for this subscription; the template defaults to `Standard_D2as_v5` (override with `COVERAGE_VM_SIZE` / `COVERAGE_AKS_NODE_SIZE`). |
+| Image builds | ACR Tasks (`az acr build`) are not allowed on this subscription; build locally with `docker buildx build --platform linux/amd64 --push`. |
 
 **Not built yet (no permission blocker).**
 
