@@ -1210,6 +1210,59 @@ def gcp_quarantine(req: GcpQuarantineRequest, x_aispm_token: str | None = Header
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.get("/api/azure/controls/plan")
+def azure_control_plan() -> dict[str, Any]:
+    """Advisory Azure control plan (Azure Policy, APIM AI gateway XML, Firewall/NSG, least-privilege RBAC). Read-only: executes nothing."""
+    from controls.azure import build_control_plan
+
+    return build_control_plan(load_or_scan())
+
+
+class AzureQuarantineRequest(BaseModel):
+    kind: str
+    subscription_id: str
+    resource_group: str
+    name: str
+    workspace_name: str = ""
+    allow_destructive: bool = False
+    dry_run: bool = True
+    confirm_token: str = ""
+
+
+@app.post("/api/azure/controls/quarantine")
+def azure_quarantine(req: AzureQuarantineRequest, x_aispm_token: str | None = Header(default=None)) -> dict[str, Any]:
+    """Opt-in Azure quarantine. Dry run by default; a real run needs AZURE_CONTROL_ENABLED, a separate write identity, and the dry-run fingerprint as confirm_token."""
+    from controls.azure import ControlRefused, execute_quarantine, plan_quarantine
+
+    _control_auth(x_aispm_token, "AZURE_CONTROL_TOKEN")
+    if demo_replay.is_demo_mode():
+        raise HTTPException(status_code=409, detail="Control execution is unavailable in demo mode.")
+    try:
+        cfg: ConnectorConfig | None = ConnectorConfig.from_env()
+    except KeyError:
+        cfg = None
+    try:
+        plan = plan_quarantine(
+            kind=req.kind,
+            subscription_id=req.subscription_id,
+            resource_group=req.resource_group,
+            name=req.name,
+            workspace_name=req.workspace_name,
+            allow_destructive=req.allow_destructive,
+        )
+        return execute_quarantine(
+            cfg,
+            plan,
+            confirm_token=req.confirm_token,
+            dry_run=req.dry_run,
+            allow_destructive=req.allow_destructive,
+        )
+    except ControlRefused as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.post("/api/integrations/alert")
 async def ingest_integration_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
     """CNAPP / SIEM alert webhook. Fail-closed (AWS_ALERT_TOKEN). Records the alert; quarantine only per AWS_ALERT_QUARANTINE_MODE."""
