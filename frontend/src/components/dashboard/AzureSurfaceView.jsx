@@ -6,7 +6,9 @@ import {
   Box,
   CheckCircle2,
   Cpu,
+  CreditCard,
   Database,
+  GitBranch,
   Globe,
   HardDrive,
   History,
@@ -17,6 +19,7 @@ import {
   Network,
   Radio,
   Server,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Tag,
@@ -29,12 +32,41 @@ const SECTION_FILTERS = [
   { key: 'foundry', label: 'Foundry' },
   { key: 'aml', label: 'Azure ML' },
   { key: 'cognitive', label: 'Cognitive Services' },
-  { key: 'data_secrets', label: 'Data & Secrets' },
+  { key: 'data_secrets', label: 'Data, Secrets & Platforms' },
+  { key: 'secops', label: 'Alerts, Cost & Repos' },
   { key: 'policy', label: 'Policy & Defender' },
   { key: 'tags', label: 'Tag Shadow AI' },
-  { key: 'network', label: 'Network, Functions & NSGs' },
+  { key: 'network', label: 'Network, APIM & Compute' },
   { key: 'telemetry', label: 'Collector Telemetry' },
+  { key: 'boundaries', label: 'Above-Reader Boundaries' },
   { key: 'activity', label: 'Activity Feed' },
+]
+
+const FALLBACK_ABOVE_READER_BOUNDARIES = [
+  {
+    surface: 'Copilot Studio / Power Platform / Power Automate / Agent 365',
+    cloud: 'azure',
+    required_permission: 'Power Platform / M365 Admin API',
+    reader_boundary: 'Outside ARM Reader scope; requires tenant Power Platform or M365 Admin roles.',
+  },
+  {
+    surface: 'Microsoft Purview DSPM for AI (data-plane)',
+    cloud: 'azure',
+    required_permission: 'Purview Data Reader',
+    reader_boundary: 'ARM Microsoft.Purview/accounts posture is inventoried; data-plane DSPM requires Purview Data Reader.',
+  },
+  {
+    surface: 'GKE Pod & Container Runtime Inspection',
+    cloud: 'gcp',
+    required_permission: 'In-cluster Kubernetes RBAC',
+    reader_boundary: 'GKE clusters are discovered via Cloud Asset Inventory; pods require in-cluster Kubernetes RBAC.',
+  },
+  {
+    surface: 'Gemini for Google Workspace',
+    cloud: 'gcp',
+    required_permission: 'Google Workspace Admin SDK',
+    reader_boundary: 'Outside GCP project/folder Viewer scope; requires Workspace domain delegation.',
+  },
 ]
 
 const TELEMETRY_STATUS_META = {
@@ -143,15 +175,30 @@ export default function AzureSurfaceView({
   const [tagFilter, setTagFilter] = useState('ALL')
   const [activityFilter, setActivityFilter] = useState('')
   const [telemetryStatusFilter, setTelemetryStatusFilter] = useState('ALL')
+  const [capabilities, setCapabilities] = useState(null)
 
   useEffect(() => {
     setSection(initialSection || 'ALL')
   }, [initialSection])
 
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/capabilities')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) setCapabilities(data)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   const foundry = posture?.foundry_posture || null
   const aml = posture?.aml_posture || null
   const cog = posture?.cognitive_services_posture || null
   const dataSecrets = posture?.data_and_secrets_posture || null
+  const secOps = posture?.security_ops_posture || null
   const policy = posture?.policy_compliance || null
   const activityFeed = Array.isArray(posture?.activity_feed) ? posture.activity_feed : []
   const activitySource = posture?.activity_feed_source || 'none'
@@ -169,19 +216,55 @@ export default function AzureSurfaceView({
     : []
   const eventGrids = Array.isArray(dataSecrets?.event_grid_topics) ? dataSecrets.event_grid_topics : []
   const aiConnections = Array.isArray(dataSecrets?.ai_connections) ? dataSecrets.ai_connections : []
+  const purviewAccounts = Array.isArray(dataSecrets?.purview_accounts) ? dataSecrets.purview_accounts : []
+  const databricksWorkspaces = Array.isArray(dataSecrets?.databricks_workspaces)
+    ? dataSecrets.databricks_workspaces
+    : []
+  const synapseWorkspaces = Array.isArray(dataSecrets?.synapse_workspaces)
+    ? dataSecrets.synapse_workspaces
+    : []
   const totalDataSecretsCount =
     keyVaults.length +
     storageAccounts.length +
     dataStores.length +
     appInsights.length +
     eventGrids.length +
-    aiConnections.length
+    aiConnections.length +
+    purviewAccounts.length +
+    databricksWorkspaces.length +
+    synapseWorkspaces.length
 
   const nsgs = Array.isArray(net?.nsgs) ? net.nsgs : []
   const computeApps = Array.isArray(apimAcr?.compute_apps) ? apimAcr.compute_apps : []
   const functionApps = Array.isArray(apimAcr?.function_apps)
     ? apimAcr.function_apps
     : computeApps.filter((app) => app.is_function_app)
+  const apimGateways = Array.isArray(apimAcr?.apim_gateways) ? apimAcr.apim_gateways : []
+  const botServices = Array.isArray(apimAcr?.bot_services) ? apimAcr.bot_services : []
+  const logicApps = Array.isArray(apimAcr?.logic_apps) ? apimAcr.logic_apps : []
+  const containerInstances = Array.isArray(apimAcr?.container_instances) ? apimAcr.container_instances : []
+
+  const defenderAlerts = Array.isArray(secOps?.defender_alerts) ? secOps.defender_alerts : []
+  const sentinelIncidents = Array.isArray(secOps?.sentinel_incidents) ? secOps.sentinel_incidents : []
+  const costMgmt = secOps?.cost_management || null
+  const costByAsset =
+    Array.isArray(posture?.cost_by_asset) && posture.cost_by_asset.length > 0
+      ? posture.cost_by_asset
+      : Array.isArray(costMgmt?.by_asset)
+        ? costMgmt.by_asset
+        : []
+  const totalActualCost30d =
+    typeof posture?.total_actual_cost_30d === 'number'
+      ? posture.total_actual_cost_30d
+      : typeof costMgmt?.total_ai_spend_30d === 'number'
+        ? costMgmt.total_ai_spend_30d
+        : null
+  const repoScan = secOps?.repo_scan || null
+  const aboveReaderBoundaries =
+    Array.isArray(capabilities?.out_of_scope_above_reader) &&
+    capabilities.out_of_scope_above_reader.length > 0
+      ? capabilities.out_of_scope_above_reader
+      : FALLBACK_ABOVE_READER_BOUNDARIES
 
   const telemetrySummary = useMemo(() => {
     const counts = { ok: 0, empty: 0, table_not_present: 0, error: 0, skipped: 0 }
@@ -1157,8 +1240,334 @@ export default function AzureSurfaceView({
                   </table>
                 )}
               </div>
+
+              {/* Expanded Data & Analytics Platforms: Purview, Databricks & Synapse */}
+              {(purviewAccounts.length > 0 ||
+                databricksWorkspaces.length > 0 ||
+                synapseWorkspaces.length > 0) && (
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+                  {/* Microsoft Purview */}
+                  <div className="studio-well rounded-xl p-3.5">
+                    <div className="mb-2 flex items-center justify-between gap-2 text-xs font-semibold text-[#F0F0EF]">
+                      <span>Microsoft Purview ({purviewAccounts.length})</span>
+                      <span className="font-mono text-[9.5px] text-[#FFA344]">ARM Reader Only</span>
+                    </div>
+                    {purviewAccounts.length === 0 ? (
+                      <p className="text-[11px] text-[#9B9A97]">No Purview accounts discovered.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {purviewAccounts.map((pv, idx) => (
+                          <div
+                            key={pv.id || pv.name || idx}
+                            className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-semibold text-[#F0F0EF]">{pv.name}</span>
+                              <span
+                                className={`rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                                  pv.diagnostic_settings_enabled
+                                    ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                                    : 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]'
+                                }`}
+                              >
+                                Diag: {pv.diagnostic_settings_enabled ? 'ON' : 'OFF'}
+                              </span>
+                            </div>
+                            <div className="mt-1 font-mono text-[10px] text-[#9B9A97]">
+                              Public: {pv.public_network_access || '—'} · {pv.location || 'azure'}
+                            </div>
+                            <p className="mt-1 text-[10px] leading-snug text-[#FFA344]">
+                              {pv.note || 'DSPM for AI data-plane requires Purview Data Reader.'}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Azure Databricks */}
+                  <div className="studio-well rounded-xl p-3.5">
+                    <div className="mb-2 flex items-center justify-between gap-2 text-xs font-semibold text-[#F0F0EF]">
+                      <span>Azure Databricks ({databricksWorkspaces.length})</span>
+                      <span className="font-mono text-[9.5px] text-[#9B9A97]">VNet / No-Public-IP</span>
+                    </div>
+                    {databricksWorkspaces.length === 0 ? (
+                      <p className="text-[11px] text-[#9B9A97]">No Databricks workspaces discovered.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {databricksWorkspaces.map((dbw, idx) => (
+                          <div
+                            key={dbw.id || dbw.name || idx}
+                            className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-semibold text-[#F0F0EF]">{dbw.name}</span>
+                              <span className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] text-[#529CCA]">
+                                {dbw.sku || 'standard'}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-[#9B9A97]">
+                              <span>NoPublicIP: {dbw.enable_no_public_ip ? 'true' : 'false'}</span>
+                              <span>Public: {dbw.public_network_access || '—'}</span>
+                              <span>NSG Rules: {dbw.required_nsg_rules || '—'}</span>
+                            </div>
+                            {dbw.workspace_url && (
+                              <div className="mt-1 truncate font-mono text-[10px] text-[#529CCA]">
+                                {dbw.workspace_url}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Azure Synapse */}
+                  <div className="studio-well rounded-xl p-3.5">
+                    <div className="mb-2 flex items-center justify-between gap-2 text-xs font-semibold text-[#F0F0EF]">
+                      <span>Azure Synapse ({synapseWorkspaces.length})</span>
+                      <span className="font-mono text-[9.5px] text-[#9B9A97]">Managed VNet</span>
+                    </div>
+                    {synapseWorkspaces.length === 0 ? (
+                      <p className="text-[11px] text-[#9B9A97]">No Synapse workspaces discovered.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {synapseWorkspaces.map((syn, idx) => (
+                          <div
+                            key={syn.id || syn.name || idx}
+                            className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-semibold text-[#F0F0EF]">{syn.name}</span>
+                              <span
+                                className={`rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                                  syn.managed_virtual_network
+                                    ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                                    : 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                                }`}
+                              >
+                                {syn.managed_virtual_network ? 'Managed VNet' : 'No Managed VNet'}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-[#9B9A97]">
+                              <span>Public: {syn.public_network_access || '—'}</span>
+                              <span>Diag: {syn.diagnostic_settings_enabled ? 'ON' : 'OFF'}</span>
+                              <span>{syn.location || 'azure'}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
+        </SectionCard>
+      )}
+
+      {/* 4b. Security Alerts, Sentinel Incidents, Cost & Repo Scanner */}
+      {show('secops') && (
+        <SectionCard
+          id="surface-secops"
+          title="Security Alerts, Cost Attribution & Repo Scanner"
+          subtitle="Defender alerts, Sentinel incidents, Cost Management 30d spend per asset, and read-only Bicep / Terraform / GitHub / Azure DevOps IaC coverage."
+          icon={ShieldAlert}
+          iconColor="text-[#FF7369]"
+          badge={
+            <span className="rounded-full border border-white/[0.10] bg-[#252525] px-2.5 py-0.5 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
+              {defenderAlerts.length} Defender · {sentinelIncidents.length} Sentinel ·{' '}
+              {totalActualCost30d !== null
+                ? `${Number(totalActualCost30d).toFixed(2)} ${costMgmt?.currency || 'USD'} (30d)`
+                : `${costByAsset.length} cost rows`}
+            </span>
+          }
+        >
+          <div className="space-y-4">
+            {/* Defender Alerts & Sentinel Incidents */}
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              <div className="studio-well rounded-xl p-3.5">
+                <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[#F0F0EF]">
+                  <span>Microsoft Defender Alerts ({defenderAlerts.length})</span>
+                  <span className="font-mono text-[10px] text-[#9B9A97]">ARM / SecurityAlert</span>
+                </div>
+                {defenderAlerts.length === 0 ? (
+                  <p className="text-[11px] text-[#9B9A97]">No active Defender alerts returned in scope.</p>
+                ) : (
+                  <div className="max-h-[240px] space-y-2 overflow-auto">
+                    {defenderAlerts.slice(0, 15).map((al, idx) => (
+                      <div
+                        key={al.id || al.name || idx}
+                        className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[#F0F0EF]">
+                            {al.alert_display_name || al.name || 'Security Alert'}
+                          </span>
+                          <span className="rounded-full border border-[#FF7369]/30 bg-[#3D2222] px-2 py-0.5 font-mono text-[9.5px] font-semibold text-[#FF7369]">
+                            {al.severity || 'Alert'} · {al.status || 'Active'}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-[#9B9A97]">
+                          <span>{al.compromised_entity || al.resource_id || '—'}</span>
+                          {al.product_name && <span>· {al.product_name}</span>}
+                          {al.time_generated_utc && <span>· {formatDate(al.time_generated_utc)}</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="studio-well rounded-xl p-3.5">
+                <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[#F0F0EF]">
+                  <span>Microsoft Sentinel Incidents ({sentinelIncidents.length})</span>
+                  <span className="font-mono text-[10px] text-[#9B9A97]">SecurityIncident</span>
+                </div>
+                {sentinelIncidents.length === 0 ? (
+                  <p className="text-[11px] text-[#9B9A97]">No Sentinel incidents returned in LAW window.</p>
+                ) : (
+                  <div className="max-h-[240px] space-y-2 overflow-auto">
+                    {sentinelIncidents.slice(0, 15).map((inc, idx) => (
+                      <div
+                        key={inc.incident_number || inc.title || idx}
+                        className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[#F0F0EF]">
+                            {inc.incident_number ? `#${inc.incident_number} ` : ''}
+                            {inc.title || 'Incident'}
+                          </span>
+                          <span className="rounded-full border border-[#FFA344]/30 bg-[#3F2A1D] px-2 py-0.5 font-mono text-[9.5px] font-semibold text-[#FFA344]">
+                            {inc.severity || 'Medium'} · {inc.status || 'Active'}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-[#9B9A97]">
+                          {inc.owner && <span>Owner: {inc.owner}</span>}
+                          <span>Alerts: {Array.isArray(inc.alert_ids) ? inc.alert_ids.length : 0}</span>
+                          {inc.time_generated_utc && <span>· {formatDate(inc.time_generated_utc)}</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Per-Asset 30d Actual Spend */}
+            <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#191919]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#151515] px-3.5 py-2 text-xs font-semibold text-[#F0F0EF]">
+                <span className="inline-flex items-center gap-1.5">
+                  <CreditCard className="h-3.5 w-3.5 text-[#4DAB9A]" />
+                  <span>Per-Asset 30d Actual Spend ({costByAsset.length})</span>
+                </span>
+                <span className="font-mono text-[10px] text-[#9B9A97]">
+                  Status: {costMgmt?.status || 'not_queried'}
+                  {costMgmt?.total_subscription_spend_30d !== undefined &&
+                  costMgmt?.total_subscription_spend_30d !== null
+                    ? ` · Sub 30d: ${Number(costMgmt.total_subscription_spend_30d).toFixed(2)} ${costMgmt.currency || 'USD'}`
+                    : ''}
+                  {costMgmt?.fallback_estimated_ai_spend
+                    ? ` · Fallback Est: ${costMgmt.fallback_estimated_ai_spend}`
+                    : ''}
+                </span>
+              </div>
+              {costByAsset.length === 0 ? (
+                <p className="px-3.5 py-3 text-[11px] text-[#9B9A97]">
+                  {costMgmt?.note ||
+                    'No per-asset Cost Management rows returned in this snapshot.'}
+                </p>
+              ) : (
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/[0.08] bg-[#151515] text-[10px] uppercase text-[#9B9A97]">
+                    <tr>
+                      <th className="px-3.5 py-2">Asset</th>
+                      <th className="px-3.5 py-2">Service</th>
+                      <th className="px-3.5 py-2">Scope / RG</th>
+                      <th className="px-3.5 py-2">Source</th>
+                      <th className="px-3.5 py-2 text-right">30d Actual</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06] text-[#E6E6E5]">
+                    {costByAsset.slice(0, 20).map((row, idx) => (
+                      <tr key={row.resource_id || `${row.asset_name}-${idx}`}>
+                        <td className="px-3.5 py-2 font-semibold text-[#F0F0EF]">
+                          {row.asset_name || row.resource_id || '—'}
+                        </td>
+                        <td className="px-3.5 py-2 font-mono text-[11px] text-[#529CCA]">
+                          {row.service_name || '—'}
+                        </td>
+                        <td className="px-3.5 py-2 font-mono text-[10.5px] text-[#9B9A97]">
+                          {row.resource_group || '—'}
+                        </td>
+                        <td className="px-3.5 py-2 font-mono text-[10.5px] text-[#9B9A97]">
+                          {row.source || 'cost_management'}
+                        </td>
+                        <td className="px-3.5 py-2 text-right font-mono tabular-nums text-[#4DAB9A]">
+                          {Number(row.actual_cost_30d ?? 0).toFixed(2)} {row.currency || 'USD'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            {/* Repo & IaC Scanner */}
+            <div className="studio-well rounded-xl p-3.5">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#F0F0EF]">
+                <span className="inline-flex items-center gap-1.5">
+                  <GitBranch className="h-3.5 w-3.5 text-[#529CCA]" />
+                  <span>Repo &amp; IaC Scanner Coverage</span>
+                </span>
+                <span className="font-mono text-[10px] text-[#9B9A97]">
+                  Status: {repoScan?.status || 'not_run'}
+                </span>
+              </div>
+              {!repoScan ? (
+                <p className="text-[11px] text-[#9B9A97]">
+                  Repo &amp; IaC scanner telemetry was not included in this scan snapshot.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                    {[
+                      { label: 'Bicep Files', val: repoScan.bicep_files_count ?? 0 },
+                      { label: 'Terraform Files', val: repoScan.terraform_files_count ?? 0 },
+                      { label: 'ARM Templates', val: repoScan.arm_templates_count ?? 0 },
+                      { label: 'Remote IaC Decl', val: repoScan.remote_iac_declarations_count ?? 0 },
+                      { label: 'AI SDKs Detected', val: (repoScan.ai_sdks_detected || []).length },
+                    ].map((stat) => (
+                      <div
+                        key={stat.label}
+                        className="rounded-lg border border-white/[0.06] bg-[#191919] px-3 py-2"
+                      >
+                        <div className="text-[10px] text-[#9B9A97]">{stat.label}</div>
+                        <div className="mt-0.5 font-mono text-sm font-semibold text-[#F0F0EF] tabular-nums">
+                          {stat.val}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-3 font-mono text-[10.5px] text-[#9B9A97]">
+                    <span>
+                      GitHub Repos Scanned: {Array.isArray(repoScan.github_repos_scanned) ? repoScan.github_repos_scanned.length : 0}
+                    </span>
+                    <span>·</span>
+                    <span>
+                      Azure DevOps Repos Scanned: {Array.isArray(repoScan.ado_repos_scanned) ? repoScan.ado_repos_scanned.length : 0}
+                    </span>
+                    {repoScan.dockerfiles_count !== undefined && (
+                      <>
+                        <span>·</span>
+                        <span>Dockerfiles: {repoScan.dockerfiles_count}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </SectionCard>
       )}
 
@@ -1583,42 +1992,211 @@ export default function AzureSurfaceView({
                 )}
               </div>
 
-              {((apimAcr?.apim_gateways || []).length > 0 || (apimAcr?.container_registries || []).length > 0) && (
+              {((apimGateways.length > 0 || (apimAcr?.container_registries || []).length > 0) && (
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                  <div className="studio-well rounded-xl p-3">
-                    <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[#F0F0EF]">
-                      <Globe className="h-3.5 w-3.5 text-[#529CCA]" />
-                      <span>APIM Gateways ({(apimAcr?.apim_gateways || []).length})</span>
+                  <div className="studio-well rounded-xl p-3.5">
+                    <div className="mb-2 flex items-center justify-between gap-1.5 text-xs font-semibold text-[#F0F0EF]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Globe className="h-3.5 w-3.5 text-[#529CCA]" />
+                        <span>APIM AI Gateway Policies ({apimGateways.length})</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#9B9A97]">Global &amp; per-API XML</span>
                     </div>
-                    {(apimAcr?.apim_gateways || []).map((gw, idx) => (
-                      <div
-                        key={gw.id || gw.name || idx}
-                        className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5 text-[11px]"
-                      >
-                        <span className="font-semibold text-[#E6E6E5]">{gw.name}</span>
-                        <span className="font-mono text-[#9B9A97]">
-                          {(gw.ai_apis || gw.apis || []).length} APIs
-                        </span>
+                    {apimGateways.length === 0 ? (
+                      <p className="text-[11px] text-[#9B9A97]">No APIM gateways discovered.</p>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {apimGateways.map((gw, idx) => {
+                          const controls = gw.ai_gateway_controls || {}
+                          const apis = gw.ai_apis || gw.apis || []
+                          const unprotected = Array.isArray(gw.unprotected_ai_apis)
+                            ? gw.unprotected_ai_apis
+                            : []
+                          const policyFlags = [
+                            { key: 'token_limit_enabled', label: 'llm-token-limit' },
+                            { key: 'content_safety_enabled', label: 'llm-content-safety' },
+                            { key: 'emit_token_metric_enabled', label: 'llm-emit-token-metric' },
+                            { key: 'semantic_cache_enabled', label: 'semantic-cache' },
+                            { key: 'rate_limit_enabled', label: 'rate-limit' },
+                            { key: 'jwt_auth_enabled', label: 'validate-jwt' },
+                            { key: 'managed_identity_backend_enabled', label: 'auth-managed-identity' },
+                          ]
+                          return (
+                            <div
+                              key={gw.id || gw.name || idx}
+                              className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-[#E6E6E5]">{gw.name}</span>
+                                <span className="font-mono text-[10px] text-[#9B9A97]">
+                                  {apis.length} APIs · Global Policy: {gw.global_policy?.present ? 'Present' : 'None'}
+                                </span>
+                              </div>
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {policyFlags.map((pf) => {
+                                  const on = Boolean(controls[pf.key] || gw.global_policy?.[pf.key])
+                                  return (
+                                    <span
+                                      key={pf.key}
+                                      className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                                        on
+                                          ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                                          : 'border-white/[0.08] bg-[#252525] text-[#6E6D6A]'
+                                      }`}
+                                    >
+                                      {pf.label}
+                                    </span>
+                                  )
+                                })}
+                              </div>
+                              {unprotected.length > 0 && (
+                                <div className="mt-2 rounded border border-[#FFA344]/30 bg-[#3F2A1D]/60 px-2 py-1 font-mono text-[10px] text-[#FFA344]">
+                                  Unprotected AI APIs ({unprotected.length}): {unprotected.join(', ')}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
                       </div>
-                    ))}
+                    )}
                   </div>
 
-                  <div className="studio-well rounded-xl p-3">
+                  <div className="studio-well rounded-xl p-3.5">
                     <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[#F0F0EF]">
                       <Box className="h-3.5 w-3.5 text-[#4DAB9A]" />
                       <span>Container Registries ({(apimAcr?.container_registries || []).length})</span>
                     </div>
-                    {(apimAcr?.container_registries || []).map((acr, idx) => (
-                      <div
-                        key={acr.id || acr.name || idx}
-                        className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5 text-[11px]"
-                      >
-                        <span className="font-semibold text-[#E6E6E5]">{acr.name}</span>
-                        <span className="font-mono text-[#9B9A97]">
-                          {acr.sku || 'Basic'} {acr.admin_user_enabled ? '· Admin User ON' : ''}
-                        </span>
+                    <div className="space-y-1.5">
+                      {(apimAcr?.container_registries || []).map((acr, idx) => (
+                        <div
+                          key={acr.id || acr.name || idx}
+                          className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5 text-[11px]"
+                        >
+                          <span className="font-semibold text-[#E6E6E5]">{acr.name}</span>
+                          <span className="font-mono text-[#9B9A97]">
+                            {acr.sku || 'Basic'} {acr.admin_user_enabled ? '· Admin User ON' : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ))}
+
+              {/* Expanded Compute & Workflow Surfaces: Bot Service, Logic Apps, Container Instances */}
+              {(botServices.length > 0 || logicApps.length > 0 || containerInstances.length > 0) && (
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+                  {/* Azure Bot Service */}
+                  <div className="studio-well rounded-xl p-3.5">
+                    <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[#F0F0EF]">
+                      <span>Azure Bot Services ({botServices.length})</span>
+                      <span className="font-mono text-[9.5px] text-[#9B9A97]">Channels &amp; Auth</span>
+                    </div>
+                    {botServices.length === 0 ? (
+                      <p className="text-[11px] text-[#9B9A97]">No Bot Services discovered.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {botServices.map((bot, idx) => (
+                          <div
+                            key={bot.id || bot.name || idx}
+                            className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-semibold text-[#F0F0EF]">{bot.name}</span>
+                              <span className="font-mono text-[9.5px] text-[#529CCA]">
+                                {bot.msa_app_type || bot.kind || 'Bot'}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-[#9B9A97]">
+                              <span>Local Auth Off: {bot.disable_local_auth ? 'true' : 'false'}</span>
+                              <span>AppInsights: {bot.app_insights_key_configured ? 'ON' : 'OFF'}</span>
+                            </div>
+                            {Array.isArray(bot.channels) && bot.channels.length > 0 && (
+                              <div className="mt-1 font-mono text-[10px] text-[#4DAB9A]">
+                                Channels: {bot.channels.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
                       </div>
-                    ))}
+                    )}
+                  </div>
+
+                  {/* Azure Logic Apps */}
+                  <div className="studio-well rounded-xl p-3.5">
+                    <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[#F0F0EF]">
+                      <span>Azure Logic Apps ({logicApps.length})</span>
+                      <span className="font-mono text-[9.5px] text-[#9B9A97]">AI / MCP Connectors</span>
+                    </div>
+                    {logicApps.length === 0 ? (
+                      <p className="text-[11px] text-[#9B9A97]">No Logic Apps discovered.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {logicApps.map((la, idx) => (
+                          <div
+                            key={la.id || la.name || idx}
+                            className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-semibold text-[#F0F0EF]">{la.name}</span>
+                              <span
+                                className={`rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                                  la.references_ai
+                                    ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                                    : 'border-white/[0.08] bg-[#252525] text-[#9B9A97]'
+                                }`}
+                              >
+                                {la.references_ai ? 'AI Referenced' : la.state || 'Enabled'}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-[#9B9A97]">
+                              <span>State: {la.state || '—'}</span>
+                              <span>Diag: {la.diagnostic_settings_enabled ? 'ON' : 'OFF'}</span>
+                            </div>
+                            {Array.isArray(la.ai_references) && la.ai_references.length > 0 && (
+                              <div className="mt-1 truncate font-mono text-[10px] text-[#529CCA]">
+                                Refs: {la.ai_references.slice(0, 3).join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Container Instances */}
+                  <div className="studio-well rounded-xl p-3.5">
+                    <div className="mb-2 flex items-center justify-between text-xs font-semibold text-[#F0F0EF]">
+                      <span>Container Instances ({containerInstances.length})</span>
+                      <span className="font-mono text-[9.5px] text-[#9B9A97]">Images &amp; Env Hints</span>
+                    </div>
+                    {containerInstances.length === 0 ? (
+                      <p className="text-[11px] text-[#9B9A97]">No ACI container groups discovered.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {containerInstances.map((aci, idx) => (
+                          <div
+                            key={aci.id || aci.name || idx}
+                            className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-semibold text-[#F0F0EF]">{aci.name}</span>
+                              <span className="font-mono text-[9.5px] text-[#9B9A97]">
+                                {aci.ip_type || 'Private'} {aci.ip_address ? `· ${aci.ip_address}` : ''}
+                              </span>
+                            </div>
+                            <div className="mt-1 font-mono text-[10px] text-[#529CCA]">
+                              {(aci.container_images || []).slice(0, 2).join(', ') || 'No image metadata'}
+                            </div>
+                            {(aci.ai_env_hints || []).length > 0 && (
+                              <div className="mt-1 font-mono text-[10px] text-[#FFA344]">
+                                AI Env Hints: {aci.ai_env_hints.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1733,7 +2311,43 @@ export default function AzureSurfaceView({
         </SectionCard>
       )}
 
-      {/* 9. Activity Log Change Feed */}
+      {/* 9. Explicit Above-Reader Boundaries */}
+      {show('boundaries') && (
+        <SectionCard
+          id="surface-boundaries"
+          title="Out-of-Scope Above-Reader Boundaries"
+          subtitle="Surfaces intentionally outside Azure Reader (DataActions: []) and GCP Viewer permissions — never silently probed with elevated credentials."
+          icon={Shield}
+          iconColor="text-[#FFA344]"
+          badge={
+            <span className="rounded-full border border-[#FFA344]/30 bg-[#3F2A1D] px-2.5 py-0.5 font-mono text-[10.5px] font-semibold text-[#FFA344]">
+              {capabilities?.out_of_scope_above_reader ? 'Live /api/capabilities' : 'Reader boundary spec'} · {aboveReaderBoundaries.length} boundaries
+            </span>
+          }
+        >
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {aboveReaderBoundaries.map((b, idx) => (
+              <div
+                key={b.surface || idx}
+                className="rounded-xl border border-white/[0.08] bg-[#191919] p-3.5 text-[11px]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#F0F0EF]">{b.surface}</span>
+                  <span className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-[#9B9A97]">
+                    {b.cloud || 'multi'}
+                  </span>
+                </div>
+                <div className="mt-1.5 font-mono text-[10px] text-[#FFA344]">
+                  Requires: {b.required_permission}
+                </div>
+                <p className="mt-1 leading-relaxed text-[#9B9A97]">{b.reader_boundary}</p>
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+      )}
+
+      {/* 10. Activity Log Change Feed */}
       {show('activity') && (
         <SectionCard
           id="surface-activity"

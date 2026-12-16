@@ -6,10 +6,12 @@ import {
   CheckCircle2,
   Cloud,
   Cpu,
+  CreditCard,
   History,
   KeyRound,
   Lock,
   Network,
+  PackageSearch,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -22,9 +24,12 @@ const SECTION_FILTERS = [
   { key: 'vertex', label: 'Vertex AI' },
   { key: 'discovery', label: 'Discovery Engine' },
   { key: 'serverless', label: 'Cloud Run & Functions' },
+  { key: 'cves', label: 'Container CVEs' },
   { key: 'services', label: 'AI Services & Keys' },
   { key: 'labels', label: 'Label Shadow AI' },
   { key: 'network', label: 'Network & SCC' },
+  { key: 'gke', label: 'GKE & Boundaries' },
+  { key: 'billing', label: 'Billing & Spend' },
   { key: 'audit', label: 'Audit & Org Policy' },
 ]
 
@@ -133,7 +138,24 @@ export default function GCPSurfaceView({
   const dataAccessMap = gcp?.data_access_logging_enabled || {}
   const orgPolicy = gcp?.org_policy || null
   const scc = gcp?.scc_status || null
+  const artifactAnalysis = gcp?.artifact_analysis || null
+  const billing = gcp?.billing || null
+  const gkeClusters = Array.isArray(gcp?.gke_clusters) ? gcp.gke_clusters : []
   const collectorErrors = Array.isArray(gcp?.collector_errors) ? gcp.collector_errors : []
+
+  const vulnerableImages = useMemo(() => {
+    if (!artifactAnalysis) return []
+    if (Array.isArray(artifactAnalysis.vulnerable_images) && artifactAnalysis.vulnerable_images.length > 0) {
+      return artifactAnalysis.vulnerable_images
+    }
+    return Object.entries(artifactAnalysis.images || {}).map(([uri, summary]) => ({
+      uri,
+      ...(summary || {}),
+    }))
+  }, [artifactAnalysis])
+
+  const billingProjects = Array.isArray(billing?.projects) ? billing.projects : []
+  const billingByService = Array.isArray(billing?.by_service) ? billing.by_service : []
 
   const show = (key) => section === 'ALL' || section === key
 
@@ -949,7 +971,277 @@ export default function GCPSurfaceView({
         </SectionCard>
       )}
 
-      {/* 7. Cloud Audit Logs & Effective Org Policies */}
+      {/* 7. Artifact Analysis (Container CVEs) */}
+      {show('cves') && (
+        <SectionCard
+          id="gcp-cves"
+          title="Artifact Analysis (Container CVEs)"
+          subtitle="Read-only container vulnerability & AI package scan from containeranalysis.googleapis.com occurrences."
+          icon={PackageSearch}
+          iconColor="text-[#FF7369]"
+          badge={
+            <span
+              className={`rounded-full border px-2.5 py-0.5 font-mono text-[10.5px] font-semibold ${
+                artifactAnalysis?.status === 'rbac_or_api_required'
+                  ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                  : (artifactAnalysis?.critical_total ?? 0) > 0
+                    ? 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]'
+                    : 'border-white/[0.10] bg-[#252525] text-[#E6E6E5]'
+              }`}
+            >
+              {artifactAnalysis?.status || 'not_queried'} · {artifactAnalysis?.critical_total ?? 0} crit ·{' '}
+              {artifactAnalysis?.high_total ?? 0} high
+            </span>
+          }
+        >
+          {!artifactAnalysis || Object.keys(artifactAnalysis).length === 0 ? (
+            <EmptyNotice message="Container Analysis CVE telemetry was not present in this scan snapshot." />
+          ) : artifactAnalysis.status === 'rbac_or_api_required' ? (
+            <div className="rounded-xl border border-[#FFA344]/30 bg-[#2B211B] p-3.5 text-xs text-[#E6E6E5]">
+              <div className="font-semibold text-[#FFA344]">Container Analysis API / Viewer Permission Required</div>
+              <p className="mt-1 text-[11px] text-[#9B9A97]">
+                {artifactAnalysis.note ||
+                  'Grant roles/containeranalysis.occurrences.viewer and enable containeranalysis.googleapis.com to inspect image CVEs.'}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="rounded-xl border border-white/[0.08] bg-[#191919] p-3">
+                  <div className="text-[10.5px] text-[#9B9A97]">Occurrences</div>
+                  <div className="mt-1 font-mono text-lg font-semibold text-[#F0F0EF] tabular-nums">
+                    {artifactAnalysis.occurrences_count ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-white/[0.08] bg-[#191919] p-3">
+                  <div className="text-[10.5px] text-[#9B9A97]">Vulnerable Images</div>
+                  <div className="mt-1 font-mono text-lg font-semibold text-[#F0F0EF] tabular-nums">
+                    {artifactAnalysis.vulnerable_images_count ?? vulnerableImages.length}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#FF7369]/25 bg-[#2A1B1B] p-3">
+                  <div className="text-[10.5px] text-[#FF7369]">Critical CVEs</div>
+                  <div className="mt-1 font-mono text-lg font-semibold text-[#FF7369] tabular-nums">
+                    {artifactAnalysis.critical_total ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#FFA344]/25 bg-[#2B211B] p-3">
+                  <div className="text-[10.5px] text-[#FFA344]">High CVEs</div>
+                  <div className="mt-1 font-mono text-lg font-semibold text-[#FFA344] tabular-nums">
+                    {artifactAnalysis.high_total ?? 0}
+                  </div>
+                </div>
+              </div>
+
+              {vulnerableImages.length === 0 ? (
+                <EmptyNotice
+                  message={
+                    artifactAnalysis.note ||
+                    'No container vulnerability occurrences recorded across scanned Artifact Registry / GCR images.'
+                  }
+                />
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#191919]">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-white/[0.08] bg-[#151515] text-[10px] uppercase text-[#9B9A97]">
+                      <tr>
+                        <th className="px-3.5 py-2">Image URI</th>
+                        <th className="px-3.5 py-2">Severity Counts</th>
+                        <th className="px-3.5 py-2">Top CVEs</th>
+                        <th className="px-3.5 py-2">AI Packages</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.06] text-[#E6E6E5]">
+                      {vulnerableImages.slice(0, 15).map((img, idx) => {
+                        const uri = img.uri || img.resource_uri || img.image || img.name || `image-${idx}`
+                        const cves = Array.isArray(img.top_cves) ? img.top_cves : []
+                        const aiPkgs = Array.isArray(img.ai_packages) ? img.ai_packages : []
+                        return (
+                          <tr key={`${uri}-${idx}`}>
+                            <td className="max-w-[260px] truncate px-3.5 py-2 font-mono text-[11px] text-[#529CCA]">
+                              {uri}
+                            </td>
+                            <td className="px-3.5 py-2 font-mono text-[10.5px] tabular-nums">
+                              <span className="text-[#FF7369]">{img.critical_count ?? 0}C</span>{' '}
+                              <span className="text-[#FFA344]">{img.high_count ?? 0}H</span>{' '}
+                              <span className="text-[#E6E6E5]">{img.medium_count ?? 0}M</span>{' '}
+                              <span className="text-[#9B9A97]">({img.fix_available_count ?? 0} fixable)</span>
+                            </td>
+                            <td className="px-3.5 py-2">
+                              <div className="flex flex-wrap gap-1">
+                                {cves.length === 0 ? (
+                                  <span className="text-[10.5px] text-[#6E6D6A]">—</span>
+                                ) : (
+                                  cves.slice(0, 4).map((cve) => (
+                                    <span
+                                      key={cve}
+                                      className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] text-[#E6E6E5]"
+                                    >
+                                      {cve}
+                                    </span>
+                                  ))
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-3.5 py-2 font-mono text-[10.5px] text-[#9A6DD7]">
+                              {aiPkgs.length > 0 ? aiPkgs.slice(0, 4).join(', ') : '—'}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </SectionCard>
+      )}
+
+      {/* 8. GKE Control Plane & Explicit Boundaries */}
+      {show('gke') && (
+        <SectionCard
+          id="gcp-gke"
+          title="GKE Control Plane & Explicit Read-Only Boundaries"
+          subtitle="GKE clusters discovered via Cloud Asset Inventory plus explicit permissions beyond GCP Reader."
+          icon={Box}
+          iconColor="text-[#9A6DD7]"
+          badge={
+            <span className="rounded-full border border-white/[0.10] bg-[#252525] px-2.5 py-0.5 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
+              {gkeClusters.length} GKE cluster(s)
+            </span>
+          }
+        >
+          <div className="space-y-3">
+            {gkeClusters.length === 0 ? (
+              <EmptyNotice message="No GKE clusters (container.googleapis.com/Cluster) discovered in Cloud Asset Inventory for these projects." />
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {gkeClusters.map((cl, idx) => (
+                  <div
+                    key={cl.id || cl.name || idx}
+                    className="rounded-xl border border-white/[0.08] bg-[#191919] p-3.5 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#F0F0EF]">{cl.name}</span>
+                      <span className="rounded-full border border-[#FFA344]/30 bg-[#3F2A1D] px-2 py-0.5 font-mono text-[9.5px] font-semibold text-[#FFA344]">
+                        {cl.pod_inspection_status || 'requires_kubernetes_rbac'}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap gap-3 font-mono text-[10px] text-[#9B9A97]">
+                      <span>Project: {cl.project_id || '—'}</span>
+                      <span>Location: {cl.location || '—'}</span>
+                      <span>State: {cl.state || '—'}</span>
+                    </div>
+                    {cl.note && <p className="mt-1.5 text-[11px] leading-snug text-[#9B9A97]">{cl.note}</p>}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              <div className="rounded-xl border border-[#FFA344]/25 bg-[#241E19] p-3 text-[11px]">
+                <div className="font-semibold text-[#FFA344]">GKE Pod &amp; Container Runtime Inspection</div>
+                <p className="mt-1 leading-relaxed text-[#9B9A97]">
+                  Cloud Asset Inventory exposes control-plane cluster posture only. Inspecting running pods, sidecars, and in-cluster secrets requires explicit Kubernetes RBAC (<code className="text-[#E6E6E5]">pods/list</code>) beyond GCP Viewer.
+                </p>
+              </div>
+              <div className="rounded-xl border border-[#FFA344]/25 bg-[#241E19] p-3 text-[11px]">
+                <div className="font-semibold text-[#FFA344]">Gemini for Google Workspace</div>
+                <p className="mt-1 leading-relaxed text-[#9B9A97]">
+                  Workspace AI add-ons, Docs/Gmail/Drive extensions, and Workspace audit events require Google Workspace Admin SDK delegation beyond GCP IAM project/folder Reader roles.
+                </p>
+              </div>
+            </div>
+          </div>
+        </SectionCard>
+      )}
+
+      {/* 9. GCP Billing & Cost Attribution */}
+      {show('billing') && (
+        <SectionCard
+          id="gcp-billing"
+          title="GCP Billing & Cost Attribution"
+          subtitle="Project billing status from cloudbilling.googleapis.com and optional 30-day BigQuery billing export breakdown."
+          icon={CreditCard}
+          iconColor="text-[#4DAB9A]"
+          badge={
+            <span className="rounded-full border border-white/[0.10] bg-[#252525] px-2.5 py-0.5 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
+              {billing?.total_cost_30d !== null && billing?.total_cost_30d !== undefined
+                ? `30d: ${Number(billing.total_cost_30d).toFixed(2)} ${billing.currency || 'USD'}`
+                : `BQ Export: ${billing?.bq_export_status || 'not_configured'}`}
+            </span>
+          }
+        >
+          {!billing || Object.keys(billing).length === 0 ? (
+            <EmptyNotice message="GCP Billing metadata was not included in this scan snapshot." />
+          ) : (
+            <div className="space-y-3">
+              {billingProjects.length > 0 && (
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  {billingProjects.map((proj, idx) => (
+                    <div
+                      key={proj.project_id || idx}
+                      className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-[#191919] px-3.5 py-2.5 text-xs"
+                    >
+                      <div>
+                        <div className="font-semibold text-[#F0F0EF]">{proj.project_id || 'project'}</div>
+                        <div className="font-mono text-[10px] text-[#9B9A97]">
+                          {proj.billing_account_masked || proj.billing_account_name || 'Account hidden'}
+                        </div>
+                      </div>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                          proj.billing_enabled
+                            ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                            : 'border-white/[0.12] bg-[#252525] text-[#9B9A97]'
+                        }`}
+                      >
+                        {proj.billing_enabled ? 'Billing Enabled' : proj.status || 'Disabled / Unknown'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {billingByService.length === 0 ? (
+                <EmptyNotice
+                  message={
+                    billing.note ||
+                    `BigQuery Cloud Billing Export status: ${billing.bq_export_status || 'not_configured'}. Set GCP_BILLING_BQ_TABLE for per-service and per-resource 30d spend.`
+                  }
+                />
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#191919]">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-white/[0.08] bg-[#151515] text-[10px] uppercase text-[#9B9A97]">
+                      <tr>
+                        <th className="px-3.5 py-2">GCP Service</th>
+                        <th className="px-3.5 py-2 text-right">30d Spend</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/[0.06] text-[#E6E6E5]">
+                      {billingByService.slice(0, 20).map((svc, idx) => (
+                        <tr key={`${svc.service || svc.description || idx}-${idx}`}>
+                          <td className="px-3.5 py-2 font-semibold text-[#F0F0EF]">
+                            {svc.service || svc.description || svc.name || '—'}
+                          </td>
+                          <td className="px-3.5 py-2 text-right font-mono tabular-nums text-[#4DAB9A]">
+                            {Number(svc.cost_30d ?? svc.cost ?? 0).toFixed(2)}{' '}
+                            {svc.currency || billing.currency || 'USD'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </SectionCard>
+      )}
+
+      {/* 10. Cloud Audit Logs & Effective Org Policies */}
       {show('audit') && (
         <SectionCard
           id="gcp-audit"

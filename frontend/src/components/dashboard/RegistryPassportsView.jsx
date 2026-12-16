@@ -31,6 +31,23 @@ import {
   Wrench,
 } from 'lucide-react'
 
+const ASSET_TYPE_LABELS = {
+  model: 'ML Model',
+  training_job: 'Training Job',
+  bot_service: 'Bot Service',
+  workflow_agent: 'Workflow Agent',
+  agent: 'AI Agent',
+  model_service: 'Model Service',
+  ai_application: 'AI App',
+}
+
+function formatAssetTypeLabel(assetType, isAgent) {
+  const key = String(assetType || '').toLowerCase()
+  if (ASSET_TYPE_LABELS[key]) return ASSET_TYPE_LABELS[key]
+  if (key) return key.replace(/_/g, ' ')
+  return isAgent ? 'AI Agent' : 'Non-Agent AI'
+}
+
 const VALIDATION_BADGE = {
   APPROVED_AI: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
   SHADOW_AI: 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]',
@@ -159,6 +176,10 @@ function formatScalarValue(value) {
 
 function formatObjectChip(item) {
   if (!item || typeof item !== 'object') return String(item ?? '')
+  if (item.alert_display_name || item.title) {
+    const label = item.alert_display_name || item.title
+    return item.severity ? `[${item.severity}] ${label}` : String(label)
+  }
   if (item.from && item.to) {
     return `${item.from} → ${item.to}${item.count ? ` (${item.count}x)` : ''}`
   }
@@ -556,6 +577,21 @@ export default function RegistryPassportsView({
         registry: reg,
         validationStatus,
         isAgent,
+        assetType: asset?.asset_type || '',
+        securityAlertsCount: Array.isArray(asset?.security_alerts)
+          ? asset.security_alerts.length
+          : (passport?.risk?.security_alerts_count ?? 0),
+        sentinelIncidentsCount: Array.isArray(asset?.sentinel_incidents)
+          ? asset.sentinel_incidents.length
+          : (passport?.risk?.sentinel_incidents_count ?? 0),
+        actualCost30d:
+          typeof asset?.actual_cost_30d === 'number'
+            ? asset.actual_cost_30d
+            : (typeof passport?.cost?.actual_cost_30d === 'number' ? passport.cost.actual_cost_30d : null),
+        costCurrency: asset?.cost_currency || passport?.cost?.cost_currency || 'USD',
+        guardrailsCount: Array.isArray(asset?.guardrails_attached)
+          ? asset.guardrails_attached.length
+          : 0,
         isSlaOverdue: Boolean(reg?.is_sla_overdue),
         riskTier: String(riskTier).toUpperCase(),
         riskScore: asset?.risk_score ?? passport?.risk?.score ?? passport?.risk?.risk_score ?? 0,
@@ -1066,7 +1102,7 @@ export default function RegistryPassportsView({
                         ) : (
                           <Cpu className="h-2.5 w-2.5" />
                         )}
-                        <span>{item.isAgent ? 'AI Agent' : 'Non-Agent AI'}</span>
+                        <span>{formatAssetTypeLabel(item.assetType, item.isAgent)}</span>
                       </span>
 
                       <span
@@ -1099,6 +1135,16 @@ export default function RegistryPassportsView({
                       >
                         {item.validationStatus}
                       </span>
+
+                      {(item.securityAlertsCount > 0 || item.sentinelIncidentsCount > 0) && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FF7369]">
+                          <ShieldAlert className="h-2.5 w-2.5" />
+                          <span>
+                            {item.securityAlertsCount + item.sentinelIncidentsCount} alert
+                            {item.securityAlertsCount + item.sentinelIncidentsCount === 1 ? '' : 's'}
+                          </span>
+                        </span>
+                      )}
 
                       {item.isSlaOverdue && (
                         <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FF7369]">
@@ -1153,9 +1199,43 @@ export default function RegistryPassportsView({
                         </span>
                       </span>
                     )}
+                    {selectedItem.securityAlertsCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FF7369]">
+                        <ShieldAlert className="h-3 w-3" />
+                        <span>{selectedItem.securityAlertsCount} Defender Alert(s)</span>
+                      </span>
+                    )}
+                    {selectedItem.sentinelIncidentsCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#FFA344]/35 bg-[#3F2A1D] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FFA344]">
+                        <ShieldAlert className="h-3 w-3" />
+                        <span>{selectedItem.sentinelIncidentsCount} Sentinel Incident(s)</span>
+                      </span>
+                    )}
+                    {selectedItem.guardrailsCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#4DAB9A]/35 bg-[#1F352E] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#4DAB9A]">
+                        <ShieldCheck className="h-3 w-3" />
+                        <span>{selectedItem.guardrailsCount} Guardrail(s)</span>
+                      </span>
+                    )}
+                    {(selectedItem.actualCost30d !== null ||
+                      typeof selectedItem.passport?.cost?.estimated_daily_cost_usd === 'number') && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.12] bg-[#252525] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#E6E6E5] tabular-nums">
+                        {selectedItem.actualCost30d !== null
+                          ? `30d Actual: ${selectedItem.actualCost30d.toFixed(2)} ${selectedItem.costCurrency}`
+                          : `Est: $${Number(selectedItem.passport.cost.estimated_daily_cost_usd).toFixed(2)}/d`}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#9B9A97]">
                     <span>{selectedItem.asset?.asset_id || selectedItem.workloadId}</span>
+                    {selectedItem.assetType && (
+                      <>
+                        <span>·</span>
+                        <span className="text-[#E6E6E5]">
+                          {formatAssetTypeLabel(selectedItem.assetType, selectedItem.isAgent)}
+                        </span>
+                      </>
+                    )}
                     <span>·</span>
                     <span>{selectedItem.passport?.classification || 'NON_AGENT_AI_SYSTEM'}</span>
                     {selectedItem.passport?.model?.service_kind && (
@@ -1535,6 +1615,52 @@ export default function RegistryPassportsView({
                         value: selectedItem.asset.invocation_logging,
                       },
                       { key: 'iac_source', evidenceKey: 'iac_source', label: 'IaC Source', value: selectedItem.asset.iac_source },
+                    ]}
+                  />
+
+                  <AssetGroupCard
+                    title="Cost, Alerts & Guardrails"
+                    icon={ShieldAlert}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      {
+                        key: 'actual_cost_30d',
+                        evidenceKey: 'identity',
+                        label: 'Actual Spend (30d)',
+                        value:
+                          typeof selectedItem.asset.actual_cost_30d === 'number'
+                            ? `${selectedItem.asset.actual_cost_30d.toFixed(2)} ${selectedItem.asset.cost_currency || 'USD'}${
+                                selectedItem.asset.cost_source ? ` (${selectedItem.asset.cost_source})` : ''
+                              }`
+                            : null,
+                      },
+                      {
+                        key: 'estimated_daily_cost_usd',
+                        evidenceKey: 'identity',
+                        label: 'Estimated Daily Cost',
+                        value:
+                          typeof selectedItem.passport?.cost?.estimated_daily_cost_usd === 'number'
+                            ? `$${Number(selectedItem.passport.cost.estimated_daily_cost_usd).toFixed(2)} / day`
+                            : null,
+                      },
+                      {
+                        key: 'security_alerts',
+                        evidenceKey: 'logging',
+                        label: 'Defender Security Alerts',
+                        value: selectedItem.asset.security_alerts || [],
+                      },
+                      {
+                        key: 'sentinel_incidents',
+                        evidenceKey: 'logging',
+                        label: 'Sentinel Incidents',
+                        value: selectedItem.asset.sentinel_incidents || [],
+                      },
+                      {
+                        key: 'guardrails_attached',
+                        evidenceKey: 'models',
+                        label: 'Guardrails & APIM Policies',
+                        value: selectedItem.asset.guardrails_attached || [],
+                      },
                     ]}
                   />
 

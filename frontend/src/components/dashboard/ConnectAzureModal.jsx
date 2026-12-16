@@ -44,6 +44,33 @@ GCP_AUTH_MODE=wif_entra
 aispm verify-identity --cloud all
 aispm scan --cloud all --fail-on CRITICAL`
 
+const FALLBACK_ABOVE_READER_BOUNDARIES = [
+  {
+    surface: 'Copilot Studio / Power Platform / Agent 365',
+    cloud: 'azure',
+    required_permission: 'Power Platform / M365 Admin API',
+    reader_boundary: 'Outside ARM Reader scope; not queried by Reader SP.',
+  },
+  {
+    surface: 'Microsoft Purview DSPM for AI (data-plane)',
+    cloud: 'azure',
+    required_permission: 'Purview Data Reader',
+    reader_boundary: 'ARM Microsoft.Purview/accounts posture is read; data-plane DSPM classification is not.',
+  },
+  {
+    surface: 'GKE Pod & Container Runtime Inspection',
+    cloud: 'gcp',
+    required_permission: 'In-cluster Kubernetes RBAC',
+    reader_boundary: 'Control-plane GKE clusters are inventoried via Cloud Asset Inventory; pods require k8s RBAC.',
+  },
+  {
+    surface: 'Gemini for Google Workspace',
+    cloud: 'gcp',
+    required_permission: 'Google Workspace Admin SDK',
+    reader_boundary: 'Outside GCP IAM Viewer scope; requires Workspace domain delegation.',
+  },
+]
+
 function CopyButton({ id, text, copiedId, onCopy }) {
   const copied = copiedId === id
   return (
@@ -79,6 +106,7 @@ export default function ConnectAzureModal({
 }) {
   const [copiedId, setCopiedId] = useState('')
   const [cloudTab, setCloudTab] = useState('azure')
+  const [capabilities, setCapabilities] = useState(null)
 
   useEffect(() => {
     if (!open) return
@@ -89,7 +117,27 @@ export default function ConnectAzureModal({
     return () => window.removeEventListener('keydown', onKey)
   }, [open, onClose])
 
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    fetch('/api/capabilities')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) setCapabilities(data)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [open])
+
   if (!open) return null
+
+  const aboveReaderBoundaries =
+    Array.isArray(capabilities?.out_of_scope_above_reader) &&
+    capabilities.out_of_scope_above_reader.length > 0
+      ? capabilities.out_of_scope_above_reader
+      : FALLBACK_ABOVE_READER_BOUNDARIES
 
   const handleCopy = (id, text) => {
     navigator.clipboard?.writeText(text)
@@ -139,7 +187,7 @@ export default function ConnectAzureModal({
                 Connect cloud
               </h2>
               <p className="mt-0.5 text-xs text-[#9B9A97]">
-                Audit Azure (Foundry, AML, Cognitive, Policy, VNet) and GCP (Vertex, Discovery Engine, Cloud Run, Audit Logs) with zero write permissions.
+                Audit Azure (Foundry, AML models/jobs, Cognitive, Purview/Bot/Logic/Databricks/Synapse/ACI, APIM AI policies, Defender/Sentinel, Cost, Policy, VNet/NSGs) and GCP (Vertex, Discovery Engine, Cloud Run/Functions, Container Analysis CVEs, Billing, GKE control plane, Audit Logs) with zero write permissions.
               </p>
             </div>
           </div>
@@ -395,6 +443,40 @@ export default function ConnectAzureModal({
             </div>
           </div>
         )}
+
+        {/* Explicit Above-Reader Boundaries */}
+        <div className="mt-4 rounded-xl border border-[#FFA344]/25 bg-[#241E19] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#FFA344]">
+              <Lock className="h-3.5 w-3.5" />
+              <span>Explicit Above-Reader Boundaries (Not Queried Without Elevated Roles)</span>
+            </div>
+            <span className="font-mono text-[10px] text-[#9B9A97]">
+              {capabilities?.out_of_scope_above_reader ? 'Live /api/capabilities' : 'Reader boundary spec'}
+            </span>
+          </div>
+          <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {aboveReaderBoundaries.map((item, idx) => (
+              <div
+                key={item.surface || idx}
+                className="rounded-lg border border-white/[0.06] bg-[#161616] p-2.5 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="font-semibold text-[#F0F0EF]">{item.surface}</span>
+                  <span className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-[#9B9A97]">
+                    {item.cloud || 'multi'}
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-[10px] text-[#FFA344]">
+                  Requires: {item.required_permission}
+                </div>
+                <p className="mt-0.5 text-[10.5px] leading-snug text-[#9B9A97]">
+                  {item.reader_boundary}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
     </div>
   )
