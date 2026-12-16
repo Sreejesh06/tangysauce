@@ -24,6 +24,7 @@ class EvidenceSource(str, Enum):
     APPLICATION_TELEMETRY = "application_telemetry"
     AWS_AUDIT = "aws_audit"
     GCP_AUDIT = "gcp_audit"
+    AZURE_AUDIT = "azure_audit"
     NETWORK_METADATA = "network_metadata"
 
 
@@ -141,6 +142,9 @@ _SIGNAL_TO_BEHAVIOURS: dict[str, tuple[Behaviour, ...]] = {
     # GCP signals (collectors/gcp/classification.py)
     "gcp_audit_model_invoke": (Behaviour.MODEL_INVOCATION,),
     "gcp_audit_agent_query": (Behaviour.MODEL_INVOCATION, Behaviour.EXTERNAL_API_ACCESS),  # a client of an agent is not itself an agent
+    # Azure signals (cloud_adapters/azure.py)
+    "azure_native_ai_resource": (Behaviour.MODEL_INVOCATION,),
+    "azure_diagnostics_invocation": (Behaviour.MODEL_INVOCATION,),
 }
 
 _DETAIL_PATTERNS: tuple[tuple[Behaviour, re.Pattern[str]], ...] = (

@@ -107,6 +107,21 @@ def _epoch_iso(v: Any) -> str | None:
 # --------------------------------------------------------------------------- ENI -> workload correlation
 
 
+def _route_table_has_igw(rt: dict[str, Any]) -> bool:
+    """Return True if a VPC route table has an active default route pointing to an Internet Gateway."""
+    for route in rt.get("Routes") or []:
+        if not isinstance(route, dict):
+            continue
+        if str(route.get("State") or "active").lower() == "blackhole":
+            continue
+        gw = str(route.get("GatewayId") or "")
+        dst_v4 = str(route.get("DestinationCidrBlock") or "")
+        dst_v6 = str(route.get("DestinationIpv6CidrBlock") or "")
+        if gw.startswith("igw-") and (dst_v4 == "0.0.0.0/0" or dst_v6 == "::/0"):
+            return True
+    return False
+
+
 def correlate_enis(
     enis: list[dict[str, Any]],
     cands: list[dict[str, Any]],
@@ -114,6 +129,7 @@ def correlate_enis(
     route_by_subnet: dict[str, str] | None = None,
     main_route_by_vpc: dict[str, str] | None = None,
     nacl_by_subnet: dict[str, str] | None = None,
+    igw_by_route_table: dict[str, bool] | None = None,
     region: str = "",
 ) -> list[dict[str, Any]]:
     """Map every ENI to a workload with explicit confidence and uncertainty flags."""
@@ -149,6 +165,12 @@ def correlate_enis(
             elif eni.get("PrivateIpAddress"):
                 conf, uncertain = 0.20, True
                 reason = "ENI has no direct EC2 instance or unique Lambda mapping."
+        rt_id = route_by_subnet.get(subnet) or main_route_by_vpc.get(vpc_id)
+        has_igw_route = (
+            igw_by_route_table.get(rt_id)
+            if (igw_by_route_table is not None and rt_id)
+            else None
+        )
         assets.append(
             {
                 "asset_id": _hid("net", f"{region}|{eni_id}", 12),
@@ -156,7 +178,8 @@ def correlate_enis(
                 "private_ip": eni.get("PrivateIpAddress"),
                 "public_ip": as_dict(eni.get("Association")).get("PublicIp"),
                 "security_group_ids": [str(g.get("GroupId")) for g in eni.get("Groups") or [] if g.get("GroupId")],
-                "route_table_id": route_by_subnet.get(subnet) or main_route_by_vpc.get(vpc_id),
+                "route_table_id": rt_id,
+                "has_igw_route": has_igw_route,
                 "network_acl_id": nacl_by_subnet.get(subnet),
                 "workload_id": wl["workload_id"] if wl else None,
                 "workload_name": wl["name"] if wl else None,
@@ -545,9 +568,13 @@ def collect_network(
 
         route_by_subnet: dict[str, str] = {}
         main_by_vpc: dict[str, str] = {}
+        igw_by_route_table: dict[str, bool] = {}
         nacl_by_subnet: dict[str, str] = {}
         try:
             for rt in paginate_boto3(ec2, "describe_route_tables", "RouteTables", service="ec2", region=region):
+                rt_id = str(rt.get("RouteTableId") or "")
+                if rt_id:
+                    igw_by_route_table[rt_id] = _route_table_has_igw(rt)
                 for a in rt.get("Associations") or []:
                     if a.get("SubnetId"):
                         route_by_subnet[a["SubnetId"]] = rt.get("RouteTableId")
@@ -565,7 +592,8 @@ def collect_network(
         try:
             enis = paginate_boto3(ec2, "describe_network_interfaces", "NetworkInterfaces", service="ec2", region=region)
             assets += correlate_enis(enis, [c for c in cands if c["region"] == region], route_by_subnet=route_by_subnet,
-                                     main_route_by_vpc=main_by_vpc, nacl_by_subnet=nacl_by_subnet, region=region)
+                                     main_route_by_vpc=main_by_vpc, nacl_by_subnet=nacl_by_subnet,
+                                     igw_by_route_table=igw_by_route_table, region=region)
         except Exception as exc:  # noqa: BLE001
             record_collector_error(errors, "aws.network_miner.describe_network_interfaces", region, classify_error(exc, service="ec2", region=region))
 

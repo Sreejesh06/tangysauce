@@ -279,11 +279,14 @@ def _collect_ecs(sm: AWSSessionManager, region: str, acct: str, E: list, P: list
             for s in desc:
                 td_arn = str(s.get("taskDefinition") or "")
                 td = as_dict(_isolated("ecs:DescribeTaskDefinition", lambda a=td_arn: call_with_retry(c.describe_task_definition, service="ecs", region=region, taskDefinition=a).get("taskDefinition", {}), E, P, region=region, default={}))
-                subnets = as_dict(as_dict(s.get("networkConfiguration")).get("awsvpcConfiguration")).get("subnets") or []
+                awsvpc = as_dict(as_dict(s.get("networkConfiguration")).get("awsvpcConfiguration"))
+                subnets = awsvpc.get("subnets") or []
                 out.append(
                     {
                         "name": s.get("serviceName"), "arn": s.get("serviceArn"), "cluster_arn": carn, "region": region,
                         "status": s.get("status"), "task_definition": td_arn, "subnet_ids": list(subnets),
+                        "security_group_ids": list(awsvpc.get("securityGroups") or []),
+                        "assign_public_ip": str(awsvpc.get("assignPublicIp") or ""),
                         "role_arn": td.get("taskRoleArn") or "", "execution_role_arn": td.get("executionRoleArn") or "",
                         "containers": [
                             {
