@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from azure.identity import ClientSecretCredential
 
@@ -278,3 +279,44 @@ class ConnectorConfig:
             client_id=self.client_id,
             client_secret=self.client_secret,
         )
+
+
+RESCAN_INTERVAL_ENV = "AISPM_RESCAN_INTERVAL_MINUTES"
+RESCAN_CLOUD_ENV = "AISPM_RESCAN_CLOUD"
+MIN_RESCAN_INTERVAL_MINUTES = 5
+RescanCloud = Literal["azure", "aws", "gcp", "all"]
+
+
+def get_rescan_interval_minutes() -> int:
+    """Return the configured periodic rescan interval in minutes (`0` means disabled).
+
+    Positive values below `MIN_RESCAN_INTERVAL_MINUTES` (5) are clamped to 5 to
+    prevent overlapping cloud scans. Non-positive or unparseable values disable
+    scheduled rescans (`0`).
+    """
+    load_env()
+    raw = os.getenv(RESCAN_INTERVAL_ENV, "").strip()
+    if not raw:
+        return 0
+    try:
+        minutes = int(raw)
+    except ValueError:
+        return 0
+    if minutes <= 0:
+        return 0
+    return max(MIN_RESCAN_INTERVAL_MINUTES, minutes)
+
+
+def get_rescan_cloud() -> RescanCloud | None:
+    """Return `AISPM_RESCAN_CLOUD` (`azure|aws|gcp|all`), or `None` for default live scan behavior."""
+    load_env()
+    raw = os.getenv(RESCAN_CLOUD_ENV, "").strip().lower()
+    if raw == "azure":
+        return "azure"
+    if raw == "aws":
+        return "aws"
+    if raw == "gcp":
+        return "gcp"
+    if raw == "all":
+        return "all"
+    return None
