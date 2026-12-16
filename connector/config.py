@@ -56,13 +56,36 @@ def load_env(env_path: Path | None = None) -> None:
             os.environ[key] = v.strip()
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
 def is_foundry_dataplane_enabled() -> bool:
     """Return True only when CONNECTOR_ENABLE_FOUNDRY_DATAPLANE is explicitly opted in."""
-    return os.getenv("CONNECTOR_ENABLE_FOUNDRY_DATAPLANE", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+    return _env_flag("CONNECTOR_ENABLE_FOUNDRY_DATAPLANE", default=False)
+
+
+def is_cost_management_enabled() -> bool:
+    """Return True unless CONNECTOR_ENABLE_COST_MANAGEMENT is explicitly disabled."""
+    return _env_flag("CONNECTOR_ENABLE_COST_MANAGEMENT", default=True)
+
+
+def is_graph_identity_enabled() -> bool:
+    """Return True when CONNECTOR_ENABLE_GRAPH_IDENTITY is opted in (requires Graph read scopes)."""
+    return _env_flag("CONNECTOR_ENABLE_GRAPH_IDENTITY", default=False)
+
+
+def is_acr_sbom_enabled() -> bool:
+    """Return True when CONNECTOR_ENABLE_ACR_SBOM is opted in (requires AcrPull role)."""
+    return _env_flag("CONNECTOR_ENABLE_ACR_SBOM", default=False)
+
+
+def is_aks_k8s_enabled() -> bool:
+    """Return True when CONNECTOR_ENABLE_AKS_K8S is opted in (requires K8s read-only kubeconfig/RBAC)."""
+    return _env_flag("CONNECTOR_ENABLE_AKS_K8S", default=False)
 
 
 def is_gcp_configured() -> bool:

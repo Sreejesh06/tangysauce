@@ -24,6 +24,11 @@ from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.resourcegraph import ResourceGraphClient
 from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
+from collectors.azure_optional import (
+    collect_acr_sbom_inspection,
+    collect_aks_gpu_workloads,
+    collect_entra_identity_posture,
+)
 from collectors.azure_rest import (
     ARM_SCOPE,
     AzureRestError,
@@ -33,7 +38,7 @@ from collectors.azure_rest import (
     arm_post_json,
     get_bearer_token,
 )
-from config import ConnectorConfig, is_foundry_dataplane_enabled
+from config import ConnectorConfig, is_cost_management_enabled, is_foundry_dataplane_enabled
 from models import RoleAssignmentInfo
 from registry import (
     AI_PACKAGE_HINTS,
@@ -662,6 +667,7 @@ def _enrich_aml_workspaces(
     batch_endpoints: list[dict[str, Any]] = []
     models: list[dict[str, Any]] = []
     jobs: list[dict[str, Any]] = []
+    model_monitors: list[dict[str, Any]] = []
 
     for ws in ml_workspaces:
         rid = str(ws.get("id") or "")
@@ -673,6 +679,7 @@ def _enrich_aml_workspaces(
         ws.setdefault("batch_endpoints", [])
         ws.setdefault("models", [])
         ws.setdefault("jobs", [])
+        ws.setdefault("model_monitors", [])
 
         if not arm_token or not rid:
             continue
@@ -797,11 +804,44 @@ def _enrich_aml_workspaces(
         except Exception as exc:
             _record_collector_error(collector_errors, "aml_jobs", rid, exc)
 
+        # Model monitoring / drift schedules (AML Schedules with MonitorDefinition action)
+        try:
+            raw_schedules = arm_get_paginated(
+                f"{ARM_BASE}{rid}/schedules?api-version=2024-04-01",
+                arm_token,
+                max_pages=1,
+            )
+            for sch in raw_schedules:
+                s_props = sch.get("properties") or {}
+                action = s_props.get("action") or {}
+                action_type = str(action.get("actionType") or "")
+                monitor_def = action.get("monitorDefinition") if isinstance(action, dict) else None
+                if "monitor" in action_type.lower() or isinstance(monitor_def, dict):
+                    mon_rec = {
+                        "id": str(sch.get("id") or ""),
+                        "name": str(sch.get("name") or ""),
+                        "workspace_name": ws_name,
+                        "action_type": action_type or "CreateMonitor",
+                        "is_enabled": bool(s_props.get("isEnabled", True)),
+                        "provisioning_state": str(s_props.get("provisioningState") or ""),
+                        "signals": sorted((monitor_def.get("signals") or {}).keys())
+                        if isinstance(monitor_def, dict) and isinstance(monitor_def.get("signals"), dict)
+                        else [],
+                    }
+                    ws["model_monitors"].append(mon_rec)
+                    model_monitors.append(mon_rec)
+        except AzureRestError as exc:
+            if exc.status_code not in (400, 404):
+                _record_collector_error(collector_errors, "aml_model_monitors", rid, exc)
+        except Exception as exc:
+            _record_collector_error(collector_errors, "aml_model_monitors", rid, exc)
+
     return {
         "online_endpoints": online_endpoints,
         "batch_endpoints": batch_endpoints,
         "models": models,
         "jobs": jobs,
+        "model_monitors": model_monitors,
     }
 
 
@@ -1063,6 +1103,438 @@ def _collect_arm_activity_log(
         )
     events.sort(key=lambda e: e.get("timestamp", ""), reverse=True)
     return events[:100]
+
+
+_NETWORK_MUTATION_KEYWORDS = (
+    "networksecuritygroups/write",
+    "networksecuritygroups/delete",
+    "securityrules/write",
+    "securityrules/delete",
+    "privateendpoints/write",
+    "privateendpoints/delete",
+    "routetables/write",
+    "routes/write",
+    "azurefirewalls/write",
+    "firewallpolicies/write",
+    "privatednszones/write",
+)
+
+
+def _extract_network_change_events(arm_activity_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Filter NSG, route, firewall, and private endpoint write/delete mutations from Activity Log."""
+    out: list[dict[str, Any]] = []
+    for ev in arm_activity_events:
+        op_low = str(ev.get("operation_name") or "").lower()
+        provider = str(ev.get("resource_provider") or "").upper()
+        if provider == "MICROSOFT.NETWORK" and any(k in op_low for k in _NETWORK_MUTATION_KEYWORDS):
+            out.append(
+                {
+                    "event_id": str(ev.get("event_id") or ""),
+                    "timestamp": str(ev.get("timestamp") or ""),
+                    "caller": str(ev.get("caller") or ""),
+                    "operation_name": str(ev.get("operation_name") or ""),
+                    "status": str(ev.get("status") or ""),
+                    "resource_id": str(ev.get("resource_id") or ""),
+                    "resource_name": str(ev.get("resource_name") or ""),
+                }
+            )
+    return out[:50]
+
+
+def _collect_defender_pricings(
+    arm_token: str | None,
+    subscription_id: str,
+    existing_pricings: list[dict[str, Any]],
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Read Defender for Cloud pricing plans via ARM REST (not indexed in Resource Graph Resources table)."""
+    t0 = time.perf_counter()
+    merged_by_name = {
+        str(p.get("name") or "").lower(): p
+        for p in existing_pricings
+        if p.get("name")
+    }
+    if not arm_token:
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="defender_pricings",
+            api_or_table="Microsoft.Security/pricings",
+            api_version="2024-01-01",
+            status="skipped",
+            start_ts=t0,
+            row_count=len(merged_by_name),
+            note="No ARM token available",
+        )
+        return list(merged_by_name.values())
+
+    url = f"{ARM_BASE}/subscriptions/{subscription_id}/providers/Microsoft.Security/pricings?api-version=2024-01-01"
+    try:
+        items = arm_get_paginated(url, arm_token, max_pages=2)
+        for item in items:
+            name = str(item.get("name") or "")
+            if not name:
+                continue
+            props = item.get("properties") or {}
+            merged_by_name[name.lower()] = {
+                "id": str(item.get("id") or ""),
+                "name": name,
+                "pricing_tier": str(props.get("pricingTier") or ""),
+                "sub_plan": str(props.get("subPlan") or ""),
+            }
+        result = list(merged_by_name.values())
+        ai_tier = next(
+            (str(p.get("pricing_tier") or "unknown") for p in result if str(p.get("name") or "").lower() == "ai"),
+            "unknown",
+        )
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="defender_pricings",
+            api_or_table="Microsoft.Security/pricings",
+            api_version="2024-01-01",
+            status="ok" if result else "empty",
+            start_ts=t0,
+            row_count=len(result),
+            note=f"ai_plan={ai_tier}",
+        )
+        return result
+    except AzureRestError as exc:
+        if exc.status_code in (401, 403, 404):
+            _record_telemetry(
+                telemetry_out,
+                stage="control_plane",
+                collector="defender_pricings",
+                api_or_table="Microsoft.Security/pricings",
+                api_version="2024-01-01",
+                status="skipped" if exc.status_code in (401, 403) else "empty",
+                start_ts=t0,
+                row_count=len(merged_by_name),
+                note=f"Defender pricings unavailable (HTTP {exc.status_code})",
+            )
+            return list(merged_by_name.values())
+        _record_collector_error(collector_errors, "defender_pricings", subscription_id, exc)
+        return list(merged_by_name.values())
+    except Exception as exc:
+        _record_collector_error(collector_errors, "defender_pricings", subscription_id, exc)
+        return list(merged_by_name.values())
+
+
+def _collect_defender_alerts(
+    arm_token: str | None,
+    subscription_id: str,
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Read active Microsoft Defender for Cloud alerts via Reader-allowed ARM endpoint."""
+    t0 = time.perf_counter()
+    if not arm_token:
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="defender_alerts",
+            api_or_table="Microsoft.Security/alerts",
+            api_version="2022-01-01",
+            status="skipped",
+            start_ts=t0,
+            note="No ARM token available",
+        )
+        return []
+
+    url = f"{ARM_BASE}/subscriptions/{subscription_id}/providers/Microsoft.Security/alerts?api-version=2022-01-01"
+    alerts: list[dict[str, Any]] = []
+    try:
+        items = arm_get_paginated(url, arm_token, max_pages=2)
+        for item in items[:100]:
+            props = item.get("properties") or {}
+            alerts.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "alert_display_name": str(props.get("alertDisplayName") or item.get("name") or ""),
+                    "severity": str(props.get("severity") or ""),
+                    "status": str(props.get("status") or ""),
+                    "product_name": str(props.get("productName") or ""),
+                    "compromised_entity": str(props.get("compromisedEntity") or ""),
+                    "time_generated_utc": str(props.get("timeGeneratedUtc") or ""),
+                    "intent": str(props.get("intent") or ""),
+                    "source": "arm_defender_alerts",
+                }
+            )
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="defender_alerts",
+            api_or_table="Microsoft.Security/alerts",
+            api_version="2022-01-01",
+            status="ok" if alerts else "empty",
+            start_ts=t0,
+            row_count=len(alerts),
+        )
+    except AzureRestError as exc:
+        if exc.status_code in (401, 403, 404):
+            _record_telemetry(
+                telemetry_out,
+                stage="control_plane",
+                collector="defender_alerts",
+                api_or_table="Microsoft.Security/alerts",
+                api_version="2022-01-01",
+                status="skipped" if exc.status_code in (401, 403) else "empty",
+                start_ts=t0,
+                note=f"Defender alerts unavailable (HTTP {exc.status_code})",
+            )
+        else:
+            _record_collector_error(collector_errors, "defender_alerts", subscription_id, exc)
+            _record_telemetry(
+                telemetry_out,
+                stage="control_plane",
+                collector="defender_alerts",
+                api_or_table="Microsoft.Security/alerts",
+                api_version="2022-01-01",
+                status="error",
+                start_ts=t0,
+                note=str(exc),
+            )
+    except Exception as exc:
+        _record_collector_error(collector_errors, "defender_alerts", subscription_id, exc)
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="defender_alerts",
+            api_or_table="Microsoft.Security/alerts",
+            api_version="2022-01-01",
+            status="error",
+            start_ts=t0,
+            note=str(exc),
+        )
+    return alerts
+
+
+_AI_COST_SERVICE_KEYWORDS = (
+    "cognitive",
+    "openai",
+    "machine learning",
+    "ai",
+    "foundry",
+    "search",
+    "fabric",
+    "power bi",
+    "gpu",
+    "container apps",
+    "api management",
+    "functions",
+    "postgresql",
+)
+
+
+_COST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_COST_CACHE_TTL_SECONDS = 900.0
+
+
+def _collect_cost_management_ai_spend(
+    arm_token: str | None,
+    subscription_id: str,
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Query Azure Cost Management for last-30d AI/ML/GPU/BI spend (R18) with 15m TTL cache."""
+    t0 = time.perf_counter()
+    if not is_cost_management_enabled():
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="cost_management",
+            api_or_table="Microsoft.CostManagement/query",
+            api_version="2023-11-01",
+            status="skipped",
+            start_ts=t0,
+            note="disabled_by_config",
+        )
+        return {"status": "disabled", "currency": "USD", "total_ai_spend_30d": 0.0, "total_subscription_spend_30d": 0.0, "by_service": []}
+
+    if not arm_token:
+        return {"status": "skipped", "currency": "USD", "total_ai_spend_30d": 0.0, "total_subscription_spend_30d": 0.0, "by_service": []}
+
+    cached = _COST_CACHE.get(subscription_id)
+    now_mono = time.monotonic()
+    if cached and (now_mono - cached[0]) < _COST_CACHE_TTL_SECONDS:
+        cached_result = dict(cached[1])
+        cached_result["cached"] = True
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="cost_management",
+            api_or_table="Microsoft.CostManagement/query",
+            api_version="2023-11-01",
+            status="ok" if cached_result.get("by_service") else "empty",
+            start_ts=t0,
+            row_count=len(cached_result.get("by_service") or []),
+            note=f"cached_15m ai_spend_30d={cached_result.get('total_ai_spend_30d')} {cached_result.get('currency', 'USD')}",
+        )
+        return cached_result
+
+    now = datetime.now(timezone.utc)
+    from_iso = (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00Z")
+    to_iso = now.strftime("%Y-%m-%dT23:59:59Z")
+    url = f"{ARM_BASE}/subscriptions/{subscription_id}/providers/Microsoft.CostManagement/query?api-version=2023-11-01"
+    body = {
+        "type": "ActualCost",
+        "timeframe": "Custom",
+        "timePeriod": {"from": from_iso, "to": to_iso},
+        "dataset": {
+            "granularity": "None",
+            "aggregation": {"totalCost": {"name": "Cost", "function": "Sum"}},
+            "grouping": [
+                {"type": "Dimension", "name": "ServiceName"},
+                {"type": "Dimension", "name": "ResourceGroupName"},
+            ],
+        },
+    }
+    try:
+        payload = arm_post_json(url, arm_token, body=body, timeout=20.0)
+        props = payload.get("properties") if isinstance(payload.get("properties"), dict) else payload
+        cols = [str((c or {}).get("name") or "") for c in (props.get("columns") or [])]
+        rows = props.get("rows") or []
+        by_service: list[dict[str, Any]] = []
+        total_sub = 0.0
+        total_ai = 0.0
+        currency = "USD"
+        for row in rows:
+            if not isinstance(row, list) or not row:
+                continue
+            rec = dict(zip(cols, row))
+            cost_val = float(rec.get("Cost") or rec.get("PreTaxCost") or row[0] or 0.0)
+            svc = str(rec.get("ServiceName") or (row[1] if len(row) > 1 else "") or "")
+            rg = str(rec.get("ResourceGroupName") or (row[2] if len(row) > 2 else "") or "")
+            if rec.get("Currency"):
+                currency = str(rec["Currency"])
+            elif len(row) > 3 and isinstance(row[-1], str) and len(row[-1]) == 3:
+                currency = row[-1]
+            is_ai = any(k in svc.lower() for k in _AI_COST_SERVICE_KEYWORDS)
+            total_sub += cost_val
+            if is_ai:
+                total_ai += cost_val
+            by_service.append(
+                {
+                    "service_name": svc,
+                    "resource_group": rg,
+                    "cost_30d": round(cost_val, 4),
+                    "currency": currency,
+                    "is_ai_related": is_ai,
+                }
+            )
+        by_service.sort(key=lambda x: (-x["cost_30d"], x["service_name"]))
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="cost_management",
+            api_or_table="Microsoft.CostManagement/query",
+            api_version="2023-11-01",
+            status="ok" if by_service else "empty",
+            start_ts=t0,
+            row_count=len(by_service),
+            note=f"ai_spend_30d={round(total_ai, 2)} {currency}, total_30d={round(total_sub, 2)} {currency}",
+        )
+        result = {
+            "status": "collected" if by_service else "empty",
+            "currency": currency,
+            "total_ai_spend_30d": round(total_ai, 4),
+            "total_subscription_spend_30d": round(total_sub, 4),
+            "by_service": by_service[:50],
+            "note": f"30-day ActualCost queried via Microsoft.CostManagement ({len(by_service)} service/RG rows).",
+        }
+        _COST_CACHE[subscription_id] = (now_mono, result)
+        return result
+    except AzureRestError as exc:
+        if exc.status_code == 429:
+            if cached:
+                stale = dict(cached[1])
+                stale["cached"] = True
+                stale["note"] = "Served cached 30-day cost data after Azure Cost Management HTTP 429 throttle."
+                _record_telemetry(
+                    telemetry_out,
+                    stage="control_plane",
+                    collector="cost_management",
+                    api_or_table="Microsoft.CostManagement/query",
+                    api_version="2023-11-01",
+                    status="ok",
+                    start_ts=t0,
+                    row_count=len(stale.get("by_service") or []),
+                    note="rate_limited_429_served_cache",
+                )
+                return stale
+            _record_telemetry(
+                telemetry_out,
+                stage="control_plane",
+                collector="cost_management",
+                api_or_table="Microsoft.CostManagement/query",
+                api_version="2023-11-01",
+                status="skipped",
+                start_ts=t0,
+                note="rate_limited: Azure Cost Management API throttled (HTTP 429); retries after cooldown",
+            )
+            return {
+                "status": "rate_limited",
+                "currency": "USD",
+                "total_ai_spend_30d": 0.0,
+                "total_subscription_spend_30d": 0.0,
+                "by_service": [],
+                "note": "Azure Cost Management API throttled (HTTP 429); cached/retried automatically on next scan window.",
+            }
+        if exc.status_code in (401, 403):
+            _record_telemetry(
+                telemetry_out,
+                stage="control_plane",
+                collector="cost_management",
+                api_or_table="Microsoft.CostManagement/query",
+                api_version="2023-11-01",
+                status="skipped",
+                start_ts=t0,
+                note="rbac_required: grant Cost Management Reader on subscription for R18 AI spend",
+            )
+            return {
+                "status": "rbac_required",
+                "currency": "USD",
+                "total_ai_spend_30d": 0.0,
+                "total_subscription_spend_30d": 0.0,
+                "by_service": [],
+                "note": "Grant built-in Cost Management Reader role to query Azure Cost Management AI/GPU spend.",
+            }
+        if exc.status_code in (400, 404, 422):
+            _record_telemetry(
+                telemetry_out,
+                stage="control_plane",
+                collector="cost_management",
+                api_or_table="Microsoft.CostManagement/query",
+                api_version="2023-11-01",
+                status="empty",
+                start_ts=t0,
+                note=f"Cost Management query unsupported for subscription offer (HTTP {exc.status_code})",
+            )
+            return {
+                "status": "unsupported_offer",
+                "currency": "USD",
+                "total_ai_spend_30d": 0.0,
+                "total_subscription_spend_30d": 0.0,
+                "by_service": [],
+                "note": f"Subscription offer does not support Cost Management Query API (HTTP {exc.status_code}).",
+            }
+        _record_collector_error(collector_errors, "cost_management", subscription_id, exc)
+        _record_telemetry(
+            telemetry_out,
+            stage="control_plane",
+            collector="cost_management",
+            api_or_table="Microsoft.CostManagement/query",
+            api_version="2023-11-01",
+            status="error",
+            start_ts=t0,
+            note=str(exc),
+        )
+        return {"status": "error", "currency": "USD", "total_ai_spend_30d": 0.0, "total_subscription_spend_30d": 0.0, "by_service": [], "note": str(exc)}
+    except Exception as exc:
+        _record_collector_error(collector_errors, "cost_management", subscription_id, exc)
+        return {"status": "error", "currency": "USD", "total_ai_spend_30d": 0.0, "total_subscription_spend_30d": 0.0, "by_service": [], "note": str(exc)}
 
 
 def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
@@ -1835,6 +2307,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
 
     act_t0 = time.perf_counter()
     arm_activity_events = _collect_arm_activity_log(arm_token, primary_sub, collector_errors)
+    network_change_events = _extract_network_change_events(arm_activity_events)
     _record_telemetry(
         collector_telemetry,
         stage="control_plane",
@@ -1844,7 +2317,17 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         status="ok" if arm_activity_events else "empty",
         start_ts=act_t0,
         row_count=len(arm_activity_events),
+        note=f"network_mutations={len(network_change_events)}",
     )
+
+    defender_pricings = _collect_defender_pricings(
+        arm_token, primary_sub, defender_pricings, collector_errors, collector_telemetry
+    )
+    defender_alerts = _collect_defender_alerts(arm_token, primary_sub, collector_errors, collector_telemetry)
+    cost_management = _collect_cost_management_ai_spend(arm_token, primary_sub, collector_errors, collector_telemetry)
+    entra_identity = collect_entra_identity_posture(cred, cfg.tenant_id, collector_telemetry)
+    acr_sbom = collect_acr_sbom_inspection(cred, cfg.tenant_id, container_registries, collector_telemetry)
+    aks_gpu = collect_aks_gpu_workloads(aks_clusters, collector_telemetry)
 
     return {
         "ai_accounts": ai_accounts,
@@ -1866,12 +2349,18 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "ml_batch_endpoints": aml_details["batch_endpoints"],
         "ml_models": aml_details["models"],
         "ml_jobs": aml_details["jobs"],
+        "ml_model_monitors": aml_details["model_monitors"],
         "search_services": search_services,
         "apim_gateways": apim_gateways,
         "aks_clusters": aks_clusters,
         "container_registries": container_registries,
         "private_endpoints": private_endpoints,
         "defender_pricings": defender_pricings,
+        "defender_alerts": defender_alerts,
+        "cost_management": cost_management,
+        "entra_identity": entra_identity,
+        "acr_sbom": acr_sbom,
+        "aks_gpu": aks_gpu,
         "storage_accounts": storage_accounts,
         "app_insights_components": app_insights_components,
         "key_vaults": key_vaults,
@@ -1880,6 +2369,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "ai_connections": ai_connections,
         "policy_compliance": policy_compliance,
         "arm_activity_events": arm_activity_events,
+        "network_change_events": network_change_events,
         "collector_errors": collector_errors,
         "collector_telemetry": collector_telemetry,
     }

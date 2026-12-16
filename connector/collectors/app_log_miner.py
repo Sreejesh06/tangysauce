@@ -241,6 +241,9 @@ def mine_application_logs(
     shadow_http_hits: dict[str, list[dict[str, Any]]] = {}
     console_ai_hits: dict[str, list[dict[str, Any]]] = {}
     activity_by_resource: dict[str, dict[str, Any]] = {}
+    security_alerts_kql: list[dict[str, Any]] = []
+    sentinel_incidents_kql: list[dict[str, Any]] = []
+    storage_blob_access: list[dict[str, Any]] = []
 
     for ws_id in workspace_ids:
         if not ws_id:
@@ -528,6 +531,105 @@ def mine_application_logs(
                     existing["caller"] = caller
                 existing["operations"] = list(dict.fromkeys([*existing["operations"], *ops]))
 
+        # 5. Defender for Cloud / AI Services security alerts (`SecurityAlert`, 7-day lookback)
+        sec_alerts_kql = """
+        SecurityAlert
+        | where TimeGenerated > ago(168h)
+        | project TimeGenerated, AlertName, AlertSeverity, Status, ProductName, CompromisedEntity, Tactics
+        | order by TimeGenerated desc
+        | take 50
+        """
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            sec_alerts_kql,
+            hours=168,
+            telemetry_out=telemetry_out,
+            stage="app_logs",
+            collector="defender_security_alerts_kql",
+            table_name="SecurityAlert",
+        ):
+            security_alerts_kql.append(
+                {
+                    "time_generated_utc": str(row.get("TimeGenerated") or ""),
+                    "alert_display_name": str(row.get("AlertName") or ""),
+                    "severity": str(row.get("AlertSeverity") or ""),
+                    "status": str(row.get("Status") or ""),
+                    "product_name": str(row.get("ProductName") or ""),
+                    "compromised_entity": str(row.get("CompromisedEntity") or ""),
+                    "intent": str(row.get("Tactics") or ""),
+                    "source": "law_security_alert",
+                }
+            )
+
+        # 6. Microsoft Sentinel incidents (`SecurityIncident`, 7-day lookback)
+        sentinel_kql = """
+        SecurityIncident
+        | where TimeGenerated > ago(168h)
+        | summarize arg_max(TimeGenerated, *) by IncidentNumber
+        | project TimeGenerated, IncidentNumber, Title, Severity, Status, Classification, Owner
+        | order by TimeGenerated desc
+        | take 50
+        """
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            sentinel_kql,
+            hours=168,
+            telemetry_out=telemetry_out,
+            stage="app_logs",
+            collector="sentinel_incidents_kql",
+            table_name="SecurityIncident",
+        ):
+            sentinel_incidents_kql.append(
+                {
+                    "time_generated_utc": str(row.get("TimeGenerated") or ""),
+                    "incident_number": str(row.get("IncidentNumber") or ""),
+                    "title": str(row.get("Title") or ""),
+                    "severity": str(row.get("Severity") or ""),
+                    "status": str(row.get("Status") or ""),
+                    "classification": str(row.get("Classification") or ""),
+                    "owner": str(row.get("Owner") or ""),
+                    "source": "law_sentinel_incident",
+                }
+            )
+
+        # 7. Azure Storage / ADLS data-plane audit (`StorageBlobLogs`, 24h lookback, R094 / R13)
+        blob_kql = """
+        StorageBlobLogs
+        | where TimeGenerated > ago(24h)
+        | summarize Calls = count(), BytesRead = sum(tolong(ResponseBodySize)), BytesWritten = sum(tolong(RequestBodySize)), LastSeen = max(TimeGenerated)
+          by AccountName, OperationName, AuthenticationType, CallerIpAddress, RequesterObjectId = tostring(column_ifexists("RequesterObjectId", ""))
+        | order by Calls desc
+        | take 50
+        """
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            blob_kql,
+            hours=24,
+            telemetry_out=telemetry_out,
+            stage="app_logs",
+            collector="storage_blob_access_kql",
+            table_name="StorageBlobLogs",
+        ):
+            storage_blob_access.append(
+                {
+                    "account_name": str(row.get("AccountName") or ""),
+                    "operation_name": str(row.get("OperationName") or ""),
+                    "authentication_type": str(row.get("AuthenticationType") or ""),
+                    "caller_ip": str(row.get("CallerIpAddress") or ""),
+                    "requester_object_id": str(row.get("RequesterObjectId") or ""),
+                    "calls": int(row.get("Calls") or 0),
+                    "bytes_read": int(row.get("BytesRead") or 0),
+                    "bytes_written": int(row.get("BytesWritten") or 0),
+                    "last_seen": str(row.get("LastSeen") or ""),
+                }
+            )
+
     return {
         "aoai_diag_summary": aoai_diag_summary,
         "aoai_metrics": aoai_metrics,
@@ -535,4 +637,7 @@ def mine_application_logs(
         "shadow_http_hits": shadow_http_hits,
         "console_ai_hits": console_ai_hits,
         "activity_by_resource": activity_by_resource,
+        "security_alerts_kql": security_alerts_kql,
+        "sentinel_incidents_kql": sentinel_incidents_kql,
+        "storage_blob_access": storage_blob_access,
     }
