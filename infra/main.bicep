@@ -43,6 +43,9 @@ param enableFoundryAgentApp bool = true
 @description('Foundry prompt agent name used by UC6')
 param foundryAgentName string = 'aispm-policy-assistant'
 
+@description('Azure Machine Learning workspace name (override after teardown during 14-day soft-delete window)')
+param mlWorkspaceName string = 'mlw-aispm-${suffix}'
+
 @description('Optional pre-created Foundry agent ID (resolved by name at runtime if empty)')
 param foundryAgentId string = ''
 
@@ -161,6 +164,30 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     enableSoftDelete: true
     softDeleteRetentionInDays: 7
     enableRbacAuthorization: true
+  }
+}
+
+resource kvDiag 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'diag-kv-to-law'
+  scope: keyVault
+  properties: {
+    workspaceId: law.id
+    logs: [
+      {
+        category: 'AuditEvent'
+        enabled: true
+      }
+      {
+        category: 'AzurePolicyEvaluationDetails'
+        enabled: true
+      }
+    ]
+    metrics: [
+      {
+        category: 'AllMetrics'
+        enabled: true
+      }
+    ]
   }
 }
 
@@ -412,7 +439,7 @@ resource foundryDiag 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' 
 
 // 8. Azure Machine Learning Workspace (Basic SKU, $0 idle) + Diagnostics
 resource mlWorkspace 'Microsoft.MachineLearningServices/workspaces@2024-04-01' = {
-  name: 'mlw-aispm-${suffix}'
+  name: mlWorkspaceName
   location: location
   tags: baseTags
   kind: 'Default'
@@ -475,6 +502,65 @@ resource aiSearch 'Microsoft.Search/searchServices@2024-06-01-preview' = {
     replicaCount: 1
     partitionCount: 1
     publicNetworkAccess: 'enabled'
+  }
+}
+
+// 9b. Foundry & AML Knowledge / Storage Connections (AAD auth, $0)
+resource foundrySearchConn 'Microsoft.CognitiveServices/accounts/connections@2025-06-01' = {
+  parent: foundry
+  name: 'conn-aispm-search'
+  dependsOn: [
+    foundryDiag
+  ]
+  properties: {
+    category: 'CognitiveSearch'
+    target: 'https://${aiSearch.name}.search.windows.net'
+    authType: 'AAD'
+    isSharedToAll: true
+    metadata: {
+      ApiType: 'Azure'
+      ResourceId: aiSearch.id
+      location: location
+    }
+  }
+}
+
+resource foundryProjectBlobConn 'Microsoft.CognitiveServices/accounts/projects/connections@2025-06-01' = {
+  parent: foundryProject
+  name: 'conn-aispm-blob'
+  dependsOn: [
+    foundrySearchConn
+  ]
+  properties: {
+    category: 'AzureBlob'
+    target: storage.properties.primaryEndpoints.blob
+    authType: 'AAD'
+    isSharedToAll: true
+    metadata: {
+      ApiType: 'Azure'
+      ResourceId: storage.id
+      AccountName: storage.name
+      ContainerName: 'func-deployments'
+      location: location
+    }
+  }
+}
+
+resource mlWorkspaceSearchConn 'Microsoft.MachineLearningServices/workspaces/connections@2024-04-01' = {
+  parent: mlWorkspace
+  name: 'conn-mlw-search'
+  dependsOn: [
+    mlDiag
+  ]
+  properties: {
+    category: 'CognitiveSearch'
+    target: 'https://${aiSearch.name}.search.windows.net'
+    authType: 'AAD'
+    isSharedToAll: true
+    metadata: {
+      ApiType: 'Azure'
+      ResourceId: aiSearch.id
+    }
   }
 }
 
