@@ -41,8 +41,11 @@ def build_cyclonedx_aibom(
     summary: PostureSummary,
     assets: list[CommonAssetRecord],
     passports: list[AIPassport] | None = None,
+    cloud: str | None = None,
 ) -> dict[str, Any]:
-    """Build a CycloneDX 1.7 AI-BOM JSON payload from normalized assets & posture."""
+    """Build a CycloneDX 1.7 AI-BOM JSON payload from normalized assets & posture (optionally only one cloud)."""
+    if cloud:
+        assets = [a for a in assets if a.cloud == cloud.lower()]
     serial_uuid = uuid.uuid5(
         uuid.NAMESPACE_URL,
         f"azure-aispm:{summary.subscription_id}:{summary.scanned_at}",
@@ -84,8 +87,13 @@ def build_cyclonedx_aibom(
             {"name": "aispm:iac_matched", "value": str(bool(asset.iac_source.get("iac_matched"))).lower()},
             {"name": "aispm:collected_by", "value": ",".join(asset.collected_by)},
         ]
+        asset_props.append({"name": "aispm:cloud", "value": asset.cloud})
+        asset_props.append({"name": "aispm:tenant_ref", "value": asset.tenant_ref})
+        if asset.observability:
+            asset_props.append({"name": "aispm:observability_coverage_pct", "value": str(asset.observability.get("coverage_pct", 0))})
         if psp is not None:
             asset_props.append({"name": "aispm:classification", "value": psp.classification})
+            asset_props.append({"name": "aispm:passport_id", "value": psp.passport_id})
 
         _add_component(
             {

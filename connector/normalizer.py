@@ -16,6 +16,7 @@ from typing import Any, Iterable, Literal
 from pydantic import BaseModel, Field
 
 import registry
+from cloud_adapters import adapter_for
 from config import is_foundry_dataplane_enabled
 from models import DiscoveredWorkload, PostureDriftReport, PostureSummary
 from redactor import hash_ref, sanitize_evidence_payload
@@ -75,6 +76,43 @@ class FieldProvenance(BaseModel):
     connector_version: str = CONNECTOR_VERSION
     collected_at: str
     confidence: Literal["high", "medium", "low"]
+
+
+# Every field of the Common Asset Record spec, in spec order. group -> fields. `any_` fields count as populated when non-empty.
+SPEC_FIELDS: dict[str, tuple[str, ...]] = {
+    "identity": ("asset_id", "asset_type", "platform", "tenant_ref", "name"),
+    "ownership": ("owner", "team_or_project"),
+    "lifecycle": ("created_at", "updated_at", "status", "last_activity"),
+    "ai_content": ("models", "tools", "mcp_servers", "knowledge_sources", "prompts_ref"),
+    "access": ("credential_refs", "embedded_secret_flag", "data_reach", "exposure"),
+    "evidence": ("collected_by", "collected_at", "confidence", "connector_version"),
+    "change": ("change_event",),
+    "cloud": ("region_or_location", "network_placement", "guardrails_attached", "invocation_logging", "iac_source"),
+    "endpoint": ("device_id_or_user", "agent_product_version", "permission_mode", "hooks_skills_extensions", "local_models", "security_agent_state"),
+}
+# Fields where "none found" is a real answer (an empty list / False is information, not a gap).
+_EMPTY_IS_ANSWER = {"models", "tools", "mcp_servers", "knowledge_sources", "credential_refs", "data_reach", "embedded_secret_flag", "guardrails_attached", "change_event"}
+
+
+def record_completeness(asset: "CommonAssetRecord") -> dict[str, Any]:
+    """Per spec field: populated | empty (a gap: we could not determine it) | not_applicable. `none found` counts as populated."""
+    states: dict[str, str] = {}
+    cloud_hosted = asset.cloud in ("azure", "aws", "gcp")
+    for group, fields in SPEC_FIELDS.items():
+        for f in fields:
+            v = getattr(asset, f, None)
+            if group == "endpoint" and cloud_hosted:  # a cloud-hosted agent has no device; only an endpoint connector can fill these
+                states[f] = "not_applicable"
+            elif isinstance(v, dict) and v.get("state") == "not_applicable":
+                states[f] = "not_applicable"
+            elif v in (None, "", [], {}) and f not in _EMPTY_IS_ANSWER:
+                states[f] = "empty"
+            else:
+                states[f] = "populated"
+    applicable = [k for k, v in states.items() if v != "not_applicable"]
+    pop = [k for k in applicable if states[k] == "populated"]
+    return {"fields": states, "populated": len(pop), "applicable": len(applicable), "pct": round(100.0 * len(pop) / len(applicable), 1) if applicable else 0.0,
+            "gaps": [k for k in applicable if states[k] == "empty"]}
 
 
 class CommonAssetRecord(BaseModel):
@@ -141,6 +179,13 @@ class CommonAssetRecord(BaseModel):
     actual_cost_30d: float | None = None
     cost_currency: str = "USD"
     cost_source: str = ""
+    # Harmonisation (additive): cloud-neutral evidence the dashboards and passport read.
+    observability: dict[str, Any] = Field(default_factory=dict)
+    classification_evidence: dict[str, Any] = Field(default_factory=dict)
+    network_attribution: dict[str, Any] = Field(default_factory=dict)
+    connector_version: str = CONNECTOR_VERSION
+    # Endpoint group of the Common Asset Record. Cloud-hosted agents have no device: reported as not_applicable, never silently empty.
+    field_completeness: dict[str, Any] = Field(default_factory=dict)
 
 
 class AIPassport(BaseModel):
@@ -163,6 +208,15 @@ class AIPassport(BaseModel):
     latency: dict[str, Any]
     risk: dict[str, Any]
     telemetry_sources: list[str] = Field(default_factory=list)
+    # Passport v2 (additive; the 11 sections above are unchanged)
+    classification_evidence: dict[str, Any] = Field(default_factory=dict)
+    network: dict[str, Any] = Field(default_factory=dict)
+    observability: dict[str, Any] = Field(default_factory=dict)
+    controls: dict[str, Any] = Field(default_factory=dict)
+    lineage: dict[str, Any] = Field(default_factory=dict)
+    cloud_specific: dict[str, Any] = Field(default_factory=dict)
+    field_completeness: dict[str, Any] = Field(default_factory=dict)
+    schema_version: str = "2"
 
 
 class ConnectorCapabilitiesReport(BaseModel):
@@ -380,33 +434,6 @@ def _extract_mcp_and_knowledge(
     return mcp_servers, knowledge
 
 
-def _compute_exposure(
-    w: DiscoveredWorkload,
-    arm_meta: dict[str, Any],
-    arm_data: dict[str, Any] | None,
-) -> Literal["public_endpoint", "internal_vnet", "managed_service"]:
-    if w.cloud == "aws":
-        if arm_meta.get("function_url_auth_type") == "NONE" or arm_meta.get("direct_internet_access") == "Enabled" or arm_meta.get("endpoint_public_access") is True:
-            return "public_endpoint"
-        if w.workload_kind == "NATIVE_MODEL_SERVICE" or arm_meta.get("foundation_model") or arm_meta.get("model_arn"):
-            return "managed_service"
-        if arm_meta.get("vpc_id") or arm_meta.get("subnet_ids") or arm_meta.get("vpc_subnet_id"):
-            return "internal_vnet"
-        return "public_endpoint"
-    pe_conns = arm_meta.get("private_endpoint_connections") or []
-    ingress_ext = arm_meta.get("ingress_external")
-    pub_net = str(arm_meta.get("public_network_access") or "").lower()
-    if w.workload_kind == "NATIVE_MODEL_SERVICE":
-        if pub_net == "disabled" or pe_conns:
-            return "managed_service"
-        return "managed_service" if not w.network_egress_hosts else "public_endpoint"
-    if ingress_ext is False or (arm_meta.get("vnet_subnet_id") and not arm_meta.get("fqdn")):
-        return "internal_vnet"
-    if arm_data and arm_data.get("private_endpoints") and not arm_meta.get("fqdn"):
-        return "internal_vnet"
-    return "public_endpoint"
-
-
 def normalize_posture(
     summary: PostureSummary,
     drift: PostureDriftReport | None = None,
@@ -423,12 +450,9 @@ def normalize_posture(
     for w in summary.workloads:
         reg = reg_by_id.get(w.id)
         cloud_name = str(w.cloud or "azure").lower()
+        adapter = adapter_for(cloud_name)
         raw = w.raw_evidence or {}
-        tenant_ref = (
-            str(raw.get("project_id") or "")
-            if cloud_name in ("gcp", "aws")
-            else summary.subscription_id
-        ) or summary.subscription_id
+        tenant_ref = adapter.tenant_ref(w, raw, summary) or summary.subscription_id
         asset_id = f"{cloud_name}:{tenant_ref}:{w.id}"
 
         arm_meta = raw.get("arm_account") or raw.get("arm_compute") or raw.get("gcp_resource") or raw.get("aws_resource") or {}
@@ -456,14 +480,12 @@ def normalize_posture(
                 *(str(c.get("domain", "")) for c in raw.get("console_ai_hits", [])),
             ]
         )
-        prompts_ref = str(arm_meta.get("prompts_ref") or "") if cloud_name == "aws" else ""
-        prompts_ref = prompts_ref or hash_ref(prompts_seed)
+        prompts_ref = adapter.prompts_ref_hint(arm_meta) or hash_ref(prompts_seed)
 
         # IaC match & validation status
         decl = match_iac_declaration(w.name, w.resource_type, iac_decls)
         iac_matched = reg.iac_matched if reg is not None else (decl is not None)
-        if cloud_name == "aws" and raw.get("iac_status"):
-            iac_matched = raw["iac_status"] == "managed"  # live AWS vs scanned IaC
+        iac_matched = adapter.iac_matched(raw, iac_matched)
         iac_source_path = reg.iac_source if reg is not None else (decl["source"] if decl is not None else "")
         if reg is not None:
             validation_status = reg.validation_status
@@ -477,7 +499,7 @@ def normalize_posture(
         team = (
             reg.team
             if (reg and reg.team)
-            else (tags.get("team") or tags.get("project") or (tenant_ref if cloud_name == "aws" else summary.resource_group))
+            else (tags.get("team") or tags.get("project") or adapter.default_team(tenant_ref, summary))
         )
         created_at = str(arm_meta.get("created_at") or arm_meta.get("launch_time") or arm_meta.get("last_modified") or (reg.first_seen_at if reg else summary.scanned_at))
         updated_at = str(arm_meta.get("updated_at") or arm_meta.get("last_modified") or (reg.updated_at if reg else summary.scanned_at))
@@ -489,10 +511,7 @@ def normalize_posture(
             {
                 "name": m,
                 "provider": w.providers[0] if w.providers else ("azure.ai.openai" if w.is_native_azure_ai else "external"),
-                "deployment_source": (
-                    "aws_control_plane" if cloud_name == "aws" and (res_cfg := raw.get("aws_resource")) and (res_cfg.get("foundation_model") or res_cfg.get("models"))
-                    else "arm_deployment" if w.is_native_azure_ai else "runtime_telemetry"
-                ),
+                "deployment_source": adapter.deployment_source(w, raw),
             }
             for m in w.models
         ]
@@ -510,11 +529,7 @@ def normalize_posture(
             for t in w.tools_observed
         ]
         mcp_servers, knowledge_sources = _extract_mcp_and_knowledge(w, arm_data)
-        if cloud_name == "aws":
-            for kb in (raw.get("aws_resource") or {}).get("knowledge_bases") or []:
-                knowledge_sources.append({"name": str(kb.get("id")), "kind": "bedrock_knowledge_base"})
-            for kbk in raw.get("kb_buckets") or []:
-                knowledge_sources.append({"name": str(kbk.get("bucket")), "kind": "s3_bucket", "encrypted": kbk.get("encrypted")})
+        adapter.extend_knowledge_sources(raw, knowledge_sources)
 
         # Access & Secrets
         credential_refs: list[dict[str, Any]] = []
@@ -532,12 +547,7 @@ def normalize_posture(
             credential_refs.append({"kind": "azure_local_api_key", "enabled": True})
         for sref in arm_meta.get("secret_ref_env_names") or []:
             credential_refs.append({"kind": "container_secret_ref", "env_name": str(sref)})
-        if cloud_name == "aws":
-            if arm_meta.get("role_arn"):
-                credential_refs.append({"kind": "aws_execution_role", "role_arn": str(arm_meta["role_arn"]), "attached_policies": list(raw.get("role_policies") or [])})
-            for sname in arm_meta.get("env_var_names") or []:
-                if secret_env_re.search(str(sname)):
-                    credential_refs.append({"kind": "aws_env_var_name", "env_name": str(sname), "value_read": False})
+        adapter.extend_credentials(w, raw, arm_meta, secret_env_re, credential_refs)
 
         secret_locations: list[str] = []
         inline_envs = list(arm_meta.get("inline_secret_env_names") or [])
@@ -548,10 +558,7 @@ def normalize_posture(
             for env_name in arm_meta.get("env_var_names") or []:
                 if secret_env_re.search(str(env_name)) and env_name not in secret_refs_set:
                     secret_locations.append(f"app_setting:{env_name}")
-        if cloud_name == "aws":
-            for env_name in arm_meta.get("env_var_names") or []:
-                if secret_env_re.search(str(env_name)) and not str(env_name).upper().endswith(("_ARN", "_NAME", "_ID", "_PATH", "_REGION", "_ENDPOINT")):
-                    secret_locations.append(f"aws_env:{env_name}")
+        adapter.extend_secret_locations(w, raw, arm_meta, secret_env_re, secret_locations)
         if redacted_count > 0:
             secret_locations.append("telemetry:redacted_secret")
         embedded_secret_flag = bool(secret_locations)
@@ -563,7 +570,7 @@ def normalize_posture(
                 *(f"data:{k['kind']}" for k in knowledge_sources),
             }
         )
-        exposure = _compute_exposure(w, arm_meta, arm_data)
+        exposure = adapter.exposure(w, arm_meta, arm_data)
 
         # Cloud placement & guardrails
         ext_bytes = sum(f.bytes_tx + f.bytes_rx for f in w.network_flows if f.is_external_ai)
@@ -592,21 +599,8 @@ def normalize_posture(
                 {str(r) for n in relevant_nsgs for r in (n.get("custom_outbound_deny_rules") or [])}
             ),
         }
-        if cloud_name == "aws":
-            network_placement.update(
-                {
-                    "vpc_id": arm_meta.get("vpc_id") or "",
-                    "subnet_ids": arm_meta.get("subnet_ids") or ([arm_meta["subnet_id"]] if arm_meta.get("subnet_id") else []),
-                    "security_group_ids": arm_meta.get("security_group_ids") or [],
-                    "enis": [
-                        {"eni_id": e.get("eni_id"), "private_ip": e.get("private_ip"), "mapping_confidence": e.get("mapping_confidence"), "uncertain": e.get("uncertain")}
-                        for e in raw.get("enis") or []
-                    ],
-                }
-            )
-        guardrails: list[dict[str, str]] = []
-        if cloud_name == "aws" and arm_meta.get("guardrail_id"):
-            guardrails.append({"type": "bedrock_guardrail", "name": str(arm_meta["guardrail_id"])})
+        adapter.extend_network_placement(w, raw, arm_meta, network_placement)
+        guardrails: list[dict[str, str]] = adapter.guardrails_prefix(arm_meta)
         for pol in arm_meta.get("rai_policies") or []:
             guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
         for dep in arm_meta.get("deployments") or []:
@@ -653,15 +647,7 @@ def normalize_posture(
             ),
             "appsettings_blocked_for_reader": bool(arm_meta.get("appsettings_blocked_for_reader", False)),
         }
-        if cloud_name == "aws":
-            invocation_logging.update(
-                {
-                    "bedrock_invocation_logging_enabled": raw.get("bedrock_invocation_logging_enabled"),
-                    "cloudtrail_state": raw.get("cloudtrail_state"),
-                    "vpc_flow_logs_state": raw.get("flow_logs_state"),
-                    "telemetry_incomplete": bool(raw.get("telemetry_incomplete")),
-                }
-            )
+        adapter.extend_invocation_logging(w, raw, invocation_logging)
         iac_source = {
             "iac_matched": iac_matched,
             "source": iac_source_path,
@@ -671,22 +657,7 @@ def normalize_posture(
 
         methods = _map_methods(w, iac_matched, arm_data)
         confidence = _confidence_for_workload(w)
-        if cloud_name == "aws":
-            methods = ["R01", "R03"] + (["R02"] if w.workload_kind == "NATIVE_MODEL_SERVICE" or w.is_agent else [])
-            src_text = " ".join(w.discovery_sources).lower()
-            if "cloudwatch" in src_text:
-                methods.append("R09")
-            if "cloudtrail" in src_text:
-                methods.append("R14")
-            if "vpc flow" in src_text:
-                methods.append("R10")
-            if w.traces:
-                methods.append("O02")
-            if w.is_shadow_ai or w.network_egress_hosts:
-                methods.append("O08")
-            methods = list(dict.fromkeys(methods))
-            cls_conf = float((raw.get("classification") or {}).get("confidence") or 0.0)
-            confidence = "high" if cls_conf >= 0.70 else "medium" if cls_conf >= 0.36 else "low"
+        methods, confidence = adapter.methods_and_confidence(w, raw, methods, confidence)
         field_evidence: dict[str, FieldProvenance] = {
             "identity": FieldProvenance(collected_by=["R01"], collected_at=summary.scanned_at, confidence="high"),
             "ownership": FieldProvenance(collected_by=["R01", "R08"] if iac_matched else ["R01"], collected_at=summary.scanned_at, confidence="medium" if owner else "low"),
@@ -761,7 +732,40 @@ def normalize_posture(
             )
         )
 
+    _attach_harmonised_fields(assets, summary)
     return assets
+
+
+def _attach_harmonised_fields(assets: list[CommonAssetRecord], summary: PostureSummary) -> None:
+    """Fill the additive cloud-neutral fields (observability, classification evidence, network attribution) on every record."""
+    from analyzer.observability import cloud_components, workload_observability
+
+    comps = {c: cloud_components(summary, c) for c in {a.cloud for a in assets}}
+    wl_by_id = {w.id: w for w in summary.workloads}
+    for a in assets:
+        a.observability = workload_observability(a, summary, components=comps[a.cloud]).model_dump()
+        a.field_completeness = record_completeness(a)
+        w = wl_by_id.get(a.asset_id.split(":", 2)[-1])
+        raw = (w.raw_evidence if w is not None else None) or {}
+        cls = raw.get("classification") or {}
+        evidence = raw.get("evidence") or []
+        a.classification_evidence = {
+            "classification": cls.get("classification") or cls.get("label") or "",
+            "strength": cls.get("strength") or "",
+            "confidence": cls.get("confidence"),
+            "telemetry_incomplete": bool(cls.get("telemetry_incomplete")),
+            "signals": [{"signal": e.get("signal"), "strength": e.get("strength"), "source": e.get("source"), "summary": e.get("summary")} for e in evidence][:20],
+        } if (cls or evidence) else {}
+        fa = raw.get("flow_attribution") or {}
+        enis = [e for e in raw.get("enis") or []]
+        flows = [f for f in (w.network_flows if w is not None else []) if f.is_external_ai]
+        a.network_attribution = {
+            "egress_hosts": list(a.network_placement.get("egress_hosts") or []),
+            "external_ai_flows": len(flows),
+            "mapping_confidence": fa.get("mapping_confidence") if fa else (min((float(e.get("mapping_confidence") or 0) for e in enis), default=None)),
+            "attributed_flows": fa.get("attributed", 0) if fa else 0,
+            "ambiguous": bool(any(e.get("uncertain") for e in enis)) or (fa.get("mapping_confidence") is not None and float(fa.get("mapping_confidence") or 1) < 0.5),
+        } if (flows or fa or enis or a.network_placement.get("egress_hosts")) else {}
 
 
 def _compute_latency_metrics(w: DiscoveredWorkload) -> dict[str, Any]:
@@ -956,10 +960,64 @@ def build_passports(
                     "sentinel_incidents_count": len(asset.sentinel_incidents),
                 },
                 telemetry_sources=list(dict.fromkeys([*w.discovery_sources, *asset.collected_by])),
+                **_passport_v2_sections(asset, w, reg, failing),
             )
         )
 
     return passports
+
+
+_CONTROL_ENV = {"aws": "AWS_CONTROL_ENABLED", "gcp": "GCP_CONTROL_ENABLED"}
+
+
+def _passport_v2_sections(asset: CommonAssetRecord, w: DiscoveredWorkload, reg: RegistryRecord | None, failing: list[Any]) -> dict[str, Any]:
+    """Cloud-neutral v2 passport sections. Names, booleans, counts and ids only."""
+    import os
+
+    adapter = adapter_for(asset.cloud)
+    env = _CONTROL_ENV.get(asset.cloud)
+    control_enabled = os.getenv(env, "").strip().lower() in ("1", "true", "yes", "on") if env else False
+    quarantine = {
+        "supported": env is not None,
+        "execution_enabled": control_enabled,
+        "mode": "advisory_only" if not control_enabled else "opt_in_dry_run_default",
+        "protected": str(asset.tags.get("aispm-protected", "")).lower() == "true",
+    }
+    iac = asset.iac_source
+    return {
+        "classification_evidence": asset.classification_evidence,
+        "network": {
+            "exposure": asset.exposure,
+            "egress_hosts": list(asset.network_placement.get("egress_hosts") or []),
+            "external_egress_bytes_24h": asset.network_placement.get("external_egress_bytes_24h", 0),
+            "attribution": asset.network_attribution,
+            "private_endpoints": asset.network_placement.get("private_endpoints") or [],
+        },
+        "observability": asset.observability,
+        "controls": {
+            "guardrails": asset.guardrails_attached,
+            "failing_rules": [f.rule_id for f in failing],
+            "iac_status": "managed" if iac.get("iac_matched") else "unmanaged",
+            "iac_source": iac.get("source", ""),
+            "quarantine": quarantine,
+            "policy_compliance_state": asset.policy_compliance_state,
+        },
+        "lineage": {
+            "first_seen_at": reg.first_seen_at if reg else asset.created_at,
+            "last_seen_at": asset.collected_at,
+            "last_activity": asset.last_activity,
+            "registry": {
+                "validation_status": asset.validation_status,
+                "triage_action": reg.triage_action if reg else "",
+                "sla_hours": reg.sla_hours if reg else 72,
+                "is_sla_overdue": reg.is_sla_overdue if reg else False,
+            },
+            "change_event": asset.change_event,
+            "collected_by": asset.collected_by,
+        },
+        "cloud_specific": {asset.cloud: adapter.cloud_specific(w, w.raw_evidence or {}, asset)},
+        "field_completeness": asset.field_completeness,
+    }
 
 
 def build_capabilities_report(
@@ -974,6 +1032,11 @@ def build_capabilities_report(
         {"code": code, "name": meta.get("name", code), "surface": meta.get("surface", "")}
         for code, meta in catalog.items()
     ]
+
+    # Cloud-specific method IDs (e.g. GCP G01-G06) appear only when that cloud has workloads in this scan.
+    for cloud in sorted({str(w.cloud or "azure").lower() for w in summary.workloads}):
+        for code, meta in adapter_for(cloud).extra_methods.items():
+            supported_methods.append({"code": code, "name": meta.get("name", code), "surface": meta.get("surface", "")})
 
     discovered_types = sorted({w.resource_type.lower() for w in summary.workloads})
     surfaces = [
