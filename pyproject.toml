@@ -23,6 +23,9 @@ dependencies = [
     "six>=1.16.0",
 ]
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2"]
+
 [project.scripts]
 aispm = "azure_aispm.cli:main"
 azure-aispm = "azure_aispm.cli:main"

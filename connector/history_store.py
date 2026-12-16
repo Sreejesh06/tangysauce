@@ -1,39 +1,56 @@
 """
-SQLite Scan History Store (`connector/history_store.py`).
+Scan History Store (`connector/history_store.py`).
 
-Persists chronological `PostureSummary` snapshots locally inside `connector/cache/`
-so scan-to-scan posture drift can be compared without external database dependencies.
+Persists chronological `PostureSummary` snapshots so scan-to-scan posture drift
+can be compared. Local SQLite by default (no external dependencies); PostgreSQL
+when `CONNECTOR_DATABASE_URL` / `DATABASE_URL` is a postgres URL (see `db.py`).
 """
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
+from typing import Any
 
 from config import HISTORY_DB_FILE
+from db import StorageBackend, adapt_sql, open_db_connection, resolve_backend
 from models import PostureSummary, ScanSnapshotMeta
 
 
 class ScanHistoryStore:
-    """Thread-safe local SQLite store for historical AI posture scans."""
+    """Thread-safe store for historical AI posture scans (SQLite default, optional PostgreSQL)."""
 
-    def __init__(self, db_path: Path = HISTORY_DB_FILE, max_history: int = 50) -> None:
-        self.db_path = Path(db_path)
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        max_history: int = 50,
+        *,
+        database_url: str | None = None,
+    ) -> None:
+        self.backend: StorageBackend
+        self.backend, self.database_url = resolve_backend(db_path, database_url)
+        self.db_path = Path(db_path) if db_path is not None else HISTORY_DB_FILE
         self.max_history = max(1, int(max_history))
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.backend == "sqlite":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _connect(self) -> Any:
+        return open_db_connection(self.backend, database_url=self.database_url, db_path=self.db_path)
+
+    def _sql(self, sql: str) -> str:
+        return adapt_sql(sql, self.backend)
 
     def _init_schema(self) -> None:
+        pk_col = (
+            "scan_id BIGSERIAL PRIMARY KEY"
+            if self.backend == "postgresql"
+            else "scan_id INTEGER PRIMARY KEY AUTOINCREMENT"
+        )
         with self._connect() as conn:
             conn.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS posture_scans (
-                    scan_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    {pk_col},
                     scanned_at TEXT NOT NULL,
                     subscription_id TEXT NOT NULL,
                     resource_group TEXT NOT NULL,
@@ -49,7 +66,7 @@ class ScanHistoryStore:
             conn.commit()
 
     @staticmethod
-    def _row_to_meta(row: sqlite3.Row) -> ScanSnapshotMeta:
+    def _row_to_meta(row: Any) -> ScanSnapshotMeta:
         return ScanSnapshotMeta(
             scan_id=int(row["scan_id"]),
             scanned_at=str(row["scanned_at"]),
@@ -65,16 +82,19 @@ class ScanHistoryStore:
     def record_scan(self, summary: PostureSummary) -> int:
         """Persist a scan snapshot and prune entries older than `max_history`."""
         payload = summary.model_dump_json()
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
+        insert_sql = """
                 INSERT INTO posture_scans (
                     scanned_at, subscription_id, resource_group,
                     org_risk_score, total_workloads, shadow_count,
                     agent_count, risky_count, payload_json
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                """
+        if self.backend == "postgresql":
+            insert_sql += " RETURNING scan_id"
+        with self._connect() as conn:
+            cur = conn.execute(
+                self._sql(insert_sql),
                 (
                     summary.scanned_at,
                     summary.subscription_id,
@@ -87,14 +107,20 @@ class ScanHistoryStore:
                     payload,
                 ),
             )
-            scan_id = int(cur.lastrowid or 0)
+            if self.backend == "postgresql":
+                ret = cur.fetchone()
+                scan_id = int(ret["scan_id"]) if ret else 0
+            else:
+                scan_id = int(cur.lastrowid or 0)
             conn.execute(
-                """
+                self._sql(
+                    """
                 DELETE FROM posture_scans
                 WHERE scan_id NOT IN (
                     SELECT scan_id FROM posture_scans ORDER BY scan_id DESC LIMIT ?
                 )
-                """,
+                """
+                ),
                 (self.max_history,),
             )
             conn.commit()
@@ -105,14 +131,16 @@ class ScanHistoryStore:
         safe_limit = max(1, int(limit))
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                self._sql(
+                    """
                 SELECT scan_id, scanned_at, subscription_id, resource_group,
                        org_risk_score, total_workloads, shadow_count,
                        agent_count, risky_count
                 FROM posture_scans
                 ORDER BY scan_id DESC
                 LIMIT ?
-                """,
+                """
+                ),
                 (safe_limit,),
             ).fetchall()
         return [self._row_to_meta(r) for r in rows]
@@ -121,13 +149,15 @@ class ScanHistoryStore:
         """Fetch a stored scan metadata + full PostureSummary by `scan_id`."""
         with self._connect() as conn:
             row = conn.execute(
-                """
+                self._sql(
+                    """
                 SELECT scan_id, scanned_at, subscription_id, resource_group,
                        org_risk_score, total_workloads, shadow_count,
                        agent_count, risky_count, payload_json
                 FROM posture_scans
                 WHERE scan_id = ?
-                """,
+                """
+                ),
                 (int(scan_id),),
             ).fetchone()
         if row is None:

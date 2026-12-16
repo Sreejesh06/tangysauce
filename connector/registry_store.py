@@ -1,7 +1,8 @@
 """
 Step-2 IaC Validation & 72-Hour SLA AI Registry Store (`connector/registry_store.py`).
 
-Maintains a local SQLite registry of discovered AI workloads, validates them
+Maintains a registry (local SQLite by default, PostgreSQL when
+`CONNECTOR_DATABASE_URL` / `DATABASE_URL` is a postgres URL) of discovered AI workloads, validates them
 against Bicep/JSON IaC declarations, tracks stakeholder triage actions
 (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`), and flags unassigned
 workloads breaching the 72-hour ownership SLA.
@@ -12,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 import registry
 from config import DEFAULT_DATA_DIR, ROOT_DIR
+from db import StorageBackend, adapt_sql, open_db_connection, resolve_backend
 from models import DiscoveredWorkload, PostureSummary
 
 DEFAULT_REGISTRY_DB_FILE = DEFAULT_DATA_DIR / "ai_registry.sqlite3"
@@ -81,6 +82,34 @@ _TF_TYPE_ALIASES: dict[str, str] = {
     "google_apigateway_gateway": "apigateway.googleapis.com/gateway",
     "google_apigateway_api": "apigateway.googleapis.com/api",
     "google_apigee_organization": "apigee.googleapis.com/organization",
+    # Azure (azurerm provider) -> lowercase ARM resource types, so Terraform-declared
+    # Azure workloads match runtime ARM inventory the same way Bicep declarations do.
+    "azurerm_cognitive_account": "microsoft.cognitiveservices/accounts",
+    "azurerm_ai_services": "microsoft.cognitiveservices/accounts",
+    "azurerm_cognitive_deployment": "microsoft.cognitiveservices/accounts/deployments",
+    "azurerm_cognitive_account_project": "microsoft.cognitiveservices/accounts/projects",
+    "azurerm_ai_foundry": "microsoft.machinelearningservices/workspaces",
+    "azurerm_ai_foundry_project": "microsoft.machinelearningservices/workspaces",
+    "azurerm_machine_learning_workspace": "microsoft.machinelearningservices/workspaces",
+    "azurerm_machine_learning_compute_instance": "microsoft.machinelearningservices/workspaces/computes",
+    "azurerm_machine_learning_compute_cluster": "microsoft.machinelearningservices/workspaces/computes",
+    "azurerm_search_service": "microsoft.search/searchservices",
+    "azurerm_container_app": "microsoft.app/containerapps",
+    "azurerm_linux_function_app": "microsoft.web/sites",
+    "azurerm_windows_function_app": "microsoft.web/sites",
+    "azurerm_function_app": "microsoft.web/sites",
+    "azurerm_linux_web_app": "microsoft.web/sites",
+    "azurerm_windows_web_app": "microsoft.web/sites",
+    "azurerm_api_management": "microsoft.apimanagement/service",
+    "azurerm_container_registry": "microsoft.containerregistry/registries",
+    "azurerm_kubernetes_cluster": "microsoft.containerservice/managedclusters",
+    "azurerm_key_vault": "microsoft.keyvault/vaults",
+    "azurerm_storage_account": "microsoft.storage/storageaccounts",
+    "azurerm_postgresql_flexible_server": "microsoft.dbforpostgresql/flexibleservers",
+    "azurerm_cosmosdb_account": "microsoft.documentdb/databaseaccounts",
+    "azurerm_network_security_group": "microsoft.network/networksecuritygroups",
+    "azurerm_firewall": "microsoft.network/azurefirewalls",
+    "azurerm_private_endpoint": "microsoft.network/privateendpoints",
 }
 
 _FALLBACK_OWNER_TAG_KEYS = ("owner", "Owner", "contact", "createdBy", "maintainer")
@@ -145,14 +174,21 @@ def _build_bicep_name_pattern(template_name: str) -> str:
     return f"^{escaped}$"
 
 
-def _parse_bicep_file(bicep_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
-    declarations: dict[str, dict[str, str]] = {}
+def _rel_path(path: Path, root_dir: Path) -> str:
     try:
-        rel_path = str(bicep_path.relative_to(root_dir))
+        return str(path.relative_to(root_dir))
     except ValueError:
-        rel_path = str(bicep_path)
+        return str(path)
 
-    lines = bicep_path.read_text(encoding="utf-8").splitlines()
+
+def _parse_bicep_file(bicep_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
+    return parse_bicep_text(bicep_path.read_text(encoding="utf-8"), _rel_path(bicep_path, root_dir))
+
+
+def parse_bicep_text(text: str, rel_path: str) -> dict[str, dict[str, str]]:
+    """Extract named resource declarations from Bicep source text (no file I/O)."""
+    declarations: dict[str, dict[str, str]] = {}
+    lines = text.splitlines()
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -198,13 +234,21 @@ def _parse_bicep_file(bicep_path: Path, root_dir: Path) -> dict[str, dict[str, s
 
 
 def _parse_tf_file(tf_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
-    declarations: dict[str, dict[str, str]] = {}
-    try:
-        rel_path = str(tf_path.relative_to(root_dir))
-    except ValueError:
-        rel_path = str(tf_path)
+    text = tf_path.read_text(encoding="utf-8")
+    rel_path = _rel_path(tf_path, root_dir)
+    if tf_path.name.endswith(".tf.json"):
+        return parse_terraform_json(text, rel_path)
+    return parse_terraform_hcl(text, rel_path)
 
-    lines = tf_path.read_text(encoding="utf-8").splitlines()
+
+def parse_terraform_hcl(text: str, rel_path: str) -> dict[str, dict[str, str]]:
+    """Extract named resource declarations from Terraform HCL text (no file I/O).
+
+    Azure (`azurerm_*`) and GCP (`google_*`) types are canonicalised via `_TF_TYPE_ALIASES`;
+    unknown types keep their Terraform type name as `resource_type`.
+    """
+    declarations: dict[str, dict[str, str]] = {}
+    lines = text.splitlines()
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -236,16 +280,7 @@ def _parse_tf_file(tf_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
                 break
 
         if template_name:
-            canonical_rt = _TF_TYPE_ALIASES.get(tf_type.lower(), tf_type.lower())
-            decl_entry = {
-                "symbol": symbol,
-                "resource_type": canonical_rt,
-                "tf_type": tf_type.lower(),
-                "template_name": template_name,
-                "name_pattern": _build_bicep_name_pattern(template_name),
-                "source": f"{rel_path}:{start_line}",
-                "bicep_file": rel_path,
-            }
+            decl_entry = _tf_decl_entry(tf_type, symbol, template_name, f"{rel_path}:{start_line}", rel_path)
             declarations[template_name] = decl_entry
             disp = attrs_found.get("display_name")
             if disp and disp != template_name and disp not in declarations:
@@ -253,6 +288,76 @@ def _parse_tf_file(tf_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
 
         i = max(j, i + 1)
 
+    return declarations
+
+
+def _tf_decl_entry(tf_type: str, symbol: str, template_name: str, source: str, rel_path: str) -> dict[str, str]:
+    tf_lower = tf_type.lower()
+    return {
+        "symbol": symbol,
+        "resource_type": _TF_TYPE_ALIASES.get(tf_lower, tf_lower),
+        "tf_type": tf_lower,
+        "template_name": template_name,
+        "name_pattern": _build_bicep_name_pattern(template_name),
+        "source": source,
+        "bicep_file": rel_path,
+    }
+
+
+def _tf_pick_name(cfg: dict[str, Any]) -> str:
+    for pref_key in _TF_ID_PREFERENCE:
+        val = cfg.get(pref_key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def parse_terraform_json(text: str, rel_path: str) -> dict[str, dict[str, str]]:
+    """Extract declarations from `.tf.json` or `terraform show -json` plan text (no file I/O).
+
+    Supports `{"resource": {type: {symbol: {...}}}}` (incl. the list-wrapped variant)
+    and plan output `{"resource_changes": [{"type", "name", "change": {"after": {...}}}]}`.
+    """
+    declarations: dict[str, dict[str, str]] = {}
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return declarations
+    if not isinstance(raw, dict):
+        return declarations
+
+    res_blocks = raw.get("resource")
+    if isinstance(res_blocks, dict):
+        res_blocks = [res_blocks]
+    for res_block in res_blocks if isinstance(res_blocks, list) else []:
+        if not isinstance(res_block, dict):
+            continue
+        for tf_type, entries in res_block.items():
+            if not isinstance(entries, dict):
+                continue
+            for symbol, cfg in entries.items():
+                if isinstance(cfg, list) and cfg and isinstance(cfg[0], dict):
+                    cfg = cfg[0]
+                if not isinstance(cfg, dict):
+                    continue
+                name = _tf_pick_name(cfg)
+                if name:
+                    declarations[name] = _tf_decl_entry(
+                        str(tf_type), str(symbol), name, f"{rel_path}:tfjson", rel_path
+                    )
+
+    for rc in raw.get("resource_changes") or []:
+        if not isinstance(rc, dict):
+            continue
+        after = (rc.get("change") or {}).get("after")
+        if not isinstance(after, dict):
+            continue
+        name = _tf_pick_name(after)
+        tf_type = str(rc.get("type") or "")
+        if name and tf_type:
+            declarations[name] = _tf_decl_entry(
+                tf_type, str(rc.get("name") or name), name, f"{rel_path}:plan", rel_path
+            )
     return declarations
 
 
@@ -354,7 +459,7 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
         return {}
 
     bicep_files = sorted(infra_dir.glob("*.bicep"))
-    tf_files = sorted(infra_dir.rglob("*.tf"))
+    tf_files = sorted([*infra_dir.rglob("*.tf"), *infra_dir.rglob("*.tf.json")])
     iac_sig = tuple((str(p), p.stat().st_mtime_ns) for p in [*bicep_files, *tf_files])
     cache_key = ("iac", str(Path(root_dir).resolve()), iac_sig)
     if cache_key in _IAC_DECL_CACHE:
@@ -444,18 +549,28 @@ def _default_validation(w: DiscoveredWorkload, iac_matched: bool) -> tuple[Liter
 
 
 class AIRegistryStore:
-    """SQLite-backed Step-2 IaC validation and 72-hour SLA AI registry store."""
+    """Step-2 IaC validation and 72-hour SLA AI registry store (SQLite default, optional PostgreSQL)."""
 
-    def __init__(self, db_path: Path | None = None, sla_hours: int = DEFAULT_SLA_HOURS) -> None:
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        sla_hours: int = DEFAULT_SLA_HOURS,
+        *,
+        database_url: str | None = None,
+    ) -> None:
+        self.backend: StorageBackend
+        self.backend, self.database_url = resolve_backend(db_path, database_url)
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_REGISTRY_DB_FILE
         self.sla_hours = max(1, int(sla_hours))
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.backend == "sqlite":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _connect(self) -> Any:
+        return open_db_connection(self.backend, database_url=self.database_url, db_path=self.db_path)
+
+    def _sql(self, sql: str) -> str:
+        return adapt_sql(sql, self.backend)
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -497,7 +612,7 @@ class AIRegistryStore:
         hours_unassigned = round(max(0.0, (ref_now - first_dt).total_seconds() / 3600.0), 2)
         return hours_unassigned, hours_unassigned >= sla_hours
 
-    def _row_to_record(self, row: sqlite3.Row, ref_now: datetime) -> RegistryRecord:
+    def _row_to_record(self, row: Any, ref_now: datetime) -> RegistryRecord:
         owner = str(row["owner"]) if row["owner"] else None
         team = str(row["team"]) if row["team"] else None
         sla_hours = int(row["sla_hours"])
@@ -534,7 +649,7 @@ class AIRegistryStore:
         ref_now = _normalize_ref_now(reference_now)
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM ai_registry WHERE workload_id = ?",
+                self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
                 (workload_id,),
             ).fetchone()
         if row is None:
@@ -695,17 +810,19 @@ class AIRegistryStore:
                     chunk = inserts[start : start + chunk_size]
                     placeholders = ", ".join(row_placeholder for _ in chunk)
                     flat_params = [val for tup in chunk for val in tup]
-                    conn.execute(cols_sql + placeholders, flat_params)
+                    conn.execute(self._sql(cols_sql + placeholders), flat_params)
             if updates:
-                conn.executemany(
-                    """
+                conn.cursor().executemany(
+                    self._sql(
+                        """
                     UPDATE ai_registry
                     SET asset_id = ?, name = ?, workload_kind = ?, is_agent = ?,
                         iac_matched = ?, iac_source = ?, validation_status = ?,
                         triage_action = ?, owner = ?, team = ?,
                         updated_at = ?, retired_with_active_traffic = ?
                     WHERE workload_id = ?
-                    """,
+                    """
+                    ),
                     updates,
                 )
             if inserts or updates:
@@ -761,12 +878,14 @@ class AIRegistryStore:
 
         with self._connect() as conn:
             conn.execute(
-                """
+                self._sql(
+                    """
                 UPDATE ai_registry
                 SET validation_status = ?, triage_action = ?, owner = ?, team = ?,
                     updated_at = ?, retired_with_active_traffic = ?, notes = ?, actor = ?
                 WHERE workload_id = ?
-                """,
+                """
+                ),
                 (
                     val_status,
                     req.action,
@@ -781,7 +900,7 @@ class AIRegistryStore:
             )
             conn.commit()
             row = conn.execute(
-                "SELECT * FROM ai_registry WHERE workload_id = ?",
+                self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
                 (workload_id,),
             ).fetchone()
 

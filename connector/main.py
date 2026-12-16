@@ -14,9 +14,9 @@ import threading
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -26,6 +26,14 @@ from analyzer.policy_engine import PolicyMode, evaluate_runtime_policies
 from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
 from config import ConnectorConfig, ROOT_DIR
+from eventgrid_handler import (
+    EventGridEventStore,
+    RescanCoordinator,
+    auto_rescan_enabled,
+    cloudevents_options_response,
+    handle_eventgrid_payload,
+    verify_webhook_secret,
+)
 from gcp_auth_verifier import verify_gcp_readonly_access
 from gcp_config import GCPConnectorConfig
 from history_store import ScanHistoryStore
@@ -454,6 +462,84 @@ def evaluate_policies_get(mode: Literal["default", "client", "merged"] = "merged
 @app.post("/api/policies/evaluate")
 def evaluate_policies_post(req: PolicyEvalRequest) -> dict:
     return _evaluate_policies_for_posture(mode=req.mode, client_policy=req.client_policy)
+
+
+_eventgrid_store: EventGridEventStore | None = None
+_eventgrid_store_lock = threading.Lock()
+
+
+def get_eventgrid_store() -> EventGridEventStore:
+    """Return app-scoped Event Grid store if injected (e.g., tests), else a lazily created default."""
+    global _eventgrid_store
+    override = getattr(app.state, "eventgrid_store", None)
+    if override is not None:
+        return override
+    with _eventgrid_store_lock:
+        if _eventgrid_store is None:
+            _eventgrid_store = EventGridEventStore()
+        return _eventgrid_store
+
+
+def _run_eventgrid_rescan(reason: dict[str, Any]) -> None:
+    """Full live rescan triggered by Event Grid; tests may inject `app.state.eventgrid_rescan_callback`."""
+    override = getattr(app.state, "eventgrid_rescan_callback", None)
+    if override is not None:
+        override(reason)
+        return
+    with _scan_lock:
+        _execute_live_scan_unlocked()
+
+
+_eventgrid_rescanner = RescanCoordinator(_run_eventgrid_rescan)
+
+
+@app.options("/api/events/eventgrid", include_in_schema=False)
+def eventgrid_cloudevents_handshake(
+    webhook_request_origin: str | None = Header(default=None),
+) -> Response:
+    """CloudEvents 1.0 webhook abuse-protection validation handshake."""
+    return Response(status_code=200, headers=cloudevents_options_response(webhook_request_origin))
+
+
+@app.post("/api/events/eventgrid")
+async def receive_eventgrid_events(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_eventgrid_secret: str | None = Header(default=None),
+    code: str | None = Query(default=None),
+    auto_scan: bool | None = Query(default=None),
+) -> dict:
+    """Receive Azure Event Grid (Event Grid or CloudEvents 1.0 schema) notifications."""
+    if not verify_webhook_secret(x_eventgrid_secret, code):
+        raise HTTPException(status_code=401, detail="Invalid Event Grid webhook secret")
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    rescan_enabled = auto_rescan_enabled() if auto_scan is None else auto_scan
+
+    def _schedule(reason: dict[str, Any]) -> bool:
+        if not rescan_enabled:
+            return False
+        if _eventgrid_rescanner.request(reason):
+            background_tasks.add_task(_eventgrid_rescanner.run, reason)
+        return True
+
+    try:
+        return handle_eventgrid_payload(payload, get_eventgrid_store(), schedule_rescan=_schedule)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/events/eventgrid")
+def list_eventgrid_events(limit: int = 50) -> dict:
+    store = get_eventgrid_store()
+    return {
+        "storage_backend": store.backend,
+        "total_count": store.count_events(),
+        "events": store.list_recent(limit=limit),
+    }
 
 
 @app.get("/api/testcases")
