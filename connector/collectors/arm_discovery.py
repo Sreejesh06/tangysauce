@@ -13,6 +13,8 @@ Uses ONLY the Read-Only Service Principal (`Reader` role) via:
 from __future__ import annotations
 
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from azure.mgmt.authorization import AuthorizationManagementClient
@@ -21,9 +23,13 @@ from azure.mgmt.monitor import MonitorManagementClient
 from azure.mgmt.resourcegraph import ResourceGraphClient
 from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
+from collectors import azure_enrichers as enr
+from collectors.azure_rest import ARM_SCOPE, AzureRestClient, get_bearer_token
+from collectors.telemetry import record_telemetry
 from config import ConnectorConfig
 from models import RoleAssignmentInfo
 from registry import (
+    AI_PACKAGE_HINTS,
     COGNITIVE_SERVICE_KIND_MAP,
     DISCOVERED_ARM_RESOURCE_TYPES,
     DISCOVERED_SECURITY_RESOURCE_TYPES,
@@ -31,7 +37,12 @@ from registry import (
     PRIVILEGED_ROLES,
     SECRET_ENV_NAME_PATTERN,
     format_kql_string_list,
+    get_external_ai_domains,
 )
+
+
+# The api-version azure-mgmt-resourcegraph 8.0.0 actually sends (not 2022-10-01).
+RESOURCE_GRAPH_API_VERSION = "2021-03-01"
 
 
 def _parse_rg(resource_id: str) -> str:
@@ -235,7 +246,21 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     | project id, name, type, subscriptionId, location, resourceGroup, kind, sku, identity, tags, properties, systemData
     | order by id asc
     """
+    collector_telemetry: list[dict[str, Any]] = []
+    collector_errors: list[dict[str, str]] = []
+    arg_t0 = time.perf_counter()
     rows = _query_rg_paginated(rg_client, kql, subscriptions=arg_subs, management_groups=arg_mgs)
+    record_telemetry(
+        collector_telemetry,
+        stage="control_plane",
+        collector="resource_graph",
+        api_or_table="Resources",
+        api_version=RESOURCE_GRAPH_API_VERSION,
+        status="ok" if rows else "empty",
+        start_ts=arg_t0,
+        row_count=len(rows),
+        note=f"mg={mg_id}" if arg_mgs else f"subs={len(sub_ids)}",
+    )
 
     # Build role assignment index keyed by principal_id (AuthorizationResources primary, ARM fallback)
     role_by_principal: dict[str, list[RoleAssignmentInfo]] = {}
@@ -346,6 +371,14 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     defender_pricings: list[dict[str, Any]] = []
     storage_accounts: list[dict[str, Any]] = []
     app_insights_components: list[dict[str, Any]] = []
+    ml_registries: list[dict[str, Any]] = []
+    azure_firewalls: list[dict[str, Any]] = []
+    application_gateways: list[dict[str, Any]] = []
+    private_dns_zones: list[dict[str, Any]] = []
+    dns_resolvers: list[dict[str, Any]] = []
+    key_vaults: list[dict[str, Any]] = []
+    data_stores: list[dict[str, Any]] = []
+    event_grid_topics: list[dict[str, Any]] = []
 
     sec_type_list = format_kql_string_list(DISCOVERED_SECURITY_RESOURCE_TYPES)
     if sec_type_list:
@@ -375,6 +408,8 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 )
         except Exception:
             pass
+
+    arm_token = get_bearer_token(cred, ARM_SCOPE)
 
     for r in rows:
         rtype = str(r.get("type", "")).lower()
@@ -424,21 +459,24 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             if not rai_policies:
                 rai_policies = _unique_strs([str(d.get("rai_policy") or "") for d in deployments])
 
-            try:
-                diags = list(row_mon.diagnostic_settings.list(rid))
-                diag_enabled = len(diags) > 0
-                diag_workspace_ids = _unique_strs(
-                    [
-                        str(
-                            getattr(d, "workspace_id", None)
-                            or (d.get("workspace_id") if isinstance(d, dict) else "")
-                            or ""
-                        )
-                        for d in diags
-                    ]
-                )
-            except Exception:
-                pass
+            # Diagnostic settings are fetched for every resource type in one parallel batch below;
+            # the SDK path is kept only as the fallback when no ARM token is available.
+            if not arm_token:
+                try:
+                    diags = list(row_mon.diagnostic_settings.list(rid))
+                    diag_enabled = len(diags) > 0
+                    diag_workspace_ids = _unique_strs(
+                        [
+                            str(
+                                getattr(d, "workspace_id", None)
+                                or (d.get("workspace_id") if isinstance(d, dict) else "")
+                                or ""
+                            )
+                            for d in diags
+                        ]
+                    )
+                except Exception:
+                    pass
 
             raw_kind = kind_val or "OpenAI"
             service_category = COGNITIVE_SERVICE_KIND_MAP.get(raw_kind.lower(), raw_kind.lower())
@@ -469,9 +507,14 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "endpoint": props.get("endpoint", ""),
                     "disable_local_auth": bool(props.get("disableLocalAuth", False)),
                     "public_network_access": props.get("publicNetworkAccess", "Enabled"),
+                    "allow_project_management": bool(props.get("allowProjectManagement", False)),
+                    "custom_subdomain": str(props.get("customSubDomainName") or ""),
                     "deployments": deployments,
-                    "diagnostic_settings_enabled": diag_enabled,
-                    "diagnostic_workspace_ids": diag_workspace_ids,
+                    **(
+                        {}
+                        if arm_token
+                        else {"diagnostic_settings_enabled": diag_enabled, "diagnostic_workspace_ids": diag_workspace_ids}
+                    ),
                     "rai_policies": rai_policies,
                     "private_endpoint_connections": pe_conns,
                     "provisioning_state": str(props.get("provisioningState") or ""),
@@ -491,6 +534,10 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "name": r["name"],
                     "type": rtype,
                     "parent_account": parent_account,
+                    "account_id": rid.split("/projects/", 1)[0] if "/projects/" in rid else "",
+                    "endpoint": str(
+                        (props.get("endpoints") or {}).get("AI Foundry API") or props.get("endpoint") or ""
+                    ),
                     "display_name": str(props.get("displayName") or r["name"]),
                     "description": str(props.get("description") or ""),
                     "is_default": bool(props.get("isDefault", False)),
@@ -851,6 +898,237 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 }
             )
 
+        elif rtype == "microsoft.machinelearningservices/registries":
+            ml_registries.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "public_network_access": props.get("publicNetworkAccess", "Enabled"),
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.keyvault/vaults":
+            key_vaults.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "sku": str(((props.get("sku") or {}).get("name")) or ""),
+                    "vault_uri": str(props.get("vaultUri") or ""),
+                    "enable_rbac_authorization": bool(props.get("enableRbacAuthorization", False)),
+                    "enable_purge_protection": bool(props.get("enablePurgeProtection", False)),
+                    "enable_soft_delete": props.get("enableSoftDelete", True) is not False,
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "private_endpoint_connections": _extract_pe_connections(props),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.dbforpostgresql/flexibleservers":
+            auth_cfg = props.get("authConfig") if isinstance(props.get("authConfig"), dict) else {}
+            net_cfg = props.get("network") if isinstance(props.get("network"), dict) else {}
+            data_stores.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "store_type": "postgresql_flexible",
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "version": str(props.get("version") or ""),
+                    "public_network_access": str(
+                        net_cfg.get("publicNetworkAccess") or props.get("publicNetworkAccess") or "Enabled"
+                    ),
+                    "entra_auth_enabled": str(auth_cfg.get("activeDirectoryAuth") or "").lower() == "enabled",
+                    "local_auth_disabled": str(auth_cfg.get("passwordAuth") or "").lower() == "disabled",
+                    "state": str(props.get("state") or ""),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.documentdb/databaseaccounts":
+            disable_local = bool(props.get("disableLocalAuth", False))
+            api_props = props.get("apiProperties") if isinstance(props.get("apiProperties"), dict) else {}
+            data_stores.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "store_type": "cosmosdb",
+                    "sku": str(props.get("databaseAccountOfferType") or ""),
+                    "version": str(api_props.get("serverVersion") or kind_val or ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    # Cosmos DB has Entra (RBAC) auth always; key auth is what disableLocalAuth turns off.
+                    "entra_auth_enabled": True,
+                    "local_auth_disabled": disable_local,
+                    "tags": tags,
+                }
+            )
+
+        elif rtype in ("microsoft.eventgrid/systemtopics", "microsoft.eventgrid/topics"):
+            event_grid_topics.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "topic_kind": "system_topic" if rtype.endswith("/systemtopics") else "topic",
+                    "source": str(props.get("source") or ""),
+                    "topic_type": str(props.get("topicType") or ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "disable_local_auth": bool(props.get("disableLocalAuth", False)),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.network/azurefirewalls":
+            azure_firewalls.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "sku": str((props.get("sku") or {}).get("tier") or ""),
+                    "threat_intel_mode": str(props.get("threatIntelMode") or ""),
+                    "firewall_policy_id": str((props.get("firewallPolicy") or {}).get("id") or ""),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.network/applicationgateways":
+            application_gateways.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "sku": str((props.get("sku") or {}).get("tier") or ""),
+                    "waf_enabled": bool(props.get("webApplicationFirewallConfiguration") or props.get("firewallPolicy")),
+                    "http_listeners_count": len(props.get("httpListeners") or []),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.network/privatednszones":
+            private_dns_zones.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "resource_group": rg_name,
+                    "number_of_record_sets": int(props.get("numberOfRecordSets") or 0),
+                    "tags": tags,
+                }
+            )
+
+        elif rtype == "microsoft.network/dnsresolvers":
+            dns_resolvers.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "vnet_id": str((props.get("virtualNetwork") or {}).get("id") or ""),
+                    "tags": tags,
+                }
+            )
+
+    # ---- Stage 1b: ARM REST enrichment (parallel, per-subscription, telemetry on every call) ----
+    discovered_subs = _unique_strs(
+        [*sub_ids, *(_parse_sub_id(str(r.get("id") or ""), "") for r in rows)]
+    ) or [cfg.subscription_id]
+    rest = AzureRestClient(arm_token) if arm_token else None
+    ctx = enr.EnrichContext(
+        rest=rest,
+        cred=cred,
+        subscription_ids=discovered_subs,
+        telemetry=collector_telemetry,
+        errors=collector_errors,
+    )
+    try:
+        # Independent collectors run concurrently; each one already parallelizes per resource.
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            f_diag = pool.submit(
+                enr.enrich_diagnostic_settings,
+                ctx,
+                [
+                    *ai_accounts,
+                    *ml_workspaces,
+                    *apim_gateways,
+                    *container_registries,
+                    *key_vaults,
+                    *storage_accounts,
+                    *data_stores,
+                    *search_services,
+                    *compute_apps,
+                ],
+            ) if arm_token else None
+            f_agents = pool.submit(enr.enrich_foundry_projects_and_agents, ctx, ai_accounts, foundry_projects)
+            f_aml = pool.submit(enr.enrich_aml_workspaces, ctx, ml_workspaces)
+            f_apim = pool.submit(enr.enrich_apim_gateways, ctx, apim_gateways, get_external_ai_domains())
+            f_web = pool.submit(enr.enrich_web_sites, ctx, compute_apps)
+            f_policy = pool.submit(enr.collect_policy_compliance, ctx)
+            f_activity = pool.submit(enr.collect_arm_activity_log, ctx)
+            f_pricing = pool.submit(enr.collect_defender_pricings, ctx, defender_pricings)
+            f_alerts = pool.submit(enr.collect_defender_alerts, ctx)
+            f_cost = pool.submit(enr.collect_cost_management, ctx)
+            foundry_agents = f_agents.result()
+            # Connections need the merged Foundry project list.
+            f_conns = pool.submit(enr.collect_ai_connections, ctx, ai_accounts, foundry_projects, ml_workspaces)
+            aml = f_aml.result()
+            f_apim.result()
+            f_web.result()
+            # ACR reads container_images, which the web-sites enricher may append to.
+            enr.enrich_container_registries(ctx, container_registries, compute_apps, AI_PACKAGE_HINTS)
+            policy_compliance = f_policy.result()
+            arm_activity_events = f_activity.result()
+            defender_pricings = f_pricing.result()
+            defender_alerts = f_alerts.result()
+            cost_management = f_cost.result()
+            ai_connections = f_conns.result()
+            if f_diag is not None:
+                f_diag.result()
+    finally:
+        if rest is not None:
+            rest.close()
+
+    # Merge REST-listed AML online endpoints into the Resource Graph ones (one canonical list).
+    ep_by_id = {str(e["id"]).lower(): e for e in ml_endpoints}
+    for ep in aml["online_endpoints"]:
+        existing = ep_by_id.get(str(ep["id"]).lower())
+        if existing is not None:
+            existing.update({k: v for k, v in ep.items() if k in ("deployments", "data_collection_enabled", "workspace_name")})
+        else:
+            ml_endpoints.append(
+                {
+                    **ep,
+                    "type": "microsoft.machinelearningservices/workspaces/onlineendpoints",
+                    "parent_workspace": ep.get("workspace_name", ""),
+                    "resource_group": _parse_rg(str(ep["id"])),
+                    "location": "",
+                    "principal_id": "",
+                    "roles": [],
+                    "traffic": {},
+                    "tags": {},
+                }
+            )
+
     # Diagnostic settings may route to workspaces outside the ARG scope (e.g. a central
     # RG); keep their ARM ids so Stage 2/3 can report them even without a customer_id.
     known_ws_ids = {w["id"].lower() for w in workspaces}
@@ -863,7 +1141,35 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         ]
     )
 
+    policy_by_rid = enr.policy_state_by_resource(policy_compliance)
+    for group in (ai_accounts, compute_apps, ml_workspaces, ml_endpoints, foundry_projects, search_services, apim_gateways):
+        for item in group:
+            item["policy_compliance_state"] = policy_by_rid.get(str(item.get("id") or "").lower(), "Unknown")
+
     return {
+        "subscription_ids": discovered_subs,
+        "foundry_agents": foundry_agents,
+        "foundry_dataplane_opt_in": enr.is_foundry_dataplane_enabled(),
+        "ml_registries": ml_registries,
+        "ml_batch_endpoints": aml["batch_endpoints"],
+        "ml_models": aml["models"],
+        "ml_jobs": aml["jobs"],
+        "ml_model_monitors": aml["model_monitors"],
+        "azure_firewalls": azure_firewalls,
+        "application_gateways": application_gateways,
+        "private_dns_zones": private_dns_zones,
+        "dns_resolvers": dns_resolvers,
+        "key_vaults": key_vaults,
+        "data_stores": data_stores,
+        "event_grid_topics": event_grid_topics,
+        "ai_connections": ai_connections,
+        "policy_compliance": policy_compliance,
+        "arm_activity_events": arm_activity_events,
+        "network_change_events": enr.extract_network_change_events(arm_activity_events),
+        "defender_alerts": defender_alerts,
+        "cost_management": cost_management,
+        "collector_errors": collector_errors,
+        "collector_telemetry": collector_telemetry,
         "external_diagnostic_workspace_ids": external_diag_ws,
         "storage_accounts": storage_accounts,
         "app_insights_components": app_insights_components,

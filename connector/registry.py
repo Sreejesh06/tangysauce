@@ -109,6 +109,16 @@ DISCOVERED_ARM_RESOURCE_TYPES: tuple[str, ...] = (
     "microsoft.containerservice/managedclusters",
     "microsoft.containerregistry/registries",
     "microsoft.network/privateendpoints",
+    "microsoft.machinelearningservices/registries",
+    "microsoft.network/azurefirewalls",
+    "microsoft.network/applicationgateways",
+    "microsoft.network/privatednszones",
+    "microsoft.network/dnsresolvers",
+    "microsoft.keyvault/vaults",
+    "microsoft.dbforpostgresql/flexibleservers",
+    "microsoft.documentdb/databaseaccounts",
+    "microsoft.eventgrid/systemtopics",
+    "microsoft.eventgrid/topics",
 )
 
 DISCOVERED_SECURITY_RESOURCE_TYPES: tuple[str, ...] = (
@@ -594,3 +604,21 @@ GCP_PRIVILEGED_ROLES: set[str] = {
     "roles/bigquery.admin",
     "roles/resourcemanager.projectIamAdmin",
 }
+
+# Substrings in container image names that suggest an AI/ML workload.
+AI_PACKAGE_HINTS: tuple[str, ...] = (
+    "torch",
+    "tensorflow",
+    "transformers",
+    "vllm",
+    "langchain",
+    "langgraph",
+    "openai",
+    "anthropic",
+    "groq",
+    "azure-ai-projects",
+    "azure-ai-inference",
+    "autogen",
+    "crewai",
+    "llamaindex",
+)
