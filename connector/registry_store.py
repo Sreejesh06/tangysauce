@@ -20,6 +20,7 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 import registry
+from collectors.repo_scanner import discover_terraform_declarations
 from config import DEFAULT_DATA_DIR, ROOT_DIR
 from db import StorageBackend, adapt_sql, is_postgres_url, open_db_connection, resolve_database_url
 from models import DiscoveredWorkload, PostureSummary
@@ -206,13 +207,12 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
             except (OSError, ValueError):
                 pass
 
-    infra_dir = Path(root_dir) / "infra"
-    if not infra_dir.is_dir():
-        return {}
-
     declarations: dict[str, dict[str, str]] = {}
-    for bicep_file in sorted(infra_dir.glob("*.bicep")):
-        declarations.update(_parse_bicep_file(bicep_file, Path(root_dir)))
+    infra_dir = Path(root_dir) / "infra"
+    if infra_dir.is_dir():
+        for bicep_file in sorted(infra_dir.glob("*.bicep")):
+            declarations.update(_parse_bicep_file(bicep_file, Path(root_dir)))
+    declarations.update(discover_terraform_declarations(Path(root_dir)))
     return declarations
 
 
