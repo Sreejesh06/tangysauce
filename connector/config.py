@@ -179,6 +179,7 @@ class GCPConfig:
     client_secret: str = ""
     regions: tuple[str, ...] = ()
     entra_token_scope: str = ""
+    iac_paths: tuple[str, ...] = ()  # local Terraform / plan-JSON paths for the shadow-asset cross-check
 
     @classmethod
     def from_env(cls) -> "GCPConfig":
@@ -200,6 +201,7 @@ class GCPConfig:
             client_secret=os.getenv("CONNECTOR_CLIENT_SECRET", "").strip(),
             regions=regions,
             entra_token_scope=os.getenv("GCP_ENTRA_TOKEN_SCOPE", "").strip(),
+            iac_paths=tuple(p.strip() for p in os.getenv("GCP_IAC_PATHS", "").split(",") if p.strip()),
         )
 
     def build_entra_credential(self) -> ClientSecretCredential | None:
