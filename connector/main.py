@@ -78,6 +78,8 @@ from gcp_config import GCPConnectorConfig
 from models import AssistedRemediationRequest, PostureDriftReport, PostureSummary
 from provider_contract import GCPProviderAdapter
 from redactor import install_access_log_redaction
+from config import get_rescan_cloud, get_rescan_interval_minutes
+from rescan_scheduler import RescanScheduler
 
 # Query-string secrets (e.g. Event Grid `?code=`) must never reach the access log.
 install_access_log_redaction()
@@ -87,7 +89,11 @@ install_access_log_redaction()
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Again at startup: uvicorn configures its loggers after this module is imported.
     install_access_log_redaction()
-    yield
+    _start_rescan_scheduler()
+    try:
+        yield
+    finally:
+        _stop_rescan_scheduler()
 
 
 app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0", lifespan=_lifespan)
@@ -222,6 +228,87 @@ def _run_eventgrid_rescan(reason: dict[str, Any]) -> None:
 
 
 _eventgrid_rescanner = RescanCoordinator(_run_eventgrid_rescan)
+
+
+_scheduled_rescan_error: Exception | None = None
+_rescan_scheduler: RescanScheduler | None = None
+
+
+def _run_scheduled_rescan(reason: dict[str, Any]) -> None:
+    """Full live rescan triggered by the periodic scheduler; tests may inject `app.state.scheduled_rescan_callback`."""
+    global _scheduled_rescan_error
+    _scheduled_rescan_error = None
+    try:
+        override = getattr(app.state, "scheduled_rescan_callback", None)
+        if override is not None:
+            override(reason)
+            return
+        cloud: CloudTarget | None = None
+        raw_cloud = reason.get("cloud")
+        if raw_cloud == "azure":
+            cloud = "azure"
+        elif raw_cloud == "aws":
+            cloud = "aws"
+        elif raw_cloud == "gcp":
+            cloud = "gcp"
+        elif raw_cloud == "all":
+            cloud = "all"
+        with _scan_lock:
+            _ = _execute_live_scan_unlocked(cloud=cloud)
+    except Exception as exc:
+        _scheduled_rescan_error = exc
+        raise
+
+
+_scheduled_rescanner = RescanCoordinator(_run_scheduled_rescan)
+
+
+def _trigger_scheduled_rescan() -> bool:
+    if demo_replay.is_demo_mode():
+        return False
+    reason: dict[str, Any] = {
+        "source": "scheduler",
+        "cloud": get_rescan_cloud(),
+    }
+    if not _scheduled_rescanner.request(reason):
+        return False
+    _scheduled_rescanner.run(reason)
+    if _scheduled_rescan_error is not None:
+        raise _scheduled_rescan_error
+    return True
+
+
+def get_rescan_scheduler() -> RescanScheduler:
+    """Return the active periodic rescan scheduler (or a disabled placeholder)."""
+    global _rescan_scheduler
+    override = getattr(app.state, "rescan_scheduler", None)
+    if override is not None:
+        return override
+    if _rescan_scheduler is None:
+        _rescan_scheduler = RescanScheduler(0, _trigger_scheduled_rescan)
+    return _rescan_scheduler
+
+
+def _start_rescan_scheduler() -> None:
+    global _rescan_scheduler
+    _stop_rescan_scheduler()
+    interval_minutes = get_rescan_interval_minutes()
+    if interval_minutes <= 0 or demo_replay.is_demo_mode():
+        _rescan_scheduler = RescanScheduler(0, _trigger_scheduled_rescan)
+        return
+    _rescan_scheduler = RescanScheduler(interval_minutes * 60, _trigger_scheduled_rescan)
+    _rescan_scheduler.start()
+
+
+def _stop_rescan_scheduler() -> None:
+    if _rescan_scheduler is not None:
+        _rescan_scheduler.stop()
+
+
+@app.get("/api/rescan/schedule")
+def get_rescan_schedule() -> dict[str, object]:
+    """Return status of the periodic background rescan scheduler."""
+    return dict(get_rescan_scheduler().status())
 
 
 @app.options("/api/events/eventgrid", include_in_schema=False)
