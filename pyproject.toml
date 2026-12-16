@@ -32,7 +32,7 @@ aispm = "azure_aispm.cli:main"
 azure-aispm = "azure_aispm.cli:main"
 
 [tool.setuptools]
-packages = ["azure_aispm", "azure_aispm.collectors", "azure_aispm.collectors.gcp", "azure_aispm.collectors.aws", "azure_aispm.analyzer", "azure_aispm.integrations", "azure_aispm.controls", "azure_aispm.controls.aws", "azure_aispm.controls.gcp"]
+packages = ["azure_aispm", "azure_aispm.collectors", "azure_aispm.collectors.gcp", "azure_aispm.collectors.aws", "azure_aispm.analyzer", "azure_aispm.integrations", "azure_aispm.controls", "azure_aispm.controls.aws", "azure_aispm.controls.gcp", "azure_aispm.cloud_adapters"]
 include-package-data = true
 
 [tool.setuptools.package-dir]
