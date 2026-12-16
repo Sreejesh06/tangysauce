@@ -1,0 +1,1 @@
+{"aispm": {"config": {"approved_regions": ["us-east-1"], "approved_models": [], "approved_instances": ["ml.t3.medium", "ml.m5.large"]}}}

@@ -275,6 +275,7 @@ def _collect_cloud_run_services(
                 "ingress": str(svc.get("ingress") or ""),
                 "vpc_egress": str(vpc_access.get("egress") or ""),
                 "vpc_connector": str(vpc_access.get("connector") or ""),
+                "vpc_subnetworks": sorted({str(ni.get("subnetwork") or "").rsplit("/", 1)[-1] for ni in (vpc_access.get("networkInterfaces") or []) if isinstance(ni, dict) and ni.get("subnetwork")}),
                 "container_images": images,
                 "canonical_images": [canonical_image_uri(img) for img in images],
                 "labels": _normalize_labels(svc.get("labels")),

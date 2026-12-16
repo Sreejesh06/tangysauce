@@ -40,12 +40,13 @@ function getScopeBadgeStyle(badge) {
 
 function getAuthPosture(w) {
   const isGcp = getWorkloadCloud(w) === 'gcp'
+  const isAws = getWorkloadCloud(w) === 'aws'
   const roles = Array.isArray(w?.managed_identity_roles) ? w.managed_identity_roles : []
   if (roles.some((r) => r?.is_privileged)) {
-    return { label: isGcp ? 'Over-privileged SA' : 'Over-privileged MI', tone: 'text-[#FF7369]' }
+    return { label: isAws ? 'Over-privileged IAM role' : isGcp ? 'Over-privileged SA' : 'Over-privileged MI', tone: 'text-[#FF7369]' }
   }
   if (roles.length > 0) {
-    return { label: isGcp ? 'Scoped SA' : 'Scoped MI', tone: 'text-[#4DAB9A]' }
+    return { label: isAws ? 'Scoped IAM role' : isGcp ? 'Scoped SA' : 'Scoped MI', tone: 'text-[#4DAB9A]' }
   }
   if (w?.local_auth_enabled === true) {
     return { label: isGcp ? 'Unrestricted API key' : 'Local API key', tone: 'text-[#F2C94C]' }
@@ -96,6 +97,7 @@ export default function TriageOverview({
   onOpenBenchmarks,
   onOpenSurface,
   onOpenGcpSurface,
+  onOpenAwsSurface,
 }) {
   const [scopeFilter, setScopeFilter] = useState('ALL')
 
@@ -178,9 +180,10 @@ export default function TriageOverview({
         : 0
 
     const isGcp = getWorkloadCloud(w) === 'gcp'
+    const cloudKey = getWorkloadCloud(w)
     return (
       <tr
-        key={`${isGcp ? 'gcp' : 'azure'}:${w.resource_type || ''}:${w.id}`}
+        key={`${cloudKey}:${w.resource_type || ''}:${w.id}`}
         data-tour={dataTour}
         onClick={() => onOpenXray?.(w.id)}
         className="cursor-pointer border-b border-white/[0.06] transition hover:bg-[#252525]/70"
@@ -205,12 +208,14 @@ export default function TriageOverview({
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <span
               className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
-                getWorkloadCloud(w) === 'gcp'
+                cloudKey === 'gcp'
                   ? 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]'
-                  : 'border-white/[0.10] bg-[#252525] text-[#9B9A97]'
+                  : cloudKey === 'aws'
+                    ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                    : 'border-white/[0.10] bg-[#252525] text-[#9B9A97]'
               }`}
             >
-              {getWorkloadCloud(w) === 'gcp' ? 'GCP' : 'Azure'}
+              {cloudKey === 'gcp' ? 'GCP' : cloudKey === 'aws' ? 'AWS' : 'Azure'}
             </span>
             <span className="font-sans text-[13px] font-semibold tracking-[-0.015em] text-[#F0F0EF]">
               {w.name}
@@ -272,7 +277,7 @@ export default function TriageOverview({
                 {externalHosts[0]}:443
               </span>
             ) : (
-              <span className="text-[#4DAB9A]">{isGcp ? 'Vertex / GCP only' : 'Azure OpenAI only'}</span>
+              <span className="text-[#4DAB9A]">{cloudKey === 'aws' ? 'Bedrock / SageMaker only' : isGcp ? 'Vertex / GCP only' : 'Azure OpenAI only'}</span>
             )}
           </div>
           <div className="mt-1 font-sans text-[11px] text-[#9B9A97] tabular-nums">
@@ -572,6 +577,34 @@ export default function TriageOverview({
         </div>
       )}
 
+      {/* Compact AWS Surface Strip when AWS discovery is active */}
+      {posture?.aws_posture?.enabled && (
+        <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-[#E6E6E5]">AWS Control &amp; Surface:</span>
+            {[
+              { key: 'bedrock', label: `Bedrock: ${posture.aws_posture.bedrock?.agents_count ?? 0} agents / ${posture.aws_posture.bedrock?.guardrails_count ?? 0} guardrails` },
+              { key: 'sagemaker', label: `SageMaker: ${posture.aws_posture.sagemaker?.endpoints_count ?? 0} ep` },
+              { key: 'compute', label: `Lambda AI: ${posture.aws_posture.compute?.lambda_ai_count ?? 0}` },
+              { key: 'network', label: `Network: ${posture.aws_posture.runtime_network?.visibility_status || 'unavailable'}` },
+              { key: 'classification', label: `Unknown: ${(posture.aws_posture.unknown_workloads || []).length}` },
+            ].map((b) => (
+              <button
+                key={b.key}
+                type="button"
+                onClick={() => onOpenAwsSurface?.(b.key)}
+                className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#FFA344]/40 hover:text-[#FFA344]"
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
+          <button type="button" onClick={() => onOpenAwsSurface?.('ALL')} className="font-semibold text-[#FFA344] hover:underline">
+            Inspect AWS Posture →
+          </button>
+        </div>
+      )}
+
       {/* Main Centerpiece: Categorized AI Use Cases — Risky vs. Non-Risky (Safe) Executive Table */}
       <section data-tour="triage-table" className="studio-card overflow-hidden rounded-2xl">
         <div data-tour="triage-header" className="space-y-3 px-4 py-4">
@@ -666,6 +699,7 @@ export default function TriageOverview({
                   { key: 'all', label: 'All Clouds' },
                   { key: 'azure', label: 'Azure' },
                   { key: 'gcp', label: 'GCP' },
+                  { key: 'aws', label: 'AWS' },
                 ].map((c) => {
                   const active = cloudFilter === c.key
                   return (

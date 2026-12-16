@@ -22,6 +22,8 @@ from models import IdentityVerification, PostureSummary
 
 DEMO_DATA_DIR = Path(__file__).resolve().parent / "demo_data"
 DEMO_SOURCE_LABEL = "Captured Azure uaenorth telemetry (rg-aispm-demo)"
+AWS_DEMO_FILE = DEMO_DATA_DIR / "aws_demo_scan.json"
+AWS_DEMO_SOURCE_LABEL = "Synthetic AWS discovery replay (mocked boto3 responses, not captured from a live account)"
 
 _demo_mode_override: bool | None = None
 
@@ -51,6 +53,92 @@ def _load_captured_testcases() -> dict[str, dict[str, Any]]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def is_aws_demo_included() -> bool:
+    """AWS demo data is merged into the default demo posture only when explicitly opted in."""
+    return os.getenv("AISPM_DEMO_INCLUDE_AWS", "").strip().lower() in {"1", "true", "yes"}
+
+
+def aws_demo_available() -> bool:
+    return AWS_DEMO_FILE.is_file()
+
+
+@lru_cache(maxsize=1)
+def _load_aws_demo_data() -> dict[str, Any]:
+    return json.loads(AWS_DEMO_FILE.read_text(encoding="utf-8"))
+
+
+def get_demo_aws_identity() -> dict[str, Any]:
+    """Return the synthetic AWS reader identity report."""
+    if not aws_demo_available():
+        return {"cloud": "aws", "credential_type": "demo", "is_least_privilege_reader": False}
+    return deepcopy(_load_aws_demo_data().get("auth") or {})
+
+
+def get_demo_aws_posture(*, refresh_timestamp: bool = False) -> PostureSummary:
+    """Build an AWS-only PostureSummary from the synthetic AWS discovery fixture."""
+    from analyzer.benchmark_engine import build_posture_summary
+    from analyzer.correlator import correlate_aws_inventory
+    from collectors.aws.identity import build_identity_verification
+    from config import ConnectorConfig
+
+    data = deepcopy(_load_aws_demo_data())
+    cfg = ConnectorConfig(
+        tenant_id="", client_id="", client_secret="",
+        subscription_id=str(data.get("account_id") or ""), resource_group=str(data.get("account_id") or "aws-account"),
+        location=",".join(data.get("regions") or ["us-east-1"]),
+    )
+    summary = build_posture_summary(
+        cfg, build_identity_verification(data.get("auth") or {}), correlate_aws_inventory(data),
+        aws_data=data, aws_identity=data.get("auth"),
+    )
+    if not refresh_timestamp:
+        summary = summary.model_copy(update={"scanned_at": "2026-01-01T00:00:00+00:00"})
+    return summary
+
+
+def merge_aws_into_posture(base: PostureSummary, aws: PostureSummary) -> PostureSummary:
+    """Append AWS workloads/graph/matrix onto a base posture and recompute headline KPIs."""
+    workloads = [*base.workloads, *aws.workloads]
+    non_service = [w for w in workloads if w.workload_kind != "NATIVE_MODEL_SERVICE"]
+    matrix = []
+    aws_matrix = {(m.framework, m.control_id): m for m in aws.framework_matrix}
+    for m in base.framework_matrix:
+        a = aws_matrix.get((m.framework, m.control_id))
+        if a is None:
+            matrix.append(m)
+            continue
+        failing = sorted({*m.failing_workloads, *a.failing_workloads})
+        passing = [n for n in dict.fromkeys([*m.passing_workloads, *a.passing_workloads]) if n not in failing]
+        matrix.append(m.model_copy(update={"failing_workloads": failing, "passing_workloads": passing, "status": "FAIL" if failing else "PASS"}))
+    node_ids = {n.id for n in base.graph_nodes}
+    return base.model_copy(
+        update={
+            "workloads": workloads,
+            "total_workloads": len(workloads),
+            "shadow_count": sum(1 for w in workloads if w.is_shadow_ai),
+            "agent_count": sum(1 for w in workloads if w.is_agent),
+            "multi_agent_count": sum(1 for w in workloads if w.is_multi_agent),
+            "safe_count": sum(1 for w in non_service if w.risk_level == "SAFE"),
+            "risky_count": sum(1 for w in non_service if w.risk_level in ("HIGH", "CRITICAL")),
+            "org_risk_score": round(sum(w.risk_score for w in workloads) / max(len(workloads), 1)),
+            "total_tokens_24h": base.total_tokens_24h + aws.total_tokens_24h,
+            "external_egress_bytes_24h": base.external_egress_bytes_24h + aws.external_egress_bytes_24h,
+            "framework_matrix": matrix,
+            "graph_nodes": [*base.graph_nodes, *[n for n in aws.graph_nodes if n.id not in node_ids]],
+            "graph_edges": [*base.graph_edges, *aws.graph_edges],
+            "clouds_scanned": [*base.clouds_scanned, "aws"],
+            "aws_identity": aws.aws_identity,
+            "aws_posture": aws.aws_posture,
+        }
+    )
+
+
+def _with_optional_aws(summary: PostureSummary) -> PostureSummary:
+    if is_aws_demo_included() and aws_demo_available() and "aws" not in summary.clouds_scanned:
+        return merge_aws_into_posture(summary, get_demo_aws_posture())
+    return summary
+
+
 def demo_assets_available() -> bool:
     return (DEMO_DATA_DIR / "captured_scans.json").is_file() and (
         DEMO_DATA_DIR / "captured_testcases.json"
@@ -59,12 +147,12 @@ def demo_assets_available() -> bool:
 
 def get_demo_baseline_posture() -> PostureSummary:
     """Return the captured pre-traffic baseline PostureSummary snapshot."""
-    return PostureSummary.model_validate(_load_captured_scans()["baseline_posture"])
+    return _with_optional_aws(PostureSummary.model_validate(_load_captured_scans()["baseline_posture"]))
 
 
 def get_demo_active_posture(*, refresh_timestamp: bool = False) -> PostureSummary:
     """Return the captured full-telemetry PostureSummary snapshot."""
-    summary = PostureSummary.model_validate(_load_captured_scans()["active_posture"])
+    summary = _with_optional_aws(PostureSummary.model_validate(_load_captured_scans()["active_posture"]))
     if refresh_timestamp:
         summary = summary.model_copy(
             update={"scanned_at": datetime.now(timezone.utc).isoformat()}

@@ -171,6 +171,10 @@ def build_gcp_credentials(cfg: Any) -> tuple[Any, str]:
     - `adc`: local Application Default Credentials (emits dev warning)
     """
     auth_mode = str(cfg_get(cfg, "auth_mode", "wif_entra") or "wif_entra").strip().lower()
+    # User ADC credentials have no home project: Google rejects project-scoped calls (CAI, API keys, Org Policy) without a quota project.
+    # Service-account modes keep the default (their own project) so a reader SA never needs serviceusage.services.use.
+    explicit_quota = os.getenv("GCP_QUOTA_PROJECT", "").strip()
+    set_default_quota_project(explicit_quota or (next(iter(parse_project_ids(cfg)), "") if auth_mode == "adc" else ""))
     reader_sa = str(cfg_get(cfg, "reader_sa", "") or "").strip()
     wif_audience = str(cfg_get(cfg, "wif_audience", "") or "").strip()
 
@@ -256,7 +260,23 @@ def get_gcp_access_token(creds: Any) -> str:
     return token
 
 
+_DEFAULT_QUOTA_PROJECT = ""
+
+
+def set_default_quota_project(project_id: str) -> None:
+    """Billing/quota project sent as `x-goog-user-project` when a call does not name one (needed for user ADC credentials)."""
+    global _DEFAULT_QUOTA_PROJECT
+    _DEFAULT_QUOTA_PROJECT = str(project_id or "").strip()
+
+
+def is_api_disabled_error(exc: BaseException) -> bool:
+    """True for a 403 meaning the API is not enabled in the project (so no resources of that family can exist)."""
+    msg = str(exc).lower()
+    return getattr(exc, "status_code", None) == 403 and ("has not been used" in msg or "is disabled" in msg or "service_disabled" in msg)
+
+
 def _build_headers(token: str, quota_project_id: str = "") -> dict[str, str]:
+    quota_project_id = quota_project_id or _DEFAULT_QUOTA_PROJECT
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
@@ -302,6 +322,8 @@ def _request_json(
         with httpx.Client(timeout=timeout) as client:
             if method == "GET":
                 resp = client.get(target_url, headers=headers)
+            elif method == "PATCH":
+                resp = client.patch(target_url, headers=headers, json=body or {})
             else:
                 resp = client.post(target_url, headers=headers, json=body or {})
     except httpx.HTTPError as exc:
@@ -350,6 +372,19 @@ def gcp_get_json(
         quota_project_id=quota_project_id,
         timeout=timeout,
     )
+
+
+def gcp_patch_json(
+    url: str,
+    token: str,
+    *,
+    body: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+    quota_project_id: str = "",
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Execute a single PATCH request (used only by the opt-in control executor)."""
+    return _request_json("PATCH", url, token, body=body, params=params, quota_project_id=quota_project_id, timeout=timeout)
 
 
 def gcp_post_json(

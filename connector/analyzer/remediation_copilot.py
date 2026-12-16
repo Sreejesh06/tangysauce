@@ -232,6 +232,47 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
             return None
 
 
+def _aws_advisory(summary: PostureSummary, workload: DiscoveredWorkload, finding: BenchmarkFinding | None, control_id: str) -> AssistedRemediationResponse:
+    """AWS advisory: deterministic, generated from controls/aws. No LLM call, so no AWS metadata leaves the machine. Never executed."""
+    from controls.aws import build_control_plan
+
+    rid = finding.rule_id if finding else ""
+    plan = build_control_plan(summary)
+    items = [i for i in plan["workload_items"] if i["workload_id"] == workload.id and (not rid or i["rule_id"] == rid)]
+    doc = {"workload_items": items, "organization_controls": {k: v for k, v in plan["organization"].items() if k in ("scp_bedrock_models", "scp_unapproved_regions", "vpc_endpoint_policy", "guardrail")},
+           "needs_configuration": plan["needs_configuration"]}
+    return AssistedRemediationResponse(
+        workload_id=workload.id, workload_name=workload.name, rule_id=rid, control_id=control_id,
+        tier="TIER_1_STRUCTURED_FALLBACK", model="deterministic-aws-controls", advisory_only=True, requires_human_review=True,
+        rationale=f"Advisory AWS controls for {workload.name}" + (f" ({rid})" if rid else "") + ". Nothing is executed by this endpoint; execution is a separate opt-in, gated action.",
+        aws_cli=(finding.remediation_cli if finding else "") or f"aws sts get-caller-identity  # inspect {workload.name}",
+        aws_policy=json.dumps(doc, indent=2),
+        verification_step=f"After a human applies and reviews the change, rescan AWS to confirm {workload.name} risk drops.",
+        context_keys_used=["workload", "finding", "aws_controls"],
+    )
+
+
+def _gcp_advisory(summary: PostureSummary, workload: DiscoveredWorkload, finding: BenchmarkFinding | None, control_id: str) -> AssistedRemediationResponse:
+    """GCP advisory: deterministic, generated from controls/gcp. No LLM call, so no GCP metadata leaves the machine. Never executed."""
+    from controls.gcp import build_control_plan
+
+    rid = finding.rule_id if finding else ""
+    plan = build_control_plan(summary)
+    items = [i for i in plan["workload_items"] if i["workload_id"] == workload.id and (not rid or i["rule_id"] == rid)]
+    doc = {"workload_items": items, "organization_controls": {k: v for k, v in plan["organization"].items() if k in ("org_policy_service_usage", "org_policy_locations", "vpc_sc_perimeter", "model_armor_template", "egress")},
+           "needs_configuration": plan["needs_configuration"], "unverified": plan["unverified"]}
+    pid = str((workload.raw_evidence or {}).get("project_id") or "<project>")
+    return AssistedRemediationResponse(
+        workload_id=workload.id, workload_name=workload.name, rule_id=rid, control_id=control_id,
+        tier="TIER_1_STRUCTURED_FALLBACK", model="deterministic-gcp-controls", advisory_only=True, requires_human_review=True,
+        rationale=f"Advisory GCP controls for {workload.name}" + (f" ({rid})" if rid else "") + ". Nothing is executed by this endpoint; execution is a separate opt-in, gated action.",
+        gcp_cli=(finding.remediation_cli if finding else "") or f"gcloud projects describe {pid}  # inspect {workload.name}",
+        gcp_policy=json.dumps(doc, indent=2),
+        verification_step=f"After a human applies and reviews the change, rescan GCP to confirm {workload.name} risk drops.",
+        context_keys_used=["workload", "finding", "gcp_controls"],
+    )
+
+
 def synthesize_assisted_remediation(
     summary: PostureSummary,
     req: AssistedRemediationRequest,
@@ -243,6 +284,10 @@ def synthesize_assisted_remediation(
         raise ValueError(f"Workload {req.workload_id} not found")
 
     finding = _select_finding(workload, req.rule_id, req.control_id)
+    if str(workload.cloud).lower() == "aws":
+        return _aws_advisory(summary, workload, finding, req.control_id)
+    if str(workload.cloud).lower() == "gcp":
+        return _gcp_advisory(summary, workload, finding, req.control_id)
     graph_ctx = build_security_graph_context(summary, workload, finding, req.control_id)
     context_keys = list(graph_ctx["workload"].keys())
 

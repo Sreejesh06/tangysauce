@@ -19,6 +19,8 @@ from typing import Any, Callable
 
 from collectors.gcp.artifact_analysis import collect_artifact_analysis
 from collectors.gcp.asset_inventory import collect_asset_inventory
+from collectors.gcp.classification import build_sa_ai_roles
+from collectors.gcp.metrics_miner import collect_ai_metrics
 from collectors.gcp.auth import (
     GcpRestError,
     build_gcp_credentials,
@@ -27,6 +29,7 @@ from collectors.gcp.auth import (
     get_gcp_access_token,
     parse_project_ids,
     record_collector_error,
+    set_default_quota_project,
 )
 from collectors.gcp.billing import collect_gcp_billing
 from collectors.gcp.discovery_engine import collect_discovery_engine
@@ -72,6 +75,7 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
     auth_warning = ""
     try:
         creds, auth_warning = build_gcp_credentials(cfg)
+        set_default_quota_project(getattr(creds, "quota_project_id", "") or (project_ids[0] if project_ids else ""))
         token = get_gcp_access_token(creds)
     except Exception as exc:
         record_collector_error(collector_errors, "gcp.auth", str(cfg_get(cfg, "reader_sa", "") or "gcp"), exc)
@@ -96,7 +100,11 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
                 "agents": [],
                 "data_stores": [],
                 "usage_audit_logging_enabled": False,
+                "observability": [],
+                "privacy_review_resources": [],
             },
+            "metrics": {"status": "unavailable", "series": [], "by_workload": {}, "project_totals": {}},
+            "iac": {},
             "serverless": {
                 "cloud_run_services": [],
                 "cloud_functions": [],
@@ -135,6 +143,7 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
                 "vpc_flow_events": [],
                 "dns_query_events": [],
                 "component_states": {},
+                "egress_controls": {},
             },
             "logs": {
                 "audit_events": [],
@@ -223,6 +232,8 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
             "agents": [],
             "data_stores": [],
             "usage_audit_logging_enabled": False,
+            "observability": [],
+            "privacy_review_resources": [],
         },
         collector_errors,
     )
@@ -288,11 +299,15 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
             "vpc_flow_events": [],
             "dns_query_events": [],
             "component_states": {},
+            "egress_controls": {},
         },
         collector_errors,
     )
 
-    return {
+    metrics_result = _run_isolated("gcp.metrics", lambda: collect_ai_metrics(cfg, token), {"status": "unavailable", "series": [], "by_workload": {}, "project_totals": {}}, collector_errors)
+    collector_errors.extend(metrics_result.get("collector_errors") or [])
+
+    result = {
         "cloud": "gcp",
         "project_ids": project_ids,
         "org_id": org_id,
@@ -310,5 +325,17 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
         "logs": logs_result,
         "org_policies": cai_result.get("org_policies", {"status": "unavailable", "policies": []}),
         "scc_status": cai_result.get("scc_status", {"status": "not_accessible", "scope": "project", "note": "", "findings": []}),
+        "metrics": metrics_result,
+        "sa_ai_roles": build_sa_ai_roles(iam_policy_cache),
+        "iac": {},
         "collector_errors": collector_errors,
     }
+    iac_paths = tuple(cfg_get(cfg, "iac_paths", ()) or ())
+    if iac_paths:
+        from collectors.gcp.iac_scanner import run_iac_cross_check
+
+        result["iac"] = _run_isolated("gcp.iac_scanner", lambda: run_iac_cross_check(result, iac_paths), {}, collector_errors)
+    from integrations.cnapp_siem import run_gcp_integrations
+
+    result["integrations"] = _run_isolated("gcp.integrations", lambda: run_gcp_integrations(result) or {}, {}, collector_errors)
+    return result

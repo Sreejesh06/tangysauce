@@ -168,13 +168,15 @@ class AIPassport(BaseModel):
 class ConnectorCapabilitiesReport(BaseModel):
     connector_version: str = CONNECTOR_VERSION
     platform: str = "azure"
-    clouds_supported: list[str] = Field(default_factory=lambda: ["azure", "gcp"])
+    clouds_supported: list[str] = Field(default_factory=lambda: ["azure", "gcp", "aws"])
     storage_backend: str = "sqlite"
     identity_posture: dict[str, Any]
     gcp_identity_posture: dict[str, Any] | None = None
+    aws_identity_posture: dict[str, Any] | None = None
     supported_methods: list[dict[str, str]]
     azure_surfaces_covered: list[dict[str, Any]]
     gcp_surfaces_covered: list[dict[str, Any]] = Field(default_factory=list)
+    aws_surfaces_covered: list[dict[str, Any]] = Field(default_factory=list)
     framework_pieces: list[dict[str, str]]
     optional_dataplanes: list[dict[str, Any]] = Field(default_factory=list)
     out_of_scope_above_reader: list[dict[str, str]] = Field(default_factory=list)
@@ -383,6 +385,14 @@ def _compute_exposure(
     arm_meta: dict[str, Any],
     arm_data: dict[str, Any] | None,
 ) -> Literal["public_endpoint", "internal_vnet", "managed_service"]:
+    if w.cloud == "aws":
+        if arm_meta.get("function_url_auth_type") == "NONE" or arm_meta.get("direct_internet_access") == "Enabled" or arm_meta.get("endpoint_public_access") is True:
+            return "public_endpoint"
+        if w.workload_kind == "NATIVE_MODEL_SERVICE" or arm_meta.get("foundation_model") or arm_meta.get("model_arn"):
+            return "managed_service"
+        if arm_meta.get("vpc_id") or arm_meta.get("subnet_ids") or arm_meta.get("vpc_subnet_id"):
+            return "internal_vnet"
+        return "public_endpoint"
     pe_conns = arm_meta.get("private_endpoint_connections") or []
     ingress_ext = arm_meta.get("ingress_external")
     pub_net = str(arm_meta.get("public_network_access") or "").lower()
@@ -416,12 +426,12 @@ def normalize_posture(
         raw = w.raw_evidence or {}
         tenant_ref = (
             str(raw.get("project_id") or "")
-            if cloud_name == "gcp"
+            if cloud_name in ("gcp", "aws")
             else summary.subscription_id
         ) or summary.subscription_id
         asset_id = f"{cloud_name}:{tenant_ref}:{w.id}"
 
-        arm_meta = raw.get("arm_account") or raw.get("arm_compute") or raw.get("gcp_resource") or {}
+        arm_meta = raw.get("arm_account") or raw.get("arm_compute") or raw.get("gcp_resource") or raw.get("aws_resource") or {}
         tags = arm_meta.get("tags") if isinstance(arm_meta.get("tags"), dict) else {}
 
         # Sanitize all raw evidence and trace payloads via Central Redactor
@@ -446,11 +456,14 @@ def normalize_posture(
                 *(str(c.get("domain", "")) for c in raw.get("console_ai_hits", [])),
             ]
         )
-        prompts_ref = hash_ref(prompts_seed)
+        prompts_ref = str(arm_meta.get("prompts_ref") or "") if cloud_name == "aws" else ""
+        prompts_ref = prompts_ref or hash_ref(prompts_seed)
 
         # IaC match & validation status
         decl = match_iac_declaration(w.name, w.resource_type, iac_decls)
         iac_matched = reg.iac_matched if reg is not None else (decl is not None)
+        if cloud_name == "aws" and raw.get("iac_status"):
+            iac_matched = raw["iac_status"] == "managed"  # live AWS vs scanned IaC
         iac_source_path = reg.iac_source if reg is not None else (decl["source"] if decl is not None else "")
         if reg is not None:
             validation_status = reg.validation_status
@@ -464,10 +477,10 @@ def normalize_posture(
         team = (
             reg.team
             if (reg and reg.team)
-            else (tags.get("team") or tags.get("project") or summary.resource_group)
+            else (tags.get("team") or tags.get("project") or (tenant_ref if cloud_name == "aws" else summary.resource_group))
         )
-        created_at = str(arm_meta.get("created_at") or (reg.first_seen_at if reg else summary.scanned_at))
-        updated_at = str(arm_meta.get("updated_at") or (reg.updated_at if reg else summary.scanned_at))
+        created_at = str(arm_meta.get("created_at") or arm_meta.get("launch_time") or arm_meta.get("last_modified") or (reg.first_seen_at if reg else summary.scanned_at))
+        updated_at = str(arm_meta.get("updated_at") or arm_meta.get("last_modified") or (reg.updated_at if reg else summary.scanned_at))
         status: Literal["retired", "active"] = "retired" if validation_status == "RETIRED" else "active"
         last_activity = _compute_last_activity(w, summary.scanned_at)
 
@@ -476,7 +489,10 @@ def normalize_posture(
             {
                 "name": m,
                 "provider": w.providers[0] if w.providers else ("azure.ai.openai" if w.is_native_azure_ai else "external"),
-                "deployment_source": "arm_deployment" if w.is_native_azure_ai else "runtime_telemetry",
+                "deployment_source": (
+                    "aws_control_plane" if cloud_name == "aws" and (res_cfg := raw.get("aws_resource")) and (res_cfg.get("foundation_model") or res_cfg.get("models"))
+                    else "arm_deployment" if w.is_native_azure_ai else "runtime_telemetry"
+                ),
             }
             for m in w.models
         ]
@@ -494,6 +510,11 @@ def normalize_posture(
             for t in w.tools_observed
         ]
         mcp_servers, knowledge_sources = _extract_mcp_and_knowledge(w, arm_data)
+        if cloud_name == "aws":
+            for kb in (raw.get("aws_resource") or {}).get("knowledge_bases") or []:
+                knowledge_sources.append({"name": str(kb.get("id")), "kind": "bedrock_knowledge_base"})
+            for kbk in raw.get("kb_buckets") or []:
+                knowledge_sources.append({"name": str(kbk.get("bucket")), "kind": "s3_bucket", "encrypted": kbk.get("encrypted")})
 
         # Access & Secrets
         credential_refs: list[dict[str, Any]] = []
@@ -511,6 +532,12 @@ def normalize_posture(
             credential_refs.append({"kind": "azure_local_api_key", "enabled": True})
         for sref in arm_meta.get("secret_ref_env_names") or []:
             credential_refs.append({"kind": "container_secret_ref", "env_name": str(sref)})
+        if cloud_name == "aws":
+            if arm_meta.get("role_arn"):
+                credential_refs.append({"kind": "aws_execution_role", "role_arn": str(arm_meta["role_arn"]), "attached_policies": list(raw.get("role_policies") or [])})
+            for sname in arm_meta.get("env_var_names") or []:
+                if secret_env_re.search(str(sname)):
+                    credential_refs.append({"kind": "aws_env_var_name", "env_name": str(sname), "value_read": False})
 
         secret_locations: list[str] = []
         inline_envs = list(arm_meta.get("inline_secret_env_names") or [])
@@ -521,6 +548,10 @@ def normalize_posture(
             for env_name in arm_meta.get("env_var_names") or []:
                 if secret_env_re.search(str(env_name)) and env_name not in secret_refs_set:
                     secret_locations.append(f"app_setting:{env_name}")
+        if cloud_name == "aws":
+            for env_name in arm_meta.get("env_var_names") or []:
+                if secret_env_re.search(str(env_name)) and not str(env_name).upper().endswith(("_ARN", "_NAME", "_ID", "_PATH", "_REGION", "_ENDPOINT")):
+                    secret_locations.append(f"aws_env:{env_name}")
         if redacted_count > 0:
             secret_locations.append("telemetry:redacted_secret")
         embedded_secret_flag = bool(secret_locations)
@@ -561,7 +592,21 @@ def normalize_posture(
                 {str(r) for n in relevant_nsgs for r in (n.get("custom_outbound_deny_rules") or [])}
             ),
         }
+        if cloud_name == "aws":
+            network_placement.update(
+                {
+                    "vpc_id": arm_meta.get("vpc_id") or "",
+                    "subnet_ids": arm_meta.get("subnet_ids") or ([arm_meta["subnet_id"]] if arm_meta.get("subnet_id") else []),
+                    "security_group_ids": arm_meta.get("security_group_ids") or [],
+                    "enis": [
+                        {"eni_id": e.get("eni_id"), "private_ip": e.get("private_ip"), "mapping_confidence": e.get("mapping_confidence"), "uncertain": e.get("uncertain")}
+                        for e in raw.get("enis") or []
+                    ],
+                }
+            )
         guardrails: list[dict[str, str]] = []
+        if cloud_name == "aws" and arm_meta.get("guardrail_id"):
+            guardrails.append({"type": "bedrock_guardrail", "name": str(arm_meta["guardrail_id"])})
         for pol in arm_meta.get("rai_policies") or []:
             guardrails.append({"type": "azure_rai_policy", "name": str(pol)})
         for dep in arm_meta.get("deployments") or []:
@@ -608,6 +653,15 @@ def normalize_posture(
             ),
             "appsettings_blocked_for_reader": bool(arm_meta.get("appsettings_blocked_for_reader", False)),
         }
+        if cloud_name == "aws":
+            invocation_logging.update(
+                {
+                    "bedrock_invocation_logging_enabled": raw.get("bedrock_invocation_logging_enabled"),
+                    "cloudtrail_state": raw.get("cloudtrail_state"),
+                    "vpc_flow_logs_state": raw.get("flow_logs_state"),
+                    "telemetry_incomplete": bool(raw.get("telemetry_incomplete")),
+                }
+            )
         iac_source = {
             "iac_matched": iac_matched,
             "source": iac_source_path,
@@ -617,6 +671,22 @@ def normalize_posture(
 
         methods = _map_methods(w, iac_matched, arm_data)
         confidence = _confidence_for_workload(w)
+        if cloud_name == "aws":
+            methods = ["R01", "R03"] + (["R02"] if w.workload_kind == "NATIVE_MODEL_SERVICE" or w.is_agent else [])
+            src_text = " ".join(w.discovery_sources).lower()
+            if "cloudwatch" in src_text:
+                methods.append("R09")
+            if "cloudtrail" in src_text:
+                methods.append("R14")
+            if "vpc flow" in src_text:
+                methods.append("R10")
+            if w.traces:
+                methods.append("O02")
+            if w.is_shadow_ai or w.network_egress_hosts:
+                methods.append("O08")
+            methods = list(dict.fromkeys(methods))
+            cls_conf = float((raw.get("classification") or {}).get("confidence") or 0.0)
+            confidence = "high" if cls_conf >= 0.70 else "medium" if cls_conf >= 0.36 else "low"
         field_evidence: dict[str, FieldProvenance] = {
             "identity": FieldProvenance(collected_by=["R01"], collected_at=summary.scanned_at, confidence="high"),
             "ownership": FieldProvenance(collected_by=["R01", "R08"] if iac_matched else ["R01"], collected_at=summary.scanned_at, confidence="medium" if owner else "low"),
@@ -1071,10 +1141,40 @@ def build_capabilities_report(
 
     gcp_id = summary.gcp_identity or (gcp_posture.auth if gcp_posture.auth else None)
 
+    aws_posture = summary.aws_posture
+    aws_surfaces = [
+        {
+            "surface": "Amazon Bedrock (Models, Agents, Guardrails, Knowledge Bases, Invocation Logging)",
+            "resource_type": "AWS::Bedrock::Agent",
+            "active_in_scan": aws_posture.bedrock.agents_count > 0 or aws_posture.bedrock.provisioned_throughputs_count > 0 or aws_posture.bedrock.guardrails_count > 0,
+        },
+        {
+            "surface": "Amazon SageMaker (Endpoints, Models, Notebooks, Jobs)",
+            "resource_type": "AWS::SageMaker::Endpoint",
+            "active_in_scan": aws_posture.sagemaker.endpoints_count > 0 or aws_posture.sagemaker.notebooks_count > 0 or aws_posture.sagemaker.jobs_count > 0,
+        },
+        {
+            "surface": "Lambda, EC2, ECS & EKS AI Workloads",
+            "resource_type": "AWS::Lambda::Function",
+            "active_in_scan": aws_posture.compute.lambda_ai_count > 0 or aws_posture.compute.ecs_services_count > 0 or aws_posture.compute.eks_clusters_count > 0,
+        },
+        {
+            "surface": "S3 Metadata, CloudWatch Logs & CloudTrail Audit",
+            "resource_type": "AWS::CloudTrail::Trail",
+            "active_in_scan": aws_posture.enabled and (aws_posture.runtime_network.cloudtrail.state != "unavailable" or aws_posture.compute.s3_buckets_count > 0),
+        },
+        {
+            "surface": "AWS Runtime Network (ENI, VPC Flow Logs, Route 53 Resolver, Network Firewall)",
+            "resource_type": "AWS::EC2::NetworkInterface",
+            "active_in_scan": aws_posture.enabled and aws_posture.runtime_network.visibility_status != "unavailable",
+        },
+    ]
+    aws_id = summary.aws_identity or (aws_posture.auth if aws_posture.auth else None)
+
     return ConnectorCapabilitiesReport(
         connector_version=CONNECTOR_VERSION,
-        platform="multi-cloud" if gcp_posture.enabled else "azure",
-        clouds_supported=["azure", "gcp"],
+        platform="multi-cloud" if (gcp_posture.enabled or aws_posture.enabled) else "azure",
+        clouds_supported=["azure", "gcp", "aws"],
         storage_backend=storage_backend,
         identity_posture={
             "cloud": summary.identity.cloud,
@@ -1090,9 +1190,11 @@ def build_capabilities_report(
             "note": summary.identity.control_vs_data_plane_note,
         },
         gcp_identity_posture=gcp_id,
+        aws_identity_posture=aws_id,
         supported_methods=supported_methods,
         azure_surfaces_covered=surfaces,
         gcp_surfaces_covered=gcp_surfaces,
+        aws_surfaces_covered=aws_surfaces,
         framework_pieces=_FRAMEWORK_PIECES,
         optional_dataplanes=optional_dataplanes,
         out_of_scope_above_reader=list(getattr(registry, "OUT_OF_SCOPE_ABOVE_READER", ())),

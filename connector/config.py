@@ -94,6 +94,79 @@ def is_gcp_configured() -> bool:
     return bool(os.getenv("GCP_PROJECT_IDS", "").strip())
 
 
+def is_aws_configured() -> bool:
+    """Return True only when AWS_REGIONS or AWS_ROLE_ARN is configured (loads .env first if needed)."""
+    load_env()
+    return bool(os.getenv("AWS_REGIONS", "").strip() or os.getenv("AWS_ROLE_ARN", "").strip())
+
+
+@dataclass(frozen=True)
+class AWSConfig:
+    """AWS connector settings. Never holds permanent access keys (credential chain / SSO / STS only)."""
+
+    regions: tuple[str, ...] = ("us-east-1",)
+    profile: str = ""
+    role_arn: str = ""
+    external_id: str = ""
+    role_session_name: str = "aispm-readonly-connector"
+    lookback_hours: int = 24
+    network_lookback_minutes: int = 60
+    checkpoint_file: str = ""
+    max_events_per_group: int = 200
+    # Organizations multi-account (opt-in). Member accounts are entered via STS AssumeRole with the SAME ExternalId.
+    org_enabled: bool = False
+    org_role_name: str = "AISPMReader"
+    org_account_ids: tuple[str, ...] = ()
+    org_exclude_account_ids: tuple[str, ...] = ()
+    org_max_accounts: int = 50
+    # Optional local IaC paths (Terraform / plan JSON / CloudFormation / CDK synth output) for the shadow-asset cross-check.
+    iac_paths: tuple[str, ...] = ()
+
+    @classmethod
+    def from_env(cls) -> "AWSConfig":
+        load_env()
+        raw_regions = os.getenv("AWS_REGIONS", "").strip() or os.getenv("AWS_DEFAULT_REGION", "").strip()
+        regions = tuple(r.strip() for r in raw_regions.split(",") if r.strip()) or ("us-east-1",)
+
+        def _int(name: str, default: int) -> int:
+            try:
+                return max(1, int(os.getenv(name, "") or default))
+            except ValueError:
+                return default
+
+        cfg = cls(
+            regions=regions,
+            profile=os.getenv("AWS_PROFILE", "").strip(),
+            role_arn=os.getenv("AWS_ROLE_ARN", "").strip(),
+            external_id=os.getenv("AWS_EXTERNAL_ID", "").strip(),
+            role_session_name=os.getenv("AWS_ROLE_SESSION_NAME", "aispm-readonly-connector").strip()
+            or "aispm-readonly-connector",
+            lookback_hours=_int("AWS_LOOKBACK_HOURS", 24),
+            network_lookback_minutes=_int("AWS_NETWORK_LOOKBACK_MINUTES", 60),
+            checkpoint_file=os.getenv("AWS_CHECKPOINT_FILE", "").strip(),
+            max_events_per_group=_int("AWS_MAX_EVENTS_PER_GROUP", 200),
+            org_enabled=os.getenv("AWS_ORG_ENABLED", "").strip().lower() in {"1", "true", "yes"},
+            org_role_name=os.getenv("AWS_ORG_ROLE_NAME", "AISPMReader").strip() or "AISPMReader",
+            org_account_ids=tuple(a.strip() for a in os.getenv("AWS_ORG_ACCOUNT_IDS", "").split(",") if a.strip()),
+            org_exclude_account_ids=tuple(a.strip() for a in os.getenv("AWS_ORG_EXCLUDE_ACCOUNT_IDS", "").split(",") if a.strip()),
+            org_max_accounts=_int("AWS_ORG_MAX_ACCOUNTS", 50),
+            iac_paths=tuple(p.strip() for p in os.getenv("AWS_IAC_PATHS", "").split(",") if p.strip()),
+        )
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        """Cross-account AssumeRole requires an ExternalId (confused-deputy protection)."""
+        if self.role_arn and not self.external_id:
+            raise ValueError(
+                "AWS_ROLE_ARN is set but AWS_EXTERNAL_ID is empty: cross-account AssumeRole requires an ExternalId."
+            )
+        if self.org_enabled and not self.external_id:
+            raise ValueError(
+                "AWS_ORG_ENABLED is set but AWS_EXTERNAL_ID is empty: member-account AssumeRole requires an ExternalId."
+            )
+
+
 @dataclass(frozen=True)
 class GCPConfig:
     project_ids: tuple[str, ...]
@@ -106,6 +179,7 @@ class GCPConfig:
     client_secret: str = ""
     regions: tuple[str, ...] = ()
     entra_token_scope: str = ""
+    iac_paths: tuple[str, ...] = ()  # local Terraform / plan-JSON paths for the shadow-asset cross-check
 
     @classmethod
     def from_env(cls) -> "GCPConfig":
@@ -127,6 +201,7 @@ class GCPConfig:
             client_secret=os.getenv("CONNECTOR_CLIENT_SECRET", "").strip(),
             regions=regions,
             entra_token_scope=os.getenv("GCP_ENTRA_TOKEN_SCOPE", "").strip(),
+            iac_paths=tuple(p.strip() for p in os.getenv("GCP_IAC_PATHS", "").split(",") if p.strip()),
         )
 
     def build_entra_credential(self) -> ClientSecretCredential | None:

@@ -38,6 +38,8 @@ def _apply_cli_runtime_flags(args: argparse.Namespace) -> None:
     if getattr(args, "demo", False):
         os.environ["AISPM_DEMO_MODE"] = "1"
         demo_replay.set_demo_mode(True)
+    if getattr(args, "demo_aws", False):
+        os.environ["AISPM_DEMO_INCLUDE_AWS"] = "1"
 
 
 def _apply_env_file(env_file: str | None) -> None:
@@ -140,6 +142,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_verify_identity(args: argparse.Namespace) -> int:
     _apply_cli_runtime_flags(args)
     cloud = getattr(args, "cloud", "azure") or "azure"
+    if demo_replay.is_demo_mode() and cloud == "aws":
+        aws_demo = demo_replay.get_demo_aws_identity()
+        print(json.dumps(aws_demo, indent=2) if args.json else f"[AWS]   Account                 : {aws_demo.get('account_id', '')}")
+        return 0 if aws_demo.get("is_least_privilege_reader") else 1
     if demo_replay.is_demo_mode():
         identity = demo_replay.get_demo_identity()
         if args.json:
@@ -151,6 +157,7 @@ def _cmd_verify_identity(args: argparse.Namespace) -> int:
 
     az_identity = None
     gcp_identity = None
+    aws_identity = None
 
     if cloud in ("azure", "all"):
         try:
@@ -175,17 +182,28 @@ def _cmd_verify_identity(args: argparse.Namespace) -> int:
         gcp_mod = main_mod._load_gcp_collector()
         gcp_identity = gcp_mod.verify_gcp_reader_access(gcp_cfg)
 
+    if cloud == "aws" or (cloud == "all" and config.is_aws_configured()):
+        try:
+            aws_cfg = config.AWSConfig.from_env()
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        aws_identity = main_mod._load_aws_collector().verify_aws_reader_access(aws_cfg)
+
     if args.json:
         if cloud == "azure" and az_identity is not None:
             print(az_identity.model_dump_json(indent=2))
         elif cloud == "gcp" and gcp_identity is not None:
             print(json.dumps(gcp_identity, indent=2))
+        elif cloud == "aws" and aws_identity is not None:
+            print(json.dumps(aws_identity, indent=2))
         else:
             print(
                 json.dumps(
                     {
                         "azure": az_identity.model_dump() if az_identity else None,
                         "gcp": gcp_identity,
+                        "aws": aws_identity,
                     },
                     indent=2,
                 )
@@ -216,7 +234,7 @@ def _cmd_verify_identity(args: argparse.Namespace) -> int:
             print(f"[GCP]   Auth Mode               : {gcp_identity.get('auth_mode', '')}")
             print(f"[GCP]   Reader SA               : {gcp_identity.get('reader_sa', '')}")
             print(f"[GCP]   WIF Audience            : {gcp_identity.get('wif_audience', '')}")
-            print(f"[GCP]   Assigned Roles          : {', '.join(gcp_identity.get('assigned_roles') or []) or 'none'}")
+            print(f"[GCP]   Assigned Roles          : {', '.join(str(r.get('role', r)) if isinstance(r, dict) else str(r) for r in (gcp_identity.get('assigned_roles') or [])) or 'none'}")
             print(f"[GCP]   Zero Write Verified     : {gcp_identity.get('zero_write_permissions_verified')}")
             print(f"[GCP]   User-Managed SA Keys    : {gcp_identity.get('user_managed_sa_keys_count')}")
             print(f"[GCP]   Least-Privilege Reader  : {gcp_identity.get('is_least_privilege_reader')}")
@@ -225,9 +243,25 @@ def _cmd_verify_identity(args: argparse.Namespace) -> int:
             if gcp_identity.get("note"):
                 print(f"[GCP]   Note                    : {gcp_identity['note']}")
 
+        if aws_identity is not None:
+            print(f"[AWS]   Account                 : {aws_identity.get('account_id', '')}")
+            print(f"[AWS]   Caller ARN              : {aws_identity.get('caller_arn', '')}")
+            print(f"[AWS]   Credential Type         : {aws_identity.get('credential_type', '')}")
+            print(f"[AWS]   Regions                 : {', '.join(aws_identity.get('regions') or [])}")
+            print(f"[AWS]   Zero Write Verified     : {aws_identity.get('zero_write_permissions_verified')}")
+            print(f"[AWS]   Privileged Policies     : {', '.join(aws_identity.get('privileged_policies') or []) or 'none'}")
+            for pe in aws_identity.get("permission_errors") or []:
+                print(f"[AWS]   Permission Error        : {pe.get('service')}: {pe.get('error_code')}")
+            print(f"[AWS]   Least-Privilege Reader  : {aws_identity.get('is_least_privilege_reader')}")
+            if aws_identity.get("warning"):
+                print(f"[AWS]   Warning                 : {aws_identity['warning']}")
+            if aws_identity.get("note"):
+                print(f"[AWS]   Note                    : {aws_identity['note']}")
+
     az_ok = az_identity.is_least_privilege_reader if az_identity is not None else True
     gcp_ok = bool(gcp_identity.get("is_least_privilege_reader")) if gcp_identity is not None else True
-    return 0 if (az_ok and gcp_ok) else 1
+    aws_ok = bool(aws_identity.get("is_least_privilege_reader")) if aws_identity is not None else True
+    return 0 if (az_ok and gcp_ok and aws_ok) else 1
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
@@ -241,9 +275,12 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         )
     except KeyError as exc:
         print(
-            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_* / GCP_*.",
+            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_* / GCP_* / AWS_*.",
             file=sys.stderr,
         )
+        return 1
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     payload_json = summary.model_dump_json(indent=2)
@@ -381,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--json", action="store_true", help="Print JSON output")
     p_verify.add_argument(
         "--cloud",
-        choices=["azure", "gcp", "all"],
+        choices=["azure", "gcp", "aws", "all"],
         default="azure",
         help="Cloud identity posture to verify (default: azure)",
     )
@@ -392,11 +429,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_scan.add_argument(
         "--cloud",
-        choices=["azure", "gcp", "all"],
+        choices=["azure", "gcp", "aws", "all"],
         default=None,
-        help="Target cloud(s) to scan (default: all if GCP_PROJECT_IDS is set, else azure)",
+        help="Target cloud(s) to scan (default: all if GCP_PROJECT_IDS or AWS_REGIONS/AWS_ROLE_ARN is set, else azure)",
     )
     p_scan.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_scan.add_argument(
+        "--demo-aws",
+        action="store_true",
+        help="Include the synthetic AWS discovery replay in demo mode",
+    )
     p_scan.add_argument(
         "--demo",
         action="store_true",
@@ -425,6 +467,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     p_serve.add_argument("--env-file", default=None, help="Optional .env file path")
     p_serve.add_argument(
+        "--demo-aws",
+        action="store_true",
+        help="Include the synthetic AWS discovery replay in demo mode",
+    )
+    p_serve.add_argument(
         "--demo",
         action="store_true",
         help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
@@ -451,6 +498,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
     )
     p_export.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_export.add_argument(
+        "--demo-aws",
+        action="store_true",
+        help="Include the synthetic AWS discovery replay in demo mode",
+    )
     p_export.add_argument("--output", default=None, help="Optional path to save exported JSON")
 
     p_caps = subparsers.add_parser(
@@ -463,6 +515,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
     )
     p_caps.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_caps.add_argument(
+        "--demo-aws",
+        action="store_true",
+        help="Include the synthetic AWS discovery replay in demo mode",
+    )
     p_caps.add_argument("--json", action="store_true", help="Print JSON output")
 
     return parser

@@ -339,3 +339,100 @@ def test_multicloud_api_and_cli_endpoints(tmp_path, monkeypatch, sample_config, 
     assert rc_id == 0
     cfg_check = connector_config.GCPConfig.from_env()
     assert cfg_check.project_ids == ("arctic-welder-517806-b8",)
+
+
+# ---------------------------------------------------------------------------------------------
+# AWS integration. Inputs are MOCKED / SYNTHETIC (connector/demo_data/aws_demo_scan.json), never a live account.
+# ---------------------------------------------------------------------------------------------
+from analyzer.correlator import correlate_aws_inventory  # noqa: E402
+from demo_replay import AWS_DEMO_FILE  # noqa: E402
+
+
+def _aws_data() -> dict:
+    return json.loads(AWS_DEMO_FILE.read_text(encoding="utf-8"))
+
+
+def _aws_summary(sample_config, sample_identity):
+    data = _aws_data()
+    return build_posture_summary(
+        sample_config, sample_identity, correlate_aws_inventory(data), aws_data=data, aws_identity=data["auth"],
+    )
+
+
+def test_aws_correlation_classification_and_unknown_handling(sample_config, sample_identity):
+    data = _aws_data()
+    wls = {w.name: w for w in correlate_aws_inventory(data)}
+    assert all(w.cloud == "aws" for w in wls.values())
+    assert wls["claims-triage-agent"].is_agent and wls["claims-triage-agent"].workload_kind == "SINGLE_AGENT"
+    assert wls["fraud-llm-endpoint"].workload_kind == "NATIVE_MODEL_SERVICE"
+    assert wls["proxy-llm-fn"].workload_kind == "STEALTH_SHADOW_LLM"  # network-only evidence, no app/audit telemetry
+    assert "etl-nightly" not in wls  # non_ai is not emitted as an AI workload
+
+
+def test_aws_rules_a1_to_a14_and_honest_unknowns(sample_config, sample_identity):
+    summary = _aws_summary(sample_config, sample_identity)
+    fired = {f.rule_id.split("-")[0] for w in summary.workloads for f in w.findings if not f.passed}
+    assert {"A1", "A2", "A3", "A4", "A5", "A6", "A9", "A10", "A11", "A12", "A13", "A14"} <= fired
+    proxy = next(w for w in summary.workloads if w.name == "proxy-llm-fn")
+    assert any(f.rule_id.startswith("A14") for f in proxy.findings), "incomplete telemetry must never yield a clean PASS"
+    # Every AWS finding is advisory only and carries framework mappings
+    for w in summary.workloads:
+        for f in w.findings:
+            if f.rule_id.startswith("A") and not f.passed:
+                assert f.advisory_only and f.remediation_cli and (f.owasp_llm or f.owasp_agentic)
+    assert summary.clouds_scanned == ["aws"] and summary.aws_posture.enabled
+    assert summary.aws_posture.classification_counts.get("non_ai") == 1
+
+
+def test_aws_secret_values_never_in_posture(sample_config, sample_identity):
+    blob = _aws_summary(sample_config, sample_identity).model_dump_json()
+    assert "SUPERSECRET" not in blob and "AKIA" not in blob
+
+
+def test_aws_normalizes_to_common_asset_record(sample_config, sample_identity):
+    summary = _aws_summary(sample_config, sample_identity)
+    records = normalize_posture(summary)
+    assert records and all(r.cloud == "aws" and r.platform == "aws" for r in records)
+    agent = next(r for r in records if r.name == "claims-triage-agent")
+    assert agent.asset_id.startswith("aws:") and agent.tenant_ref == "123456789012"
+    assert agent.prompts_ref == "sha256:9f2c1a77d0be4e31"  # hash only; raw prompt text never stored
+    assert agent.invocation_logging["bedrock_invocation_logging_enabled"] is False
+    hr = next(r for r in records if r.name == "hr-helper-agent")
+    assert any(g.get("type") == "bedrock_guardrail" for g in hr.guardrails_attached)
+    caps = build_capabilities_report(summary)
+    assert "aws" in caps.clouds_supported and caps.aws_surfaces_covered
+
+
+def test_aws_api_routes_and_cli(tmp_path, monkeypatch, sample_config, sample_identity):
+    data = _aws_data()
+    monkeypatch.setenv("AWS_REGIONS", "us-east-1")
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    monkeypatch.setattr(connector_main.ConnectorConfig, "from_env", classmethod(lambda cls: sample_config))
+    fake_aws = SimpleNamespace(discover_aws=lambda _cfg: data, verify_aws_reader_access=lambda _cfg: data["auth"])
+    monkeypatch.setattr(connector_main, "_load_aws_collector", lambda: fake_aws)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    connector_main.app.state.history_store = ScanHistoryStore(db_path=tmp_path / "aws_hist.sqlite3")
+    try:
+        with TestClient(connector_main.app) as client:
+            ident = client.get("/api/identity?cloud=aws")
+            assert ident.status_code == 200 and ident.json()["account_id"] == "123456789012"
+            scan = client.post("/api/scan?cloud=aws")
+            assert scan.status_code == 200
+            body = scan.json()
+            assert body["clouds_scanned"] == ["aws"] and body["aws_posture"]["bedrock"]["agents_count"] == 2
+            assert client.get("/api/aws-surface").json()["aws_posture"]["enabled"] is True
+            assert client.get("/api/posture?cloud=aws").status_code == 200
+    finally:
+        connector_main.app.state.history_store = None
+    assert cli.main(["verify-identity", "--cloud", "aws", "--json"]) == 0
+
+
+def test_aws_config_requires_external_id_with_role(monkeypatch):
+    import pytest
+
+    monkeypatch.setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/Reader")
+    with pytest.raises(ValueError, match="ExternalId"):
+        connector_config.AWSConfig.from_env()  # confused-deputy protection: fail closed
+    monkeypatch.setenv("AWS_EXTERNAL_ID", "ext-1")
+    assert connector_config.AWSConfig.from_env().external_id == "ext-1"
+    assert connector_config.is_aws_configured()

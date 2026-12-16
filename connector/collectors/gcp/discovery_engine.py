@@ -23,6 +23,24 @@ from collectors.gcp.auth import (
 
 DEFAULT_DISCOVERY_LOCATIONS: tuple[str, ...] = ("global", "us", "eu")
 
+# ObservabilityConfig fields we read. UNVERIFIED against a live Discovery Engine app (written from API docs).
+# Privacy invariant: ONLY these booleans are ever copied; any other key (e.g. logged prompt/response content) is dropped.
+_OBS_BOOL_FIELDS: tuple[str, ...] = ("observabilityEnabled", "sensitiveLoggingEnabled")
+
+
+def privacy_safe_observability(raw: Any) -> dict[str, Any]:
+    """Whitelist-extract ObservabilityConfig booleans. `privacy_review_required` is True when prompt/response (sensitive) logging is on."""
+    cfg = as_dict(raw)
+    present = {k for k in _OBS_BOOL_FIELDS if isinstance(cfg.get(k), bool)}
+    enabled = cfg.get("observabilityEnabled") is True
+    sensitive = cfg.get("sensitiveLoggingEnabled") is True
+    return {
+        "configured": bool(present),
+        "observability_enabled": enabled,
+        "sensitive_logging_enabled": sensitive,
+        "privacy_review_required": sensitive,
+    }
+
 
 def _de_list(
     url: str,
@@ -70,6 +88,7 @@ def collect_discovery_engine(
     observability_on = bool(
         (data_access_logging_enabled or {}).get("discoveryengine.googleapis.com", False)
     )
+    observability: list[dict[str, Any]] = []
 
     for pid in project_ids:
         for loc in locations:
@@ -121,6 +140,8 @@ def collect_discovery_engine(
                 obs_cfg = as_dict(eng.get("observabilityConfig"))
                 if obs_cfg.get("observabilityEnabled") is True:
                     observability_on = True
+                eng_obs = privacy_safe_observability(obs_cfg)
+                observability.append({"resource": eng_full_name, "kind": "engine", "name": str(eng.get("displayName") or eng_id), "project_id": pid, "location": loc, **eng_obs})
 
                 engines.append(
                     {
@@ -133,6 +154,7 @@ def collect_discovery_engine(
                         "industry_vertical": str(eng.get("industryVertical") or ""),
                         "data_store_ids": eng.get("dataStoreIds") or [],
                         "observability_enabled": bool(obs_cfg.get("observabilityEnabled", False)),
+                        "observability": eng_obs,
                         "create_time": str(eng.get("createTime") or ""),
                     }
                 )
@@ -159,6 +181,8 @@ def collect_discovery_engine(
                     asst_obs = as_dict(asst.get("observabilityConfig"))
                     if asst_obs.get("observabilityEnabled") is True:
                         observability_on = True
+                    asst_obs_safe = privacy_safe_observability(asst_obs)
+                    observability.append({"resource": asst_name, "kind": "assistant", "name": str(asst.get("displayName") or asst_id), "project_id": pid, "location": loc, **asst_obs_safe})
                     assistants.append(
                         {
                             "id": asst_name,
@@ -169,6 +193,7 @@ def collect_discovery_engine(
                             "location": loc,
                             "enabled_tools": asst.get("enabledTools") or {},
                             "observability_enabled": bool(asst_obs.get("observabilityEnabled", False)),
+                            "observability": asst_obs_safe,
                         }
                     )
 
@@ -205,5 +230,7 @@ def collect_discovery_engine(
         "agents": agents,
         "data_stores": data_stores,
         "usage_audit_logging_enabled": observability_on,
+        "observability": observability,
+        "privacy_review_resources": sorted({o["name"] for o in observability if o["privacy_review_required"]}),
         "collector_errors": collector_errors,
     }

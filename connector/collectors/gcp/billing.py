@@ -1,9 +1,10 @@
 """
-GCP Billing Info & Optional BigQuery Export Cost Collector
+GCP Billing Info, Budgets & Optional BigQuery Export Cost Collector
 (`connector/collectors/gcp/billing.py`).
 
 Uses strictly read-only endpoints:
 - `cloudbilling.googleapis.com/v1/projects/{project_id}/billingInfo` (masks billingAccountName)
+- `billingbudgets.googleapis.com/v1/{billingAccount}/budgets` (presence/count only; 403 -> partial)
 - Optional BigQuery billing export query (`GCP_BILLING_BQ_TABLE`) via
   `bigquery.googleapis.com/v2/projects/{bq_project}/queries` for 30-day service
   and resource spend attribution.
@@ -21,6 +22,7 @@ from collectors.gcp.auth import (
     as_list,
     cfg_get,
     gcp_get_json,
+    gcp_get_paginated,
     gcp_post_json,
     parse_project_ids,
     record_collector_error,
@@ -99,12 +101,10 @@ def _query_bq_billing_export(
         "LIMIT 200"
     )
     url = f"https://bigquery.googleapis.com/v2/projects/{bq_project}/queries"
+    body = {"query": sql, "useLegacySql": False, "maxResults": 200}
+
     try:
-        resp = gcp_post_json(
-            url,
-            token,
-            body={"query": sql, "useLegacySql": False, "timeoutMs": 15000},
-        )
+        resp = gcp_post_json(url, token, body=body)
     except GcpRestError as exc:
         if exc.status_code in (403, 404):
             return {
@@ -114,7 +114,7 @@ def _query_bq_billing_export(
                 "by_service": [],
                 "by_resource": {},
             }
-        record_collector_error(collector_errors, "gcp.billing.bq_export", clean_table, exc)
+        record_collector_error(collector_errors, "gcp.billing.bq_export", bq_project, exc)
         return {
             "bq_export_status": "error",
             "currency": "USD",
@@ -123,7 +123,7 @@ def _query_bq_billing_export(
             "by_resource": {},
         }
     except Exception as exc:
-        record_collector_error(collector_errors, "gcp.billing.bq_export", clean_table, exc)
+        record_collector_error(collector_errors, "gcp.billing.bq_export", bq_project, exc)
         return {
             "bq_export_status": "error",
             "currency": "USD",
@@ -136,20 +136,19 @@ def _query_bq_billing_export(
     service_totals: dict[str, dict[str, Any]] = {}
     by_resource: dict[str, dict[str, Any]] = {}
     total_cost = 0.0
-    detected_currency = ""
+    detected_currency = "USD"
 
     for row in rows:
-        service = str(row.get("service_description") or "Unknown").strip()
-        rid_low = str(row.get("resource_id") or "").strip().lower()
-        cur = str(row.get("currency") or "USD").strip() or "USD"
-        if not detected_currency and cur:
-            detected_currency = cur
+        service = row.get("service_description") or "Unknown"
+        rid_low = (row.get("resource_id") or "").strip().lower()
+        cur = (row.get("currency") or "USD").strip() or "USD"
+        detected_currency = cur
         try:
             cost_val = float(row.get("cost_30d") or 0.0)
         except ValueError:
             cost_val = 0.0
-
         total_cost += cost_val
+
         svc_entry = service_totals.setdefault(
             service,
             {"service": service, "cost_30d": 0.0, "currency": cur},
@@ -181,8 +180,8 @@ def _query_bq_billing_export(
     }
 
 
-def collect_gcp_billing(cfg: Any, token: str) -> dict[str, Any]:
-    """Collect read-only GCP project billingInfo and optional BigQuery 30d billing export."""
+def _collect_gcp_billing_impl(cfg: Any, token: str) -> dict[str, Any]:
+    """Collect read-only GCP billingInfo, billing budgets, and optional BigQuery 30d export."""
     project_ids = parse_project_ids(cfg)
     bq_table = str(
         cfg_get(cfg, "billing_bq_table", "") or os.getenv("GCP_BILLING_BQ_TABLE", "")
@@ -194,35 +193,54 @@ def collect_gcp_billing(cfg: Any, token: str) -> dict[str, Any]:
     any_denied = False
 
     for pid in project_ids:
+        entry: dict[str, Any] = {
+            "project_id": pid,
+            "billing_enabled": None,
+            "billing_account": "",
+            "billing_account_ref": "",
+            "budgets_count": None,
+            "status": "not_accessible",
+            "note": "",
+        }
         url = f"https://cloudbilling.googleapis.com/v1/projects/{pid}/billingInfo"
         try:
-            info = gcp_get_json(url, token)
+            info = gcp_get_json(url, token, quota_project_id=pid)
             any_billing_info = True
-            projects.append(
-                {
-                    "project_id": pid,
-                    "billing_enabled": bool(info.get("billingEnabled", False)),
-                    "billing_account_ref": _mask_billing_account(
-                        str(info.get("billingAccountName") or "")
-                    ),
-                    "status": "available",
-                }
-            )
+            acct = str(info.get("billingAccountName") or "")
+            masked_ref = _mask_billing_account(acct)
+            entry["billing_enabled"] = bool(info.get("billingEnabled", False))
+            entry["billing_account_ref"] = masked_ref
+            entry["billing_account"] = masked_ref.split("/", 1)[-1] if masked_ref else ""
+            entry["status"] = "partial"
+
+            if entry["billing_enabled"] and acct:
+                try:
+                    budgets = gcp_get_paginated(
+                        f"https://billingbudgets.googleapis.com/v1/{acct}/budgets",
+                        token,
+                        list_key="budgets",
+                        quota_project_id=pid,
+                    )
+                    entry["budgets_count"] = len(budgets)
+                    entry["status"] = "available"
+                except (GcpRestError, Exception) as exc:
+                    record_collector_error(collector_errors, "gcp.billing.budgets", masked_ref or acct, exc)
+                    entry["note"] = (
+                        "Billing is attached but budgets could not be listed "
+                        "(needs billing.budgets.list on the billing account)."
+                    )
+            elif not entry["billing_enabled"]:
+                entry["status"] = "available"
+                entry["note"] = "Billing is not enabled on this project."
         except GcpRestError as exc:
             if exc.status_code in (403, 404):
                 any_denied = True
-                projects.append(
-                    {
-                        "project_id": pid,
-                        "billing_enabled": None,
-                        "billing_account_ref": "",
-                        "status": "rbac_or_api_required",
-                    }
-                )
-                continue
-            record_collector_error(collector_errors, "gcp.billing.info", f"projects/{pid}", exc)
+            record_collector_error(collector_errors, "gcp.billing.billingInfo", f"projects/{pid}", exc)
+            entry["note"] = "Billing info is not accessible with the current IAM permissions."
         except Exception as exc:
-            record_collector_error(collector_errors, "gcp.billing.info", f"projects/{pid}", exc)
+            record_collector_error(collector_errors, "gcp.billing.billingInfo", f"projects/{pid}", exc)
+            entry["note"] = "Billing info is not accessible with the current IAM permissions."
+        projects.append(entry)
 
     bq_data = _query_bq_billing_export(bq_table, token, collector_errors)
     bq_status = bq_data["bq_export_status"]
@@ -241,9 +259,7 @@ def collect_gcp_billing(cfg: Any, token: str) -> dict[str, Any]:
                 "Set GCP_BILLING_BQ_TABLE for 30-day BigQuery service/resource cost attribution."
             )
         else:
-            note = (
-                f"Project billingInfo collected; BigQuery billing export status: {bq_status}."
-            )
+            note = f"Project billingInfo collected; BigQuery billing export status: {bq_status}."
     elif any_denied:
         overall_status = "rbac_or_api_required"
         note = "Cloud Billing API disabled or missing roles/billing.viewer."
@@ -262,3 +278,30 @@ def collect_gcp_billing(cfg: Any, token: str) -> dict[str, Any]:
         "note": note,
         "collector_errors": collector_errors,
     }
+
+
+def collect_gcp_billing(cfg: Any, token: str) -> dict[str, Any]:
+    """Collect read-only GCP billing posture, budgets, and optional BigQuery export."""
+    return _collect_gcp_billing_impl(cfg, token)
+
+
+def collect_billing(cfg: Any, token: str) -> dict[str, Any]:
+    """Alias delegating to unified GCP billing & budget posture collector."""
+    return _collect_gcp_billing_impl(cfg, token)
+
+
+def billing_findings(billing: dict[str, Any]) -> list[dict[str, str]]:
+    """R18: only VERIFIED absence is a finding (billing attached + budgets listed + zero)."""
+    out: list[dict[str, str]] = []
+    for p in billing.get("projects") or []:
+        if p.get("billing_enabled") and p.get("budgets_count") == 0:
+            acct_label = p.get("billing_account_ref") or p.get("billing_account") or "attached-account"
+            out.append(
+                {
+                    "rule": "R18-NO-BILLING-BUDGET",
+                    "severity": "LOW",
+                    "project_id": p["project_id"],
+                    "evidence": f"Billing account {acct_label} has no budget; runaway AI spend would not alert.",
+                }
+            )
+    return out

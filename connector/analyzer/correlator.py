@@ -18,6 +18,7 @@ from registry import (
     COGNITIVE_SERVICE_KIND_MAP,
     DEFAULT_EXTERNAL_SHADOW_MODEL,
     DEFAULT_SCANNER_APP_NAME,
+    AWS_PRIVILEGED_MANAGED_POLICIES,
     OWNER_TAG_KEYS,
     REPO_TAG_KEYS,
     get_external_ai_domains,
@@ -1078,6 +1079,7 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
             if svc.get("has_cloud_trace_env"):
                 matched_fn["has_cloud_trace_env"] = True
             for list_key in (
+                "vpc_subnetworks",
                 "env_var_names",
                 "secret_ref_env_names",
                 "inline_secret_env_names",
@@ -1092,6 +1094,19 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
 
         deduped_run_services.append(svc)
 
+    from collectors.gcp.classification import classify_gcp_serverless
+    from collectors.gcp.flow_attribution import attribute_flows
+
+    _net = gcp_data.get("network") or {}
+    _flow_attr = attribute_flows(
+        list(_net.get("vpc_flow_events") or []),
+        list(_net.get("flow_logs_enabled_subnets") or []),
+        [*deduped_run_services, *raw_functions],
+    )
+    _sa_ai_roles: dict[str, list[str]] = gcp_data.get("sa_ai_roles") or {}
+    _audit_events = list(logs.get("audit_events") or [])
+    _logs_partial = [f"logs_miner:{e.get('collector')}" for e in (logs.get("collector_errors") or []) if isinstance(e, dict)]
+
     for svc, rtype, svc_cat in [
         *[(s, "run.googleapis.com/Service", "cloud_run") for s in deduped_run_services],
         *[(f, "cloudfunctions.googleapis.com/Function", "cloud_function") for f in raw_functions],
@@ -1102,11 +1117,22 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
         pid = str(svc.get("project_id") or default_pid)
         traces = [t for raw_t in _match_key(name, traces_raw) if (t := _coerce_trace(raw_t)) is not None]
         flows = [f for raw_f in _match_key(name, egress_raw) if (f := _coerce_flow(raw_f)) is not None]
+        attributed_flows = [
+            f for raw_f in _flow_attr["attributed_by_workload"].get(name, []) if (f := _coerce_flow({**raw_f, "source_table": raw_f.get("source_table") or "compute.googleapis.com/vpc_flows"})) is not None
+        ]
+        flows = [*flows, *attributed_flows]
         console_hits = _match_key(name, console_map)
         ai_hints = list(svc.get("ai_env_hints") or [])
         labels_dict, missing_tags, is_untagged = evaluate_tag_hygiene(svc.get("labels"), has_explicit_tags_field=True)
 
-        if not (traces or flows or console_hits or ai_hints or svc.get("has_ai_package_hint") or "agent" in labels_dict or "workload" in labels_dict):
+        _cls, _evidence = classify_gcp_serverless(
+            svc, workload_id=name, traces=traces, flows=flows, console_hits=console_hits, sa_ai_roles=_sa_ai_roles,
+            audit_events=_audit_events, data_access_map=data_access_map, logs_partial=_logs_partial,
+            attributed_flow_count=len([f for f in attributed_flows if f.is_external_ai]),
+        )
+        _strong_or_cap = any(e.signal_type in ("iam_ai_permissions", "gcp_audit_model_invoke", "gcp_audit_agent_query") for e in _evidence)
+
+        if not (traces or flows or console_hits or ai_hints or svc.get("has_ai_package_hint") or "agent" in labels_dict or "workload" in labels_dict or _strong_or_cap):
             continue
 
         models_set: set[str] = set()
@@ -1149,6 +1175,7 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
         if any(f.is_uninstrumented_shadow for f in flows):
             trace_ok = False
 
+        is_agent = is_agent or _cls.is_agentic
         if is_multi:
             wkind = "MULTI_AGENT_SYSTEM"
         elif is_agent:
@@ -1210,6 +1237,10 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
                     "console_ai_hits": console_hits[:10],
                     "network_flows": [f.model_dump() for f in flows[:10]],
                     "data_access_logging_enabled": data_access_map,
+                    "metrics": ((gcp_data.get("metrics") or {}).get("by_workload") or {}).get(name),
+                    "classification": _cls.model_dump(),
+                    "evidence": [{"signal": e.signal_type, "strength": e.strength.value, "source": e.source.value, "summary": e.summary} for e in _evidence],
+                    "flow_attribution": {"attributed": len(attributed_flows), "mapping_confidence": attributed_flows[0].mapping_confidence if attributed_flows else None},
                 },
             )
         )
@@ -1293,4 +1324,215 @@ def correlate_gcp_inventory(gcp_data: dict[str, Any]) -> list[DiscoveredWorkload
                 w.cost_source = str(centry.get("source") or "gcp_billing_bq_export")
         unique_workloads.append(w)
 
+    # IaC cross-check (R02): attach the managed/unmanaged/unverified status of each live resource (by resource id).
+    iac_status = (gcp_data.get("iac") or {}).get("status_by_resource") or {}
+    for w in unique_workloads:
+        res = w.raw_evidence.get("gcp_resource") if isinstance(w.raw_evidence, dict) else None
+        status = iac_status.get(str((res or {}).get("id") or ""))
+        if status:
+            w.raw_evidence["iac_status"] = status
+            if status == "unmanaged":
+                w.is_shadow_ai = True
+
     return unique_workloads
+
+
+_AWS_RESOURCE_TYPES: dict[tuple[str, str], str] = {
+    ("lambda", "function"): "AWS::Lambda::Function",
+    ("ec2", "instance"): "AWS::EC2::Instance",
+    ("ecs", "service"): "AWS::ECS::Service",
+    ("eks", "cluster"): "AWS::EKS::Cluster",
+    ("sagemaker", "endpoint"): "AWS::SageMaker::Endpoint",
+    ("sagemaker", "notebook_instance"): "AWS::SageMaker::NotebookInstance",
+    ("sagemaker", "training_job"): "AWS::SageMaker::TrainingJob",
+    ("sagemaker", "processing_job"): "AWS::SageMaker::ProcessingJob",
+    ("bedrock", "agent"): "AWS::Bedrock::Agent",
+    ("bedrock", "provisioned_throughput"): "AWS::Bedrock::ProvisionedModelThroughput",
+    ("agentcore", "runtime"): "AWS::BedrockAgentCore::Runtime",
+    ("agentcore", "gateway"): "AWS::BedrockAgentCore::Gateway",
+    ("managed_ai", "service"): "AWS::ManagedAI::Resource",
+    ("qbusiness", "application"): "AWS::QBusiness::Application",
+}
+_AWS_NATIVE = {("sagemaker", "endpoint"), ("sagemaker", "notebook_instance"), ("sagemaker", "training_job"),
+               ("sagemaker", "processing_job"), ("bedrock", "provisioned_throughput"),
+               ("managed_ai", "service"), ("qbusiness", "application")}
+
+
+def correlate_aws_inventory(aws_data: dict[str, Any]) -> list[DiscoveredWorkload]:
+    """Merge AWS Stage 1 + 2 + 3 + classification into `DiscoveredWorkload(cloud="aws")`.
+
+    Only workloads classified as confirmed/suspected AI application/agent are emitted.
+    `unknown` (incomplete telemetry) and `non_ai` workloads are surfaced via the AWS posture instead.
+    """
+    if not aws_data:
+        return []
+    inv = aws_data.get("inventory") or {}
+    classified: dict[str, Any] = aws_data.get("classified") or {}
+    evidence_by_wl: dict[str, list[dict[str, Any]]] = aws_data.get("evidence_by_workload") or {}
+    coverage: dict[str, Any] = aws_data.get("coverage") or {}
+    logs = aws_data.get("logs") or {}
+    net = aws_data.get("network") or {}
+    metrics_by_wl = (aws_data.get("metrics") or {}).get("by_workload") or {}
+    iac_status_by_wl = (aws_data.get("iac") or {}).get("status_by_workload") or {}
+    account_id = str(aws_data.get("account_id") or "")
+    role_policies: dict[str, list[str]] = inv.get("role_policies") or {}
+    invocation_logging = (inv.get("bedrock") or {}).get("invocation_logging") or {}
+    s3_by_name = {b.get("name"): b for b in inv.get("s3") or []}
+    kb_buckets: dict[str, list[str]] = {k.get("id"): list(k.get("bucket_names") or []) for k in (inv.get("bedrock") or {}).get("knowledge_bases") or []}
+    assets_by_wl: dict[str, list[dict[str, Any]]] = {}
+    for a in net.get("assets") or []:
+        if a.get("workload_id"):
+            assets_by_wl.setdefault(a["workload_id"], []).append(a)
+
+    workloads: list[DiscoveredWorkload] = []
+    seen: set[str] = set()
+    for c in aws_data.get("candidates") or []:
+        cls = classified.get(c["workload_id"]) or {}
+        raw_label = cls.get("classification") or "unknown"
+        label = str(getattr(raw_label, "value", raw_label))
+        if label in ("unknown", "non_ai"):
+            continue
+        svc, rtype, res, region = c["service"], c["resource_type"], c.get("resource") or {}, c["region"]
+        acct_id = str(c.get("account_id") or account_id)
+        traces = [t for raw_t in (logs.get("traces_by_workload") or {}).get(c["workload_id"], []) if (t := _coerce_trace(raw_t)) is not None]
+        flows = [f for raw_f in (net.get("egress_by_workload") or {}).get(c["workload_id"], []) if (f := _coerce_flow(raw_f)) is not None]
+        evidence = evidence_by_wl.get(c["workload_id"], [])
+        cov = coverage.get(c["workload_id"]) or {}
+
+        models: set[str] = set()
+        providers: set[str] = set()
+        tools: set[str] = set()
+        agents: set[str] = set()
+        tin = tout = 0
+        for tr in traces:
+            for sp in tr.spans:
+                if sp.model:
+                    models.add(sp.model)
+                if sp.provider:
+                    providers.add(sp.provider)
+                if sp.tool_name:
+                    tools.add(sp.tool_name)
+                if sp.operation == "invoke_agent" and sp.agent_name:
+                    agents.add(sp.agent_name)
+                tin += sp.tokens_in
+                tout += sp.tokens_out
+        if res.get("foundation_model"):
+            models.add(str(res["foundation_model"]))
+        models.update(str(m) for m in res.get("models") or [] if m)
+        tools.update(str(g.get("name")) for g in res.get("action_groups") or [] if g.get("name"))
+        tools.update(str(e["details"]["tool_name"]) for e in evidence if (e.get("details") or {}).get("tool_name"))
+        for e in evidence:
+            sig = str(e.get("signal_type") or "")
+            if "bedrock" in sig:
+                providers.add("aws.bedrock")
+            elif "sagemaker" in sig:
+                providers.add("aws.sagemaker")
+            elif sig == "ai_provider_sdk_log":
+                providers.add(str((e.get("details") or {}).get("matched_indicator") or "external").lower() + ".external")
+        if svc == "bedrock":
+            providers.add("aws.bedrock")
+        if svc == "sagemaker":
+            providers.add("aws.sagemaker")
+        if not providers:
+            providers.add("aws")
+
+        behaviours = set(cls.get("behaviours") or [])
+        is_agent = label.endswith("_agent")
+        sub_agents = sorted(agents)
+        is_multi = is_agent and (len(sub_agents) >= 2 or "DELEGATION_BETWEEN_AGENTS" in behaviours)
+        native = (svc, rtype) in _AWS_NATIVE or (svc == "bedrock" and rtype == "agent")
+        egress_hosts = sorted({f.tls_sni for f in flows if f.tls_sni})
+        app_seen = bool(cov.get("application_telemetry_inspected")) and any(
+            e.get("source") in ("application_telemetry", "aws_audit") for e in evidence
+        )
+        shadow_net = any(f.is_uninstrumented_shadow for f in flows)
+        tags_dict, missing_tags, untagged = evaluate_tag_hygiene(c.get("tags") or {}, has_explicit_tags_field=True)
+        iac_status = iac_status_by_wl.get(c["workload_id"])
+
+        if is_multi:
+            kind = "MULTI_AGENT_SYSTEM"
+        elif is_agent:
+            kind = "SINGLE_AGENT"
+        elif shadow_net and not app_seen and not native:
+            kind = "STEALTH_SHADOW_LLM"
+        elif native and not is_agent:
+            kind = "NATIVE_MODEL_SERVICE"
+        else:
+            kind = "NON_AGENT_LLM_APP"
+
+        region_log = invocation_logging.get(f"{acct_id}/{region}") or invocation_logging.get(region) or {}
+        bedrock_log = region_log.get("enabled")
+        if svc == "bedrock":
+            logging_on: bool | None = bedrock_log
+        elif svc == "sagemaker" and rtype == "endpoint":
+            logging_on = bool(res.get("data_capture_enabled")) or bool(cov.get("application_telemetry_inspected"))
+        else:
+            logging_on = bool(cov.get("application_telemetry_inspected"))
+        observes_bedrock = svc == "bedrock" or "aws.bedrock" in providers
+
+        roles: list[RoleAssignmentInfo] = []
+        for pol in role_policies.get(c.get("role_arn") or "", []):
+            roles.append(RoleAssignmentInfo(role_name=pol, role_guid=pol, scope=c.get("role_arn") or account_id,
+                                            is_privileged=pol in AWS_PRIVILEGED_MANAGED_POLICIES))
+
+        wid = f"aws-{svc}-{c['name']}"
+        if wid in seen:
+            wid = c["workload_id"]
+        seen.add(wid)
+
+        kb_ids = [str(k.get("id")) for k in res.get("knowledge_bases") or []]
+        kb_bucket_info = []
+        for kid in kb_ids:
+            for bname in kb_buckets.get(kid, []):
+                b = s3_by_name.get(bname) or {}
+                kb_bucket_info.append({"bucket": bname, "encrypted": (b.get("encryption") or {}).get("enabled")})
+
+        sources = ["AWS Control Plane"]
+        if cov.get("application_telemetry_inspected"):
+            sources.append("CloudWatch Logs")
+        if cov.get("aws_audit_inspected"):
+            sources.append("CloudTrail")
+        if flows:
+            sources.append("VPC Flow / Route 53 Logs")
+
+        incomplete = not (cov.get("resource_config_inspected") and cov.get("application_telemetry_inspected")
+                          and cov.get("aws_audit_inspected") and not cov.get("partial_failures"))
+        workloads.append(
+            DiscoveredWorkload(
+                id=wid, name=str(c["name"]), resource_id=str(c.get("arn") or c["resource_id"]),
+                resource_type=_AWS_RESOURCE_TYPES.get((svc, rtype), f"AWS::{svc}::{rtype}"),
+                location=region, workload_kind=kind, cloud="aws", is_agent=is_agent, is_multi_agent=is_multi,
+                is_native_azure_ai=False, is_shadow_ai=(kind == "STEALTH_SHADOW_LLM") or untagged or iac_status == "unmanaged",
+                discovery_sources=sources, models=sorted(models), providers=sorted(providers),
+                tools_observed=sorted(tools), sub_agents=sub_agents, managed_identity_roles=roles,
+                app_insights_enabled=bool(logging_on) and not shadow_net,
+                diagnostic_settings_enabled=logging_on if native else None,
+                network_egress_hosts=egress_hosts, tokens_in_24h=tin, tokens_out_24h=tout,
+                call_count_24h=sum(1 for e in evidence if str(e.get("signal_type", "")).endswith(("_invocation_log", "_invoke"))),
+                traces=traces, network_flows=flows, service_kind=f"{svc}:{rtype}", service_category=f"aws_{svc}",
+                tags=tags_dict, missing_governance_tags=missing_tags, is_tag_shadow=untagged,
+                raw_evidence={
+                    "project_id": acct_id, "account_id": acct_id, "aws_resource": res,
+                    "classification": cls, "evidence_count": len(evidence),
+                    "evidence_signals": sorted({str(e.get("signal_type")) for e in evidence}),
+                    "telemetry_incomplete": incomplete, "telemetry_coverage": cov,
+                    "bedrock_invocation_logging_enabled": bedrock_log if observes_bedrock else None,
+                    "observes_bedrock": observes_bedrock,
+                    "console_ai_hits": (logs.get("console_ai_hits") or {}).get(c["workload_id"], [])[:10],
+                    "network_flows": [f.model_dump() for f in flows[:10]],
+                    "enis": assets_by_wl.get(c["workload_id"], []),
+                    "metrics": metrics_by_wl.get(c["workload_id"], [])[:20], "iac_status": iac_status,
+                    "kb_buckets": kb_bucket_info, "role_policies": role_policies.get(c.get("role_arn") or "", []),
+                    "network_visibility": net.get("visibility_status"),
+                    "cloudtrail_state": ((net.get("component_states") or {}).get("cloudtrail") or {}).get("state", "unavailable"),
+                    "flow_logs_state": ((net.get("component_states") or {}).get("vpc_flow_logs") or {}).get("state", "unavailable"),
+                    "shared_eni_ids": [
+                        a.get("eni_id") for a in net.get("assets") or []
+                        if a.get("uncertain") and str(a.get("uncertainty_reason") or "").startswith("Shared Lambda")
+                        and svc == "lambda" and a.get("vpc_id") and a.get("vpc_id") == c.get("vpc_id")
+                    ],
+                    "anomalies": [a for a in net.get("anomalies") or [] if a.get("workload_id") == c["workload_id"]],
+                },
+            )
+        )
+    return workloads

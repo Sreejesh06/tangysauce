@@ -565,13 +565,13 @@ export default function RegistryPassportsView({
       const cloud = String(
         asset?.cloud ||
           asset?.platform ||
-          (String(asset?.asset_id || '').startsWith('gcp:') ? 'gcp' : 'azure')
+          (String(asset?.asset_id || '').startsWith('gcp:') ? 'gcp' : String(asset?.asset_id || '').startsWith('aws:') ? 'aws' : 'azure')
       ).toLowerCase()
 
       return {
         workloadId,
         name: passport?.name || reg?.name || asset?.name || workloadId,
-        cloud: cloud === 'gcp' ? 'gcp' : 'azure',
+        cloud: cloud === 'gcp' ? 'gcp' : cloud === 'aws' ? 'aws' : 'azure',
         asset,
         passport,
         registry: reg,
@@ -1028,6 +1028,7 @@ export default function RegistryPassportsView({
                 { key: 'all', label: 'All Clouds' },
                 { key: 'azure', label: 'Azure' },
                 { key: 'gcp', label: 'GCP' },
+                { key: 'aws', label: 'AWS' },
               ].map((c) => {
                 const active = cloudFilter === c.key
                 return (
@@ -1123,10 +1124,12 @@ export default function RegistryPassportsView({
                         className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
                           item.cloud === 'gcp'
                             ? 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]'
-                            : 'border-white/[0.10] bg-[#252525] text-[#9B9A97]'
+                            : item.cloud === 'aws'
+                              ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                              : 'border-white/[0.10] bg-[#252525] text-[#9B9A97]'
                         }`}
                       >
-                        {item.cloud === 'gcp' ? 'GCP' : 'Azure'}
+                        {item.cloud === 'gcp' ? 'GCP' : item.cloud === 'aws' ? 'AWS' : 'Azure'}
                       </span>
                       <span
                         className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
