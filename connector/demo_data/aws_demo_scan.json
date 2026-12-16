@@ -1,0 +1,1068 @@
+{
+  "cloud": "aws",
+  "synthetic": true,
+  "account_id": "123456789012",
+  "regions": [
+    "us-east-1"
+  ],
+  "auth": {
+    "cloud": "aws",
+    "auth_mode": "assume_role",
+    "credential_type": "assume_role_external_id",
+    "account_id": "123456789012",
+    "caller_arn": "arn:aws:sts::123456789012:assumed-role/AISPMReader/aispm",
+    "regions": [
+      "us-east-1"
+    ],
+    "permission_errors": [],
+    "is_least_privilege_reader": true,
+    "zero_write_permissions_verified": true,
+    "privileged_policies": [],
+    "attached_policies": [
+      "ReadOnlyAccess"
+    ],
+    "uses_static_keys": false,
+    "note": "Synthetic demo identity."
+  },
+  "inventory": {
+    "lambda": [
+      {
+        "name": "summarizer-fn",
+        "arn": "arn:aws:lambda:us-east-1:123456789012:function:summarizer-fn",
+        "region": "us-east-1",
+        "runtime": "python3.12",
+        "role_arn": "arn:aws:iam::123456789012:role/summarizer-role",
+        "vpc_id": "vpc-0abc",
+        "subnet_ids": [
+          "subnet-0a1"
+        ],
+        "security_group_ids": [
+          "sg-0a1"
+        ],
+        "env_var_names": [
+          "MODEL_ID",
+          "BEDROCK_REGION",
+          "OPENAI_API_KEY"
+        ],
+        "function_url_auth_type": "NONE",
+        "tags": {
+          "owner": "docs-team"
+        },
+        "last_modified": "2026-03-02T10:00:00+00:00"
+      },
+      {
+        "name": "etl-nightly",
+        "arn": "arn:aws:lambda:us-east-1:123456789012:function:etl-nightly",
+        "region": "us-east-1",
+        "runtime": "python3.12",
+        "role_arn": "arn:aws:iam::123456789012:role/etl-nightly-role",
+        "vpc_id": "vpc-0abc",
+        "subnet_ids": [
+          "subnet-0a1"
+        ],
+        "security_group_ids": [
+          "sg-0a1"
+        ],
+        "env_var_names": [
+          "TABLE_NAME",
+          "BUCKET_NAME"
+        ],
+        "function_url_auth_type": null,
+        "tags": {
+          "owner": "data-eng"
+        },
+        "last_modified": "2026-03-02T10:00:00+00:00"
+      },
+      {
+        "name": "proxy-llm-fn",
+        "arn": "arn:aws:lambda:us-east-1:123456789012:function:proxy-llm-fn",
+        "region": "us-east-1",
+        "runtime": "python3.12",
+        "role_arn": "arn:aws:iam::123456789012:role/proxy-llm-fn-role",
+        "vpc_id": "vpc-0abc",
+        "subnet_ids": [
+          "subnet-0a1"
+        ],
+        "security_group_ids": [
+          "sg-0a1"
+        ],
+        "env_var_names": [
+          "UPSTREAM_URL"
+        ],
+        "function_url_auth_type": null,
+        "tags": {},
+        "last_modified": "2026-03-02T10:00:00+00:00"
+      }
+    ],
+    "bedrock": {
+      "foundation_models": [
+        {
+          "model_id": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+          "provider": "Anthropic"
+        }
+      ],
+      "provisioned_throughputs": [],
+      "agents": [
+        {
+          "id": "AGT1CLAIMS",
+          "name": "claims-triage-agent",
+          "arn": "arn:aws:bedrock:us-east-1:123456789012:agent/AGT1CLAIMS",
+          "region": "us-east-1",
+          "status": "PREPARED",
+          "foundation_model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+          "role_arn": "arn:aws:iam::123456789012:role/claims-agent-role",
+          "has_guardrail": false,
+          "guardrail_id": "",
+          "prompts_ref": "sha256:9f2c1a77d0be4e31",
+          "action_groups": [
+            {
+              "name": "lookup_policy"
+            },
+            {
+              "name": "create_ticket"
+            }
+          ],
+          "knowledge_bases": [
+            {
+              "id": "KB1CLAIMS"
+            }
+          ],
+          "tags": {
+            "owner": "claims-platform",
+            "agent": "claims-triage",
+            "repo": "github.com/acme/claims-agent",
+            "team": "claims"
+          },
+          "created_at": "2026-01-14T09:00:00+00:00",
+          "updated_at": "2026-03-01T12:00:00+00:00"
+        },
+        {
+          "id": "AGT2HR",
+          "name": "hr-helper-agent",
+          "arn": "arn:aws:bedrock:us-east-1:123456789012:agent/AGT2HR",
+          "region": "us-east-1",
+          "status": "PREPARED",
+          "foundation_model": "amazon.nova-pro-v1:0",
+          "role_arn": "arn:aws:iam::123456789012:role/hr-agent-role",
+          "has_guardrail": true,
+          "guardrail_id": "gr-hr-0001",
+          "prompts_ref": "sha256:41ab77c30e5d9a10",
+          "action_groups": [
+            {
+              "name": "lookup_employee"
+            }
+          ],
+          "knowledge_bases": [],
+          "tags": {
+            "owner": "hr",
+            "agent": "hr-helper",
+            "repo": "github.com/acme/hr"
+          },
+          "created_at": "2026-02-02T09:00:00+00:00",
+          "updated_at": "2026-02-20T12:00:00+00:00"
+        }
+      ],
+      "guardrails": [
+        {
+          "id": "gr-hr-0001",
+          "name": "hr-guardrail",
+          "status": "READY",
+          "region": "us-east-1"
+        }
+      ],
+      "knowledge_bases": [
+        {
+          "id": "KB1CLAIMS",
+          "name": "claims-kb",
+          "status": "ACTIVE",
+          "region": "us-east-1",
+          "bucket_names": [
+            "acme-claims-docs"
+          ]
+        }
+      ],
+      "invocation_logging": {
+        "us-east-1": {
+          "enabled": false,
+          "destinations": []
+        }
+      }
+    },
+    "sagemaker": {
+      "endpoints": [
+        {
+          "name": "fraud-llm-endpoint",
+          "arn": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/fraud-llm-endpoint",
+          "region": "us-east-1",
+          "status": "InService",
+          "kms_key_id": "",
+          "encrypted": false,
+          "data_capture_enabled": false,
+          "role_arn": "arn:aws:iam::123456789012:role/sm-exec",
+          "tags": {
+            "owner": "risk",
+            "agent": "fraud",
+            "repo": "github.com/acme/fraud"
+          }
+        }
+      ],
+      "models": [],
+      "notebooks": [],
+      "training_jobs": [],
+      "processing_jobs": []
+    },
+    "ec2": [],
+    "ecs": [],
+    "eks": [],
+    "s3": [
+      {
+        "name": "acme-claims-docs",
+        "region": "us-east-1",
+        "encryption": {
+          "enabled": false
+        },
+        "tags": {
+          "owner": "claims-platform"
+        }
+      }
+    ],
+    "log_groups": [
+      {
+        "name": "/aws/lambda/summarizer-fn",
+        "region": "us-east-1"
+      },
+      {
+        "name": "/aws/lambda/proxy-llm-fn",
+        "region": "us-east-1"
+      }
+    ],
+    "cloudtrail": [
+      {
+        "name": "org-trail",
+        "multi_region": true,
+        "is_logging": true,
+        "region": "us-east-1"
+      }
+    ],
+    "role_policies": {
+      "arn:aws:iam::123456789012:role/summarizer-role": [
+        "AmazonBedrockFullAccess",
+        "AWSLambdaBasicExecutionRole"
+      ],
+      "arn:aws:iam::123456789012:role/claims-agent-role": [
+        "AmazonBedrockFullAccess"
+      ],
+      "arn:aws:iam::123456789012:role/hr-agent-role": [
+        "hr-agent-least-priv"
+      ],
+      "arn:aws:iam::123456789012:role/sm-exec": [
+        "AmazonSageMakerFullAccess",
+        "AdministratorAccess"
+      ]
+    }
+  },
+  "candidates": [
+    {
+      "workload_id": "wl-lambda-b869f573205d",
+      "name": "summarizer-fn",
+      "service": "lambda",
+      "resource_type": "function",
+      "resource_id": "arn:aws:lambda:us-east-1:123456789012:function:summarizer-fn",
+      "arn": "arn:aws:lambda:us-east-1:123456789012:function:summarizer-fn",
+      "region": "us-east-1",
+      "account_id": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/summarizer-role",
+      "vpc_id": "vpc-0abc",
+      "log_groups": [
+        "/aws/lambda/summarizer-fn"
+      ],
+      "tags": {
+        "owner": "docs-team"
+      },
+      "resource": {
+        "name": "summarizer-fn",
+        "arn": "arn:aws:lambda:us-east-1:123456789012:function:summarizer-fn",
+        "region": "us-east-1",
+        "runtime": "python3.12",
+        "role_arn": "arn:aws:iam::123456789012:role/summarizer-role",
+        "vpc_id": "vpc-0abc",
+        "subnet_ids": [
+          "subnet-0a1"
+        ],
+        "security_group_ids": [
+          "sg-0a1"
+        ],
+        "env_var_names": [
+          "MODEL_ID",
+          "BEDROCK_REGION",
+          "OPENAI_API_KEY"
+        ],
+        "function_url_auth_type": "NONE",
+        "tags": {
+          "owner": "docs-team"
+        },
+        "last_modified": "2026-03-02T10:00:00+00:00"
+      }
+    },
+    {
+      "workload_id": "wl-lambda-c65daa44af77",
+      "name": "etl-nightly",
+      "service": "lambda",
+      "resource_type": "function",
+      "resource_id": "arn:aws:lambda:us-east-1:123456789012:function:etl-nightly",
+      "arn": "arn:aws:lambda:us-east-1:123456789012:function:etl-nightly",
+      "region": "us-east-1",
+      "account_id": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/etl-nightly-role",
+      "vpc_id": "vpc-0abc",
+      "log_groups": [],
+      "tags": {
+        "owner": "data-eng"
+      },
+      "resource": {
+        "name": "etl-nightly",
+        "arn": "arn:aws:lambda:us-east-1:123456789012:function:etl-nightly",
+        "region": "us-east-1",
+        "runtime": "python3.12",
+        "role_arn": "arn:aws:iam::123456789012:role/etl-nightly-role",
+        "vpc_id": "vpc-0abc",
+        "subnet_ids": [
+          "subnet-0a1"
+        ],
+        "security_group_ids": [
+          "sg-0a1"
+        ],
+        "env_var_names": [
+          "TABLE_NAME",
+          "BUCKET_NAME"
+        ],
+        "function_url_auth_type": null,
+        "tags": {
+          "owner": "data-eng"
+        },
+        "last_modified": "2026-03-02T10:00:00+00:00"
+      }
+    },
+    {
+      "workload_id": "wl-lambda-a0c80e77cc8b",
+      "name": "proxy-llm-fn",
+      "service": "lambda",
+      "resource_type": "function",
+      "resource_id": "arn:aws:lambda:us-east-1:123456789012:function:proxy-llm-fn",
+      "arn": "arn:aws:lambda:us-east-1:123456789012:function:proxy-llm-fn",
+      "region": "us-east-1",
+      "account_id": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/proxy-llm-fn-role",
+      "vpc_id": "vpc-0abc",
+      "log_groups": [
+        "/aws/lambda/proxy-llm-fn"
+      ],
+      "tags": {},
+      "resource": {
+        "name": "proxy-llm-fn",
+        "arn": "arn:aws:lambda:us-east-1:123456789012:function:proxy-llm-fn",
+        "region": "us-east-1",
+        "runtime": "python3.12",
+        "role_arn": "arn:aws:iam::123456789012:role/proxy-llm-fn-role",
+        "vpc_id": "vpc-0abc",
+        "subnet_ids": [
+          "subnet-0a1"
+        ],
+        "security_group_ids": [
+          "sg-0a1"
+        ],
+        "env_var_names": [
+          "UPSTREAM_URL"
+        ],
+        "function_url_auth_type": null,
+        "tags": {},
+        "last_modified": "2026-03-02T10:00:00+00:00"
+      }
+    },
+    {
+      "workload_id": "wl-sagemaker-e39822a12af2",
+      "name": "fraud-llm-endpoint",
+      "service": "sagemaker",
+      "resource_type": "endpoint",
+      "resource_id": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/fraud-llm-endpoint",
+      "arn": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/fraud-llm-endpoint",
+      "region": "us-east-1",
+      "account_id": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/sm-exec",
+      "vpc_id": "",
+      "log_groups": [],
+      "tags": {
+        "owner": "risk",
+        "agent": "fraud",
+        "repo": "github.com/acme/fraud"
+      },
+      "resource": {
+        "name": "fraud-llm-endpoint",
+        "arn": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/fraud-llm-endpoint",
+        "region": "us-east-1",
+        "status": "InService",
+        "kms_key_id": "",
+        "encrypted": false,
+        "data_capture_enabled": false,
+        "role_arn": "arn:aws:iam::123456789012:role/sm-exec",
+        "tags": {
+          "owner": "risk",
+          "agent": "fraud",
+          "repo": "github.com/acme/fraud"
+        }
+      }
+    },
+    {
+      "workload_id": "wl-bedrock-d90484bf37a8",
+      "name": "claims-triage-agent",
+      "service": "bedrock",
+      "resource_type": "agent",
+      "resource_id": "AGT1CLAIMS",
+      "arn": "arn:aws:bedrock:us-east-1:123456789012:agent/AGT1CLAIMS",
+      "region": "us-east-1",
+      "account_id": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/claims-agent-role",
+      "vpc_id": "",
+      "log_groups": [],
+      "tags": {
+        "owner": "claims-platform",
+        "agent": "claims-triage",
+        "repo": "github.com/acme/claims-agent",
+        "team": "claims"
+      },
+      "resource": {
+        "id": "AGT1CLAIMS",
+        "name": "claims-triage-agent",
+        "arn": "arn:aws:bedrock:us-east-1:123456789012:agent/AGT1CLAIMS",
+        "region": "us-east-1",
+        "status": "PREPARED",
+        "foundation_model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "role_arn": "arn:aws:iam::123456789012:role/claims-agent-role",
+        "has_guardrail": false,
+        "guardrail_id": "",
+        "prompts_ref": "sha256:9f2c1a77d0be4e31",
+        "action_groups": [
+          {
+            "name": "lookup_policy"
+          },
+          {
+            "name": "create_ticket"
+          }
+        ],
+        "knowledge_bases": [
+          {
+            "id": "KB1CLAIMS"
+          }
+        ],
+        "tags": {
+          "owner": "claims-platform",
+          "agent": "claims-triage",
+          "repo": "github.com/acme/claims-agent",
+          "team": "claims"
+        },
+        "created_at": "2026-01-14T09:00:00+00:00",
+        "updated_at": "2026-03-01T12:00:00+00:00"
+      }
+    },
+    {
+      "workload_id": "wl-bedrock-2ef19eb91cd7",
+      "name": "hr-helper-agent",
+      "service": "bedrock",
+      "resource_type": "agent",
+      "resource_id": "AGT2HR",
+      "arn": "arn:aws:bedrock:us-east-1:123456789012:agent/AGT2HR",
+      "region": "us-east-1",
+      "account_id": "123456789012",
+      "role_arn": "arn:aws:iam::123456789012:role/hr-agent-role",
+      "vpc_id": "",
+      "log_groups": [],
+      "tags": {
+        "owner": "hr",
+        "agent": "hr-helper",
+        "repo": "github.com/acme/hr"
+      },
+      "resource": {
+        "id": "AGT2HR",
+        "name": "hr-helper-agent",
+        "arn": "arn:aws:bedrock:us-east-1:123456789012:agent/AGT2HR",
+        "region": "us-east-1",
+        "status": "PREPARED",
+        "foundation_model": "amazon.nova-pro-v1:0",
+        "role_arn": "arn:aws:iam::123456789012:role/hr-agent-role",
+        "has_guardrail": true,
+        "guardrail_id": "gr-hr-0001",
+        "prompts_ref": "sha256:41ab77c30e5d9a10",
+        "action_groups": [
+          {
+            "name": "lookup_employee"
+          }
+        ],
+        "knowledge_bases": [],
+        "tags": {
+          "owner": "hr",
+          "agent": "hr-helper",
+          "repo": "github.com/acme/hr"
+        },
+        "created_at": "2026-02-02T09:00:00+00:00",
+        "updated_at": "2026-02-20T12:00:00+00:00"
+      }
+    }
+  ],
+  "classified": {
+    "wl-lambda-b869f573205d": {
+      "workload_id": "wl-lambda-b869f573205d",
+      "classification": "confirmed_ai_application",
+      "confidence": 0.89,
+      "behaviours": [
+        "MODEL_INVOCATION"
+      ],
+      "evidence_sources": [
+        "application_telemetry",
+        "aws_audit",
+        "resource_config"
+      ],
+      "rationale": [
+        "Strong model/endpoint evidence; no agentic behaviour observed.",
+        "2 strong signal(s) across 3 source(s)."
+      ],
+      "telemetry_complete": true,
+      "is_agentic": false
+    },
+    "wl-lambda-c65daa44af77": {
+      "workload_id": "wl-lambda-c65daa44af77",
+      "classification": "non_ai",
+      "confidence": 0.0,
+      "behaviours": [],
+      "evidence_sources": [],
+      "rationale": [
+        "No AI indicators across inspected config, application telemetry and audit logs.",
+        "No AI-related evidence observed."
+      ],
+      "telemetry_complete": true,
+      "is_agentic": false
+    },
+    "wl-lambda-a0c80e77cc8b": {
+      "workload_id": "wl-lambda-a0c80e77cc8b",
+      "classification": "suspected_ai_application",
+      "confidence": 0.15,
+      "behaviours": [],
+      "evidence_sources": [
+        "network_metadata"
+      ],
+      "rationale": [
+        "Weak or moderate indicators; runtime AI invocation not confirmed.",
+        "Only network metadata observed; encrypted traffic cannot confirm AI payloads."
+      ],
+      "telemetry_complete": false,
+      "is_agentic": false
+    },
+    "wl-sagemaker-e39822a12af2": {
+      "workload_id": "wl-sagemaker-e39822a12af2",
+      "classification": "confirmed_ai_application",
+      "confidence": 0.82,
+      "behaviours": [
+        "MODEL_INVOCATION"
+      ],
+      "evidence_sources": [
+        "aws_audit",
+        "resource_config"
+      ],
+      "rationale": [
+        "Strong model/endpoint evidence; no agentic behaviour observed.",
+        "2 strong signal(s) across 2 source(s)."
+      ],
+      "telemetry_complete": true,
+      "is_agentic": false
+    },
+    "wl-bedrock-d90484bf37a8": {
+      "workload_id": "wl-bedrock-d90484bf37a8",
+      "classification": "confirmed_ai_agent",
+      "confidence": 0.97,
+      "behaviours": [
+        "MODEL_INVOCATION",
+        "MULTI_STEP_EXECUTION",
+        "TOOL_DISCOVERY",
+        "TOOL_INVOCATION",
+        "TOOL_SELECTION"
+      ],
+      "evidence_sources": [
+        "application_telemetry",
+        "aws_audit",
+        "resource_config"
+      ],
+      "rationale": [
+        "Strong evidence plus observable agentic behaviour.",
+        "4 strong signal(s) across 3 source(s)."
+      ],
+      "telemetry_complete": true,
+      "is_agentic": true
+    },
+    "wl-bedrock-2ef19eb91cd7": {
+      "workload_id": "wl-bedrock-2ef19eb91cd7",
+      "classification": "confirmed_ai_agent",
+      "confidence": 0.82,
+      "behaviours": [
+        "MODEL_INVOCATION",
+        "MULTI_STEP_EXECUTION",
+        "STATE_TRANSITIONS",
+        "TOOL_DISCOVERY",
+        "TOOL_INVOCATION"
+      ],
+      "evidence_sources": [
+        "application_telemetry",
+        "resource_config"
+      ],
+      "rationale": [
+        "Strong evidence plus observable agentic behaviour.",
+        "2 strong signal(s) across 2 source(s)."
+      ],
+      "telemetry_complete": true,
+      "is_agentic": true
+    }
+  },
+  "evidence_by_workload": {
+    "wl-lambda-b869f573205d": [
+      {
+        "evidence_id": "ev-47c6412429814a55",
+        "workload_id": "wl-lambda-b869f573205d",
+        "resource_id": "arn:aws:lambda:us-east-1:123456789012:function:summarizer-fn",
+        "source": "resource_config",
+        "signal_type": "ai_env_var_names",
+        "strength": "weak",
+        "summary": "Environment variable names suggest AI configuration: BEDROCK_REGION, OPENAI_API_KEY.",
+        "observed_at": "",
+        "details": {
+          "environment_variable_names": [
+            "BEDROCK_REGION",
+            "OPENAI_API_KEY"
+          ]
+        }
+      },
+      {
+        "evidence_id": "ev-c642e974321296e6",
+        "workload_id": "wl-lambda-b869f573205d",
+        "resource_id": "arn:aws:lambda:us-east-1:123456789012:function:summarizer-fn",
+        "source": "resource_config",
+        "signal_type": "iam_ai_policy",
+        "strength": "moderate",
+        "summary": "Execution role has AI-related policies: AmazonBedrockFullAccess.",
+        "observed_at": "",
+        "details": {
+          "policies": [
+            "AmazonBedrockFullAccess"
+          ]
+        }
+      },
+      {
+        "evidence_id": "ev-08d04a5f33d25425",
+        "workload_id": "wl-lambda-b869f573205d",
+        "resource_id": "arn:aws:lambda:us-east-1:123456789012:function:summarizer-fn",
+        "source": "application_telemetry",
+        "signal_type": "bedrock_invocation_log",
+        "strength": "strong",
+        "summary": "CloudWatch log shows bedrock InvokeModel call.",
+        "observed_at": "2026-03-02T11:00:00+00:00",
+        "details": {}
+      },
+      {
+        "evidence_id": "ev-ac6ce98a9e9f37b3",
+        "workload_id": "wl-lambda-b869f573205d",
+        "resource_id": "arn:aws:lambda:us-east-1:123456789012:function:summarizer-fn",
+        "source": "aws_audit",
+        "signal_type": "cloudtrail_bedrock_invoke",
+        "strength": "strong",
+        "summary": "CloudTrail InvokeModel by summarizer-role.",
+        "observed_at": "2026-03-02T11:00:00+00:00",
+        "details": {}
+      }
+    ],
+    "wl-sagemaker-e39822a12af2": [
+      {
+        "evidence_id": "ev-4ed1efc1078af920",
+        "workload_id": "wl-sagemaker-e39822a12af2",
+        "resource_id": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/fraud-llm-endpoint",
+        "source": "resource_config",
+        "signal_type": "sagemaker_resource",
+        "strength": "strong",
+        "summary": "Provisioned SageMaker endpoint 'fraud-llm-endpoint'.",
+        "observed_at": "",
+        "details": {
+          "resource_type": "endpoint"
+        }
+      },
+      {
+        "evidence_id": "ev-da5b4b0b87b57823",
+        "workload_id": "wl-sagemaker-e39822a12af2",
+        "resource_id": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/fraud-llm-endpoint",
+        "source": "resource_config",
+        "signal_type": "iam_ai_policy",
+        "strength": "moderate",
+        "summary": "Execution role has AI-related policies: AmazonSageMakerFullAccess.",
+        "observed_at": "",
+        "details": {
+          "policies": [
+            "AmazonSageMakerFullAccess"
+          ]
+        }
+      },
+      {
+        "evidence_id": "ev-8c1a0f1e0cd59ab4",
+        "workload_id": "wl-sagemaker-e39822a12af2",
+        "resource_id": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/fraud-llm-endpoint",
+        "source": "aws_audit",
+        "signal_type": "cloudtrail_sagemaker_invoke",
+        "strength": "strong",
+        "summary": "CloudTrail InvokeEndpoint on fraud-llm-endpoint.",
+        "observed_at": "2026-03-02T11:00:00+00:00",
+        "details": {}
+      }
+    ],
+    "wl-bedrock-d90484bf37a8": [
+      {
+        "evidence_id": "ev-9a76c2f84239d7e4",
+        "workload_id": "wl-bedrock-d90484bf37a8",
+        "resource_id": "AGT1CLAIMS",
+        "source": "resource_config",
+        "signal_type": "bedrock_agent_resource",
+        "strength": "strong",
+        "summary": "Amazon Bedrock Agent 'claims-triage-agent' configured.",
+        "observed_at": "",
+        "details": {
+          "foundation_model": "anthropic.claude-3-5-sonnet-20241022-v2:0"
+        }
+      },
+      {
+        "evidence_id": "ev-29145db7bcee6e67",
+        "workload_id": "wl-bedrock-d90484bf37a8",
+        "resource_id": "AGT1CLAIMS",
+        "source": "resource_config",
+        "signal_type": "bedrock_agent_action_groups",
+        "strength": "strong",
+        "summary": "Bedrock agent exposes 2 action group(s).",
+        "observed_at": "",
+        "details": {
+          "action_groups": [
+            "lookup_policy",
+            "create_ticket"
+          ]
+        }
+      },
+      {
+        "evidence_id": "ev-ef90756311495d8d",
+        "workload_id": "wl-bedrock-d90484bf37a8",
+        "resource_id": "AGT1CLAIMS",
+        "source": "resource_config",
+        "signal_type": "iam_ai_policy",
+        "strength": "moderate",
+        "summary": "Execution role has AI-related policies: AmazonBedrockFullAccess.",
+        "observed_at": "",
+        "details": {
+          "policies": [
+            "AmazonBedrockFullAccess"
+          ]
+        }
+      },
+      {
+        "evidence_id": "ev-fe2204e18d8b4365",
+        "workload_id": "wl-bedrock-d90484bf37a8",
+        "resource_id": "AGT1CLAIMS",
+        "source": "application_telemetry",
+        "signal_type": "agent_tool_execution_log",
+        "strength": "strong",
+        "summary": "Agent executed tool lookup_policy (execution_id=ex-77).",
+        "observed_at": "2026-03-02T11:00:00+00:00",
+        "details": {
+          "tool_name": "lookup_policy"
+        }
+      },
+      {
+        "evidence_id": "ev-2df535cd7fda43fc",
+        "workload_id": "wl-bedrock-d90484bf37a8",
+        "resource_id": "AGT1CLAIMS",
+        "source": "aws_audit",
+        "signal_type": "cloudtrail_bedrock_invoke",
+        "strength": "strong",
+        "summary": "CloudTrail InvokeAgent by claims-agent-role.",
+        "observed_at": "2026-03-02T11:00:00+00:00",
+        "details": {}
+      }
+    ],
+    "wl-bedrock-2ef19eb91cd7": [
+      {
+        "evidence_id": "ev-7b79559c1e2682bf",
+        "workload_id": "wl-bedrock-2ef19eb91cd7",
+        "resource_id": "AGT2HR",
+        "source": "resource_config",
+        "signal_type": "bedrock_agent_resource",
+        "strength": "strong",
+        "summary": "Amazon Bedrock Agent 'hr-helper-agent' configured.",
+        "observed_at": "",
+        "details": {
+          "foundation_model": "amazon.nova-pro-v1:0"
+        }
+      },
+      {
+        "evidence_id": "ev-26bd87dfee324337",
+        "workload_id": "wl-bedrock-2ef19eb91cd7",
+        "resource_id": "AGT2HR",
+        "source": "resource_config",
+        "signal_type": "bedrock_agent_action_groups",
+        "strength": "strong",
+        "summary": "Bedrock agent exposes 1 action group(s).",
+        "observed_at": "",
+        "details": {
+          "action_groups": [
+            "lookup_employee"
+          ]
+        }
+      },
+      {
+        "evidence_id": "ev-1f08b3c7f9d70447",
+        "workload_id": "wl-bedrock-2ef19eb91cd7",
+        "resource_id": "AGT2HR",
+        "source": "application_telemetry",
+        "signal_type": "agent_framework_log",
+        "strength": "moderate",
+        "summary": "Framework step log observed.",
+        "observed_at": "2026-03-02T11:00:00+00:00",
+        "details": {}
+      }
+    ],
+    "wl-lambda-a0c80e77cc8b": [
+      {
+        "evidence_id": "ev-aa5f6757540b8a82",
+        "workload_id": "wl-lambda-a0c80e77cc8b",
+        "resource_id": "arn:aws:lambda:us-east-1:123456789012:function:proxy-llm-fn",
+        "source": "network_metadata",
+        "signal_type": "network_ai_destination",
+        "strength": "weak",
+        "summary": "Flow/DNS metadata shows traffic to api.openai.com (no application or audit corroboration).",
+        "observed_at": "2026-03-02T11:00:00+00:00",
+        "details": {
+          "destination": "api.openai.com"
+        }
+      }
+    ]
+  },
+  "coverage": {
+    "wl-lambda-b869f573205d": {
+      "resource_config_inspected": true,
+      "application_telemetry_inspected": true,
+      "aws_audit_inspected": true,
+      "network_metadata_inspected": true,
+      "partial_failures": []
+    },
+    "wl-lambda-c65daa44af77": {
+      "resource_config_inspected": true,
+      "application_telemetry_inspected": true,
+      "aws_audit_inspected": true,
+      "network_metadata_inspected": true,
+      "partial_failures": []
+    },
+    "wl-lambda-a0c80e77cc8b": {
+      "resource_config_inspected": true,
+      "application_telemetry_inspected": false,
+      "aws_audit_inspected": true,
+      "network_metadata_inspected": true,
+      "partial_failures": [
+        "no CloudWatch log group associated; application telemetry not inspected"
+      ]
+    },
+    "wl-sagemaker-e39822a12af2": {
+      "resource_config_inspected": true,
+      "application_telemetry_inspected": true,
+      "aws_audit_inspected": true,
+      "network_metadata_inspected": true,
+      "partial_failures": []
+    },
+    "wl-bedrock-d90484bf37a8": {
+      "resource_config_inspected": true,
+      "application_telemetry_inspected": true,
+      "aws_audit_inspected": true,
+      "network_metadata_inspected": true,
+      "partial_failures": []
+    },
+    "wl-bedrock-2ef19eb91cd7": {
+      "resource_config_inspected": true,
+      "application_telemetry_inspected": true,
+      "aws_audit_inspected": true,
+      "network_metadata_inspected": true,
+      "partial_failures": []
+    }
+  },
+  "logs": {
+    "traces_by_workload": {
+      "wl-bedrock-d90484bf37a8": [
+        {
+          "operation_id": "ex-77",
+          "conversation_id": "ex-77",
+          "span_count": 3,
+          "is_runaway_loop": false,
+          "trace_id": "tr-77",
+          "spans": [
+            {
+              "timestamp": "2026-03-02T11:00:00+00:00",
+              "operation": "chat",
+              "agent_name": "claims-triage-agent",
+              "model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+              "provider": "aws.bedrock",
+              "tokens_in": 1800,
+              "tokens_out": 420,
+              "duration_ms": 2100.0,
+              "execution_id": "ex-77"
+            },
+            {
+              "timestamp": "2026-03-02T11:00:03+00:00",
+              "operation": "execute_tool",
+              "agent_name": "claims-triage-agent",
+              "tool_name": "lookup_policy",
+              "tokens_in": 0,
+              "tokens_out": 0,
+              "duration_ms": 340.0,
+              "execution_id": "ex-77"
+            },
+            {
+              "timestamp": "2026-03-02T11:00:05+00:00",
+              "operation": "execute_tool",
+              "agent_name": "claims-triage-agent",
+              "tool_name": "create_ticket",
+              "tokens_in": 0,
+              "tokens_out": 0,
+              "duration_ms": 510.0,
+              "execution_id": "ex-77"
+            }
+          ],
+          "child_execution_ids": [],
+          "missing_telemetry": []
+        }
+      ]
+    },
+    "console_ai_hits": {},
+    "audit_events": [
+      {
+        "event_time": "2026-03-02T11:00:00+00:00",
+        "event_name": "InvokeAgent",
+        "event_source": "bedrock.amazonaws.com",
+        "principal": "claims-agent-role",
+        "region": "us-east-1"
+      }
+    ],
+    "uncorrelated_event_count": 0,
+    "cloudtrail_available": true
+  },
+  "network": {
+    "vpcs_count": 1,
+    "vpc_cidrs": [
+      "10.0.0.0/16"
+    ],
+    "assets": [
+      {
+        "eni_id": "eni-0proxy",
+        "private_ip": "10.0.1.45",
+        "vpc_id": "vpc-0abc",
+        "subnet_id": "subnet-0a1",
+        "workload_id": "wl-lambda-a0c80e77cc8b",
+        "mapping_confidence": 0.7,
+        "uncertain": false,
+        "uncertainty_reason": ""
+      },
+      {
+        "eni_id": "eni-0shared",
+        "private_ip": "10.0.1.77",
+        "vpc_id": "vpc-0abc",
+        "subnet_id": "subnet-0a1",
+        "workload_id": "wl-lambda-b869f573205d",
+        "mapping_confidence": 0.35,
+        "uncertain": true,
+        "uncertainty_reason": "Shared Lambda ENI used by multiple functions; attribution uncertain."
+      }
+    ],
+    "destinations": [
+      {
+        "destination": "api.openai.com",
+        "classification": "suspected_ai_endpoint",
+        "confidence": 0.45,
+        "provider": "OpenAI"
+      }
+    ],
+    "anomalies": [
+      {
+        "workload_id": "wl-lambda-a0c80e77cc8b",
+        "anomaly_type": "unexpected_external_destination",
+        "severity": "medium",
+        "observed_behaviour": "Workload contacted api.openai.com for the first time against its baseline."
+      }
+    ],
+    "correlation_edges": [
+      {
+        "edge_type": "interface",
+        "source": "eni-0proxy",
+        "target": "wl-lambda-a0c80e77cc8b",
+        "confidence": 0.7
+      }
+    ],
+    "egress_by_workload": {
+      "wl-lambda-a0c80e77cc8b": [
+        {
+          "timestamp": "2026-03-02T11:10:00+00:00",
+          "src_ip": "10.0.1.45",
+          "dst_ip": "104.18.7.192",
+          "dst_port": 443,
+          "tls_sni": "api.openai.com",
+          "bytes_tx": 5400000,
+          "bytes_rx": 210000,
+          "flow_count": 14,
+          "source_table": "vpc_flow_logs+route53_resolver",
+          "workload_hint": "wl-lambda-a0c80e77cc8b",
+          "is_external_ai": true,
+          "is_uninstrumented_shadow": true,
+          "src_port": 49321,
+          "interface_id": "eni-0proxy",
+          "direction": "outbound",
+          "destination_class": "suspected_ai_endpoint",
+          "mapping_confidence": 0.7
+        }
+      ]
+    },
+    "component_states": {
+      "cloudtrail": {
+        "state": "active",
+        "deployed_count": 1,
+        "telemetry_events": 42,
+        "resources": [
+          {
+            "name": "org-trail"
+          }
+        ],
+        "note": "Multi-region trail logging."
+      },
+      "vpc_flow_logs": {
+        "state": "partial",
+        "deployed_count": 1,
+        "telemetry_events": 120,
+        "resources": [],
+        "note": "Flow logs enabled on 1 of 2 VPC resources."
+      },
+      "route53_resolver_logs": {
+        "state": "partial",
+        "deployed_count": 1,
+        "telemetry_events": 9,
+        "resources": [],
+        "note": ""
+      },
+      "network_firewall_logs": {
+        "state": "unavailable",
+        "deployed_count": 0,
+        "telemetry_events": 0,
+        "resources": [],
+        "note": "No Network Firewall deployed."
+      }
+    },
+    "visibility_status": "partial",
+    "missing_sources": [
+      "network_firewall_logs"
+    ]
+  },
+  "collector_errors": [],
+  "permission_errors": []
+}
