@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import re
 from typing import Any
 
+from collectors.azure_dns_logs import build_dns_query_logs_posture
 from config import ConnectorConfig, is_foundry_dataplane_enabled
 from models import (
     AMLPosture,
@@ -2035,6 +2036,7 @@ def _component_state(
 def _build_runtime_network_posture(
     arm_data: dict[str, Any],
     net_flows: dict[str, Any] | None,
+    workloads: list[DiscoveredWorkload] | None = None,
 ) -> RuntimeNetworkPosture:
     vnets = list(arm_data.get("vnets") or [])
     nsgs = list(arm_data.get("nsgs") or [])
@@ -2060,6 +2062,7 @@ def _build_runtime_network_posture(
         no_telemetry_note="Private endpoint(s) attached via ARM; no private-link DNS or flow telemetry observed in 24h.",
         active_note="Private endpoints deployed with active private-link DNS/flow telemetry.",
     )
+    dns_posture = build_dns_query_logs_posture(arm_data, net_flows, workloads=workloads)
 
     return RuntimeNetworkPosture(
         vnets_count=len(vnets),
@@ -2087,6 +2090,7 @@ def _build_runtime_network_posture(
             no_telemetry_note="Private DNS deployed; no DnsEvents telemetry observed in 24h.",
             active_note="Private DNS deployed with active DNS query signals.",
         ),
+        dns_query_logs=dns_posture["component"],
         vnet_flow_logs=_component_state(
             flow_logs,
             len(nta_flows),
@@ -2096,6 +2100,9 @@ def _build_runtime_network_posture(
         ),
         private_endpoints=pe_state,
         dns_signals=dns_signals[:50],
+        dns_resolver_policies=dns_posture["dns_resolver_policies"],
+        dns_posture_gaps=dns_posture["dns_posture_gaps"],
+        dns_shadow_egress=dns_posture["dns_shadow_egress"][:50],
         firewall_signals=fw_signals[:50],
         network_change_events=list(arm_data.get("network_change_events") or [])[:50],
     )
@@ -2771,7 +2778,7 @@ def build_posture_summary(
         activity_feed=activity_feed,
         activity_feed_source=activity_source,
         tag_governance=_build_tag_governance_summary(azure_scored),
-        runtime_network_posture=_build_runtime_network_posture(arm_dict, net_flows),
+        runtime_network_posture=_build_runtime_network_posture(arm_dict, net_flows, workloads=azure_scored),
         apim_and_acr_posture=_build_gateway_and_registry_posture(arm_dict),
         data_and_secrets_posture=_build_data_and_secrets_posture(arm_dict, app_logs),
         security_ops_posture=_build_security_ops_posture(arm_dict, app_logs, repo_scan, eventgrid_events),

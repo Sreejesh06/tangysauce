@@ -21,6 +21,7 @@ from typing import Any
 from azure.monitor.query import LogsQueryClient
 
 from collectors.app_log_miner import execute_kql_with_telemetry, run_kql
+from collectors.azure_dns_logs import mine_azure_dns_query_logs
 from config import ConnectorConfig
 from models import NetworkFlowRecord
 from registry import (
@@ -265,6 +266,15 @@ def mine_network_flows(
                 }
             )
 
+    dns_logs_res = mine_azure_dns_query_logs(
+        client,
+        workspace_ids,
+        run_kql_fn=run_kql,
+        extra_hosts=aoai_hosts,
+        telemetry_out=telemetry_out,
+    )
+    dns_signals.extend(dns_logs_res["dns_signals"])
+
     return {
         "resolved_ai_edge_ips": edge_ip_map,
         "nta_flows": nta_flows,
@@ -272,4 +282,7 @@ def mine_network_flows(
         "egress_by_workload": egress_by_workload,
         "firewall_signals": firewall_signals,
         "dns_signals": dns_signals,
+        "dns_query_summaries": dns_logs_res["summaries"],
+        "dns_query_flows": dns_logs_res["flow_records"],
+        "dns_table_status": dns_logs_res["table_status"],
     }
