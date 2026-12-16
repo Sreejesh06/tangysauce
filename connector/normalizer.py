@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import registry
 from cloud_adapters import Confidence, Exposure, adapter_for
 from cloud_adapters.gcp import GcpAdapter
-from config import ROOT_DIR, is_foundry_dataplane_enabled
+from config import ROOT_DIR
 from models import DiscoveredWorkload, PostureDriftReport, PostureSummary
 from redactor import hash_ref, sanitize_evidence_payload
 from registry_store import RegistryRecord, discover_iac_declarations, match_iac_declaration
@@ -1340,15 +1340,10 @@ def build_capabilities_report(
     gcp_surfaces = adapter_for("gcp").surfaces_covered(summary, arm_data, discovered_types)
     aws_surfaces = adapter_for("aws").surfaces_covered(summary, arm_data, discovered_types)
 
-    dp_enabled = summary.foundry_posture.dataplane_opt_in_enabled or is_foundry_dataplane_enabled()
     optional_dataplanes = [
-        {
-            "name": "Microsoft Foundry Agent Service Data Plane",
-            "env_var": "CONNECTOR_ENABLE_FOUNDRY_DATAPLANE",
-            "enabled": dp_enabled,
-            "scope": "https://ai.azure.com/.default",
-            "rbac_tradeoff_note": summary.foundry_posture.rbac_tradeoff_note,
-        }
+        dp
+        for cloud in ("azure", "gcp", "aws")
+        for dp in adapter_for(cloud).optional_dataplanes(summary)
     ]
 
     gcp_posture = summary.gcp_posture

@@ -338,6 +338,14 @@ class CloudAdapter:
         """Return cloud-level network/audit component states (`signal -> (state, note)`)."""
         return {}
 
+    def observability_optional_signals(
+        self,
+        summary: Any,
+        asset: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return optional per-cloud observability signal dicts (`signal`, `label`, `state`, `source`, `note`, `fix_hint`)."""
+        return []
+
     def observability_signal_states(
         self,
         asset: Any,
@@ -389,4 +397,8 @@ class CloudAdapter:
         discovered_types: list[str],
     ) -> list[dict[str, Any]]:
         """Return surface coverage rows for `ConnectorCapabilitiesReport`."""
+        return []
+
+    def optional_dataplanes(self, summary: PostureSummary) -> list[dict[str, Any]]:
+        """Return opt-in data-plane capability entries for `ConnectorCapabilitiesReport`."""
         return []

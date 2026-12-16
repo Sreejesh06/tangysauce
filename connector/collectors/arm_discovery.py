@@ -26,6 +26,7 @@ from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
 from collectors import azure_enrichers as enr
 from collectors import azure_optional
+from collectors import purview_ai
 from collectors.azure_rest import (
     ARM_BASE,
     ARM_SCOPE,
@@ -1700,6 +1701,9 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             cred, cfg.tenant_id, container_registries, collector_telemetry, collector_errors=collector_errors
         )
         aks_gpu = azure_optional.collect_aks_gpu_workloads(aks_clusters, collector_telemetry)
+        purview_ai_posture = purview_ai.collect_purview_ai_posture(
+            cred, cfg.tenant_id, purview_accounts, collector_telemetry, collector_errors=collector_errors
+        )
     finally:
         if rest is not None:
             rest.close()
@@ -1757,6 +1761,7 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "entra_identity": entra_identity,
         "acr_sbom": acr_sbom,
         "aks_gpu": aks_gpu,
+        "purview_ai": purview_ai_posture,
         "foundry_dataplane_opt_in": enr.is_foundry_dataplane_enabled(),
         "ml_registries": ml_registries,
         "ml_batch_endpoints": aml["batch_endpoints"],

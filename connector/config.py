@@ -89,6 +89,11 @@ def is_aks_k8s_enabled() -> bool:
     return _env_flag("CONNECTOR_ENABLE_AKS_K8S", default=False)
 
 
+def is_purview_ai_enabled() -> bool:
+    """Return True when CONNECTOR_ENABLE_PURVIEW_AI is opted in (requires Graph audit/security read scopes)."""
+    return _env_flag("CONNECTOR_ENABLE_PURVIEW_AI", default=False)
+
+
 def is_gcp_configured() -> bool:
     """Return True only when GCP_PROJECT_IDS is configured in env (loads .env first if needed)."""
     load_env()
