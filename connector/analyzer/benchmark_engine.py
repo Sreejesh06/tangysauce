@@ -17,6 +17,7 @@ from typing import Any
 from config import ConnectorConfig, is_foundry_dataplane_enabled
 from models import (
     AMLPosture,
+    AzureSecurityOpsPosture,
     BenchmarkFinding,
     CognitiveServicesPosture,
     DataAndSecretsPosture,
@@ -246,6 +247,37 @@ def evaluate_workload(
                 advisory_only=True,
             )
         )
+
+    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
+    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
+        arm_acct = w.raw_evidence.get("arm_account") or {}
+        active_eps = [
+            str(ep.get("name") or "")
+            for ep in (arm_acct.get("online_endpoints") or [])
+            if ep.get("deployments")
+        ]
+        monitors = arm_acct.get("model_monitors") or []
+        if active_eps and not monitors:
+            score += 12
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R15-AML-NO-DRIFT-MONITOR",
+                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
+                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
+                    ),
+                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
     elif w.local_auth_enabled and w.cloud == "azure":
         score += 28
         findings.append(
@@ -264,6 +296,37 @@ def evaluate_workload(
                 advisory_only=True,
             )
         )
+
+    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
+    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
+        arm_acct = w.raw_evidence.get("arm_account") or {}
+        active_eps = [
+            str(ep.get("name") or "")
+            for ep in (arm_acct.get("online_endpoints") or [])
+            if ep.get("deployments")
+        ]
+        monitors = arm_acct.get("model_monitors") or []
+        if active_eps and not monitors:
+            score += 12
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R15-AML-NO-DRIFT-MONITOR",
+                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
+                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
+                    ),
+                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
 
     # R5: Unvalidated Multi-Agent Handoffs Indicator
     if w.is_multi_agent:
@@ -442,6 +505,37 @@ def evaluate_workload(
             )
         )
 
+    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
+    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
+        arm_acct = w.raw_evidence.get("arm_account") or {}
+        active_eps = [
+            str(ep.get("name") or "")
+            for ep in (arm_acct.get("online_endpoints") or [])
+            if ep.get("deployments")
+        ]
+        monitors = arm_acct.get("model_monitors") or []
+        if active_eps and not monitors:
+            score += 12
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R15-AML-NO-DRIFT-MONITOR",
+                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
+                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
+                    ),
+                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
     # R11: Explicit No-Diagnostic-Logging Check on Native AI / ML Services
     if w.workload_kind == "NATIVE_MODEL_SERVICE" and w.diagnostic_settings_enabled is False:
         score += 14
@@ -468,6 +562,37 @@ def evaluate_workload(
             )
         )
 
+    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
+    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
+        arm_acct = w.raw_evidence.get("arm_account") or {}
+        active_eps = [
+            str(ep.get("name") or "")
+            for ep in (arm_acct.get("online_endpoints") or [])
+            if ep.get("deployments")
+        ]
+        monitors = arm_acct.get("model_monitors") or []
+        if active_eps and not monitors:
+            score += 12
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R15-AML-NO-DRIFT-MONITOR",
+                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
+                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
+                    ),
+                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
     # R12: Tag-Based Shadow AI Detection (Untagged Azure AI Resource)
     if w.is_tag_shadow and w.cloud == "azure":
         score += 20
@@ -492,6 +617,37 @@ def evaluate_workload(
             )
         )
 
+    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
+    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
+        arm_acct = w.raw_evidence.get("arm_account") or {}
+        active_eps = [
+            str(ep.get("name") or "")
+            for ep in (arm_acct.get("online_endpoints") or [])
+            if ep.get("deployments")
+        ]
+        monitors = arm_acct.get("model_monitors") or []
+        if active_eps and not monitors:
+            score += 12
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R15-AML-NO-DRIFT-MONITOR",
+                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
+                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
+                    ),
+                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
     # R13: Azure Policy Non-Compliance
     if w.policy_compliance_state.lower() == "noncompliant":
         score += 18
@@ -511,6 +667,37 @@ def evaluate_workload(
                 advisory_only=True,
             )
         )
+
+    # R15: Azure ML Online Endpoint Missing Model Drift Monitoring (R026)
+    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
+        arm_acct = w.raw_evidence.get("arm_account") or {}
+        active_eps = [
+            str(ep.get("name") or "")
+            for ep in (arm_acct.get("online_endpoints") or [])
+            if ep.get("deployments")
+        ]
+        monitors = arm_acct.get("model_monitors") or []
+        if active_eps and not monitors:
+            score += 12
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R15-AML-NO-DRIFT-MONITOR",
+                    title=f"Azure ML Endpoint Missing Model Drift Monitor ({', '.join(active_eps[:3])})",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with active deployments "
+                        "but has zero Azure ML model monitoring schedules configured for data/prediction drift."
+                    ),
+                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
 
     # R14: Azure ML Online Endpoint Missing Data Collection
     if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
@@ -993,6 +1180,7 @@ def _build_aml_posture(arm_data: dict[str, Any]) -> AMLPosture:
     beps = list(arm_data.get("ml_batch_endpoints") or [])
     models = list(arm_data.get("ml_models") or [])
     jobs = list(arm_data.get("ml_jobs") or [])
+    monitors = list(arm_data.get("ml_model_monitors") or [])
     dep_count = sum(len(ep.get("deployments") or []) for ep in oeps)
     dc_count = sum(1 for ep in oeps if ep.get("data_collection_enabled"))
     diag_count = sum(1 for w in wss if w.get("diagnostic_settings_enabled"))
@@ -1004,6 +1192,7 @@ def _build_aml_posture(arm_data: dict[str, Any]) -> AMLPosture:
         deployments_count=dep_count,
         models_count=len(models),
         jobs_count=len(jobs),
+        model_monitors_count=len(monitors),
         data_collection_enabled_count=dc_count,
         workspaces_with_diagnostics_count=diag_count,
         workspaces=wss,
@@ -1012,6 +1201,7 @@ def _build_aml_posture(arm_data: dict[str, Any]) -> AMLPosture:
         batch_endpoints=beps,
         models=models,
         jobs=jobs,
+        model_monitors=monitors,
     )
 
 
@@ -1314,6 +1504,7 @@ def _build_runtime_network_posture(
         private_endpoints=pe_state,
         dns_signals=dns_signals[:50],
         firewall_signals=fw_signals[:50],
+        network_change_events=list(arm_data.get("network_change_events") or [])[:50],
     )
 
 
@@ -1348,7 +1539,10 @@ def _build_gateway_and_registry_posture(arm_data: dict[str, Any]) -> GatewayAndR
     )
 
 
-def _build_data_and_secrets_posture(arm_data: dict[str, Any]) -> DataAndSecretsPosture:
+def _build_data_and_secrets_posture(
+    arm_data: dict[str, Any],
+    app_logs: dict[str, Any] | None = None,
+) -> DataAndSecretsPosture:
     return DataAndSecretsPosture(
         key_vaults=list(arm_data.get("key_vaults") or []),
         storage_accounts=list(arm_data.get("storage_accounts") or []),
@@ -1356,6 +1550,39 @@ def _build_data_and_secrets_posture(arm_data: dict[str, Any]) -> DataAndSecretsP
         app_insights_components=list(arm_data.get("app_insights_components") or []),
         event_grid_topics=list(arm_data.get("event_grid_topics") or []),
         ai_connections=list(arm_data.get("ai_connections") or []),
+        storage_blob_access_summary=list((app_logs or {}).get("storage_blob_access") or [])[:50],
+    )
+
+
+def _build_security_ops_posture(
+    arm_data: dict[str, Any],
+    app_logs: dict[str, Any] | None = None,
+    repo_scan: dict[str, Any] | None = None,
+    eventgrid_events: list[dict[str, Any]] | None = None,
+) -> AzureSecurityOpsPosture:
+    arm_alerts = list(arm_data.get("defender_alerts") or [])
+    kql_alerts = list((app_logs or {}).get("security_alerts_kql") or [])
+    seen_alert_keys: set[tuple[str, str]] = set()
+    merged_alerts: list[dict[str, Any]] = []
+    for a in [*arm_alerts, *kql_alerts]:
+        key = (str(a.get("alert_display_name") or ""), str(a.get("time_generated_utc") or ""))
+        if key not in seen_alert_keys:
+            seen_alert_keys.add(key)
+            merged_alerts.append(a)
+    sentinel_incidents = list((app_logs or {}).get("sentinel_incidents_kql") or [])
+    eg_events = list(eventgrid_events or [])
+    return AzureSecurityOpsPosture(
+        defender_alerts_count=len(merged_alerts),
+        defender_alerts=merged_alerts[:50],
+        sentinel_incidents_count=len(sentinel_incidents),
+        sentinel_incidents=sentinel_incidents[:50],
+        cost_management=dict(arm_data.get("cost_management") or {}),
+        entra_identity=dict(arm_data.get("entra_identity") or {}),
+        acr_sbom=dict(arm_data.get("acr_sbom") or {}),
+        aks_gpu=dict(arm_data.get("aks_gpu") or {}),
+        repo_scan=dict(repo_scan or {}),
+        eventgrid_events_count=len(eg_events),
+        recent_eventgrid_events=eg_events[:50],
     )
 
 
@@ -1593,6 +1820,8 @@ def build_posture_summary(
     gcp_data: dict[str, Any] | None = None,
     gcp_identity: dict[str, Any] | None = None,
     telemetry_out: list[dict[str, Any]] | None = None,
+    repo_scan: dict[str, Any] | None = None,
+    eventgrid_events: list[dict[str, Any]] | None = None,
 ) -> PostureSummary:
     """Score all workloads and assemble executive KPIs, framework matrix, and blast-radius graph."""
     ai_accounts = (arm_data or {}).get("ai_accounts") or []
@@ -1686,7 +1915,8 @@ def build_posture_summary(
         tag_governance=_build_tag_governance_summary(azure_scored),
         runtime_network_posture=_build_runtime_network_posture(arm_dict, net_flows),
         apim_and_acr_posture=_build_gateway_and_registry_posture(arm_dict),
-        data_and_secrets_posture=_build_data_and_secrets_posture(arm_dict),
+        data_and_secrets_posture=_build_data_and_secrets_posture(arm_dict, app_logs),
+        security_ops_posture=_build_security_ops_posture(arm_dict, app_logs, repo_scan, eventgrid_events),
         collector_errors=list(arm_dict.get("collector_errors") or []),
         collector_telemetry=list(
             telemetry_out if telemetry_out is not None else (arm_dict.get("collector_telemetry") or [])

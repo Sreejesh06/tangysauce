@@ -169,6 +169,7 @@ class AMLPosture(BaseModel):
     deployments_count: int = 0
     models_count: int = 0
     jobs_count: int = 0
+    model_monitors_count: int = 0
     data_collection_enabled_count: int = 0
     workspaces_with_diagnostics_count: int = 0
     workspaces: list[dict[str, Any]] = Field(default_factory=list)
@@ -177,6 +178,7 @@ class AMLPosture(BaseModel):
     batch_endpoints: list[dict[str, Any]] = Field(default_factory=list)
     models: list[dict[str, Any]] = Field(default_factory=list)
     jobs: list[dict[str, Any]] = Field(default_factory=list)
+    model_monitors: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CognitiveServicesPosture(BaseModel):
@@ -227,6 +229,7 @@ class RuntimeNetworkPosture(BaseModel):
     private_endpoints: NetworkComponentState = Field(default_factory=NetworkComponentState)
     dns_signals: list[dict[str, Any]] = Field(default_factory=list)
     firewall_signals: list[dict[str, Any]] = Field(default_factory=list)
+    network_change_events: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class GatewayAndRegistryPosture(BaseModel):
@@ -244,6 +247,21 @@ class DataAndSecretsPosture(BaseModel):
     app_insights_components: list[dict[str, Any]] = Field(default_factory=list)
     event_grid_topics: list[dict[str, Any]] = Field(default_factory=list)
     ai_connections: list[dict[str, Any]] = Field(default_factory=list)
+    storage_blob_access_summary: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AzureSecurityOpsPosture(BaseModel):
+    defender_alerts_count: int = 0
+    defender_alerts: list[dict[str, Any]] = Field(default_factory=list)
+    sentinel_incidents_count: int = 0
+    sentinel_incidents: list[dict[str, Any]] = Field(default_factory=list)
+    cost_management: dict[str, Any] = Field(default_factory=dict)
+    entra_identity: dict[str, Any] = Field(default_factory=dict)
+    acr_sbom: dict[str, Any] = Field(default_factory=dict)
+    aks_gpu: dict[str, Any] = Field(default_factory=dict)
+    repo_scan: dict[str, Any] = Field(default_factory=dict)
+    eventgrid_events_count: int = 0
+    recent_eventgrid_events: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class GCPVertexPosture(BaseModel):
@@ -379,6 +397,7 @@ class PostureSummary(BaseModel):
     runtime_network_posture: RuntimeNetworkPosture = Field(default_factory=RuntimeNetworkPosture)
     apim_and_acr_posture: GatewayAndRegistryPosture = Field(default_factory=GatewayAndRegistryPosture)
     data_and_secrets_posture: DataAndSecretsPosture = Field(default_factory=DataAndSecretsPosture)
+    security_ops_posture: AzureSecurityOpsPosture = Field(default_factory=AzureSecurityOpsPosture)
     collector_errors: list[dict[str, str]] = Field(default_factory=list)
     collector_telemetry: list[dict[str, Any]] = Field(default_factory=list)
     clouds_scanned: list[str] = Field(default_factory=lambda: ["azure"])

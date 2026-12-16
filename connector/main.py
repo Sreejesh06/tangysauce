@@ -15,7 +15,7 @@ import threading
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -31,8 +31,10 @@ from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import discover_control_plane
 from collectors.network_flow_miner import mine_network_flows
+from collectors.repo_scanner import scan_repository_ai_inventory
 from config import ConnectorConfig, DEFAULT_DATA_DIR, GCPConfig, ROOT_DIR, is_gcp_configured
 import demo_replay
+from eventgrid_handler import EventGridEventStore, verify_webhook_secret
 from history_store import ScanHistoryStore
 from models import (
     AssistedRemediationRequest,
@@ -70,6 +72,8 @@ _history_store: ScanHistoryStore | None = None
 _demo_history_store: ScanHistoryStore | None = None
 _registry_store: AIRegistryStore | None = None
 _demo_registry_store: AIRegistryStore | None = None
+_eventgrid_store: EventGridEventStore | None = None
+_demo_eventgrid_store: EventGridEventStore | None = None
 
 
 class PolicyEvalRequest(BaseModel):
@@ -119,6 +123,28 @@ def get_registry_store(demo: bool | None = None) -> AIRegistryStore:
         if _registry_store is None:
             _registry_store = AIRegistryStore()
         return _registry_store
+
+
+def get_eventgrid_store(demo: bool | None = None) -> EventGridEventStore:
+    """Return app-scoped Event Grid webhook store (PostgreSQL in SaaS, SQLite in demo/local)."""
+    global _eventgrid_store, _demo_eventgrid_store
+    use_demo = demo_replay.is_demo_mode() if demo is None else demo
+    if use_demo:
+        override = getattr(app.state, "demo_eventgrid_store", None)
+        if override is not None:
+            return override
+        with _store_lock:
+            if _demo_eventgrid_store is None:
+                _demo_eventgrid_store = EventGridEventStore(db_path=DEFAULT_DATA_DIR / "demo_eventgrid_events.sqlite3")
+            return _demo_eventgrid_store
+
+    override = getattr(app.state, "eventgrid_store", None)
+    if override is not None:
+        return override
+    with _store_lock:
+        if _eventgrid_store is None:
+            _eventgrid_store = EventGridEventStore()
+        return _eventgrid_store
 
 
 CloudTarget = Literal["azure", "gcp", "all"]
@@ -216,6 +242,8 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
             identity = _gcp_identity_placeholder(gcp_cfg, gcp_identity)
 
     assert cfg is not None and identity is not None
+    repo_scan_data = scan_repository_ai_inventory()
+    recent_eg_events = get_eventgrid_store(demo=False).list_recent(limit=50)
     summary = build_posture_summary(
         cfg,
         identity,
@@ -226,6 +254,8 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
         gcp_data=gcp_data,
         gcp_identity=gcp_identity,
         telemetry_out=collector_telemetry,
+        repo_scan=repo_scan_data,
+        eventgrid_events=recent_eg_events,
     )
     _live_posture = summary
     get_history_store(demo=False).record_scan(summary)
@@ -615,9 +645,54 @@ def get_azure_surface_posture() -> dict:
         "runtime_network_posture": summary.runtime_network_posture.model_dump(),
         "apim_and_acr_posture": summary.apim_and_acr_posture.model_dump(),
         "data_and_secrets_posture": summary.data_and_secrets_posture.model_dump(),
+        "security_ops_posture": summary.security_ops_posture.model_dump(),
         "collector_errors": summary.collector_errors,
         "collector_telemetry": summary.collector_telemetry,
     }
+
+
+@app.post("/api/webhooks/azure-eventgrid")
+async def receive_azure_eventgrid_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_eventgrid_secret: str | None = Header(default=None),
+    code: str | None = Query(default=None),
+    auto_scan: bool = Query(default=False),
+) -> dict:
+    """Receive Azure Event Grid handshake and real-time AI/AML resource/job notifications."""
+    if not verify_webhook_secret(x_eventgrid_secret, code):
+        raise HTTPException(status_code=401, detail="Invalid Event Grid webhook secret")
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+
+    events = payload if isinstance(payload, list) else [payload]
+    try:
+        result = get_eventgrid_store().ingest_batch(events)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if auto_scan and result.get("triggers_rescan") and not demo_replay.is_demo_mode():
+        background_tasks.add_task(execute_live_scan, "azure")
+        result["rescan_scheduled"] = True
+    return result
+
+
+@app.get("/api/webhooks/events")
+def list_eventgrid_events(limit: int = 50) -> dict:
+    store = get_eventgrid_store()
+    return {
+        "storage_backend": store.backend,
+        "total_count": store.count_events(),
+        "events": store.list_recent(limit=limit),
+    }
+
+
+@app.get("/api/repo-scan")
+def get_repo_ai_scan() -> dict:
+    """Scan local repository (and optional GitHub repos) for Terraform/Bicep IaC and AI SDKs."""
+    return scan_repository_ai_inventory()
 
 
 @app.get("/api/gcp-surface")
