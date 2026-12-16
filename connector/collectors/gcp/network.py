@@ -149,7 +149,7 @@ def collect_network_posture(
     regions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Collect GCP VPCs, firewalls, Cloud NAT, PSC, Flow Logs, DNS Policies, and egress events."""
-    del regions  # Compute Engine aggregated endpoints cover all regions in one call.
+    # Compute Engine aggregated endpoints cover all regions in one call; `regions` only scopes regional egress controls.
     project_ids = parse_project_ids(cfg)
     collector_errors: list[dict[str, str]] = []
     ext_domains = set(get_external_ai_domains())
@@ -460,7 +460,18 @@ def collect_network_posture(
         ),
     }
 
+    from collectors.gcp.egress_controls import collect_egress_controls
+
+    try:
+        egress = collect_egress_controls(cfg, token, regions=list(regions or ()), org_id=str(getattr(cfg, "org_id", "") or ""))
+        collector_errors.extend(egress.pop("collector_errors", []))
+        component_states.update(egress.pop("component_states", {}))
+    except Exception as exc:  # noqa: BLE001  egress controls must never break the base network scan
+        record_collector_error(collector_errors, "gcp.network.egress_controls", "collector", exc)
+        egress = {}
+
     return {
+        "egress_controls": egress,
         "vpcs": vpcs,
         "firewall_rules": firewall_rules,
         "cloud_nats": cloud_nats,
