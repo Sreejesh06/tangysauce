@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from cloud_adapters.aws import AwsAdapter
 from cloud_adapters.azure import AzureAdapter
-from cloud_adapters.base import CloudAdapter
+from cloud_adapters.base import CloudAdapter, Confidence, Exposure, ObsState
 from cloud_adapters.gcp import GcpAdapter
 
 _REGISTRY: dict[str, CloudAdapter] = {}
@@ -15,7 +15,7 @@ def register(adapter: CloudAdapter) -> None:
 
 
 def adapter_for(cloud: str | None) -> CloudAdapter:
-    """Adapter for a cloud name; unknown/empty clouds use the Azure base behaviour (the historical default)."""
+    """Adapter for a cloud name; unknown/empty clouds fall back to Azure (the historical default)."""
     return _REGISTRY.get(str(cloud or "azure").lower(), _REGISTRY["azure"])
 
 
@@ -26,4 +26,12 @@ def all_adapters() -> list[CloudAdapter]:
 for _a in (AzureAdapter(), AwsAdapter(), GcpAdapter()):
     register(_a)
 
-__all__ = ["CloudAdapter", "adapter_for", "all_adapters", "register"]
+__all__ = [
+    "CloudAdapter",
+    "Confidence",
+    "Exposure",
+    "ObsState",
+    "adapter_for",
+    "all_adapters",
+    "register",
+]

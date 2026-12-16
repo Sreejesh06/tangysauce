@@ -49,7 +49,12 @@ def test_gcp_records_are_gcp_shaped():
     # Azure NSG data is unknown (None), not "open to the internet"
     assert agent.network_placement["nsg_allows_internet_outbound_443"] is None
     assert "G01" in agent.collected_by and not any(m == "R03" for m in agent.collected_by)
-    assert all(m in agent.field_evidence["identity"].collected_by or True for m in agent.collected_by)
+    assert agent.field_evidence["identity"].collected_by == ["G01"]
+    for asset in assets.values():
+        for group, ev in asset.field_evidence.items():
+            assert ev.collected_by, (asset.name, group)
+            assert "R01" not in ev.collected_by, (asset.name, group, ev.collected_by)
+            assert all(m.startswith(("G", "O", "C", "R")) for m in ev.collected_by), (asset.name, group, ev.collected_by)
 
 
 def test_schema_invariants_hold_for_every_cloud():

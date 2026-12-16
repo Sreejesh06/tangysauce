@@ -1709,6 +1709,15 @@ def correlate_aws_inventory(aws_data: dict[str, Any]) -> list[DiscoveredWorkload
                     "project_id": acct_id, "account_id": acct_id, "aws_resource": res,
                     "classification": cls, "evidence_count": len(evidence),
                     "evidence_signals": sorted({str(e.get("signal_type")) for e in evidence}),
+                    "evidence": [
+                        {
+                            "signal": e.get("signal_type") or e.get("signal"),
+                            "strength": getattr(e.get("strength"), "value", e.get("strength")),
+                            "source": getattr(e.get("source"), "value", e.get("source")),
+                            "summary": e.get("summary"),
+                        }
+                        for e in evidence
+                    ],
                     "telemetry_incomplete": incomplete, "telemetry_coverage": cov,
                     "bedrock_invocation_logging_enabled": bedrock_log if observes_bedrock else None,
                     "observes_bedrock": observes_bedrock,

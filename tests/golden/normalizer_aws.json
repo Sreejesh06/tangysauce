@@ -13,17 +13,24 @@
    "classification_evidence": {
     "classification": "suspected_ai_application",
     "confidence": 0.15,
-    "signals": [],
-    "strength": "",
-    "telemetry_incomplete": false
+    "signals": [
+     {
+      "signal": "network_ai_destination",
+      "source": "network_metadata",
+      "strength": "weak",
+      "summary": "Flow/DNS metadata shows traffic to api.openai.com (no application or audit corroboration)."
+     }
+    ],
+    "strength": "weak",
+    "telemetry_incomplete": true
    },
    "cloud": "aws",
    "collected_at": "<ts>",
    "collected_by": [
-    "R01",
-    "R03",
-    "R14",
-    "R10",
+    "A01",
+    "A02",
+    "A03",
+    "A05",
     "O08"
    ],
    "confidence": "low",
@@ -101,7 +108,8 @@
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A05"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -109,7 +117,7 @@
     "iac_source": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -117,7 +125,7 @@
     "identity": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -125,8 +133,9 @@
     "lifecycle": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R10"
+      "A01",
+      "A02",
+      "A03"
      ],
      "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
@@ -134,7 +143,7 @@
     "logging": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R14"
+      "A02"
      ],
      "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
@@ -142,7 +151,8 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R14",
+      "A01",
+      "A02",
       "O08"
      ],
      "confidence": "low",
@@ -151,8 +161,8 @@
     "network": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R10",
+      "A01",
+      "A03",
       "O08"
      ],
      "confidence": "low",
@@ -161,7 +171,8 @@
     "ownership": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A02"
      ],
      "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
@@ -169,7 +180,7 @@
     "tools": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -355,18 +366,48 @@
    "classification_evidence": {
     "classification": "confirmed_ai_agent",
     "confidence": 0.97,
-    "signals": [],
-    "strength": "",
+    "signals": [
+     {
+      "signal": "bedrock_agent_resource",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Amazon Bedrock Agent 'claims-triage-agent' configured."
+     },
+     {
+      "signal": "bedrock_agent_action_groups",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Bedrock agent exposes 2 action group(s)."
+     },
+     {
+      "signal": "iam_ai_policy",
+      "source": "resource_config",
+      "strength": "moderate",
+      "summary": "Execution role has AI-related policies: AmazonBedrockFullAccess."
+     },
+     {
+      "signal": "agent_tool_execution_log",
+      "source": "application_telemetry",
+      "strength": "strong",
+      "summary": "Agent executed tool lookup_policy (execution_id=ex-77)."
+     },
+     {
+      "signal": "cloudtrail_bedrock_invoke",
+      "source": "aws_audit",
+      "strength": "strong",
+      "summary": "CloudTrail InvokeAgent by claims-agent-role."
+     }
+    ],
+    "strength": "strong",
     "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
    "collected_by": [
-    "R01",
-    "R03",
-    "R02",
-    "R09",
-    "R14",
+    "A01",
+    "A02",
+    "A04",
+    "A05",
     "O02"
    ],
    "confidence": "high",
@@ -379,7 +420,7 @@
      "enabled": null,
      "env_name": null,
      "is_privileged": true,
-     "kind": "managed_identity_role",
+     "kind": "aws_iam_role",
      "role_guid": "AmazonBedrockFullAccess",
      "role_name": "AmazonBedrockFullAccess",
      "scope": "arn:aws:iam::123456789012:role/claims-agent-role"
@@ -456,7 +497,8 @@
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A05"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -464,7 +506,7 @@
     "iac_source": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R02"
+      "A01"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -472,7 +514,7 @@
     "identity": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -480,8 +522,9 @@
     "lifecycle": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R09"
+      "A01",
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -489,8 +532,8 @@
     "logging": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R09",
-      "R14"
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -498,8 +541,9 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R09",
-      "R14"
+      "A01",
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -507,7 +551,7 @@
     "network": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -515,7 +559,8 @@
     "ownership": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A02"
      ],
      "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
@@ -727,17 +772,44 @@
    "classification_evidence": {
     "classification": "confirmed_ai_application",
     "confidence": 0.89,
-    "signals": [],
-    "strength": "",
+    "signals": [
+     {
+      "signal": "ai_env_var_names",
+      "source": "resource_config",
+      "strength": "weak",
+      "summary": "Environment variable names suggest AI configuration: BEDROCK_REGION, OPENAI_API_KEY."
+     },
+     {
+      "signal": "iam_ai_policy",
+      "source": "resource_config",
+      "strength": "moderate",
+      "summary": "Execution role has AI-related policies: AmazonBedrockFullAccess."
+     },
+     {
+      "signal": "bedrock_invocation_log",
+      "source": "application_telemetry",
+      "strength": "strong",
+      "summary": "CloudWatch log shows bedrock InvokeModel call."
+     },
+     {
+      "signal": "cloudtrail_bedrock_invoke",
+      "source": "aws_audit",
+      "strength": "strong",
+      "summary": "CloudTrail InvokeModel by summarizer-role."
+     }
+    ],
+    "strength": "strong",
     "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
    "collected_by": [
-    "R01",
-    "R03",
-    "R09",
-    "R14"
+    "A01",
+    "A02",
+    "A03",
+    "A04",
+    "A05",
+    "C04"
    ],
    "confidence": "high",
    "connector_version": "azure-aispm/0.2.0",
@@ -749,7 +821,7 @@
      "enabled": null,
      "env_name": null,
      "is_privileged": true,
-     "kind": "managed_identity_role",
+     "kind": "aws_iam_role",
      "role_guid": "AmazonBedrockFullAccess",
      "role_name": "AmazonBedrockFullAccess",
      "scope": "arn:aws:iam::123456789012:role/summarizer-role"
@@ -758,7 +830,7 @@
      "enabled": null,
      "env_name": null,
      "is_privileged": false,
-     "kind": "managed_identity_role",
+     "kind": "aws_iam_role",
      "role_guid": "AWSLambdaBasicExecutionRole",
      "role_name": "AWSLambdaBasicExecutionRole",
      "scope": "arn:aws:iam::123456789012:role/summarizer-role"
@@ -846,7 +918,9 @@
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A05",
+      "C04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -854,7 +928,7 @@
     "iac_source": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -862,7 +936,7 @@
     "identity": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -870,8 +944,10 @@
     "lifecycle": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R09"
+      "A01",
+      "A02",
+      "A03",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -879,8 +955,8 @@
     "logging": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R09",
-      "R14"
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -888,8 +964,9 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R09",
-      "R14"
+      "A01",
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -897,7 +974,8 @@
     "network": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A03"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -905,7 +983,8 @@
     "ownership": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A02"
      ],
      "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
@@ -913,7 +992,7 @@
     "tools": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -1096,18 +1175,37 @@
    "classification_evidence": {
     "classification": "confirmed_ai_agent",
     "confidence": 0.82,
-    "signals": [],
-    "strength": "",
+    "signals": [
+     {
+      "signal": "bedrock_agent_resource",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Amazon Bedrock Agent 'hr-helper-agent' configured."
+     },
+     {
+      "signal": "bedrock_agent_action_groups",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Bedrock agent exposes 1 action group(s)."
+     },
+     {
+      "signal": "agent_framework_log",
+      "source": "application_telemetry",
+      "strength": "moderate",
+      "summary": "Framework step log observed."
+     }
+    ],
+    "strength": "strong",
     "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
    "collected_by": [
-    "R01",
-    "R03",
-    "R02",
-    "R09",
-    "R14"
+    "A01",
+    "A02",
+    "A04",
+    "A05",
+    "C06"
    ],
    "confidence": "high",
    "connector_version": "azure-aispm/0.2.0",
@@ -1119,7 +1217,7 @@
      "enabled": null,
      "env_name": null,
      "is_privileged": false,
-     "kind": "managed_identity_role",
+     "kind": "aws_iam_role",
      "role_guid": "hr-agent-least-priv",
      "role_name": "hr-agent-least-priv",
      "scope": "arn:aws:iam::123456789012:role/hr-agent-role"
@@ -1194,7 +1292,8 @@
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A05"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1202,7 +1301,7 @@
     "iac_source": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R02"
+      "A01"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -1210,7 +1309,7 @@
     "identity": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1218,8 +1317,9 @@
     "lifecycle": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R09"
+      "A01",
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1227,8 +1327,8 @@
     "logging": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R09",
-      "R14"
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1236,8 +1336,9 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R09",
-      "R14"
+      "A01",
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1245,7 +1346,8 @@
     "network": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "C06"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1253,7 +1355,8 @@
     "ownership": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A02"
      ],
      "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
@@ -1261,7 +1364,7 @@
     "tools": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1451,18 +1554,36 @@
    "classification_evidence": {
     "classification": "confirmed_ai_application",
     "confidence": 0.82,
-    "signals": [],
-    "strength": "",
+    "signals": [
+     {
+      "signal": "sagemaker_resource",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Provisioned SageMaker endpoint 'fraud-llm-endpoint'."
+     },
+     {
+      "signal": "iam_ai_policy",
+      "source": "resource_config",
+      "strength": "moderate",
+      "summary": "Execution role has AI-related policies: AmazonSageMakerFullAccess."
+     },
+     {
+      "signal": "cloudtrail_sagemaker_invoke",
+      "source": "aws_audit",
+      "strength": "strong",
+      "summary": "CloudTrail InvokeEndpoint on fraud-llm-endpoint."
+     }
+    ],
+    "strength": "strong",
     "telemetry_incomplete": false
    },
    "cloud": "aws",
    "collected_at": "<ts>",
    "collected_by": [
-    "R01",
-    "R03",
-    "R02",
-    "R09",
-    "R14"
+    "A01",
+    "A02",
+    "A04",
+    "A05"
    ],
    "confidence": "high",
    "connector_version": "azure-aispm/0.2.0",
@@ -1474,7 +1595,7 @@
      "enabled": null,
      "env_name": null,
      "is_privileged": true,
-     "kind": "managed_identity_role",
+     "kind": "aws_iam_role",
      "role_guid": "AmazonSageMakerFullAccess",
      "role_name": "AmazonSageMakerFullAccess",
      "scope": "arn:aws:iam::123456789012:role/sm-exec"
@@ -1483,7 +1604,7 @@
      "enabled": null,
      "env_name": null,
      "is_privileged": true,
-     "kind": "managed_identity_role",
+     "kind": "aws_iam_role",
      "role_guid": "AdministratorAccess",
      "role_name": "AdministratorAccess",
      "scope": "arn:aws:iam::123456789012:role/sm-exec"
@@ -1559,7 +1680,8 @@
     "access": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A05"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1567,7 +1689,7 @@
     "iac_source": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R02"
+      "A01"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -1575,7 +1697,7 @@
     "identity": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1583,8 +1705,9 @@
     "lifecycle": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01",
-      "R09"
+      "A01",
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1592,8 +1715,8 @@
     "logging": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R09",
-      "R14"
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1601,8 +1724,9 @@
     "models": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R09",
-      "R14"
+      "A01",
+      "A02",
+      "A04"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1610,7 +1734,7 @@
     "network": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "high",
      "connector_version": "azure-aispm/0.2.0"
@@ -1618,7 +1742,8 @@
     "ownership": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01",
+      "A02"
      ],
      "confidence": "low",
      "connector_version": "azure-aispm/0.2.0"
@@ -1626,7 +1751,7 @@
     "tools": {
      "collected_at": "<ts>",
      "collected_by": [
-      "R01"
+      "A01"
      ],
      "confidence": "medium",
      "connector_version": "azure-aispm/0.2.0"
@@ -1790,9 +1915,16 @@
    "classification_evidence": {
     "classification": "suspected_ai_application",
     "confidence": 0.15,
-    "signals": [],
-    "strength": "",
-    "telemetry_incomplete": false
+    "signals": [
+     {
+      "signal": "network_ai_destination",
+      "source": "network_metadata",
+      "strength": "weak",
+      "summary": "Flow/DNS metadata shows traffic to api.openai.com (no application or audit corroboration)."
+     }
+    ],
+    "strength": "weak",
+    "telemetry_incomplete": true
    },
    "cloud_specific": {
     "aws": {
@@ -1918,10 +2050,10 @@
      "has_drift": false
     },
     "collected_by": [
-     "R01",
-     "R03",
-     "R14",
-     "R10",
+     "A01",
+     "A02",
+     "A03",
+     "A05",
      "O08"
     ],
     "first_seen_at": "<ts>",
@@ -2110,10 +2242,10 @@
     "AWS Control Plane",
     "CloudTrail",
     "VPC Flow / Route 53 Logs",
-    "R01",
-    "R03",
-    "R14",
-    "R10",
+    "A01",
+    "A02",
+    "A03",
+    "A05",
     "O08"
    ],
    "tools_and_mcp": null,
@@ -2134,8 +2266,39 @@
    "classification_evidence": {
     "classification": "confirmed_ai_agent",
     "confidence": 0.97,
-    "signals": [],
-    "strength": "",
+    "signals": [
+     {
+      "signal": "bedrock_agent_resource",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Amazon Bedrock Agent 'claims-triage-agent' configured."
+     },
+     {
+      "signal": "bedrock_agent_action_groups",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Bedrock agent exposes 2 action group(s)."
+     },
+     {
+      "signal": "iam_ai_policy",
+      "source": "resource_config",
+      "strength": "moderate",
+      "summary": "Execution role has AI-related policies: AmazonBedrockFullAccess."
+     },
+     {
+      "signal": "agent_tool_execution_log",
+      "source": "application_telemetry",
+      "strength": "strong",
+      "summary": "Agent executed tool lookup_policy (execution_id=ex-77)."
+     },
+     {
+      "signal": "cloudtrail_bedrock_invoke",
+      "source": "aws_audit",
+      "strength": "strong",
+      "summary": "CloudTrail InvokeAgent by claims-agent-role."
+     }
+    ],
+    "strength": "strong",
     "telemetry_incomplete": false
    },
    "cloud_specific": {
@@ -2282,11 +2445,10 @@
      "has_drift": false
     },
     "collected_by": [
-     "R01",
-     "R03",
-     "R02",
-     "R09",
-     "R14",
+     "A01",
+     "A02",
+     "A04",
+     "A05",
      "O02"
     ],
     "first_seen_at": "<ts>",
@@ -2398,7 +2560,7 @@
       "enabled": null,
       "env_name": null,
       "is_privileged": true,
-      "kind": "managed_identity_role",
+      "kind": "aws_iam_role",
       "role_guid": "AmazonBedrockFullAccess",
       "role_name": "AmazonBedrockFullAccess",
       "scope": "arn:aws:iam::123456789012:role/claims-agent-role"
@@ -2482,11 +2644,10 @@
     "AWS Control Plane",
     "CloudWatch Logs",
     "CloudTrail",
-    "R01",
-    "R03",
-    "R02",
-    "R09",
-    "R14",
+    "A01",
+    "A02",
+    "A04",
+    "A05",
     "O02"
    ],
    "tools_and_mcp": {
@@ -2516,8 +2677,33 @@
    "classification_evidence": {
     "classification": "confirmed_ai_application",
     "confidence": 0.89,
-    "signals": [],
-    "strength": "",
+    "signals": [
+     {
+      "signal": "ai_env_var_names",
+      "source": "resource_config",
+      "strength": "weak",
+      "summary": "Environment variable names suggest AI configuration: BEDROCK_REGION, OPENAI_API_KEY."
+     },
+     {
+      "signal": "iam_ai_policy",
+      "source": "resource_config",
+      "strength": "moderate",
+      "summary": "Execution role has AI-related policies: AmazonBedrockFullAccess."
+     },
+     {
+      "signal": "bedrock_invocation_log",
+      "source": "application_telemetry",
+      "strength": "strong",
+      "summary": "CloudWatch log shows bedrock InvokeModel call."
+     },
+     {
+      "signal": "cloudtrail_bedrock_invoke",
+      "source": "aws_audit",
+      "strength": "strong",
+      "summary": "CloudTrail InvokeModel by summarizer-role."
+     }
+    ],
+    "strength": "strong",
     "telemetry_incomplete": false
    },
    "cloud_specific": {
@@ -2639,10 +2825,12 @@
      "has_drift": false
     },
     "collected_by": [
-     "R01",
-     "R03",
-     "R09",
-     "R14"
+     "A01",
+     "A02",
+     "A03",
+     "A04",
+     "A05",
+     "C04"
     ],
     "first_seen_at": "<ts>",
     "last_activity": "<ts>",
@@ -2763,7 +2951,7 @@
       "enabled": null,
       "env_name": null,
       "is_privileged": true,
-      "kind": "managed_identity_role",
+      "kind": "aws_iam_role",
       "role_guid": "AmazonBedrockFullAccess",
       "role_name": "AmazonBedrockFullAccess",
       "scope": "arn:aws:iam::123456789012:role/summarizer-role"
@@ -2772,7 +2960,7 @@
       "enabled": null,
       "env_name": null,
       "is_privileged": false,
-      "kind": "managed_identity_role",
+      "kind": "aws_iam_role",
       "role_guid": "AWSLambdaBasicExecutionRole",
       "role_name": "AWSLambdaBasicExecutionRole",
       "scope": "arn:aws:iam::123456789012:role/summarizer-role"
@@ -2867,10 +3055,12 @@
     "AWS Control Plane",
     "CloudWatch Logs",
     "CloudTrail",
-    "R01",
-    "R03",
-    "R09",
-    "R14"
+    "A01",
+    "A02",
+    "A03",
+    "A04",
+    "A05",
+    "C04"
    ],
    "tools_and_mcp": null,
    "validation_status": "SHADOW_AI",
@@ -2890,8 +3080,27 @@
    "classification_evidence": {
     "classification": "confirmed_ai_agent",
     "confidence": 0.82,
-    "signals": [],
-    "strength": "",
+    "signals": [
+     {
+      "signal": "bedrock_agent_resource",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Amazon Bedrock Agent 'hr-helper-agent' configured."
+     },
+     {
+      "signal": "bedrock_agent_action_groups",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Bedrock agent exposes 1 action group(s)."
+     },
+     {
+      "signal": "agent_framework_log",
+      "source": "application_telemetry",
+      "strength": "moderate",
+      "summary": "Framework step log observed."
+     }
+    ],
+    "strength": "strong",
     "telemetry_incomplete": false
    },
    "cloud_specific": {
@@ -3023,11 +3232,11 @@
      "has_drift": false
     },
     "collected_by": [
-     "R01",
-     "R03",
-     "R02",
-     "R09",
-     "R14"
+     "A01",
+     "A02",
+     "A04",
+     "A05",
+     "C06"
     ],
     "first_seen_at": "<ts>",
     "last_activity": "<ts>",
@@ -3145,7 +3354,7 @@
       "enabled": null,
       "env_name": null,
       "is_privileged": false,
-      "kind": "managed_identity_role",
+      "kind": "aws_iam_role",
       "role_guid": "hr-agent-least-priv",
       "role_name": "hr-agent-least-priv",
       "scope": "arn:aws:iam::123456789012:role/hr-agent-role"
@@ -3214,11 +3423,11 @@
     "AWS Control Plane",
     "CloudWatch Logs",
     "CloudTrail",
-    "R01",
-    "R03",
-    "R02",
-    "R09",
-    "R14"
+    "A01",
+    "A02",
+    "A04",
+    "A05",
+    "C06"
    ],
    "tools_and_mcp": {
     "high_risk_tools": [],
@@ -3246,8 +3455,27 @@
    "classification_evidence": {
     "classification": "confirmed_ai_application",
     "confidence": 0.82,
-    "signals": [],
-    "strength": "",
+    "signals": [
+     {
+      "signal": "sagemaker_resource",
+      "source": "resource_config",
+      "strength": "strong",
+      "summary": "Provisioned SageMaker endpoint 'fraud-llm-endpoint'."
+     },
+     {
+      "signal": "iam_ai_policy",
+      "source": "resource_config",
+      "strength": "moderate",
+      "summary": "Execution role has AI-related policies: AmazonSageMakerFullAccess."
+     },
+     {
+      "signal": "cloudtrail_sagemaker_invoke",
+      "source": "aws_audit",
+      "strength": "strong",
+      "summary": "CloudTrail InvokeEndpoint on fraud-llm-endpoint."
+     }
+    ],
+    "strength": "strong",
     "telemetry_incomplete": false
    },
    "cloud_specific": {
@@ -3367,11 +3595,10 @@
      "has_drift": false
     },
     "collected_by": [
-     "R01",
-     "R03",
-     "R02",
-     "R09",
-     "R14"
+     "A01",
+     "A02",
+     "A04",
+     "A05"
     ],
     "first_seen_at": "<ts>",
     "last_activity": "<ts>",
@@ -3480,7 +3707,7 @@
       "enabled": null,
       "env_name": null,
       "is_privileged": true,
-      "kind": "managed_identity_role",
+      "kind": "aws_iam_role",
       "role_guid": "AmazonSageMakerFullAccess",
       "role_name": "AmazonSageMakerFullAccess",
       "scope": "arn:aws:iam::123456789012:role/sm-exec"
@@ -3489,7 +3716,7 @@
       "enabled": null,
       "env_name": null,
       "is_privileged": true,
-      "kind": "managed_identity_role",
+      "kind": "aws_iam_role",
       "role_guid": "AdministratorAccess",
       "role_name": "AdministratorAccess",
       "scope": "arn:aws:iam::123456789012:role/sm-exec"
@@ -3572,11 +3799,10 @@
     "AWS Control Plane",
     "CloudWatch Logs",
     "CloudTrail",
-    "R01",
-    "R03",
-    "R02",
-    "R09",
-    "R14"
+    "A01",
+    "A02",
+    "A04",
+    "A05"
    ],
    "tools_and_mcp": null,
    "validation_status": "SHADOW_AI",
