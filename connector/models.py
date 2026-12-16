@@ -118,6 +118,13 @@ class DiscoveredWorkload(BaseModel):
     risk_score: int = 0
     risk_level: str = "SAFE"  # SAFE | GUARDED | HIGH | CRITICAL
     findings: list[BenchmarkFinding] = Field(default_factory=list)
+    # Governance context (populated by `analyzer.correlator.apply_governance_context`)
+    cloud: str = "azure"  # azure | gcp
+    service_kind: str = ""  # e.g. OpenAI, AIServices, FoundryProject, ContainerApp, APIM
+    tags: dict[str, str] = Field(default_factory=dict)
+    missing_governance_tags: list[str] = Field(default_factory=list)  # subset of owner | agent | repo
+    is_tag_shadow: bool = False  # resource carries zero governance tags at all
+    policy_compliance_state: str = "Unknown"  # Compliant | NonCompliant | Exempt | Unknown
 
 
 class GraphNode(BaseModel):

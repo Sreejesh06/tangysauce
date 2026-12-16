@@ -14,6 +14,9 @@ from typing import Any
 
 from models import DiscoveredWorkload, NetworkFlowRecord, TraceExecution
 from registry import (
+    AGENT_TAG_KEYS,
+    OWNER_TAG_KEYS,
+    REPO_TAG_KEYS,
     DEFAULT_EXTERNAL_SHADOW_MODEL,
     DEFAULT_SCANNER_APP_NAME,
     get_external_ai_domains,
@@ -370,6 +373,13 @@ def correlate_ai_inventory(
                         "inline_secret_env_names": app.get("inline_secret_env_names") or [],
                         "container_images": app.get("container_images") or [],
                         "has_app_insights_env": bool(app.get("has_app_insights_env", False)),
+                        "policy_compliance_state": app.get("policy_compliance_state", "Unknown"),
+                        "created_by": app.get("created_by", ""),
+                        "created_at": app.get("created_at", ""),
+                        "runtime_stack": app.get("runtime_stack", ""),
+                        "function_names": app.get("function_names") or [],
+                        "easy_auth_enabled": app.get("easy_auth_enabled"),
+                        "diagnostic_settings_enabled": app.get("diagnostic_settings_enabled"),
                         "ingress_external": app.get("ingress_external"),
                         "vnet_subnet_id": app.get("vnet_subnet_id", ""),
                         "provisioning_state": app.get("provisioning_state", ""),
@@ -452,4 +462,122 @@ def correlate_ai_inventory(
             )
         )
 
+    # 4. Foundry projects that host agents (agents are listed only with the data-plane opt-in)
+    for proj in arm_data.get("foundry_projects", []):
+        agents = [a for a in proj.get("agents") or [] if isinstance(a, dict)]
+        if not agents or not proj.get("id"):
+            continue
+        agent_names = sorted({str(a.get("name") or a.get("id") or "") for a in agents} - {""})
+        wl_id = _unique_workload_id(str(proj.get("name") or ""), str(proj["id"]), name_counts, used_ids)
+        activity_audit = activity_map.get(str(proj["id"]).lower())
+        workloads.append(
+            DiscoveredWorkload(
+                id=wl_id,
+                name=str(proj.get("name") or wl_id),
+                resource_id=str(proj["id"]),
+                resource_type="microsoft.cognitiveservices/accounts/projects",
+                location=str(proj.get("location") or ""),
+                workload_kind="MULTI_AGENT_SYSTEM" if len(agent_names) >= 2 else "SINGLE_AGENT",
+                is_agent=True,
+                is_multi_agent=len(agent_names) >= 2,
+                is_native_azure_ai=True,
+                is_shadow_ai=False,
+                discovery_sources=["ARM Resource Graph", "Foundry Agent Service"],
+                models=sorted({str(a.get("model") or "") for a in agents} - {""}),
+                providers=["azure.ai.foundry"],
+                tools_observed=sorted({str(t) for a in agents for t in a.get("tools") or [] if t}),
+                sub_agents=agent_names,
+                managed_identity_roles=proj.get("roles", []),
+                app_insights_enabled=True,
+                raw_evidence={
+                    "arm_account": proj,
+                    "foundry_agents": agents,
+                    **({"activity_audit": activity_audit} if activity_audit else {}),
+                },
+            )
+        )
+
+    # 5. API Management instances that front AI backends (AI gateways)
+    for gw in arm_data.get("apim_gateways", []):
+        if not gw.get("ai_routes_detected") or not gw.get("id"):
+            continue
+        wl_id = _unique_workload_id(str(gw.get("name") or ""), str(gw["id"]), name_counts, used_ids)
+        ai_backends = [b for b in gw.get("backends") or [] if b.get("is_ai_backend")]
+        workloads.append(
+            DiscoveredWorkload(
+                id=wl_id,
+                name=str(gw.get("name") or wl_id),
+                resource_id=str(gw["id"]),
+                resource_type=str(gw.get("type") or "microsoft.apimanagement/service"),
+                location=str(gw.get("location") or ""),
+                workload_kind="NON_AGENT_LLM_APP",
+                is_native_azure_ai=True,
+                discovery_sources=["ARM Resource Graph", "APIM REST (apis/backends)"],
+                providers=["azure.apim.ai_gateway"],
+                managed_identity_roles=gw.get("roles", []),
+                network_egress_hosts=sorted({_host(b.get("url", "")) for b in ai_backends} - {""}),
+                app_insights_enabled=bool(gw.get("diagnostic_settings_enabled") or gw.get("diagnostics")),
+                raw_evidence={"arm_account": gw},
+            )
+        )
+
+    apply_governance_context(workloads, arm_data)
     return workloads
+
+
+def _host(url: str) -> str:
+    h = str(url or "").strip().lower()
+    h = h.split("://", 1)[1] if "://" in h else h
+    return h.split("/", 1)[0].split(":", 1)[0]
+
+
+_SERVICE_KIND_BY_TYPE = {
+    "microsoft.cognitiveservices/accounts/projects": "FoundryProject",
+    "microsoft.app/containerapps": "ContainerApp",
+    "microsoft.compute/virtualmachines": "VirtualMachine",
+    "microsoft.machinelearningservices/workspaces/onlineendpoints": "AMLOnlineEndpoint",
+    "microsoft.apimanagement/service": "APIM",
+    "microsoft.containerservice/managedclusters": "AKS",
+}
+
+
+def _service_kind(w: DiscoveredWorkload, meta: dict[str, Any]) -> str:
+    rtype = w.resource_type.lower()
+    kind = str(meta.get("kind") or "")
+    if rtype == "microsoft.cognitiveservices/accounts":
+        return kind or "CognitiveServices"
+    if rtype == "microsoft.web/sites":
+        return "FunctionApp" if meta.get("is_function_app") or "functionapp" in kind.lower() else "AppService"
+    if rtype == "microsoft.machinelearningservices/workspaces":
+        return {"hub": "AIHub", "project": "AIProject"}.get(kind.lower(), "AMLWorkspace")
+    return _SERVICE_KIND_BY_TYPE.get(rtype, kind or rtype.rsplit("/", 1)[-1])
+
+
+def evaluate_tag_hygiene(raw_tags: Any) -> tuple[dict[str, str], list[str], bool]:
+    """Return (tags, missing governance categories, is_tag_shadow).
+
+    A resource is a tag shadow only when it has no tags at all; partially tagged
+    resources report what is missing instead.
+    """
+    tags = {str(k): str(v) for k, v in (raw_tags or {}).items() if str(k).strip()} if isinstance(raw_tags, dict) else {}
+    present = {k.lower() for k, v in tags.items() if str(v).strip()}
+    missing = [
+        label
+        for label, keys in (("owner", OWNER_TAG_KEYS), ("agent", AGENT_TAG_KEYS), ("repo", REPO_TAG_KEYS))
+        if not present.intersection(keys)
+    ]
+    return tags, missing, not tags
+
+
+def apply_governance_context(workloads: list[DiscoveredWorkload], arm_data: dict[str, Any]) -> None:
+    """Fill cloud / service_kind / tags / tag hygiene / policy state from each workload's ARM metadata."""
+    for w in workloads:
+        raw = w.raw_evidence or {}
+        meta = next(
+            (raw[k] for k in ("arm_account", "arm_compute", "arm_ml_workspace", "arm_ml_endpoint") if isinstance(raw.get(k), dict)),
+            {},
+        )
+        w.cloud = "azure"
+        w.service_kind = w.service_kind or _service_kind(w, meta)
+        w.tags, w.missing_governance_tags, w.is_tag_shadow = evaluate_tag_hygiene(meta.get("tags"))
+        w.policy_compliance_state = str(meta.get("policy_compliance_state") or "Unknown")

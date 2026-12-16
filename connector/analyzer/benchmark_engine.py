@@ -640,6 +640,79 @@ def evaluate_workload(
             )
         )
 
+    # R12: Untagged AI asset (no governance tags at all -> outside ownership/IaC tracking)
+    if w.is_tag_shadow and w.cloud == "azure":
+        score += 20
+        missing_str = ", ".join(w.missing_governance_tags or ["owner", "agent", "repo"])
+        findings.append(
+            BenchmarkFinding(
+                rule_id="R12-UNTAGGED-SHADOW-AI",
+                title="Untagged AI Asset (Missing Governance Tags)",
+                severity="MEDIUM",
+                passed=False,
+                owasp_llm=["LLM03"],
+                owasp_agentic=["ASI10"],
+                mitre_atlas=["AML.T0040"],
+                evidence=(
+                    f"Resource `{w.name}` has zero ARM tags (missing: {missing_str}); it is outside "
+                    "ownership and IaC tracking."
+                ),
+                remediation_cli=f"az resource tag --ids {w.resource_id} --tags owner=<upn> agent={w.name} repo=<git-repo>",
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
+            )
+        )
+
+    # R13: Azure Policy non-compliance reported by PolicyInsights
+    if w.policy_compliance_state.lower() == "noncompliant":
+        score += 18
+        findings.append(
+            BenchmarkFinding(
+                rule_id="R13-AZURE-POLICY-NONCOMPLIANT",
+                title="Resource Non-Compliant with Azure Policy",
+                severity="HIGH",
+                passed=False,
+                owasp_llm=["LLM03"],
+                owasp_agentic=["ASI03"],
+                mitre_atlas=["AML.T0012"],
+                evidence=f"Microsoft.PolicyInsights reports `NonCompliant` for `{w.name}`.",
+                remediation_cli=(
+                    f"az policy state list --resource {w.resource_id} "
+                    "--filter \"ComplianceState eq 'NonCompliant'\""
+                ),
+                finding_type="VERIFIED_MISCONFIG",
+                remediation_kind="AZURE_CLI",
+                advisory_only=True,
+            )
+        )
+
+    # R15: AML online endpoints serving traffic with no model-monitoring schedule
+    if w.resource_type.lower() == "microsoft.machinelearningservices/workspaces":
+        ws_meta = w.raw_evidence.get("arm_ml_workspace") or {}
+        active_eps = [str(ep.get("name") or "") for ep in ws_meta.get("online_endpoints") or [] if ep.get("deployments")]
+        if active_eps and not ws_meta.get("model_monitors"):
+            score += 12
+            findings.append(
+                BenchmarkFinding(
+                    rule_id="R15-AML-NO-DRIFT-MONITOR",
+                    title=f"Azure ML Endpoint Missing Model Monitor ({', '.join(active_eps[:3])})",
+                    severity="MEDIUM",
+                    passed=False,
+                    owasp_llm=["LLM06"],
+                    owasp_agentic=["ASI10"],
+                    mitre_atlas=["AML.T0040"],
+                    evidence=(
+                        f"Workspace `{w.name}` serves {len(active_eps)} online endpoint(s) with deployments "
+                        "but has no Azure ML model-monitoring schedule for data or prediction drift."
+                    ),
+                    remediation_cli=f"az ml schedule create --file monitor_schedule.yml -w {w.name} -g {rg}",
+                    finding_type="VERIFIED_MISCONFIG",
+                    remediation_kind="AZURE_CLI",
+                    advisory_only=True,
+                )
+            )
+
     # R10: Baseline Clear Within Observed Scope
     if not findings:
         score = SAFE_BASELINE_SCORE

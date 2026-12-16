@@ -305,6 +305,23 @@ IAC_TAG_KEYS: tuple[str, ...] = (
     "git_repo",
     "repo",
 )
+AGENT_TAG_KEYS: tuple[str, ...] = (
+    "agent_id",
+    "agentid",
+    "agent",
+    "workload",
+    "ai_agent",
+)
+REPO_TAG_KEYS: tuple[str, ...] = (
+    "repo",
+    "git_repo",
+    "repository",
+    "iac",
+    "managed_by",
+    "managedby",
+    "terraform",
+    "bicep",
+)
 
 READER_ROLE_GUID = "acdd72a7-3385-48ef-bd42-f606fba81ae7"
 

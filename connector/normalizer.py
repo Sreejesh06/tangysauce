@@ -211,6 +211,13 @@ class CommonAssetRecord(BaseModel):
     change_event: ChangeEvent = Field(default_factory=ChangeEvent)
     redaction_applied: bool = True
     redacted_items_count: int = 0
+    # Governance context
+    cloud: Literal["azure", "gcp"] = "azure"
+    service_kind: str = ""
+    tags: dict[str, str] = Field(default_factory=dict)
+    missing_governance_tags: list[Literal["owner", "agent", "repo"]] = Field(default_factory=list)
+    is_tag_shadow: bool = False
+    policy_compliance_state: Literal["Compliant", "NonCompliant", "Exempt", "Unknown"] = "Unknown"
     # Governance summary
     validation_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"] = "SHADOW_AI"
     risk_score: int = 0
@@ -791,6 +798,12 @@ def _canonical_owner(raw: Any, known_upns: dict[str, str]) -> tuple[str | None, 
     return val, "unresolved"
 
 
+def _canonical_policy_state(raw: str) -> Literal["Compliant", "NonCompliant", "Exempt", "Unknown"]:
+    return {"compliant": "Compliant", "noncompliant": "NonCompliant", "exempt": "Exempt"}.get(
+        str(raw or "").strip().lower(), "Unknown"
+    )
+
+
 def _compute_exposure(
     w: DiscoveredWorkload,
     arm_meta: dict[str, Any],
@@ -1168,6 +1181,12 @@ def normalize_posture(
                 change_event=change_event,
                 redaction_applied=True,
                 redacted_items_count=redacted_count,
+                cloud="gcp" if is_gcp else "azure",
+                service_kind=w.service_kind,
+                tags=dict(w.tags),
+                missing_governance_tags=list(w.missing_governance_tags),
+                is_tag_shadow=w.is_tag_shadow,
+                policy_compliance_state=_canonical_policy_state(w.policy_compliance_state),
                 validation_status=validation_status,
                 risk_score=w.risk_score,
                 risk_level=safe_risk_level,

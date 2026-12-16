@@ -1612,4 +1612,11 @@ def correlate_gcp_inventory(
             )
         )
 
+    from analyzer.correlator import evaluate_tag_hygiene
+
+    for w in workloads:
+        res = (w.raw_evidence or {}).get("gcp_resource") or {}
+        w.cloud = "gcp"
+        w.service_kind = w.service_kind or w.resource_type.rsplit("/", 1)[-1]
+        w.tags, w.missing_governance_tags, w.is_tag_shadow = evaluate_tag_hygiene(res.get("labels"))
     return workloads

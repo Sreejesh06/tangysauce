@@ -653,6 +653,55 @@
       "title": "Redacted Items Count",
       "type": "integer"
     },
+    "cloud": {
+      "default": "azure",
+      "enum": [
+        "azure",
+        "gcp"
+      ],
+      "title": "Cloud",
+      "type": "string"
+    },
+    "service_kind": {
+      "default": "",
+      "title": "Service Kind",
+      "type": "string"
+    },
+    "tags": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Tags",
+      "type": "object"
+    },
+    "missing_governance_tags": {
+      "items": {
+        "enum": [
+          "owner",
+          "agent",
+          "repo"
+        ],
+        "type": "string"
+      },
+      "title": "Missing Governance Tags",
+      "type": "array"
+    },
+    "is_tag_shadow": {
+      "default": false,
+      "title": "Is Tag Shadow",
+      "type": "boolean"
+    },
+    "policy_compliance_state": {
+      "default": "Unknown",
+      "enum": [
+        "Compliant",
+        "NonCompliant",
+        "Exempt",
+        "Unknown"
+      ],
+      "title": "Policy Compliance State",
+      "type": "string"
+    },
     "validation_status": {
       "default": "SHADOW_AI",
       "enum": [
