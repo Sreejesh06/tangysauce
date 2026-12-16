@@ -473,8 +473,27 @@ Verified live against `<RESOURCE_GROUP>` on `2026-12-16T04:13:51Z` via:
 
 1. **Foundry Agents (`foundry_agents: 0`, `dataplane_opt_in=False`):** Intentionally `disabled_by_default` under `Reader` (`DataActions: []`). Calling `https://ai.azure.com` `/agents` requires `CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1` and a data-plane role (`Azure AI Developer` / `Foundry User`); otherwise `Reader` yields `rbac_required`.
 2. **App Service / Function `appsettings` (`appsettings_blocked_for_reader: true`):** `POST .../config/appsettings/list` requires `Microsoft.Web/sites/config/list/Action` (above `Reader`). Enriched via `GET config/web`, `GET functions`, and `GET authsettingsV2` instead.
-3. **Cost-Guarded `not_deployed` Infrastructure (`0`):** `azure_firewalls: 0`, `application_gateways: 0`, `dns_resolvers: 0`, `aks_clusters: 0`, `event_grid_topics: 0`, `ml_registries: 0`, `ml_online_endpoints: 0`, `ml_batch_endpoints: 0`, `ml_jobs: 0`, `defender_pricings: 0` (all reported cleanly as `not_deployed` or `0` rather than errors).
-4. **Unprovisioned / Pending KQL Tables (`table_not_present` / `empty`):** `NTANetAnalytics` (`table_not_present`; `fl-vnet-aispm` is `deployed_no_telemetry`), `DnsEvents` (`table_not_present`), `AzureDiagnostics(AZFW)` (`empty`), and `AzureActivity` KQL (`empty`; ARM Activity REST supplied `100` events).
+3. **Cost-Guarded `not_deployed` Infrastructure (`0`):** `azure_firewalls: 0`, `application_gateways: 0`, `dns_resolvers: 0`, `aks_clusters: 0`, `ml_registries: 0`, `ml_online_endpoints: 0`, `ml_batch_endpoints: 0`, `ml_jobs: 0` (all reported cleanly as `not_deployed` or `0` rather than errors).
+4. **Unprovisioned / Pending KQL Tables (`table_not_present` / `empty`):** `NTANetAnalytics` (`table_not_present`; `fl-vnet-aispm` is `deployed_no_telemetry`), `AzureDiagnostics(AZFW)` (`empty`), `SecurityAlert` (`empty`, Sentinel enabled), `SecurityIncident` (`empty`, Sentinel enabled), and `AzureActivity` KQL (`empty`; ARM Activity REST supplied `100` events).
 5. **MCP Servers (`assets_with_mcp_servers: 0`):** No MCP servers or MCP-tagged `ai_connections` are deployed in `<RESOURCE_GROUP>` yet (`conn-aispm-search` and `conn-aispm-blob` normalize into `knowledge_sources` across all `14` assets).
+
+---
+
+## (e) Extended SaaS Capabilities & Live Verification (`2026-12-16`)
+
+Verified live via `.venv/bin/python scripts/verify_azure_realtime.py --canary` (`22 / 22` checks **PASS**, `30` live pulls, `0` collector/telemetry errors) and against the live deployed Container App (`ca-aispm-studio`):
+
+| Capability | Drive Row | Implementation | Live Verification Result |
+| :--- | :--- | :--- | :--- |
+| **Defender for Cloud Pricings & Alerts** | `R025–R029` | Direct ARM `Microsoft.Security/pricings` (`2024-01-01`), `Microsoft.Security/alerts` (`2022-01-01`), and `SecurityAlert` KQL | **`18` plans pulled live (`AI = Standard`, `FoundationalCspm = Standard`, `Discovery = Standard`)**; `0` active threats |
+| **Microsoft Sentinel Incidents** | `R124` | `SecurityIncident` KQL query (`7d`) in `app_log_miner.py` | **Sentinel (`SecurityInsights`) live on `law-aispm-d0c1d4`**; table queryable (`0` active incidents) |
+| **Storage / ADLS Blob Audit** | `R094` / `R13` | `StorageBlobLogs` KQL query (`24h`) in `app_log_miner.py` | **`8–9` live blob access audit rows** captured from `staispmd0c1d4` via `diag-blob-to-law` |
+| **Azure Cost Management AI Spend** | `R028` / `R037` / `R18` | `Microsoft.CostManagement/query` (`2023-11-01`) with 15-min TTL cache & graceful `429`/`403` handling | **`16` live service/RG spend rows pulled under pure `Reader`** (`8.16 INR` AI / `24.20 INR` total 30d) |
+| **Event Grid Real-Time Webhook** | `R025`, `R026`, `R028` | `connector/eventgrid_handler.py` (`eventgrid_events` table in PostgreSQL/SQLite) + `POST /api/webhooks/azure-eventgrid` & `GET /api/webhooks/events` | **System Topic `eg-mlw-aispm-d0c1d4` + live Azure Event Grid Subscription `sub-mlw-to-aispm` (`Succeeded` handshake)**; events persisted in Azure PostgreSQL across Container App restarts |
+| **AML Drift Monitors & Diagnostics** | `R026` | `.../schedules` `MonitorDefinition` discovery + `R15-AML-NO-DRIFT-MONITOR` rule + `diag-mlw-to-law` | **`aml_diag = 1/1` live**; `R15` verified via unit tests |
+| **NSG / Network Mutation Audit** | `R029` | `_extract_network_change_events()` parsing `MICROSOFT.NETWORK` write/delete events from ARM Activity Log | Exposed in `runtime_network_posture.network_change_events` |
+| **Terraform + GitHub Repo AI Scanner** | `R025–R028`, `R074` | `connector/collectors/repo_scanner.py` + `discover_iac_declarations()` + `GET /api/repo-scan` | Scans `.tf`, `.tf.json`, `.bicep`, `requirements.txt`, `package.json`, `Dockerfile`, and optional GitHub repos (`3` AI SDKs detected locally) |
+| **Opt-In Entra Graph, ACR SBOM & AKS GPU** | `R036`, `R116`, `R118`, `R137` | `connector/collectors/azure_optional.py` (`CONNECTOR_ENABLE_GRAPH_IDENTITY`, `CONNECTOR_ENABLE_ACR_SBOM`, `CONNECTOR_ENABLE_AKS_K8S`) | Cleanly `disabled_by_default` under pure `Reader` (zero errors); unit-tested for full collection & `rbac_required` states |
+| **Deployable Control & CI Gate Packs** | `R025–R029` (`Control`) | `infra/opa/azure_ai_guardrails.rego`, `infra/control/azure_ai_policies.bicep` (deployed live in `Audit` mode as `aispm-ai-policies-audit`), `infra/control/quarantine_function/function_app.py` (dry-run by default) | **`aispm-ai-policies-audit` deployed live (`Succeeded`)**, producing **`25` evaluated Azure Policy states** in `PolicyInsights` |
 
 

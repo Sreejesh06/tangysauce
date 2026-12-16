@@ -38,7 +38,9 @@ from auth_verifier import verify_reader_only_access  # noqa: E402
 from collectors.app_log_miner import mine_application_logs  # noqa: E402
 from collectors.arm_discovery import discover_control_plane  # noqa: E402
 from collectors.network_flow_miner import mine_network_flows  # noqa: E402
+from collectors.repo_scanner import scan_repository_ai_inventory  # noqa: E402
 from config import ConnectorConfig, load_env  # noqa: E402
+from eventgrid_handler import EventGridEventStore  # noqa: E402
 from normalizer import build_passports, normalize_posture  # noqa: E402
 from redactor import sanitize_evidence_payload  # noqa: E402
 
@@ -313,6 +315,55 @@ def _evaluate_coverage(
             ],
         },
         {
+            "check": "defender_pricings_and_ai_plan",
+            "expected": ">= 1 pricing plan with Defender for AI plan discovered",
+            "actual": (
+                f"plans={len(arm_data.get('defender_pricings') or [])}, "
+                f"ai_plan={summary.policy_compliance.defender_ai_plan}"
+            ),
+            "passed": (
+                len(arm_data.get("defender_pricings") or []) >= 1
+                and str(summary.policy_compliance.defender_ai_plan).lower() not in ("", "unknown", "notfound")
+            ),
+            "samples": [
+                {"name": p.get("name"), "tier": p.get("pricing_tier")}
+                for p in (arm_data.get("defender_pricings") or [])
+                if str(p.get("pricing_tier") or "").lower() == "standard"
+            ][:8],
+        },
+        {
+            "check": "event_grid_topics",
+            "expected": ">= 1 Event Grid system/custom topic discovered",
+            "actual": len(arm_data.get("event_grid_topics") or []),
+            "passed": len(arm_data.get("event_grid_topics") or []) >= 1,
+            "samples": [t.get("name") for t in (arm_data.get("event_grid_topics") or [])[:5]],
+        },
+        {
+            "check": "cost_management_ai_spend",
+            "expected": "status in (collected, empty, rbac_required, unsupported_offer) with 0 errors",
+            "actual": (
+                f"status={(arm_data.get('cost_management') or {}).get('status')}, "
+                f"ai_30d={(arm_data.get('cost_management') or {}).get('total_ai_spend_30d')}, "
+                f"rows={len((arm_data.get('cost_management') or {}).get('by_service') or [])}"
+            ),
+            "passed": (arm_data.get("cost_management") or {}).get("status")
+            in ("collected", "empty", "rbac_required", "unsupported_offer"),
+            "samples": ((arm_data.get("cost_management") or {}).get("by_service") or [])[:5],
+        },
+        {
+            "check": "aml_diagnostics_and_repo_scan",
+            "expected": "AML workspace diagnostics enabled and repo AI SDK scan completed",
+            "actual": (
+                f"aml_diag={summary.aml_posture.workspaces_with_diagnostics_count}/{summary.aml_posture.workspaces_count}, "
+                f"repo_sdks={len((summary.security_ops_posture.repo_scan or {}).get('ai_sdks_detected') or [])}"
+            ),
+            "passed": (
+                summary.aml_posture.workspaces_with_diagnostics_count >= 1
+                and (summary.security_ops_posture.repo_scan or {}).get("status") == "scanned"
+            ),
+            "samples": ((summary.security_ops_posture.repo_scan or {}).get("ai_sdks_detected") or [])[:8],
+        },
+        {
             "check": "telemetry_error_isolation",
             "expected": "0 collector_errors and 0 error-status telemetry entries",
             "actual": (
@@ -493,6 +544,11 @@ def run_verification(
     corr_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t0 = time.perf_counter()
+    repo_scan_data = scan_repository_ai_inventory()
+    try:
+        eg_events = EventGridEventStore().list_recent(limit=50)
+    except Exception:
+        eg_events = []
     summary = build_posture_summary(
         cfg,
         identity,
@@ -501,6 +557,8 @@ def run_verification(
         app_logs=app_logs,
         net_flows=net_flows,
         telemetry_out=collector_telemetry,
+        repo_scan=repo_scan_data,
+        eventgrid_events=eg_events,
     )
     posture_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 

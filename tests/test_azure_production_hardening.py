@@ -479,6 +479,9 @@ def test_kql_table_not_present_classification_and_azure_metrics_expansion(monkey
         "shadow_http_hits",
         "console_ai_hits",
         "activity_by_resource",
+        "security_alerts_kql",
+        "sentinel_incidents_kql",
+        "storage_blob_access",
     }
     assert app_out["aoai_metrics"]["total_calls"] == 42
     assert app_out["aoai_metrics"]["successful_calls"] == 40
