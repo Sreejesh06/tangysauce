@@ -1,4 +1,4 @@
-# Single lightweight Python image shared by all 5 simulated Azure AI workloads.
+# Single lightweight Python image shared by all Azure AI workloads (UC1-UC6).
 # Behavior switches at runtime via the WORKLOAD_ROLE environment variable.
 FROM python:3.11-slim
 

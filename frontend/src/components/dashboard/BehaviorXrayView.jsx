@@ -18,6 +18,7 @@ import {
   describeWorkloadPlainly,
   formatKindLabel,
   formatResourceKind,
+  getWorkloadCloud,
   splitRiskyAndSafe,
 } from '../../utils/postureAdapter'
 import AgentExecutionChain from './AgentExecutionChain'
@@ -251,7 +252,7 @@ export default function BehaviorXrayView({
                       {selected.name}
                     </h2>
                     <span className="rounded-full border border-white/[0.08] bg-[#2A2A29] px-2.5 py-0.5 text-xs font-medium text-[#9B9A97]">
-                      {formatResourceKind(selected.resource_type)}
+                      {formatResourceKind(selected.resource_type, selected.service_kind)}
                     </span>
                     <span
                       className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold tabular-nums ${
@@ -297,7 +298,10 @@ export default function BehaviorXrayView({
                   <p className="text-sm font-semibold text-[#F0F0EF]">{plain.headline}</p>
                   {blindspotCaught && (
                     <span className="inline-flex items-center gap-1 rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2.5 py-0.5 text-[11px] font-semibold text-[#FF7369]">
-                      <EyeOff className="h-3 w-3" /> App Insights OFF → Caught via VNet Flow
+                      <EyeOff className="h-3 w-3" />{' '}
+                      {getWorkloadCloud(selected) === 'gcp'
+                        ? 'Cloud Trace OFF → Caught via Egress'
+                        : 'App Insights OFF → Caught via VNet Flow'}
                     </span>
                   )}
                 </div>
@@ -664,12 +668,16 @@ export default function BehaviorXrayView({
                       <div className="flex items-center gap-2">
                         <Network className="h-4 w-4 text-[#9A6DD7]" />
                         <span className="text-xs font-semibold text-[#F0F0EF]">
-                          Application log & VNet port-443 TLS SNI flows
+                          {getWorkloadCloud(selected) === 'gcp'
+                            ? 'Application log & port-443 TLS SNI egress flows'
+                            : 'Application log & VNet port-443 TLS SNI flows'}
                         </span>
                       </div>
                       {blindspotCaught && (
                         <span className="rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2 py-0.5 text-[10.5px] font-semibold text-[#FF7369]">
-                          App Insights OFF → Caught via VNet Flow
+                          {getWorkloadCloud(selected) === 'gcp'
+                            ? 'Cloud Trace OFF → Caught via Egress'
+                            : 'App Insights OFF → Caught via VNet Flow'}
                         </span>
                       )}
                     </div>

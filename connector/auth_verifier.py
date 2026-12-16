@@ -10,13 +10,58 @@ zero `DataActions` and zero write permissions.
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import json
+import os
 
 from azure.mgmt.authorization import AuthorizationManagementClient
+import httpx
 
-from config import ConnectorConfig
+from config import ConnectorConfig, is_foundry_dataplane_enabled
 from models import IdentityVerification
 from registry import READER_ROLE_GUID
+
+
+def _parse_expiry_iso(raw: str | None) -> tuple[str | None, int | None]:
+    val = str(raw or "").strip()
+    if not val:
+        return None, None
+    norm = val[:-1] + "+00:00" if val.endswith("Z") else val
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return val, None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    days = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).days
+    return dt.astimezone(timezone.utc).isoformat(), days
+
+
+def _resolve_secret_expiry(cred, client_id: str) -> tuple[str | None, int | None]:
+    env_exp = os.getenv("CONNECTOR_CLIENT_SECRET_EXPIRES", "").strip()
+    if env_exp:
+        return _parse_expiry_iso(env_exp)
+
+    # Best-effort Graph check when Application.Read.All is present; pure Reader SPs skip cleanly.
+    get_token_fn = getattr(cred, "get_token", None)
+    if not callable(get_token_fn) or not client_id:
+        return None, None
+    try:
+        graph_tok = get_token_fn("https://graph.microsoft.com/.default").token
+        if not graph_tok:
+            return None, None
+        url = f"https://graph.microsoft.com/v1.0/applications(appId='{client_id}')?$select=passwordCredentials"
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.get(url, headers={"Authorization": f"Bearer {graph_tok}"})
+        if resp.status_code != 200:
+            return None, None
+        creds = resp.json().get("passwordCredentials") or []
+        dates = [str(c.get("endDateTime") or "") for c in creds if c.get("endDateTime")]
+        if not dates:
+            return None, None
+        return _parse_expiry_iso(max(dates))
+    except Exception:
+        return None, None
 
 
 def _extract_oid_from_arm_jwt(token: str) -> str:
@@ -71,7 +116,14 @@ def verify_reader_only_access(cfg: ConnectorConfig) -> IdentityVerification:
         )
 
     is_reader_only = bool(matched_roles) and not has_non_reader and not data_actions_summary
+    expires_at, days_remaining = _resolve_secret_expiry(cred, cfg.client_id)
+    dp_note = (
+        " CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1 active (data-plane calls remain gated by Azure RBAC)."
+        if is_foundry_dataplane_enabled()
+        else ""
+    )
     return IdentityVerification(
+        cloud="azure",
         client_id=cfg.client_id,
         principal_object_id=principal_oid,
         subscription_id=cfg.subscription_id,
@@ -83,5 +135,9 @@ def verify_reader_only_access(cfg: ConnectorConfig) -> IdentityVerification:
             "Verified: Reader role grants control-plane */read (ARM, Resource Graph, Activity Logs, and "
             "standard Log Analytics query/read) with DataActions=[] — excludes Protected Tables, "
             "Foundry Agents data-plane APIs, Storage blobs, and Key Vault secret values."
+            + dp_note
         ),
+        credential_type="client_secret",
+        secret_expires_at=expires_at,
+        secret_days_remaining=days_remaining,
     )

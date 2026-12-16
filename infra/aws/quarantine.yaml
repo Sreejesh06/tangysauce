@@ -1,0 +1,133 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AI-SPM quarantine responder (opt-in, WRITE role). Deploys in DRY RUN by default: it logs what it would do.
+  Set DryRun=false only after reviewing the logs. Never deployed by the read-only discovery connector.
+Parameters:
+  DryRun:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  AllowDestructive:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Permits sagemaker:DeleteEndpoint. Leave false unless you accept deleting endpoints.
+  EventSource:
+    Type: String
+    Default: aispm.connector
+    Description: EventBridge `source` your SOAR/CNAPP/SIEM integration publishes quarantine requests with.
+Resources:
+  QuarantineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: quarantine-actions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Lambda
+                Effect: Allow
+                Action: ['lambda:PutFunctionConcurrency', 'lambda:TagResource', 'lambda:GetFunctionConfiguration', 'lambda:UpdateFunctionConfiguration']
+                Resource: !Sub 'arn:aws:lambda:*:${AWS::AccountId}:function:*'
+              - Sid: SageMaker
+                Effect: Allow
+                Action: ['sagemaker:StopTrainingJob', 'sagemaker:StopNotebookInstance', 'sagemaker:AddTags']
+                Resource: !Sub 'arn:aws:sagemaker:*:${AWS::AccountId}:*'
+              - Sid: IamDenyAllInline
+                Effect: Allow
+                Action: ['iam:PutRolePolicy', 'iam:TagRole']
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/*'
+                Condition:
+                  StringNotEquals: {'iam:ResourceTag/aispm:protected': 'true'}
+              - Sid: NeverTouchSelf
+                Effect: Deny
+                Action: ['iam:PutRolePolicy', 'iam:TagRole']
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/*Quarantine*'
+              - Sid: DeleteEndpointOnlyWhenEnabled
+                Effect: !If [DestructiveAllowed, Allow, Deny]
+                Action: ['sagemaker:DeleteEndpoint']
+                Resource: !Sub 'arn:aws:sagemaker:*:${AWS::AccountId}:endpoint/*'
+  QuarantineFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt QuarantineRole.Arn
+      Environment:
+        Variables:
+          DRY_RUN: !Ref DryRun
+          ALLOW_DESTRUCTIVE: !Ref AllowDestructive
+      Code:
+        ZipFile: |
+          import json, os, re
+          import boto3
+          DRY = os.environ.get("DRY_RUN", "true") != "false"
+          DESTRUCTIVE = os.environ.get("ALLOW_DESTRUCTIVE", "false") == "true"
+          NAME = re.compile(r"^[A-Za-z0-9._:/-]{1,256}$")
+          ROLE = re.compile(r"^[A-Za-z0-9+=,.@_-]{1,64}$")
+          DENY = json.dumps({"Version": "2012-10-17", "Statement": [{"Sid": "AISPMQuarantine", "Effect": "Deny", "Action": "*", "Resource": "*"}]})
+          def handler(event, context=None):
+              d = event.get("detail") or {}
+              kind, name, region, acct = d.get("kind"), d.get("name"), d.get("region"), d.get("account_id")
+              if not (NAME.match(str(name)) and re.match(r"^[a-z0-9-]+$", str(region)) and re.match(r"^\d{12}$", str(acct))):
+                  return {"status": "rejected", "reason": "invalid request"}
+              if acct != context_account(context):
+                  return {"status": "rejected", "reason": "account mismatch"}
+              steps = []
+              role = d.get("role_name")
+              if role:
+                  if not ROLE.match(str(role)):
+                      return {"status": "rejected", "reason": "invalid role"}
+                  steps.append(("iam", "iam", "put_role_policy", dict(RoleName=role, PolicyName="AISPMQuarantine", PolicyDocument=DENY)))
+                  steps.append(("iam", "iam", "tag_role", dict(RoleName=role, Tags=[{"Key": "aispm:quarantine", "Value": "true"}])))
+              if kind == "lambda_function":
+                  steps.append(("lambda", region, "put_function_concurrency", dict(FunctionName=name, ReservedConcurrentExecutions=0)))
+              elif kind == "sagemaker_training_job":
+                  steps.append(("sagemaker", region, "stop_training_job", dict(TrainingJobName=name)))
+              elif kind == "sagemaker_notebook":
+                  steps.append(("sagemaker", region, "stop_notebook_instance", dict(NotebookInstanceName=name)))
+              elif kind == "sagemaker_endpoint" and DESTRUCTIVE:
+                  steps.append(("sagemaker", region, "delete_endpoint", dict(EndpointName=name)))
+              elif kind not in ("iam_role", "agentcore_runtime", "sagemaker_endpoint"):
+                  return {"status": "rejected", "reason": "unsupported kind"}
+              out = []
+              for svc, rg, method, args in steps:
+                  if DRY:
+                      out.append({"op": svc + "." + method, "status": "would_run"})
+                      continue
+                  try:
+                      getattr(boto3.client(svc, region_name=("us-east-1" if svc == "iam" else rg)), method)(**args)
+                      out.append({"op": svc + "." + method, "status": "done"})
+                  except Exception as exc:
+                      out.append({"op": svc + "." + method, "status": "failed", "error": type(exc).__name__})
+              print(json.dumps({"kind": kind, "name": name, "dry_run": DRY, "steps": out}))
+              return {"status": "dry_run" if DRY else "executed", "steps": out}
+          def context_account(context):
+              try:
+                  return context.invoked_function_arn.split(":")[4]
+              except Exception:
+                  return None
+  QuarantineRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Quarantine requests from the AI-SPM connector / CNAPP / SIEM / SOAR
+      EventPattern:
+        source: [!Ref EventSource]
+        detail-type: ['AISPM Quarantine Request']
+      Targets:
+        - {Id: quarantine, Arn: !GetAtt QuarantineFunction.Arn}
+  InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref QuarantineFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt QuarantineRule.Arn
+Conditions:
+  DestructiveAllowed: !Equals [!Ref AllowDestructive, 'true']

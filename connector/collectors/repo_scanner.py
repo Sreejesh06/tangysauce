@@ -8,7 +8,11 @@ Covers Drive method `R02` (Repos / IaC) for `2.2` Azure, `2.5` Serverless/Contai
    source imports (`.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`).
 2. Counts Bicep / Terraform files and parses their declarations through the single
    IaC parser in `registry_store` (`parse_bicep_text`, `parse_terraform_hcl`,
-   `parse_terraform_json`); there is no second Terraform parser here.
+   `parse_terraform_json`); there is no second Terraform parser here. ARM
+   deploymentTemplate JSON is parsed by `parse_arm_template_json`.
+3. Optionally reads GitHub (`CONNECTOR_GITHUB_REPOS`) and Azure DevOps
+   (`CONNECTOR_ADO_REPOS`) repositories over their REST APIs for the same signals;
+   remote IaC declarations are cached for 15 minutes.
 
 Safety: files are never executed; nothing outside `root_dir` is read (symlinks that
 resolve outside are skipped, directory symlinks are not followed); vendored / build
@@ -18,11 +22,16 @@ contains only relative paths, package names and counts, never file contents.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import quote, urlparse
+
+import httpx
 
 from config import ROOT_DIR
 from registry_store import parse_bicep_text, parse_terraform_hcl, parse_terraform_json
@@ -410,12 +419,321 @@ def discover_terraform_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict
     return out
 
 
+AI_SDK_DEPENDENCY_TOKENS: tuple[str, ...] = (
+    "openai",
+    "anthropic",
+    "langchain",
+    "langgraph",
+    "crewai",
+    "autogen",
+    "pyautogen",
+    "azure-ai-projects",
+    "azure-ai-inference",
+    "azure-ai-ml",
+    "azure-ai-agents",
+    "semantic-kernel",
+    "google-genai",
+    "google-cloud-aiplatform",
+    "vertexai",
+    "groq",
+    "torch",
+    "pytorch",
+    "tensorflow",
+    "transformers",
+    "vllm",
+    "diffusers",
+    "sentence-transformers",
+    "llama-index",
+    "mcp",
+    "fastmcp",
+    "litellm",
+    "dspy",
+    "pydantic-ai",
+)
+
+
+_REMOTE_IAC_CACHE: dict[tuple[str, str], tuple[float, dict[str, dict[str, str]]]] = {}
+
+
+_REMOTE_IAC_TTL_SECONDS = 900.0
+
+
+def _build_name_regex(template_name: str) -> str:
+    parts = re.split(r"\$\{[^}]+\}", template_name)
+    escaped = "[A-Za-z0-9-]+".join(re.escape(p) for p in parts)
+    return f"^{escaped}$"
+
+
+def parse_arm_template_json(text: str, rel_path: str) -> dict[str, dict[str, str]]:
+    """Extract Azure resource declarations from ARM deploymentTemplate JSON."""
+    declarations: dict[str, dict[str, str]] = {}
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return declarations
+    if not isinstance(raw, dict):
+        return declarations
+    schema = str(raw.get("$schema") or "").lower()
+    resources = raw.get("resources")
+    if "deploymenttemplate" not in schema or not isinstance(resources, list):
+        return declarations
+
+    def _walk_arm_resources(res_list: list[Any], idx_prefix: str = "") -> None:
+        for idx, res in enumerate(res_list):
+            if not isinstance(res, dict):
+                continue
+            rtype = str(res.get("type") or "").strip().lower()
+            raw_name = str(res.get("name") or "").strip()
+            if rtype and raw_name and not raw_name.startswith("["):
+                short_name = raw_name.rsplit("/", 1)[-1]
+                declarations[short_name] = {
+                    "symbol": f"arm_{idx_prefix}{idx}",
+                    "resource_type": rtype,
+                    "template_name": short_name,
+                    "name_pattern": _build_name_regex(short_name),
+                    "source": f"{rel_path}:arm[{idx_prefix}{idx}]",
+                    "bicep_file": rel_path,
+                    "iac_format": "arm_template",
+                }
+            nested = res.get("resources")
+            if isinstance(nested, list):
+                _walk_arm_resources(nested, f"{idx_prefix}{idx}.")
+
+    _walk_arm_resources(resources)
+    return declarations
+
+
+def _detect_sdk_tokens(text: str) -> list[str]:
+    low = text.lower()
+    found: list[str] = []
+    for tok in AI_SDK_DEPENDENCY_TOKENS:
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(tok)}(?![a-z0-9_-])", low):
+            found.append(tok)
+    return sorted(set(found))
+
+
+def _extract_declarations_from_text(path: str, content: str, source_prefix: str) -> dict[str, dict[str, str]]:
+    rel = f"{source_prefix}:{path}"
+    low = path.lower()
+    if low.endswith(".tf"):
+        return parse_terraform_hcl(content, rel)
+    if low.endswith(".tf.json"):
+        return parse_terraform_json(content, rel)
+    if low.endswith(".bicep"):
+        return parse_bicep_text(content, rel)
+    if low.endswith(".json"):
+        return parse_arm_template_json(content, rel)
+    return {}
+
+
+def _is_scannable_repo_path(path: str) -> bool:
+    low = path.lower()
+    fname = low.rsplit("/", 1)[-1]
+    return (
+        fname in ("requirements.txt", "pyproject.toml", "package.json", "dockerfile")
+        or fname.startswith("dockerfile.")
+        or low.endswith((".tf", ".tf.json", ".bicep", ".json"))
+    )
+
+
+def _scan_github_repos(repos_csv: str, token: str) -> list[dict[str, Any]]:
+    """Optionally inspect GitHub repo manifest & IaC files (`requirements.txt`, `.tf`, `.bicep`, ARM JSON)."""
+    findings: list[dict[str, Any]] = []
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    repos = [r.strip() for r in repos_csv.split(",") if r.strip() and "/" in r]
+    if not repos:
+        return findings
+
+    with httpx.Client(timeout=12.0, headers=headers) as client:
+        for full_name in repos[:10]:
+            try:
+                tree_resp = client.get(f"https://api.github.com/repos/{full_name}/git/trees/HEAD?recursive=1")
+                if tree_resp.status_code != 200:
+                    continue
+                tree = (tree_resp.json() or {}).get("tree") or []
+                target_paths = [
+                    str(item.get("path") or "")
+                    for item in tree
+                    if item.get("type") == "blob" and _is_scannable_repo_path(str(item.get("path") or ""))
+                ][:25]
+                repo_sdks: set[str] = set()
+                repo_decls: dict[str, dict[str, str]] = {}
+                tf_count = 0
+                bicep_count = 0
+                arm_count = 0
+                for p in target_paths:
+                    c_resp = client.get(f"https://api.github.com/repos/{full_name}/contents/{p}")
+                    if c_resp.status_code != 200:
+                        continue
+                    c_json = c_resp.json() or {}
+                    raw_b64 = str(c_json.get("content") or "")
+                    if not raw_b64:
+                        continue
+                    content = base64.b64decode(raw_b64).decode("utf-8", errors="ignore")
+                    repo_sdks.update(_detect_sdk_tokens(content))
+                    decls = _extract_declarations_from_text(p, content, full_name)
+                    repo_decls.update(decls)
+                    if p.lower().endswith((".tf", ".tf.json")):
+                        tf_count += len(decls)
+                    elif p.lower().endswith(".bicep"):
+                        bicep_count += len(decls) or content.count("resource ")
+                    elif p.lower().endswith(".json"):
+                        arm_count += len(decls)
+                findings.append(
+                    {
+                        "repo": full_name,
+                        "source": "github_api",
+                        "files_scanned": len(target_paths),
+                        "ai_sdks": sorted(repo_sdks),
+                        "terraform_resources": tf_count,
+                        "bicep_resources": bicep_count,
+                        "arm_resources": arm_count,
+                        "remote_declarations": repo_decls,
+                    }
+                )
+            except Exception:
+                continue
+    return findings
+
+
+def _parse_ado_repo_spec(raw: str) -> tuple[str, str, str] | None:
+    """Parse `org/project/repo` or `https://dev.azure.com/{org}/{project}/_git/{repo}`."""
+    text = raw.strip().rstrip("/")
+    if not text:
+        return None
+    if text.startswith("https://") or text.startswith("http://"):
+        parsed = urlparse(text)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 4 and parts[2] == "_git":
+            return parts[0], parts[1], parts[3]
+        return None
+    parts = [p.strip() for p in text.split("/") if p.strip()]
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    return None
+
+
+def _scan_azure_devops_repos(ado_repos_csv: str, pat: str, bearer_token: str) -> list[dict[str, Any]]:
+    """Read-only scan of Azure DevOps Git repos for AI SDK manifests and IaC declarations."""
+    findings: list[dict[str, Any]] = []
+    if not ado_repos_csv.strip():
+        return findings
+
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    elif pat:
+        b64 = base64.b64encode(f":{pat}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {b64}"
+
+    specs = [s for item in ado_repos_csv.split(",") if (s := _parse_ado_repo_spec(item)) is not None]
+    if not specs:
+        return findings
+
+    with httpx.Client(timeout=12.0, headers=headers) as client:
+        for org, project, repo in specs[:10]:
+            label = f"{org}/{project}/{repo}"
+            try:
+                list_url = (
+                    f"https://dev.azure.com/{quote(org)}/{quote(project)}/_apis/git/repositories/"
+                    f"{quote(repo)}/items?recursionLevel=Full&api-version=7.1"
+                )
+                list_resp = client.get(list_url)
+                if list_resp.status_code != 200:
+                    continue
+                items = (list_resp.json() or {}).get("value") or []
+                target_paths = [
+                    str(it.get("path") or "")
+                    for it in items
+                    if not it.get("isFolder") and _is_scannable_repo_path(str(it.get("path") or ""))
+                ][:25]
+
+                repo_sdks: set[str] = set()
+                repo_decls: dict[str, dict[str, str]] = {}
+                tf_count = 0
+                bicep_count = 0
+                arm_count = 0
+                for path in target_paths:
+                    item_url = (
+                        f"https://dev.azure.com/{quote(org)}/{quote(project)}/_apis/git/repositories/"
+                        f"{quote(repo)}/items?path={quote(path)}&includeContent=true&api-version=7.1"
+                    )
+                    c_resp = client.get(item_url)
+                    if c_resp.status_code != 200:
+                        continue
+                    try:
+                        c_json = c_resp.json()
+                        content = str(c_json.get("content") or "") if isinstance(c_json, dict) else ""
+                    except ValueError:
+                        content = str(getattr(c_resp, "text", "") or "")
+                    if not content:
+                        continue
+                    repo_sdks.update(_detect_sdk_tokens(content))
+                    decls = _extract_declarations_from_text(path.lstrip("/"), content, label)
+                    repo_decls.update(decls)
+                    if path.lower().endswith((".tf", ".tf.json")):
+                        tf_count += len(decls)
+                    elif path.lower().endswith(".bicep"):
+                        bicep_count += len(decls) or content.count("resource ")
+                    elif path.lower().endswith(".json"):
+                        arm_count += len(decls)
+
+                findings.append(
+                    {
+                        "repo": label,
+                        "source": "azure_devops_api",
+                        "files_scanned": len(target_paths),
+                        "ai_sdks": sorted(repo_sdks),
+                        "terraform_resources": tf_count,
+                        "bicep_resources": bicep_count,
+                        "arm_resources": arm_count,
+                        "remote_declarations": repo_decls,
+                    }
+                )
+            except Exception:
+                continue
+    return findings
+
+
+def discover_remote_iac_declarations(*, force_refresh: bool = False) -> dict[str, dict[str, str]]:
+    """Return cached (15m TTL) remote IaC declarations from configured GitHub/Azure DevOps repos."""
+    gh_csv = os.getenv("CONNECTOR_GITHUB_REPOS", "").strip()
+    ado_csv = os.getenv("CONNECTOR_ADO_REPOS", "").strip()
+    if not gh_csv and not ado_csv:
+        return {}
+
+    cache_key = (gh_csv, ado_csv)
+    now_mono = time.monotonic()
+    if not force_refresh:
+        cached = _REMOTE_IAC_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) < _REMOTE_IAC_TTL_SECONDS:
+            return dict(cached[1])
+
+    decls: dict[str, dict[str, str]] = {}
+    if gh_csv:
+        for repo_res in _scan_github_repos(gh_csv, os.getenv("GITHUB_TOKEN", "").strip()):
+            decls.update(repo_res.get("remote_declarations") or {})
+    if ado_csv:
+        for repo_res in _scan_azure_devops_repos(
+            ado_csv,
+            os.getenv("ADO_PAT", "").strip(),
+            os.getenv("ADO_BEARER_TOKEN", "").strip(),
+        ):
+            decls.update(repo_res.get("remote_declarations") or {})
+    _REMOTE_IAC_CACHE[cache_key] = (now_mono, decls)
+    return dict(decls)
+
+
 def scan_repository_ai_inventory(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
     """Scan a local repository for AI SDK usage and IaC declarations.
 
     Returns a JSON-safe dict with only relative paths, package names and counts.
-    Keys are a superset of DEMO's result (`github_repos_scanned` is always empty:
-    remote GitHub scanning is not performed by this offline scanner).
+    GitHub / Azure DevOps repositories are scanned too when `CONNECTOR_GITHUB_REPOS` /
+    `CONNECTOR_ADO_REPOS` are set; otherwise `github_repos_scanned` and
+    `ado_repos_scanned` stay empty.
     """
     base = Path(root_dir)
     stats = {"files_skipped_oversize": 0, "files_skipped_unreadable": 0}
@@ -435,12 +753,16 @@ def scan_repository_ai_inventory(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
         "iac_declarations": [],
         "ai_iac_declarations_count": 0,
         "dockerfiles_count": 0,
+        "arm_templates_count": 0,
+        "remote_iac_declarations_count": 0,
         "github_repos_scanned": [],
+        "ado_repos_scanned": [],
         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_source_files": MAX_SOURCE_FILES},
     }
     if not base.is_dir():
         result["status"] = "not_found"
         result.update(stats)
+        result["ai_sdks_detected"] = sorted(_scan_remote_repos(result))
         return result
 
     all_tokens: set[str] = set()
@@ -469,6 +791,17 @@ def scan_repository_ai_inventory(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
                 iac[name] = {**decl, "iac_format": fmt}
                 if fmt != "bicep":
                     tf_names.add(name)
+            continue
+
+        if low.endswith(".json") and low not in _NON_ARM_JSON_FILES:
+            text = _read_capped(fpath, stats)
+            if text is None:
+                continue
+            arm_decls = parse_arm_template_json(text, rel)
+            if arm_decls:
+                result["arm_templates_count"] += 1
+                for name, decl in arm_decls.items():
+                    iac[name] = {**decl, "iac_format": "arm_template"}
             continue
 
         kind = ""
@@ -547,5 +880,41 @@ def scan_repository_ai_inventory(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
             ),
         }
     )
+    all_tokens |= _scan_remote_repos(result)
+    result["ai_sdks_detected"] = sorted(all_tokens)
     result.update(stats)
     return result
+
+
+_NON_ARM_JSON_FILES = frozenset({"package.json", "package-lock.json", "tsconfig.json"})
+
+
+def _scan_remote_repos(result: dict[str, Any]) -> set[str]:
+    """Scan configured GitHub / Azure DevOps repos into `result`; returns their AI SDK tokens."""
+    gh_repos_env = os.getenv("CONNECTOR_GITHUB_REPOS", "").strip()
+    ado_repos_env = os.getenv("CONNECTOR_ADO_REPOS", "").strip()
+    if not gh_repos_env and not ado_repos_env:
+        return set()
+    github_repos = (
+        _scan_github_repos(gh_repos_env, os.getenv("GITHUB_TOKEN", "").strip()) if gh_repos_env else []
+    )
+    ado_repos = (
+        _scan_azure_devops_repos(
+            ado_repos_env,
+            os.getenv("ADO_PAT", "").strip(),
+            os.getenv("ADO_BEARER_TOKEN", "").strip(),
+        )
+        if ado_repos_env
+        else []
+    )
+    tokens: set[str] = set()
+    remote_decls: dict[str, dict[str, str]] = {}
+    for repo_res in (*github_repos, *ado_repos):
+        tokens.update(repo_res.get("ai_sdks") or [])
+        remote_decls.update(repo_res.get("remote_declarations") or {})
+    _REMOTE_IAC_CACHE[(gh_repos_env, ado_repos_env)] = (time.monotonic(), remote_decls)
+    result["remote_iac_declarations_count"] = len(remote_decls)
+    result["github_repos_scanned"] = [{k: v for k, v in r.items() if k != "remote_declarations"} for r in github_repos]
+    result["ado_repos_scanned"] = [{k: v for k, v in r.items() if k != "remote_declarations"} for r in ado_repos]
+    return tokens
+

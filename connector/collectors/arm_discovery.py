@@ -15,7 +15,9 @@ from __future__ import annotations
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 from azure.mgmt.authorization import AuthorizationManagementClient
 from azure.mgmt.cognitiveservices import CognitiveServicesManagementClient
@@ -24,19 +26,34 @@ from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 
 from collectors import azure_enrichers as enr
 from collectors import azure_optional
-from collectors.azure_rest import ARM_SCOPE, RESOURCE_GRAPH_API_VERSION, AzureRestClient, get_bearer_token
+from collectors.azure_rest import (
+    ARM_BASE,
+    ARM_SCOPE,
+    RESOURCE_GRAPH_API_VERSION,
+    AzureRestClient,
+    AzureRestError,
+    PageResult,
+    _page_items,
+    _tabular_rows,
+    arm_get_json,
+    arm_get_paginated,
+    arm_post_json,
+    get_bearer_token,
+)
 # REST client at a current GA api-version; same .resources(QueryRequest) interface as the SDK,
 # whose query operation hardcodes 2021-03-01.
 from collectors.azure_rest import ResourceGraphRestClient as ResourceGraphClient
-from collectors.telemetry import record_telemetry
+from collectors.telemetry import record_collector_error, record_telemetry
 from config import ConnectorConfig
 from models import RoleAssignmentInfo
 from registry import (
+    AI_ENV_HINT_PATTERN,
     AI_PACKAGE_HINTS,
     COGNITIVE_SERVICE_KIND_MAP,
     DISCOVERED_ARM_RESOURCE_TYPES,
     DISCOVERED_SECURITY_RESOURCE_TYPES,
     KNOWN_ROLE_NAMES,
+    NATIVE_AZURE_AI_KQL_TOKENS,
     PRIVILEGED_ROLES,
     SECRET_ENV_NAME_PATTERN,
     format_kql_string_list,
@@ -201,6 +218,356 @@ def _analyze_nsg_rules(props: dict[str, Any]) -> dict[str, Any]:
         "open_inbound_any_ports": _unique_strs(open_inbound_any_ports),
         "custom_outbound_deny_rules": _unique_strs(custom_outbound_deny_rules),
     }
+
+
+# ---------------------------------------------------------------------------
+# Logic Apps, APIM AI-gateway policies, Bot Service channels
+# ---------------------------------------------------------------------------
+
+def _scan_logic_app_ai_refs(props: dict[str, Any]) -> list[str]:
+    """Recursively scan Logic App definition/parameters URIs and action types (never secrets)."""
+    tokens = (*NATIVE_AZURE_AI_KQL_TOKENS, *get_external_ai_domains(), "mcp", "azureopenai", "openai")
+    hits: list[str] = []
+    seen: set[str] = set()
+    secret_key_markers = ("secret", "password", "apikey", "api_key", "token", "authorization", "connectionstring")
+
+    def _walk(node: Any, parent_key: str = "") -> None:
+        if len(hits) >= 25:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                ks = str(k)
+                klow = ks.lower()
+                # Skip secret-bearing keys when inspecting literal values
+                if any(sm in klow for sm in secret_key_markers) and isinstance(v, str):
+                    continue
+                if klow in ("type", "uri", "host", "endpoint", "connectionname", "apiid", "path"):
+                    if isinstance(v, str):
+                        vlow = v.lower()
+                        for tok in tokens:
+                            if tok in vlow and tok not in seen:
+                                seen.add(tok)
+                                hits.append(tok)
+                _walk(v, klow)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item, parent_key)
+        elif isinstance(node, str) and (
+            parent_key in ("uri", "host", "endpoint", "type", "path", "operationid")
+            or node.startswith("http://")
+            or node.startswith("https://")
+        ):
+            nlow = node.lower()
+            for tok in tokens:
+                if tok in nlow and tok not in seen:
+                    seen.add(tok)
+                    hits.append(tok)
+
+    _walk(props.get("definition"))
+    _walk(props.get("parameters"))
+    return hits
+
+
+def _strip_razor_blocks(text: str) -> str:
+    """Replace `@(...)` Razor expressions and XML comments without touching element names."""
+    no_comments = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    out: list[str] = []
+    i = 0
+    n = len(no_comments)
+    while i < n:
+        if no_comments[i] == "@" and i + 1 < n and no_comments[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if no_comments[j] == "(":
+                    depth += 1
+                elif no_comments[j] == ")":
+                    depth -= 1
+                j += 1
+            out.append("razor_expr")
+            i = j
+            continue
+        out.append(no_comments[i])
+        i += 1
+    return "".join(out)
+
+
+def _parse_apim_policy_xml(xml_text: str) -> dict[str, Any]:
+    """Parse APIM raw XML policy safely (Razor-tolerant; never stores headers or secret values)."""
+    clean_text = str(xml_text or "").strip()
+    if not clean_text:
+        return {
+            "present": False,
+            "token_limit_enabled": False,
+            "content_safety_enabled": False,
+            "emit_token_metric_enabled": False,
+            "semantic_cache_enabled": False,
+            "rate_limit_enabled": False,
+            "jwt_auth_enabled": False,
+            "managed_identity_backend_enabled": False,
+            "policy_elements": [],
+        }
+
+    sanitized = _strip_razor_blocks(clean_text)
+    raw_tags = re.findall(r"<\s*([a-zA-Z0-9_:-]+)(?=[\s/>])", sanitized)
+    structural = {"policies", "inbound", "backend", "outbound", "on-error", "base"}
+    elements = _unique_strs(
+        [t.rsplit(":", 1)[-1].lower() for t in raw_tags if t.rsplit(":", 1)[-1].lower() not in structural]
+    )
+    tag_set = set(elements)
+
+    return {
+        "present": True,
+        "token_limit_enabled": bool(tag_set & {"azure-openai-token-limit", "llm-token-limit"}),
+        "content_safety_enabled": bool(tag_set & {"azure-openai-content-safety", "llm-content-safety"}),
+        "emit_token_metric_enabled": bool(tag_set & {"azure-openai-emit-token-metric", "llm-emit-token-metric"}),
+        "semantic_cache_enabled": bool(tag_set & {"azure-openai-semantic-cache-lookup", "llm-semantic-cache-lookup"}),
+        "rate_limit_enabled": bool(tag_set & {"rate-limit", "rate-limit-by-key", "quota", "quota-by-key"}),
+        "jwt_auth_enabled": bool(tag_set & {"validate-jwt", "validate-azure-ad-token"}),
+        "managed_identity_backend_enabled": "authentication-managed-identity" in tag_set,
+        "policy_elements": elements[:40],
+    }
+
+
+_APIM_CONTROL_KEYS = (
+    "token_limit_enabled",
+    "content_safety_enabled",
+    "emit_token_metric_enabled",
+    "semantic_cache_enabled",
+    "rate_limit_enabled",
+    "jwt_auth_enabled",
+    "managed_identity_backend_enabled",
+)
+
+
+def _fetch_apim_policy(rest: Any, url: str, errors: list[dict[str, str]], rid: str) -> dict[str, Any]:
+    """Fetch a rawxml APIM policy; HTTP 404 means no policy is configured at that scope."""
+    try:
+        payload = rest.get_json(url)
+    except AzureRestError as exc:
+        if exc.status_code != 404:
+            record_collector_error(errors, "apim_policies", rid, exc)
+        return _parse_apim_policy_xml("")
+    props = payload.get("properties") if isinstance(payload.get("properties"), dict) else payload
+    return _parse_apim_policy_xml(str(props.get("value") or payload.get("value") or ""))
+
+
+def _apply_apim_policies(ctx: enr.EnrichContext, apim_gateways: list[dict[str, Any]]) -> None:
+    """Read global + per-API APIM policies and derive AI-gateway controls (R16).
+
+    Runs after `enrich_apim_gateways` has listed each gateway's APIs. An AI API is
+    unprotected when neither its own nor the global policy sets a token limit or
+    content safety.
+    """
+    for gw in apim_gateways:
+        gw.setdefault("global_policy", _parse_apim_policy_xml(""))
+        gw.setdefault("ai_gateway_controls", {**{k: False for k in _APIM_CONTROL_KEYS},
+                                              "has_global_policy": False, "apis_with_policy_count": 0})
+        gw.setdefault("unprotected_ai_apis", [])
+    t0 = time.perf_counter()
+    rest = ctx.rest
+    if rest is None or not apim_gateways:
+        record_telemetry(
+            ctx.telemetry, stage="control_plane", collector="apim_policies",
+            api_or_table="Microsoft.ApiManagement/service/policies", api_version=enr.API_VERSIONS["apim"],
+            status="skipped", start_ts=t0, note="no gateways" if rest is not None else "no ARM token",
+        )
+        return
+    v = enr.API_VERSIONS["apim"]
+
+    def _one(gw: dict[str, Any]) -> tuple[int, int]:
+        rid = str(gw.get("id") or "")
+        if not rid:
+            return 0, 0
+        checked = present = 0
+        global_pol = _fetch_apim_policy(rest, f"{ARM_BASE}{rid}/policies/policy?api-version={v}&format=rawxml", ctx.errors, rid)
+        checked += 1
+        present += int(bool(global_pol.get("present")))
+        gw["global_policy"] = global_pol
+        controls = gw["ai_gateway_controls"]
+        controls["has_global_policy"] = bool(global_pol.get("present"))
+        for ck in _APIM_CONTROL_KEYS:
+            controls[ck] = controls[ck] or bool(global_pol.get(ck))
+        unprotected: list[str] = []
+        apis_with_policy = 0
+        for api in gw.get("apis") or []:
+            name = str(api.get("name") or "")
+            if not name:
+                continue
+            api_pol = _fetch_apim_policy(
+                rest,
+                f"{ARM_BASE}{rid}/apis/{quote(name, safe='')}/policies/policy?api-version={v}&format=rawxml",
+                ctx.errors,
+                f"{rid}/apis/{name}",
+            )
+            checked += 1
+            if api_pol.get("present"):
+                present += 1
+                apis_with_policy += 1
+            api["policy"] = api_pol
+            for ck in _APIM_CONTROL_KEYS:
+                controls[ck] = controls[ck] or bool(api_pol.get(ck))
+            protected = any(api_pol.get(k) or global_pol.get(k) for k in ("token_limit_enabled", "content_safety_enabled"))
+            if api.get("is_ai_api") and not protected:
+                unprotected.append(name)
+        controls["apis_with_policy_count"] = apis_with_policy
+        gw["unprotected_ai_apis"] = unprotected
+        return checked, present
+
+    counts = ctx.pmap(_one, apim_gateways)
+    checked_total = sum(c for c, _ in counts)
+    present_total = sum(p for _, p in counts)
+    record_telemetry(
+        ctx.telemetry, stage="control_plane", collector="apim_policies",
+        api_or_table="Microsoft.ApiManagement/service/policies", api_version=v,
+        status="ok" if present_total else "empty", start_ts=t0, row_count=present_total,
+        note=f"gateways={len(apim_gateways)}, checked={checked_total}",
+    )
+
+
+BOT_CHANNELS_API_VERSION = "2022-09-15"
+
+
+def _enrich_bot_services(ctx: enr.EnrichContext, bot_services: list[dict[str, Any]]) -> None:
+    """List Bot Service channels (Reader-allowed); 401/403/404 per bot are not errors."""
+    for bot in bot_services:
+        bot.setdefault("channels", [])
+    t0 = time.perf_counter()
+    api = "Microsoft.BotService/botServices/channels"
+    if ctx.rest is None or not bot_services:
+        record_telemetry(ctx.telemetry, stage="control_plane", collector="bot_service_channels", api_or_table=api,
+                         api_version=BOT_CHANNELS_API_VERSION, status="skipped", start_ts=t0,
+                         note="no bot services" if ctx.rest is not None else "no ARM token")
+        return
+    rest = ctx.rest
+
+    def _one(bot: dict[str, Any]) -> int:
+        rid = str(bot.get("id") or "")
+        if not rid:
+            return 0
+        try:
+            items = rest.get_paginated(f"{ARM_BASE}{rid}/channels?api-version={BOT_CHANNELS_API_VERSION}", max_pages=1).items
+        except AzureRestError as exc:
+            if exc.status_code not in (401, 403, 404):
+                record_collector_error(ctx.errors, "bot_service_channels", rid, exc)
+            return 0
+        bot["channels"] = _unique_strs(
+            [str((it.get("properties") or {}).get("channelName") or str(it.get("name") or "").rsplit("/", 1)[-1]) for it in items]
+        )
+        return len(bot["channels"])
+
+    total = sum(ctx.pmap(_one, bot_services))
+    record_telemetry(ctx.telemetry, stage="control_plane", collector="bot_service_channels", api_or_table=api,
+                     api_version=BOT_CHANNELS_API_VERSION, status="ok" if total else "empty", start_ts=t0,
+                     row_count=total, note=f"bots={len(bot_services)}")
+
+
+# ---------------------------------------------------------------------------
+# Function-style entry points over the shared enrichers
+#
+# Each runs the same implementation as discover_control_plane (azure_enrichers),
+# but issues HTTP through this module's arm_get_json / arm_get_paginated /
+# arm_post_json functions instead of an AzureRestClient.
+# ---------------------------------------------------------------------------
+
+ACTIVITY_TRACKED_PROVIDERS = enr.ACTIVITY_TRACKED_PROVIDERS
+_NETWORK_MUTATION_KEYWORDS = enr.NETWORK_MUTATION_KEYWORDS
+_AI_COST_SERVICE_KEYWORDS = enr.AI_COST_SERVICE_KEYWORDS
+_COST_CACHE = enr._COST_CACHE  # same dict object: clearing one clears both
+_COST_CACHE_TTL_SECONDS = enr.COST_CACHE_TTL_SECONDS
+_extract_network_change_events = enr.extract_network_change_events
+apply_cost_metric_fallback = enr.apply_cost_metric_fallback
+
+
+class _FunctionRestClient:
+    """AzureRestClient-compatible facade over the module-level arm_* request functions."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.retries = 0
+
+    def close(self) -> None:
+        return None
+
+    def get_json(self, url: str) -> dict[str, Any]:
+        return arm_get_json(url, self.token)
+
+    def post_json(self, url: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        return arm_post_json(url, self.token, body=body)
+
+    def get_paginated(self, url: str, *, max_pages: int = 5) -> PageResult:
+        items = arm_get_paginated(url, self.token, max_pages=max_pages)
+        return PageResult(items=[i for i in items if isinstance(i, dict)], pages=1)
+
+    def post_paginated(self, url: str, body: dict[str, Any] | None = None, *, max_pages: int = 5) -> PageResult:
+        payload = self.post_json(url, body)
+        props = payload.get("properties") if isinstance(payload.get("properties"), dict) else {}
+        rows = _page_items(payload) or _page_items(props) or _tabular_rows(props)
+        return PageResult(items=rows, pages=1)
+
+
+def _function_ctx(
+    arm_token: str | None,
+    subscription_ids: list[str],
+    errors: list[dict[str, str]],
+    telemetry: list[dict[str, Any]] | None,
+) -> enr.EnrichContext:
+    return enr.EnrichContext(
+        rest=_FunctionRestClient(arm_token) if arm_token else None,  # type: ignore[arg-type]
+        cred=None,
+        subscription_ids=subscription_ids,
+        telemetry=telemetry if telemetry is not None else [],
+        errors=errors,
+    )
+
+
+def _enrich_apim_gateways(
+    mon_client: Any,
+    arm_token: str | None,
+    apim_gateways: list[dict[str, Any]],
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]] | None = None,
+) -> None:
+    """APIM APIs/backends/diagnostics + AI-gateway policies for the given gateways."""
+    for gw in apim_gateways:
+        rid = str(gw.get("id") or "")
+        try:
+            diags = list(mon_client.diagnostic_settings.list(rid)) if rid else []
+        except Exception as exc:
+            record_collector_error(collector_errors, "diagnostic_settings", rid, exc)
+            diags = []
+        gw["diagnostic_settings_enabled"] = bool(diags)
+        gw["diagnostic_workspace_ids"] = _unique_strs(
+            [str(getattr(d, "workspace_id", None) or (d.get("workspace_id") if isinstance(d, dict) else "") or "") for d in diags]
+        )
+    ctx = _function_ctx(arm_token, [], collector_errors, telemetry_out)
+    enr.enrich_apim_gateways(ctx, apim_gateways, get_external_ai_domains())
+    _apply_apim_policies(ctx, apim_gateways)
+
+
+def _collect_defender_alerts(
+    arm_token: str | None,
+    subscription_id: str,
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Microsoft.Security/alerts for one subscription."""
+    return enr.collect_defender_alerts(_function_ctx(arm_token, [subscription_id], collector_errors, telemetry_out))
+
+
+def _collect_cost_management_ai_spend(
+    arm_token: str | None,
+    subscription_id: str,
+    collector_errors: list[dict[str, str]],
+    telemetry_out: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """30-day ActualCost for one subscription (cached; 403 -> rbac_required, 429 -> degraded)."""
+    if not enr.is_cost_management_enabled():
+        return enr._empty_cost("disabled", "CONNECTOR_ENABLE_COST_MANAGEMENT=0")
+    if not arm_token:
+        return enr._empty_cost("not_queried", "No ARM token available.")
+    ctx = _function_ctx(arm_token, [subscription_id], collector_errors, telemetry_out)
+    return enr._cost_for_subscription(ctx, subscription_id, datetime.now(timezone.utc))
 
 
 def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
@@ -383,6 +750,12 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     key_vaults: list[dict[str, Any]] = []
     data_stores: list[dict[str, Any]] = []
     event_grid_topics: list[dict[str, Any]] = []
+    purview_accounts: list[dict[str, Any]] = []
+    bot_services: list[dict[str, Any]] = []
+    logic_apps: list[dict[str, Any]] = []
+    databricks_workspaces: list[dict[str, Any]] = []
+    synapse_workspaces: list[dict[str, Any]] = []
+    container_instances: list[dict[str, Any]] = []
 
     sec_type_list = format_kql_string_list(DISCOVERED_SECURITY_RESOURCE_TYPES)
     if sec_type_list:
@@ -538,6 +911,9 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     "name": r["name"],
                     "type": rtype,
                     "parent_account": parent_account,
+                    "account_name": parent_account,
+                    # ARM names nested resources "<account>/<project>"; keep the leaf too.
+                    "project_name": str(r["name"]).rsplit("/", 1)[-1],
                     "account_id": rid.split("/projects/", 1)[0] if "/projects/" in rid else "",
                     "endpoint": str(
                         (props.get("endpoints") or {}).get("AI Foundry API") or props.get("endpoint") or ""
@@ -1056,6 +1432,201 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                 }
             )
 
+        elif rtype == "microsoft.purview/accounts":
+            endpoints = props.get("endpoints") if isinstance(props.get("endpoints"), dict) else {}
+            purview_accounts.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "endpoints": {str(k): str(v) for k, v in endpoints.items() if v},
+                    "tags": tags,
+                    "note": "Control-plane Purview metadata via ARM Reader; DSPM for AI data-plane requires Purview Data Reader.",
+                }
+            )
+
+        elif rtype == "microsoft.botservice/botservices":
+            bot_services.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "kind": kind_val,
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "endpoint": str(props.get("endpoint") or ""),
+                    "msa_app_id": str(props.get("msaAppId") or ""),
+                    "msa_app_type": str(props.get("msaAppType") or ""),
+                    "disable_local_auth": bool(props.get("disableLocalAuth", False)),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "app_insights_key_configured": bool(
+                        props.get("developerAppInsightKey") or props.get("developerAppInsightsApplicationId")
+                    ),
+                    "channels": [],
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.logic/workflows":
+            ai_refs = _scan_logic_app_ai_refs(props)
+            logic_apps.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "state": str(props.get("state") or ""),
+                    "access_endpoint": str(props.get("accessEndpoint") or ""),
+                    "ai_references": ai_refs,
+                    "references_ai": bool(ai_refs),
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.databricks/workspaces":
+            db_params = props.get("parameters") if isinstance(props.get("parameters"), dict) else {}
+            no_pub_ip = bool(((db_params.get("enableNoPublicIp") or {}).get("value")) if isinstance(db_params.get("enableNoPublicIp"), dict) else False)
+            req_nsg = str(props.get("requiredNsgRules") or "")
+            databricks_workspaces.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "sku": str((r.get("sku") or {}).get("name") or ""),
+                    "workspace_url": str(props.get("workspaceUrl") or ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "enable_no_public_ip": no_pub_ip,
+                    "required_nsg_rules": req_nsg,
+                    "managed_resource_group_id": str(props.get("managedResourceGroupId") or ""),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.synapse/workspaces":
+            conn_eps = props.get("connectivityEndpoints") if isinstance(props.get("connectivityEndpoints"), dict) else {}
+            synapse_workspaces.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "resource_group": rg_name,
+                    "location": r.get("location", ""),
+                    "connectivity_endpoints": {str(k): str(v) for k, v in conn_eps.items() if v},
+                    "managed_virtual_network": str(props.get("managedVirtualNetwork") or ""),
+                    "public_network_access": str(props.get("publicNetworkAccess") or "Enabled"),
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "tags": tags,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
+        elif rtype == "microsoft.containerinstance/containergroups":
+            aci_images: list[str] = []
+            aci_envs: list[str] = []
+            aci_inline_secrets: list[str] = []
+            aci_ai_envs: list[str] = []
+            for ctr in props.get("containers") or []:
+                if not isinstance(ctr, dict):
+                    continue
+                img = str((ctr.get("properties") or ctr).get("image") or "")
+                if img:
+                    aci_images.append(img)
+                env_list = (ctr.get("properties") or ctr).get("environmentVariables") or []
+                for ev in env_list:
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_name = str(ev.get("name") or "").strip()
+                    if not ev_name:
+                        continue
+                    aci_envs.append(ev_name)
+                    if SECRET_ENV_NAME_PATTERN.search(ev_name) and not ev.get("secureValue") is None:
+                        aci_inline_secrets.append(ev_name)
+                    elif SECRET_ENV_NAME_PATTERN.search(ev_name) and ev.get("value") is not None:
+                        aci_inline_secrets.append(ev_name)
+                    if AI_ENV_HINT_PATTERN.search(ev_name):
+                        aci_ai_envs.append(ev_name)
+            ip_obj = props.get("ipAddress") if isinstance(props.get("ipAddress"), dict) else {}
+            ip_type = str(ip_obj.get("type") or "")
+            subnet_ids = [
+                str(s.get("id") or "")
+                for s in (props.get("subnetIds") or [])
+                if isinstance(s, dict) and s.get("id")
+            ]
+            aci_entry = {
+                "id": rid,
+                "name": r["name"],
+                "type": rtype,
+                "resource_group": rg_name,
+                "location": r.get("location", ""),
+                "container_images": _unique_strs(aci_images),
+                "env_var_names": _unique_strs(aci_envs),
+                "inline_secret_env_names": _unique_strs(aci_inline_secrets),
+                "ai_env_hints": _unique_strs(aci_ai_envs),
+                "ip_type": ip_type,
+                "ip_address": str(ip_obj.get("ip") or ""),
+                "subnet_ids": subnet_ids,
+                "principal_id": principal_id,
+                "roles": role_by_principal.get(principal_id, []),
+                "tags": tags,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "created_by": created_by,
+            }
+            container_instances.append(aci_entry)
+            compute_apps.append(
+                {
+                    "id": rid,
+                    "name": r["name"],
+                    "type": rtype,
+                    "kind": kind_val or "containerinstance",
+                    "is_function_app": False,
+                    "location": r.get("location", ""),
+                    "resource_group": rg_name,
+                    "fqdn": str(ip_obj.get("fqdn") or ip_obj.get("ip") or ""),
+                    "tags": tags,
+                    "principal_id": principal_id,
+                    "roles": role_by_principal.get(principal_id, []),
+                    "env_var_names": aci_entry["env_var_names"],
+                    "secret_ref_env_names": [],
+                    "inline_secret_env_names": aci_entry["inline_secret_env_names"],
+                    "container_images": aci_entry["container_images"],
+                    "has_app_insights_env": "APPLICATIONINSIGHTS_CONNECTION_STRING" in aci_entry["env_var_names"],
+                    "ingress_external": ip_type.lower() == "public" if ip_type else None,
+                    "vnet_subnet_id": subnet_ids[0] if subnet_ids else "",
+                    "provisioning_state": str(props.get("provisioningState") or ""),
+                    "runtime_stack": aci_entry["container_images"][0] if aci_entry["container_images"] else "",
+                    "function_names": [],
+                    "easy_auth_enabled": None,
+                    "easy_auth_unauthenticated_action": "",
+                    "appsettings_blocked_for_reader": False,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "created_by": created_by,
+                }
+            )
+
     # ---- Stage 1b: ARM REST enrichment (parallel, per-subscription, telemetry on every call) ----
     discovered_subs = _unique_strs(
         [*sub_ids, *(_parse_sub_id(str(r.get("id") or ""), "") for r in rows)]
@@ -1084,6 +1655,11 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
                     *data_stores,
                     *search_services,
                     *compute_apps,
+                    *purview_accounts,
+                    *bot_services,
+                    *logic_apps,
+                    *databricks_workspaces,
+                    *synapse_workspaces,
                 ],
             ) if arm_token else None
             f_agents = pool.submit(enr.enrich_foundry_projects_and_agents, ctx, ai_accounts, foundry_projects)
@@ -1095,11 +1671,14 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             f_pricing = pool.submit(enr.collect_defender_pricings, ctx, defender_pricings)
             f_alerts = pool.submit(enr.collect_defender_alerts, ctx)
             f_cost = pool.submit(enr.collect_cost_management, ctx)
+            f_bots = pool.submit(_enrich_bot_services, ctx, bot_services)
             foundry_agents = f_agents.result()
             # Connections need the merged Foundry project list.
             f_conns = pool.submit(enr.collect_ai_connections, ctx, ai_accounts, foundry_projects, ml_workspaces)
             aml = f_aml.result()
             f_apim.result()
+            # Policies read the API list the APIM enricher just built.
+            f_apim_pol = pool.submit(_apply_apim_policies, ctx, apim_gateways)
             f_web.result()
             # ACR reads container_images, which the web-sites enricher may append to.
             enr.enrich_container_registries(ctx, container_registries, compute_apps, AI_PACKAGE_HINTS)
@@ -1109,6 +1688,8 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
             defender_alerts = f_alerts.result()
             cost_management = f_cost.result()
             ai_connections = f_conns.result()
+            f_bots.result()
+            f_apim_pol.result()
             if f_diag is not None:
                 f_diag.result()
         # Opt-in collectors needing roles above Reader (each is off unless its env flag is set).
@@ -1122,6 +1703,15 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
     finally:
         if rest is not None:
             rest.close()
+
+    compute_by_id = {str(c.get("id") or "").lower(): c for c in compute_apps}
+    for ci in container_instances:
+        twin = compute_by_id.get(str(ci.get("id") or "").lower(), {})
+        ci["diagnostic_settings_enabled"] = bool(twin.get("diagnostic_settings_enabled", False))
+        ci["diagnostic_workspace_ids"] = list(twin.get("diagnostic_workspace_ids") or [])
+    # Compute consumers read diagnostic_destinations; the enricher writes diagnostic_workspace_ids.
+    for app in (*compute_apps, *container_instances):
+        app.setdefault("diagnostic_destinations", list(app.get("diagnostic_workspace_ids") or []))
 
     # Merge REST-listed AML online endpoints into the Resource Graph ones (one canonical list).
     ep_by_id = {str(e["id"]).lower(): e for e in ml_endpoints}
@@ -1200,10 +1790,18 @@ def discover_control_plane(cfg: ConnectorConfig) -> dict[str, Any]:
         "nsgs": nsgs,
         "ml_workspaces": ml_workspaces,
         "ml_endpoints": ml_endpoints,
+        # REST-listed AML online endpoints only (ml_endpoints is the merged canonical list).
+        "ml_online_endpoints": aml["online_endpoints"],
         "search_services": search_services,
         "apim_gateways": apim_gateways,
         "aks_clusters": aks_clusters,
         "container_registries": container_registries,
         "private_endpoints": private_endpoints,
         "defender_pricings": defender_pricings,
+        "purview_accounts": purview_accounts,
+        "bot_services": bot_services,
+        "logic_apps": logic_apps,
+        "databricks_workspaces": databricks_workspaces,
+        "synapse_workspaces": synapse_workspaces,
+        "container_instances": container_instances,
     }

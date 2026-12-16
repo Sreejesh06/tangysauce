@@ -21,6 +21,10 @@ dependencies = [
     "azure-monitor-query>=1.4.0",
     "httpx>=0.27.0",
     "six>=1.16.0",
+    "google-auth>=2.35.0",
+    "psycopg[binary]>=3.2.0",
+    "boto3>=1.34",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -31,11 +35,11 @@ aispm = "azure_aispm.cli:main"
 azure-aispm = "azure_aispm.cli:main"
 
 [tool.setuptools]
-packages = ["azure_aispm", "azure_aispm.collectors", "azure_aispm.analyzer"]
+packages = ["azure_aispm", "azure_aispm.collectors", "azure_aispm.collectors.gcp", "azure_aispm.collectors.aws", "azure_aispm.analyzer", "azure_aispm.integrations", "azure_aispm.controls", "azure_aispm.controls.aws", "azure_aispm.controls.gcp", "azure_aispm.cloud_adapters"]
 include-package-data = true
 
 [tool.setuptools.package-dir]
 azure_aispm = "connector"
 
 [tool.setuptools.package-data]
-azure_aispm = ["static/*", "static/**/*"]
+azure_aispm = ["static/*", "static/**/*", "demo_data/*.json"]

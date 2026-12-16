@@ -37,6 +37,10 @@ def _is_native_gcp_host(host: str) -> bool:
     return any(low.endswith(suffix) or low == suffix.lstrip(".") for suffix in NATIVE_GCP_AI_HOST_SUFFIXES)
 
 
+def _asset_cloud(asset: CommonAssetRecord) -> str:
+    return str(getattr(asset, "cloud", None) or getattr(asset, "platform", None) or "azure").lower()
+
+
 def _slug(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip()).strip("-").lower() or "item"
 
@@ -82,8 +86,12 @@ def build_cyclonedx_aibom(
     summary: PostureSummary,
     assets: list[CommonAssetRecord],
     passports: list[AIPassport] | None = None,
+    cloud: str | None = None,
 ) -> dict[str, Any]:
-    """Build a CycloneDX 1.7 AI-BOM JSON payload from normalized assets & posture."""
+    """Build a CycloneDX 1.7 AI-BOM JSON payload from normalized assets & posture (optionally only one cloud)."""
+    if cloud:
+        wanted = cloud.lower()
+        assets = [a for a in assets if _asset_cloud(a) == wanted]
     platform = (
         assets[0].platform
         if assets
@@ -138,8 +146,16 @@ def build_cyclonedx_aibom(
             {"name": "aispm:iac_matched", "value": str(bool(asset.iac_source.iac_matched)).lower()},
             {"name": "aispm:collected_by", "value": ",".join(asset.collected_by)},
         ]
+        asset_props.append({"name": "aispm:cloud", "value": _asset_cloud(asset)})
+        asset_props.append({"name": "aispm:tenant_ref", "value": str(asset.tenant_ref or "")})
+        observability = getattr(asset, "observability", None) or {}
+        if observability:
+            asset_props.append(
+                {"name": "aispm:observability_coverage_pct", "value": str(observability.get("coverage_pct", 0))}
+            )
         if psp is not None:
             asset_props.append({"name": "aispm:classification", "value": psp.classification})
+            asset_props.append({"name": "aispm:passport_id", "value": psp.passport_id})
 
         _add_component(
             {

@@ -122,4 +122,5 @@ def open_db_connection(
         raise ValueError("db_path is required for sqlite backend")
     conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn

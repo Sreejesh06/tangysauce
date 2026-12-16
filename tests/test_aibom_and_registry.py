@@ -22,6 +22,8 @@ from registry_store import (
     RegistryTriageRequest,
     discover_iac_declarations,
 )
+from datetime import datetime, timedelta, timezone
+import demo_replay
 
 
 def _synthetic_summary(sample_config, sample_identity, synthetic_three_stage_data):
@@ -197,3 +199,113 @@ def test_build_cyclonedx_aibom_schema_and_determinism(
     assert split_svcs["my-foundry.services.ai.azure.com"]["trustZone"] == "azure-subscription"
     assert split_svcs["api.openai.com"]["x-trust-boundary"] is True
     assert split_svcs["api.openai.com"]["endpoints"] == ["https://api.openai.com"]
+
+
+def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
+    summary = demo_replay.get_demo_active_posture()
+    store = AIRegistryStore(db_path=tmp_path / "ai_registry.sqlite3")
+
+    # Within 12 hours of scanned_at -> unassigned workloads should NOT be overdue
+    scan_dt = datetime.fromisoformat(summary.scanned_at)
+    records_early = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=12))
+    by_id = {r.workload_id: r for r in records_early}
+
+    # Step 2 rule: APPROVED_AI ONLY when iac_matched=True AND not is_shadow_ai AND app_insights_enabled
+    assert by_id["ca-hr-policy-chat"].iac_matched is True
+    assert by_id["ca-hr-policy-chat"].validation_status == "APPROVED_AI"
+    assert by_id["ca-hr-policy-chat"].is_sla_overdue is False
+
+    assert by_id["aoai-aispm-a1b2c3"].iac_matched is True
+    assert by_id["aoai-aispm-a1b2c3"].validation_status == "APPROVED_AI"
+
+    # Shadow workloads must default to SHADOW_AI even if declared in Bicep
+    assert by_id["ca-ops-triage-crew"].iac_matched is True
+    assert by_id["ca-ops-triage-crew"].validation_status == "SHADOW_AI"
+    assert by_id["ca-stealth-shadow-bot"].validation_status == "SHADOW_AI"
+    assert by_id["app-contract-shadow-a1b2c3"].validation_status == "SHADOW_AI"
+
+    # Past 72h SLA -> unassigned workloads become is_sla_overdue=True
+    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=80))
+    late_by_id = {r.workload_id: r for r in records_late}
+    assert late_by_id["ca-stealth-shadow-bot"].is_sla_overdue is True
+    assert late_by_id["ca-stealth-shadow-bot"].hours_unassigned >= 72
+
+    # ASSIGN_OWNER clears SLA overdue and persists across reconcile calls
+    assigned = store.apply_triage(
+        "ca-stealth-shadow-bot",
+        RegistryTriageRequest(action="ASSIGN_OWNER", owner="secops@example.com", team="platform-sec"),
+        summary,
+        reference_now=scan_dt + timedelta(hours=80),
+    )
+    assert assigned.owner == "secops@example.com"
+    assert assigned.team == "platform-sec"
+    assert assigned.is_sla_overdue is False
+
+    # APPROVE transitions SHADOW_AI -> APPROVED_AI
+    approved = store.apply_triage(
+        "app-contract-shadow-a1b2c3",
+        RegistryTriageRequest(action="APPROVE", owner="legal-ai@example.com", notes="Allowlisted for NDA review"),
+        summary,
+        reference_now=scan_dt + timedelta(hours=80),
+    )
+    assert approved.validation_status == "APPROVED_AI"
+    assert approved.is_sla_overdue is False
+
+    # RETIRE flags retired_with_active_traffic when traffic exists
+    retired = store.apply_triage(
+        "ca-ops-triage-crew",
+        RegistryTriageRequest(action="RETIRE", owner="sre@example.com", notes="Decommission pending"),
+        summary,
+        reference_now=scan_dt + timedelta(hours=80),
+    )
+    assert retired.validation_status == "RETIRED"
+    assert retired.retired_with_active_traffic is True
+
+    # Re-reconcile preserves manual triage decisions
+    reconciled_again = {
+        r.workload_id: r
+        for r in store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=90))
+    }
+    assert reconciled_again["app-contract-shadow-a1b2c3"].validation_status == "APPROVED_AI"
+    assert reconciled_again["ca-ops-triage-crew"].validation_status == "RETIRED"
+    assert reconciled_again["ca-stealth-shadow-bot"].owner == "secops@example.com"
+
+    # Validation errors on unknown workload / empty owner
+    with pytest.raises(KeyError):
+        store.apply_triage("non-existent-workload", RegistryTriageRequest(action="APPROVE"), summary)
+    with pytest.raises(ValueError):
+        store.apply_triage("ca-hr-policy-chat", RegistryTriageRequest(action="ASSIGN_OWNER", owner=""), summary)
+
+
+def test_build_cyclonedx_aibom_schema_and_determinism_multicloud(tmp_path):
+    summary = demo_replay.get_demo_active_posture()
+    store = AIRegistryStore(db_path=tmp_path / "ai_registry.sqlite3")
+    records = store.reconcile_posture(summary)
+    assets = normalize_posture(summary, registry_records=records)
+    passports = build_passports(summary, assets, registry_records=records)
+
+    bom_a = build_cyclonedx_aibom(summary, assets, passports)
+    bom_b = build_cyclonedx_aibom(summary, assets, passports)
+
+    assert bom_a["bomFormat"] == "CycloneDX"
+    assert bom_a["specVersion"] == "1.7"
+    assert bom_a["serialNumber"].startswith("urn:uuid:")
+    assert bom_a["serialNumber"] == bom_b["serialNumber"]
+    assert bom_a["version"] == 1
+    assert bom_a["metadata"]["timestamp"] == summary.scanned_at
+
+    comp_types = {c["type"] for c in bom_a["components"]}
+    assert "application" in comp_types
+    assert "machine-learning-model" in comp_types
+    assert "library" in comp_types
+    assert "data" in comp_types
+
+    ml_models = [c for c in bom_a["components"] if c["type"] == "machine-learning-model"]
+    assert all("modelCard" in m for m in ml_models)
+
+    svc_names = {s["name"] for s in bom_a["services"]}
+    assert "api.groq.com" in svc_names
+
+    assert len(bom_a["dependencies"]) >= len(assets) + 1
+    assert len(bom_a["vulnerabilities"]) > 0
+    assert all(v["affects"] for v in bom_a["vulnerabilities"])

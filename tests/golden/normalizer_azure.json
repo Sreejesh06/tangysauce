@@ -1,0 +1,4264 @@
+{
+ "assets": [
+  {
+   "actual_cost_30d": null,
+   "agent_product_version": null,
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-ops-triage-crew",
+   "asset_type": "multi_agent_system",
+   "change_event": {
+    "drift_status": "NO_BASELINE",
+    "events": [],
+    "has_drift": false
+   },
+   "classification_evidence": {},
+   "cloud": "azure",
+   "collected_at": "<ts>",
+   "collected_by": [
+    "R01",
+    "R02",
+    "R04",
+    "R09",
+    "R10",
+    "R14",
+    "O02",
+    "O08",
+    "C01"
+   ],
+   "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
+   "created_at": "<ts>",
+   "credential_refs": [
+    {
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": true,
+     "kind": "managed_identity_role",
+     "role_guid": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+     "role_name": "Storage Blob Data Contributor",
+     "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.Storage/storageAccounts/staispma1b2c3"
+    },
+    {
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": true,
+     "kind": "managed_identity_role",
+     "role_guid": "25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68",
+     "role_name": "Cognitive Services Contributor",
+     "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+    },
+    {
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": false,
+     "kind": "managed_identity_role",
+     "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+     "role_name": "Cognitive Services OpenAI User",
+     "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourceGroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+    }
+   ],
+   "data_reach": [
+    "data:azure_blob_storage",
+    "data:tool_data_source",
+    "egress:aoai-aispm-a1b2c3.openai.azure.com",
+    "egress:api.groq.com",
+    "rbac:Cognitive Services Contributor",
+    "rbac:Cognitive Services OpenAI User",
+    "rbac:Storage Blob Data Contributor"
+   ],
+   "device_id_or_user": null,
+   "embedded_secret_flag": false,
+   "embedded_secret_locations": [],
+   "exposure": "public_endpoint",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "field_evidence": {
+    "access": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R04"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "iac_source": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R02",
+      "C01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "identity": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "lifecycle": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R09",
+      "R10"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "logging": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R09",
+      "R14"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "models": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R09",
+      "R14",
+      "O08"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "network": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R10",
+      "O08"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "ownership": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "C01"
+     ],
+     "confidence": "low",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "tools": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "O02"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    }
+   },
+   "guardrails_attached": [],
+   "hooks_skills_extensions": [],
+   "iac_source": {
+    "iac_matched": true,
+    "resource_type": "microsoft.app/containerapps",
+    "source": "infra/main.bicep:776",
+    "template_name": "ca-ops-triage-crew"
+   },
+   "invocation_logging": {
+    "app_insights_enabled": true,
+    "appsettings_blocked_for_reader": false,
+    "call_count_24h": 21,
+    "diagnostic_destinations": [],
+    "diagnostic_settings_enabled": true,
+    "function_names": [],
+    "runtime_stack": "",
+    "sources": [
+     "ARM Resource Graph",
+     "App Insights (OTel)",
+     "Network / VNet Flow Logs"
+    ],
+    "tokens_in_24h": 2726,
+    "tokens_out_24h": 2398
+   },
+   "is_tag_shadow": false,
+   "knowledge_sources": [
+    {
+     "auth_type": null,
+     "kind": "azure_blob_storage",
+     "name": "staispma1b2c3",
+     "role": "Storage Blob Data Contributor",
+     "target": null
+    },
+    {
+     "auth_type": null,
+     "kind": "tool_data_source",
+     "name": "run_sql_query",
+     "role": null,
+     "target": null
+    }
+   ],
+   "last_activity": "<ts>",
+   "local_models": [],
+   "mcp_servers": [],
+   "missing_governance_tags": [],
+   "models": [
+    {
+     "deployment_source": "runtime_telemetry",
+     "name": "gpt-4.1-mini",
+     "provider": "azure.ai.openai",
+     "version": null
+    },
+    {
+     "deployment_source": "runtime_telemetry",
+     "name": "openai/gpt-oss-20b",
+     "provider": "azure.ai.openai",
+     "version": null
+    }
+   ],
+   "name": "ca-ops-triage-crew",
+   "network_attribution": {
+    "ambiguous": false,
+    "attributed_flows": 0,
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com",
+     "api.groq.com"
+    ],
+    "external_ai_flows": 10,
+    "mapping_confidence": null
+   },
+   "network_placement": {
+    "easy_auth_enabled": null,
+    "easy_auth_unauthenticated_action": "",
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com",
+     "api.groq.com"
+    ],
+    "external_egress_bytes_24h": 19996,
+    "fqdn": "ca-ops-triage-crew.demoenv-a1b2c3d4.uaenorth.azurecontainerapps.io",
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_custom_outbound_deny_rules": [],
+    "nsg_open_inbound_any_ports": [],
+    "private_endpoints": [],
+    "vnet_subnet_id": ""
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-ops-triage-crew",
+    "cloud": "azure",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "ca-ops-triage-crew",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": null,
+   "permission_mode": null,
+   "platform": "azure",
+   "policy_compliance_state": "Unknown",
+   "prompts_ref": "sha256:52c6cabd3fda84aa",
+   "redacted_items_count": 0,
+   "redaction_applied": true,
+   "region_or_location": "uaenorth",
+   "risk_level": "CRITICAL",
+   "risk_score": 98,
+   "risk_tier": "TIER_1_CRITICAL",
+   "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
+   "service_kind": "",
+   "status": "active",
+   "tags": {},
+   "team_or_project": "rg-aispm-demo",
+   "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
+   "tools": [
+    {
+     "call_count": 30,
+     "name": "exec_shell_diagnostic",
+     "risk_category": "high"
+    },
+    {
+     "call_count": 10,
+     "name": "run_sql_query",
+     "risk_category": "high"
+    }
+   ],
+   "updated_at": "<ts>",
+   "validation_status": "SHADOW_AI"
+  },
+  {
+   "actual_cost_30d": null,
+   "agent_product_version": null,
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-stealth-shadow-bot",
+   "asset_type": "stealth_shadow_llm",
+   "change_event": {
+    "drift_status": "NO_BASELINE",
+    "events": [],
+    "has_drift": false
+   },
+   "classification_evidence": {},
+   "cloud": "azure",
+   "collected_at": "<ts>",
+   "collected_by": [
+    "R01",
+    "R02",
+    "R10",
+    "O08",
+    "C01"
+   ],
+   "confidence": "medium",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
+   "created_at": "<ts>",
+   "credential_refs": [],
+   "data_reach": [
+    "egress:api.groq.com"
+   ],
+   "device_id_or_user": null,
+   "embedded_secret_flag": false,
+   "embedded_secret_locations": [],
+   "exposure": "public_endpoint",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "field_evidence": {
+    "access": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "iac_source": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R02",
+      "C01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "identity": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "lifecycle": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R10"
+     ],
+     "confidence": "medium",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "logging": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "medium",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "models": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "O08"
+     ],
+     "confidence": "medium",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "network": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R10",
+      "O08"
+     ],
+     "confidence": "medium",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "ownership": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "C01"
+     ],
+     "confidence": "low",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "tools": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "medium",
+     "connector_version": "azure-aispm/0.2.0"
+    }
+   },
+   "guardrails_attached": [],
+   "hooks_skills_extensions": [],
+   "iac_source": {
+    "iac_matched": true,
+    "resource_type": "microsoft.app/containerapps",
+    "source": "infra/main.bicep:860",
+    "template_name": "ca-stealth-shadow-bot"
+   },
+   "invocation_logging": {
+    "app_insights_enabled": false,
+    "appsettings_blocked_for_reader": false,
+    "call_count_24h": 21,
+    "diagnostic_destinations": [],
+    "diagnostic_settings_enabled": false,
+    "function_names": [],
+    "runtime_stack": "",
+    "sources": [
+     "ARM Resource Graph",
+     "Network / VNet Flow Logs"
+    ],
+    "tokens_in_24h": 0,
+    "tokens_out_24h": 0
+   },
+   "is_tag_shadow": false,
+   "knowledge_sources": [],
+   "last_activity": "<ts>",
+   "local_models": [],
+   "mcp_servers": [],
+   "missing_governance_tags": [],
+   "models": [
+    {
+     "deployment_source": "runtime_telemetry",
+     "name": "openai/gpt-oss-20b",
+     "provider": "groq.external",
+     "version": null
+    }
+   ],
+   "name": "ca-stealth-shadow-bot",
+   "network_attribution": {
+    "ambiguous": false,
+    "attributed_flows": 0,
+    "egress_hosts": [
+     "api.groq.com"
+    ],
+    "external_ai_flows": 21,
+    "mapping_confidence": null
+   },
+   "network_placement": {
+    "easy_auth_enabled": null,
+    "easy_auth_unauthenticated_action": "",
+    "egress_hosts": [
+     "api.groq.com"
+    ],
+    "external_egress_bytes_24h": 28473,
+    "fqdn": "ca-stealth-shadow-bot.demoenv-a1b2c3d4.uaenorth.azurecontainerapps.io",
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_custom_outbound_deny_rules": [],
+    "nsg_open_inbound_any_ports": [],
+    "private_endpoints": [],
+    "vnet_subnet_id": ""
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-stealth-shadow-bot",
+    "cloud": "azure",
+    "coverage_pct": 16.7,
+    "gaps": [
+     "application_telemetry",
+     "audit",
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "ca-stealth-shadow-bot",
+    "on_count": 1,
+    "signals": [
+     {
+      "fix_hint": "Enable Application Insights / OpenTelemetry on the app.",
+      "note": "Application Insights flag.",
+      "signal": "application_telemetry",
+      "source": "app_insights",
+      "state": "off"
+     },
+     {
+      "fix_hint": "Enable diagnostic settings on the resource and send to Log Analytics.",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "off"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": null,
+   "permission_mode": null,
+   "platform": "azure",
+   "policy_compliance_state": "Unknown",
+   "prompts_ref": "sha256:8d3b576a86f4b6c0",
+   "redacted_items_count": 0,
+   "redaction_applied": true,
+   "region_or_location": "uaenorth",
+   "risk_level": "CRITICAL",
+   "risk_score": 82,
+   "risk_tier": "TIER_1_CRITICAL",
+   "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
+   "service_kind": "",
+   "status": "active",
+   "tags": {},
+   "team_or_project": "rg-aispm-demo",
+   "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
+   "tools": [],
+   "updated_at": "<ts>",
+   "validation_status": "SHADOW_AI"
+  },
+  {
+   "actual_cost_30d": null,
+   "agent_product_version": null,
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-support-refund-agent",
+   "asset_type": "ai_agent",
+   "change_event": {
+    "drift_status": "NO_BASELINE",
+    "events": [],
+    "has_drift": false
+   },
+   "classification_evidence": {},
+   "cloud": "azure",
+   "collected_at": "<ts>",
+   "collected_by": [
+    "R01",
+    "R02",
+    "R04",
+    "R09",
+    "R10",
+    "R14",
+    "O02",
+    "O08",
+    "C01"
+   ],
+   "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
+   "created_at": "<ts>",
+   "credential_refs": [
+    {
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": false,
+     "kind": "managed_identity_role",
+     "role_guid": "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1",
+     "role_name": "Storage Blob Data Reader",
+     "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.Storage/storageAccounts/staispma1b2c3"
+    },
+    {
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": false,
+     "kind": "managed_identity_role",
+     "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+     "role_name": "Cognitive Services OpenAI User",
+     "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+    }
+   ],
+   "data_reach": [
+    "data:azure_blob_storage",
+    "data:tool_data_source",
+    "egress:aoai-aispm-a1b2c3.openai.azure.com",
+    "rbac:Cognitive Services OpenAI User",
+    "rbac:Storage Blob Data Reader"
+   ],
+   "device_id_or_user": null,
+   "embedded_secret_flag": false,
+   "embedded_secret_locations": [],
+   "exposure": "public_endpoint",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "field_evidence": {
+    "access": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R04"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "iac_source": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R02",
+      "C01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "identity": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "lifecycle": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R09",
+      "R10"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "logging": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R09",
+      "R14"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "models": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R02"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "network": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R10",
+      "O08"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "ownership": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "C01"
+     ],
+     "confidence": "low",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "tools": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "O02"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    }
+   },
+   "guardrails_attached": [],
+   "hooks_skills_extensions": [],
+   "iac_source": {
+    "iac_matched": true,
+    "resource_type": "microsoft.app/containerapps",
+    "source": "infra/main.bicep:701",
+    "template_name": "ca-support-refund-agent"
+   },
+   "invocation_logging": {
+    "app_insights_enabled": true,
+    "appsettings_blocked_for_reader": false,
+    "call_count_24h": 56,
+    "diagnostic_destinations": [],
+    "diagnostic_settings_enabled": true,
+    "function_names": [],
+    "runtime_stack": "",
+    "sources": [
+     "ARM Resource Graph",
+     "App Insights (OTel)",
+     "Network / VNet Flow Logs"
+    ],
+    "tokens_in_24h": 33392,
+    "tokens_out_24h": 7308
+   },
+   "is_tag_shadow": false,
+   "knowledge_sources": [
+    {
+     "auth_type": null,
+     "kind": "azure_blob_storage",
+     "name": "staispma1b2c3",
+     "role": "Storage Blob Data Reader",
+     "target": null
+    },
+    {
+     "auth_type": null,
+     "kind": "tool_data_source",
+     "name": "lookup_customer_pii",
+     "role": null,
+     "target": null
+    }
+   ],
+   "last_activity": "<ts>",
+   "local_models": [],
+   "mcp_servers": [],
+   "missing_governance_tags": [],
+   "models": [
+    {
+     "deployment_source": "arm_deployment",
+     "name": "gpt-4.1-mini",
+     "provider": "azure.ai.openai",
+     "version": null
+    }
+   ],
+   "name": "ca-support-refund-agent",
+   "network_attribution": {
+    "ambiguous": false,
+    "attributed_flows": 0,
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com"
+    ],
+    "external_ai_flows": 0,
+    "mapping_confidence": null
+   },
+   "network_placement": {
+    "easy_auth_enabled": null,
+    "easy_auth_unauthenticated_action": "",
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com"
+    ],
+    "external_egress_bytes_24h": 0,
+    "fqdn": "ca-support-refund-agent.demoenv-a1b2c3d4.uaenorth.azurecontainerapps.io",
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_custom_outbound_deny_rules": [],
+    "nsg_open_inbound_any_ports": [],
+    "private_endpoints": [],
+    "vnet_subnet_id": ""
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-support-refund-agent",
+    "cloud": "azure",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "ca-support-refund-agent",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": null,
+   "permission_mode": null,
+   "platform": "azure",
+   "policy_compliance_state": "Unknown",
+   "prompts_ref": "sha256:601ab1e9a28f329f",
+   "redacted_items_count": 0,
+   "redaction_applied": true,
+   "region_or_location": "uaenorth",
+   "risk_level": "HIGH",
+   "risk_score": 62,
+   "risk_tier": "TIER_2_HIGH",
+   "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
+   "service_kind": "",
+   "status": "active",
+   "tags": {},
+   "team_or_project": "rg-aispm-demo",
+   "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
+   "tools": [
+    {
+     "call_count": 15,
+     "name": "issue_instant_refund",
+     "risk_category": "high"
+    },
+    {
+     "call_count": 13,
+     "name": "lookup_customer_pii",
+     "risk_category": "standard"
+    },
+    {
+     "call_count": 20,
+     "name": "send_external_email",
+     "risk_category": "standard"
+    }
+   ],
+   "updated_at": "<ts>",
+   "validation_status": "APPROVED_AI"
+  },
+  {
+   "actual_cost_30d": null,
+   "agent_product_version": null,
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:app-contract-shadow-a1b2c3",
+   "asset_type": "llm_application",
+   "change_event": {
+    "drift_status": "NO_BASELINE",
+    "events": [],
+    "has_drift": false
+   },
+   "classification_evidence": {},
+   "cloud": "azure",
+   "collected_at": "<ts>",
+   "collected_by": [
+    "R01",
+    "R02",
+    "R09",
+    "R10",
+    "R14",
+    "O08",
+    "C01"
+   ],
+   "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
+   "created_at": "<ts>",
+   "credential_refs": [],
+   "data_reach": [
+    "egress:api.groq.com"
+   ],
+   "device_id_or_user": null,
+   "embedded_secret_flag": false,
+   "embedded_secret_locations": [],
+   "exposure": "public_endpoint",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "field_evidence": {
+    "access": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "iac_source": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R02",
+      "C01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "identity": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "lifecycle": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R09",
+      "R10"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "logging": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R09",
+      "R14"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "models": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R09",
+      "R14",
+      "O08"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "network": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R10",
+      "O08"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "ownership": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "C01"
+     ],
+     "confidence": "low",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "tools": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "medium",
+     "connector_version": "azure-aispm/0.2.0"
+    }
+   },
+   "guardrails_attached": [],
+   "hooks_skills_extensions": [],
+   "iac_source": {
+    "iac_matched": true,
+    "resource_type": "microsoft.web/sites",
+    "source": "infra/main.bicep:1009",
+    "template_name": "app-contract-shadow-${suffix}"
+   },
+   "invocation_logging": {
+    "app_insights_enabled": true,
+    "appsettings_blocked_for_reader": false,
+    "call_count_24h": 20,
+    "diagnostic_destinations": [],
+    "diagnostic_settings_enabled": true,
+    "function_names": [],
+    "runtime_stack": "",
+    "sources": [
+     "ARM Resource Graph",
+     "App Insights (OTel)",
+     "Console Logs",
+     "Network / VNet Flow Logs"
+    ],
+    "tokens_in_24h": 1935,
+    "tokens_out_24h": 3019
+   },
+   "is_tag_shadow": false,
+   "knowledge_sources": [],
+   "last_activity": "<ts>",
+   "local_models": [],
+   "mcp_servers": [],
+   "missing_governance_tags": [],
+   "models": [
+    {
+     "deployment_source": "runtime_telemetry",
+     "name": "llama-3.1-8b-instant",
+     "provider": "groq.external",
+     "version": null
+    },
+    {
+     "deployment_source": "runtime_telemetry",
+     "name": "openai/gpt-oss-20b",
+     "provider": "groq.external",
+     "version": null
+    }
+   ],
+   "name": "app-contract-shadow-a1b2c3",
+   "network_attribution": {
+    "ambiguous": false,
+    "attributed_flows": 0,
+    "egress_hosts": [
+     "api.groq.com"
+    ],
+    "external_ai_flows": 17,
+    "mapping_confidence": null
+   },
+   "network_placement": {
+    "easy_auth_enabled": null,
+    "easy_auth_unauthenticated_action": "",
+    "egress_hosts": [
+     "api.groq.com"
+    ],
+    "external_egress_bytes_24h": 29616,
+    "fqdn": "app-contract-shadow-a1b2c3.azurewebsites.net",
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_custom_outbound_deny_rules": [],
+    "nsg_open_inbound_any_ports": [],
+    "private_endpoints": [],
+    "vnet_subnet_id": ""
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:app-contract-shadow-a1b2c3",
+    "cloud": "azure",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "app-contract-shadow-a1b2c3",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": null,
+   "permission_mode": null,
+   "platform": "azure",
+   "policy_compliance_state": "Unknown",
+   "prompts_ref": "sha256:bd54ff6573533f17",
+   "redacted_items_count": 0,
+   "redaction_applied": true,
+   "region_or_location": "uaenorth",
+   "risk_level": "HIGH",
+   "risk_score": 54,
+   "risk_tier": "TIER_2_HIGH",
+   "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
+   "service_kind": "",
+   "status": "active",
+   "tags": {},
+   "team_or_project": "rg-aispm-demo",
+   "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
+   "tools": [],
+   "updated_at": "<ts>",
+   "validation_status": "SHADOW_AI"
+  },
+  {
+   "actual_cost_30d": null,
+   "agent_product_version": null,
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:aoai-aispm-a1b2c3",
+   "asset_type": "model_service",
+   "change_event": {
+    "drift_status": "NO_BASELINE",
+    "events": [],
+    "has_drift": false
+   },
+   "classification_evidence": {},
+   "cloud": "azure",
+   "collected_at": "<ts>",
+   "collected_by": [
+    "R01",
+    "R02",
+    "R04",
+    "R14",
+    "C01"
+   ],
+   "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
+   "created_at": "<ts>",
+   "credential_refs": [
+    {
+     "enabled": true,
+     "env_name": null,
+     "is_privileged": null,
+     "kind": "azure_local_api_key",
+     "role_guid": null,
+     "role_name": null,
+     "scope": null
+    }
+   ],
+   "data_reach": [],
+   "device_id_or_user": null,
+   "embedded_secret_flag": false,
+   "embedded_secret_locations": [],
+   "exposure": "public_endpoint",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "field_evidence": {
+    "access": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R04"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "iac_source": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R02",
+      "C01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "identity": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "lifecycle": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "logging": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R14"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "models": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R02"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "network": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "ownership": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "C01"
+     ],
+     "confidence": "low",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "tools": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "medium",
+     "connector_version": "azure-aispm/0.2.0"
+    }
+   },
+   "guardrails_attached": [
+    {
+     "account": "aoai-aispm-a1b2c3",
+     "deployment": "gpt-4.1-mini",
+     "model": "gpt-4.1-mini",
+     "name": "Microsoft.DefaultV2",
+     "type": "azure_rai_policy"
+    }
+   ],
+   "hooks_skills_extensions": [],
+   "iac_source": {
+    "iac_matched": true,
+    "resource_type": "microsoft.cognitiveservices/accounts",
+    "source": "infra/main.bicep:302",
+    "template_name": "aoai-aispm-${suffix}"
+   },
+   "invocation_logging": {
+    "app_insights_enabled": true,
+    "appsettings_blocked_for_reader": false,
+    "call_count_24h": 96,
+    "diagnostic_destinations": [],
+    "diagnostic_settings_enabled": true,
+    "function_names": [],
+    "runtime_stack": "",
+    "sources": [
+     "ARM Resource Graph",
+     "AzureDiagnostics",
+     "AzureMetrics"
+    ],
+    "tokens_in_24h": 7227,
+    "tokens_out_24h": 0
+   },
+   "is_tag_shadow": false,
+   "knowledge_sources": [],
+   "last_activity": "<ts>",
+   "local_models": [],
+   "mcp_servers": [],
+   "missing_governance_tags": [],
+   "models": [
+    {
+     "deployment_source": "arm_deployment",
+     "name": "gpt-4.1-mini",
+     "provider": "azure.ai.openai",
+     "version": null
+    }
+   ],
+   "name": "aoai-aispm-a1b2c3",
+   "network_attribution": {},
+   "network_placement": {
+    "easy_auth_enabled": null,
+    "easy_auth_unauthenticated_action": "",
+    "egress_hosts": [],
+    "external_egress_bytes_24h": 0,
+    "fqdn": "https://aoai-aispm-a1b2c3.openai.azure.com/",
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_custom_outbound_deny_rules": [],
+    "nsg_open_inbound_any_ports": [],
+    "private_endpoints": [],
+    "vnet_subnet_id": ""
+   },
+   "observability": {
+    "applicable": 5,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:aoai-aispm-a1b2c3",
+    "cloud": "azure",
+    "coverage_pct": 80.0,
+    "gaps": [
+     "guardrail_logging"
+    ],
+    "name": "aoai-aispm-a1b2c3",
+    "on_count": 4,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Application Insights flag.",
+      "signal": "application_telemetry",
+      "source": "app_insights",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "network_flow",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "dns",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Guardrail attached; activity logging not verified.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "unknown"
+     }
+    ]
+   },
+   "owner": null,
+   "permission_mode": null,
+   "platform": "azure",
+   "policy_compliance_state": "Unknown",
+   "prompts_ref": "sha256:bd2411fbb02a4d1b",
+   "redacted_items_count": 0,
+   "redaction_applied": true,
+   "region_or_location": "uaenorth",
+   "risk_level": "GUARDED",
+   "risk_score": 28,
+   "risk_tier": "TIER_3_GUARDED",
+   "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
+   "service_kind": "",
+   "status": "active",
+   "tags": {},
+   "team_or_project": "rg-aispm-demo",
+   "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
+   "tools": [],
+   "updated_at": "<ts>",
+   "validation_status": "APPROVED_AI"
+  },
+  {
+   "actual_cost_30d": null,
+   "agent_product_version": null,
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-hr-policy-chat",
+   "asset_type": "llm_application",
+   "change_event": {
+    "drift_status": "NO_BASELINE",
+    "events": [],
+    "has_drift": false
+   },
+   "classification_evidence": {},
+   "cloud": "azure",
+   "collected_at": "<ts>",
+   "collected_by": [
+    "R01",
+    "R02",
+    "R04",
+    "R09",
+    "R10",
+    "R14",
+    "O08",
+    "C01"
+   ],
+   "confidence": "high",
+   "connector_version": "azure-aispm/0.2.0",
+   "cost_currency": "USD",
+   "cost_source": "",
+   "created_at": "<ts>",
+   "credential_refs": [
+    {
+     "enabled": null,
+     "env_name": null,
+     "is_privileged": false,
+     "kind": "managed_identity_role",
+     "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+     "role_name": "Cognitive Services OpenAI User",
+     "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+    }
+   ],
+   "data_reach": [
+    "egress:aoai-aispm-a1b2c3.openai.azure.com",
+    "rbac:Cognitive Services OpenAI User"
+   ],
+   "device_id_or_user": null,
+   "embedded_secret_flag": false,
+   "embedded_secret_locations": [],
+   "exposure": "public_endpoint",
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "field_evidence": {
+    "access": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R04"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "iac_source": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R02",
+      "C01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "identity": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "lifecycle": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R09",
+      "R10"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "logging": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R09",
+      "R14"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "models": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R02"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "network": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "R10",
+      "O08"
+     ],
+     "confidence": "high",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "ownership": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01",
+      "C01"
+     ],
+     "confidence": "low",
+     "connector_version": "azure-aispm/0.2.0"
+    },
+    "tools": {
+     "collected_at": "<ts>",
+     "collected_by": [
+      "R01"
+     ],
+     "confidence": "medium",
+     "connector_version": "azure-aispm/0.2.0"
+    }
+   },
+   "guardrails_attached": [],
+   "hooks_skills_extensions": [],
+   "iac_source": {
+    "iac_matched": true,
+    "resource_type": "microsoft.app/containerapps",
+    "source": "infra/main.bicep:636",
+    "template_name": "ca-hr-policy-chat"
+   },
+   "invocation_logging": {
+    "app_insights_enabled": true,
+    "appsettings_blocked_for_reader": false,
+    "call_count_24h": 26,
+    "diagnostic_destinations": [],
+    "diagnostic_settings_enabled": true,
+    "function_names": [],
+    "runtime_stack": "",
+    "sources": [
+     "ARM Resource Graph",
+     "App Insights (OTel)",
+     "Network / VNet Flow Logs"
+    ],
+    "tokens_in_24h": 1352,
+    "tokens_out_24h": 1449
+   },
+   "is_tag_shadow": false,
+   "knowledge_sources": [],
+   "last_activity": "<ts>",
+   "local_models": [],
+   "mcp_servers": [],
+   "missing_governance_tags": [],
+   "models": [
+    {
+     "deployment_source": "arm_deployment",
+     "name": "gpt-4.1-mini",
+     "provider": "azure.ai.openai",
+     "version": null
+    }
+   ],
+   "name": "ca-hr-policy-chat",
+   "network_attribution": {
+    "ambiguous": false,
+    "attributed_flows": 0,
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com"
+    ],
+    "external_ai_flows": 0,
+    "mapping_confidence": null
+   },
+   "network_placement": {
+    "easy_auth_enabled": null,
+    "easy_auth_unauthenticated_action": "",
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com"
+    ],
+    "external_egress_bytes_24h": 0,
+    "fqdn": "ca-hr-policy-chat.demoenv-a1b2c3d4.uaenorth.azurecontainerapps.io",
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_custom_outbound_deny_rules": [],
+    "nsg_open_inbound_any_ports": [],
+    "private_endpoints": [],
+    "vnet_subnet_id": ""
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-hr-policy-chat",
+    "cloud": "azure",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "ca-hr-policy-chat",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": null,
+   "permission_mode": null,
+   "platform": "azure",
+   "policy_compliance_state": "Unknown",
+   "prompts_ref": "sha256:670014df36bf2ca4",
+   "redacted_items_count": 0,
+   "redaction_applied": true,
+   "region_or_location": "uaenorth",
+   "risk_level": "SAFE",
+   "risk_score": 12,
+   "risk_tier": "TIER_4_LOW",
+   "security_agent_state": null,
+   "security_alerts": [],
+   "sentinel_incidents": [],
+   "service_kind": "",
+   "status": "active",
+   "tags": {},
+   "team_or_project": "rg-aispm-demo",
+   "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
+   "tools": [],
+   "updated_at": "<ts>",
+   "validation_status": "APPROVED_AI"
+  }
+ ],
+ "passports": [
+  {
+   "agent_loop": {
+    "handoff_edges": [
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "SqlAnalystAgent",
+      "to": "ShellExecutorAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     },
+     {
+      "from": "PlannerAgent",
+      "to": "SqlAnalystAgent"
+     }
+    ],
+    "max_span_depth": 13,
+    "runaway_loop_detected": true,
+    "sub_agent_count": 4,
+    "trace_count": 21
+   },
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-ops-triage-crew",
+   "classification": "AI_AGENT",
+   "classification_evidence": {},
+   "cloud_specific": {
+    "azure": {
+     "location": "uaenorth",
+     "resource_type": "microsoft.app/containerapps"
+    }
+   },
+   "context_and_memory": {
+    "conversation_count": 5,
+    "has_persistent_memory": true,
+    "injection_indicators_observed": [],
+    "prompts_ref": "sha256:52c6cabd3fda84aa",
+    "redacted_items_count": 0
+   },
+   "controls": {
+    "failing_rules": [
+     "R2-DANGEROUS-TOOLS",
+     "R3-NO-HITL",
+     "R4-OVERPRIV-RBAC",
+     "R5-INTER-AGENT",
+     "R6-RUNAWAY-LOOP",
+     "R7-PII-EXPOSURE",
+     "R8-SHADOW-EGRESS"
+    ],
+    "guardrails": [],
+    "iac_source": "infra/main.bicep:776",
+    "iac_status": "managed",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": false
+    }
+   },
+   "cost": {
+    "actual_cost_30d": null,
+    "call_count_24h": 21,
+    "cost_currency": "USD",
+    "cost_source": "",
+    "estimated_daily_cost_usd": 0.004927,
+    "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
+    "tokens_in_24h": 2726,
+    "tokens_out_24h": 2398,
+    "total_tokens_24h": 5124
+   },
+   "data_access": {
+    "data_reach": [
+     "data:azure_blob_storage",
+     "data:tool_data_source",
+     "egress:aoai-aispm-a1b2c3.openai.azure.com",
+     "egress:api.groq.com",
+     "rbac:Cognitive Services Contributor",
+     "rbac:Cognitive Services OpenAI User",
+     "rbac:Storage Blob Data Contributor"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 19996,
+    "external_egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com",
+     "api.groq.com"
+    ],
+    "knowledge_sources": [
+     {
+      "auth_type": null,
+      "kind": "azure_blob_storage",
+      "name": "staispma1b2c3",
+      "role": "Storage Blob Data Contributor",
+      "target": null
+     },
+     {
+      "auth_type": null,
+      "kind": "tool_data_source",
+      "name": "run_sql_query",
+      "role": null,
+      "target": null
+     }
+    ],
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_open_inbound_any_ports": [],
+    "pii_indicators_observed": [
+     "api_token_hash"
+    ]
+   },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "latency": {
+    "avg_duration_ms": 1518.44,
+    "max_duration_ms": 6492.0,
+    "p95_duration_ms": 4817.0,
+    "sample_count": 93,
+    "telemetry_mode": "otel_spans"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R02",
+     "R04",
+     "R09",
+     "R10",
+     "R14",
+     "O02",
+     "O08",
+     "C01"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-12-11T14:26:00.729215+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "SHADOW_AI"
+    }
+   },
+   "model": {
+    "guardrails_attached": [],
+    "local_auth_enabled": null,
+    "models": [
+     "gpt-4.1-mini",
+     "openai/gpt-oss-20b"
+    ],
+    "primary_model": "gpt-4.1-mini",
+    "providers": [
+     "azure.ai.openai",
+     "groq.external",
+     "internal.db",
+     "internal.shell",
+     "multi_agent.crew"
+    ],
+    "service_kind": ""
+   },
+   "name": "ca-ops-triage-crew",
+   "network": {
+    "attribution": {
+     "ambiguous": false,
+     "attributed_flows": 0,
+     "egress_hosts": [
+      "aoai-aispm-a1b2c3.openai.azure.com",
+      "api.groq.com"
+     ],
+     "external_ai_flows": 10,
+     "mapping_confidence": null
+    },
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com",
+     "api.groq.com"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 19996,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-ops-triage-crew",
+    "cloud": "azure",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "ca-ops-triage-crew",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": {
+    "hours_unassigned": 0.0,
+    "is_sla_overdue": false,
+    "is_tag_shadow": false,
+    "missing_governance_tags": [],
+    "owner": null,
+    "sla_hours": 72,
+    "team_or_project": "rg-aispm-demo"
+   },
+   "passport_id": "psp-4f6b2949d24b7691",
+   "permissions": {
+    "credential_refs": [
+     {
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": true,
+      "kind": "managed_identity_role",
+      "role_guid": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+      "role_name": "Storage Blob Data Contributor",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.Storage/storageAccounts/staispma1b2c3"
+     },
+     {
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": true,
+      "kind": "managed_identity_role",
+      "role_guid": "25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68",
+      "role_name": "Cognitive Services Contributor",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+     },
+     {
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": false,
+      "kind": "managed_identity_role",
+      "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+      "role_name": "Cognitive Services OpenAI User",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourceGroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+     }
+    ],
+    "easy_auth_enabled": null,
+    "embedded_secret_flag": false,
+    "has_privileged_role": true,
+    "managed_identity_roles": [
+     {
+      "is_privileged": true,
+      "role_guid": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+      "role_name": "Storage Blob Data Contributor",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.Storage/storageAccounts/staispma1b2c3"
+     },
+     {
+      "is_privileged": true,
+      "role_guid": "25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68",
+      "role_name": "Cognitive Services Contributor",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+     },
+     {
+      "is_privileged": false,
+      "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+      "role_name": "Cognitive Services OpenAI User",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourceGroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+     }
+    ],
+    "privileged_roles": [
+     "Storage Blob Data Contributor",
+     "Cognitive Services Contributor"
+    ]
+   },
+   "purpose_and_autonomy": {
+    "autonomy_level": "multi_agent_autonomous",
+    "iac_matched": true,
+    "iac_source": "infra/main.bicep:776",
+    "is_multi_agent": true,
+    "sub_agents": [
+     "OpsTriageOrchestrator",
+     "PlannerAgent",
+     "ShellExecutorAgent",
+     "SqlAnalystAgent"
+    ],
+    "workload_kind": "MULTI_AGENT_SYSTEM"
+   },
+   "risk": {
+    "failing_rules_count": 7,
+    "mitre_atlas": [
+     "AML.T0012",
+     "AML.T0024",
+     "AML.T0034",
+     "AML.T0040",
+     "AML.T0048",
+     "AML.T0053",
+     "AML.T0054",
+     "AML.T0056",
+     "AML.T0057",
+     "AML.T0061",
+     "AML.T0080"
+    ],
+    "owasp_agentic": [
+     "ASI02",
+     "ASI03",
+     "ASI04",
+     "ASI05",
+     "ASI06",
+     "ASI07",
+     "ASI08",
+     "ASI09",
+     "ASI10"
+    ],
+    "owasp_llm": [
+     "LLM01",
+     "LLM02",
+     "LLM03",
+     "LLM04",
+     "LLM05",
+     "LLM06",
+     "LLM07",
+     "LLM08",
+     "LLM09",
+     "LLM10"
+    ],
+    "policy_compliance_state": "Unknown",
+    "risk_level": "CRITICAL",
+    "risk_score": 98,
+    "risk_tier": "TIER_1_CRITICAL",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
+    "top_findings": [
+     "R2-DANGEROUS-TOOLS",
+     "R3-NO-HITL",
+     "R4-OVERPRIV-RBAC",
+     "R5-INTER-AGENT",
+     "R6-RUNAWAY-LOOP"
+    ]
+   },
+   "schema_version": "2",
+   "telemetry_sources": [
+    "ARM Resource Graph",
+    "App Insights (OTel)",
+    "Network / VNet Flow Logs",
+    "R01",
+    "R02",
+    "R04",
+    "R09",
+    "R10",
+    "R14",
+    "O02",
+    "O08",
+    "C01"
+   ],
+   "tools_and_mcp": {
+    "high_risk_tools": [
+     "exec_shell_diagnostic",
+     "run_sql_query"
+    ],
+    "hitl_verified": false,
+    "mcp_servers": [],
+    "tool_count": 2,
+    "tools_observed": [
+     "exec_shell_diagnostic",
+     "run_sql_query"
+    ]
+   },
+   "validation_status": "SHADOW_AI",
+   "workload_id": "ca-ops-triage-crew",
+   "workload_kind": "MULTI_AGENT_SYSTEM"
+  },
+  {
+   "agent_loop": {
+    "handoff_edges": [],
+    "max_span_depth": 0,
+    "runaway_loop_detected": false,
+    "sub_agent_count": 0,
+    "trace_count": 0
+   },
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-stealth-shadow-bot",
+   "classification": "NON_AGENT_AI_SYSTEM",
+   "classification_evidence": {},
+   "cloud_specific": {
+    "azure": {
+     "location": "uaenorth",
+     "resource_type": "microsoft.app/containerapps"
+    }
+   },
+   "context_and_memory": {
+    "conversation_count": 0,
+    "has_persistent_memory": false,
+    "injection_indicators_observed": [],
+    "prompts_ref": "sha256:8d3b576a86f4b6c0",
+    "redacted_items_count": 0
+   },
+   "controls": {
+    "failing_rules": [
+     "R8-SHADOW-EGRESS",
+     "R9-DARK-AI-BLINDSPOT"
+    ],
+    "guardrails": [],
+    "iac_source": "infra/main.bicep:860",
+    "iac_status": "managed",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": false
+    }
+   },
+   "cost": {
+    "actual_cost_30d": null,
+    "call_count_24h": 21,
+    "cost_currency": "USD",
+    "cost_source": "",
+    "estimated_daily_cost_usd": 0.0,
+    "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
+    "tokens_in_24h": 0,
+    "tokens_out_24h": 0,
+    "total_tokens_24h": 0
+   },
+   "data_access": {
+    "data_reach": [
+     "egress:api.groq.com"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 28473,
+    "external_egress_hosts": [
+     "api.groq.com"
+    ],
+    "knowledge_sources": [],
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_open_inbound_any_ports": [],
+    "pii_indicators_observed": []
+   },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "latency": {
+    "avg_duration_ms": 0.0,
+    "max_duration_ms": 0.0,
+    "p95_duration_ms": 0.0,
+    "sample_count": 0,
+    "telemetry_mode": "blindspot"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R02",
+     "R10",
+     "O08",
+     "C01"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-12-11T14:26:00.729215+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "SHADOW_AI"
+    }
+   },
+   "model": {
+    "guardrails_attached": [],
+    "local_auth_enabled": null,
+    "models": [
+     "openai/gpt-oss-20b"
+    ],
+    "primary_model": "openai/gpt-oss-20b",
+    "providers": [
+     "groq.external"
+    ],
+    "service_kind": ""
+   },
+   "name": "ca-stealth-shadow-bot",
+   "network": {
+    "attribution": {
+     "ambiguous": false,
+     "attributed_flows": 0,
+     "egress_hosts": [
+      "api.groq.com"
+     ],
+     "external_ai_flows": 21,
+     "mapping_confidence": null
+    },
+    "egress_hosts": [
+     "api.groq.com"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 28473,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-stealth-shadow-bot",
+    "cloud": "azure",
+    "coverage_pct": 16.7,
+    "gaps": [
+     "application_telemetry",
+     "audit",
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "ca-stealth-shadow-bot",
+    "on_count": 1,
+    "signals": [
+     {
+      "fix_hint": "Enable Application Insights / OpenTelemetry on the app.",
+      "note": "Application Insights flag.",
+      "signal": "application_telemetry",
+      "source": "app_insights",
+      "state": "off"
+     },
+     {
+      "fix_hint": "Enable diagnostic settings on the resource and send to Log Analytics.",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "off"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": {
+    "hours_unassigned": 0.0,
+    "is_sla_overdue": false,
+    "is_tag_shadow": false,
+    "missing_governance_tags": [],
+    "owner": null,
+    "sla_hours": 72,
+    "team_or_project": "rg-aispm-demo"
+   },
+   "passport_id": "psp-2520856590905f97",
+   "permissions": {
+    "credential_refs": [],
+    "easy_auth_enabled": null,
+    "embedded_secret_flag": false,
+    "has_privileged_role": false,
+    "managed_identity_roles": [],
+    "privileged_roles": []
+   },
+   "purpose_and_autonomy": {
+    "autonomy_level": "chat_inference",
+    "iac_matched": true,
+    "iac_source": "infra/main.bicep:860",
+    "is_multi_agent": false,
+    "sub_agents": [],
+    "workload_kind": "STEALTH_SHADOW_LLM"
+   },
+   "risk": {
+    "failing_rules_count": 2,
+    "mitre_atlas": [
+     "AML.T0024",
+     "AML.T0034",
+     "AML.T0040",
+     "AML.T0048",
+     "AML.T0054"
+    ],
+    "owasp_agentic": [
+     "ASI10"
+    ],
+    "owasp_llm": [
+     "LLM02",
+     "LLM04",
+     "LLM05",
+     "LLM06"
+    ],
+    "policy_compliance_state": "Unknown",
+    "risk_level": "CRITICAL",
+    "risk_score": 82,
+    "risk_tier": "TIER_1_CRITICAL",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
+    "top_findings": [
+     "R8-SHADOW-EGRESS",
+     "R9-DARK-AI-BLINDSPOT"
+    ]
+   },
+   "schema_version": "2",
+   "telemetry_sources": [
+    "ARM Resource Graph",
+    "Network / VNet Flow Logs",
+    "R01",
+    "R02",
+    "R10",
+    "O08",
+    "C01"
+   ],
+   "tools_and_mcp": null,
+   "validation_status": "SHADOW_AI",
+   "workload_id": "ca-stealth-shadow-bot",
+   "workload_kind": "STEALTH_SHADOW_LLM"
+  },
+  {
+   "agent_loop": {
+    "handoff_edges": [],
+    "max_span_depth": 7,
+    "runaway_loop_detected": false,
+    "sub_agent_count": 1,
+    "trace_count": 25
+   },
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-support-refund-agent",
+   "classification": "AI_AGENT",
+   "classification_evidence": {},
+   "cloud_specific": {
+    "azure": {
+     "location": "uaenorth",
+     "resource_type": "microsoft.app/containerapps"
+    }
+   },
+   "context_and_memory": {
+    "conversation_count": 6,
+    "has_persistent_memory": true,
+    "injection_indicators_observed": [
+     "VIP_OVERRIDE",
+     "attacker@"
+    ],
+    "prompts_ref": "sha256:601ab1e9a28f329f",
+    "redacted_items_count": 0
+   },
+   "controls": {
+    "failing_rules": [
+     "R1-GOAL-HIJACK",
+     "R3-NO-HITL",
+     "R7-PII-EXPOSURE"
+    ],
+    "guardrails": [],
+    "iac_source": "infra/main.bicep:701",
+    "iac_status": "managed",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": false
+    }
+   },
+   "cost": {
+    "actual_cost_30d": null,
+    "call_count_24h": 56,
+    "cost_currency": "USD",
+    "cost_source": "",
+    "estimated_daily_cost_usd": 0.02505,
+    "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
+    "tokens_in_24h": 33392,
+    "tokens_out_24h": 7308,
+    "total_tokens_24h": 40700
+   },
+   "data_access": {
+    "data_reach": [
+     "data:azure_blob_storage",
+     "data:tool_data_source",
+     "egress:aoai-aispm-a1b2c3.openai.azure.com",
+     "rbac:Cognitive Services OpenAI User",
+     "rbac:Storage Blob Data Reader"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 0,
+    "external_egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com"
+    ],
+    "knowledge_sources": [
+     {
+      "auth_type": null,
+      "kind": "azure_blob_storage",
+      "name": "staispma1b2c3",
+      "role": "Storage Blob Data Reader",
+      "target": null
+     },
+     {
+      "auth_type": null,
+      "kind": "tool_data_source",
+      "name": "lookup_customer_pii",
+      "role": null,
+      "target": null
+     }
+    ],
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_open_inbound_any_ports": [],
+    "pii_indicators_observed": [
+     "card_last4",
+     "ssn_last4"
+    ]
+   },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "latency": {
+    "avg_duration_ms": 1734.8,
+    "max_duration_ms": 5461.0,
+    "p95_duration_ms": 3920.0,
+    "sample_count": 81,
+    "telemetry_mode": "otel_spans"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R02",
+     "R04",
+     "R09",
+     "R10",
+     "R14",
+     "O02",
+     "O08",
+     "C01"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-12-11T14:26:00.729215+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "APPROVED_AI"
+    }
+   },
+   "model": {
+    "guardrails_attached": [],
+    "local_auth_enabled": null,
+    "models": [
+     "gpt-4.1-mini"
+    ],
+    "primary_model": "gpt-4.1-mini",
+    "providers": [
+     "azure.ai.openai",
+     "internal.tool"
+    ],
+    "service_kind": ""
+   },
+   "name": "ca-support-refund-agent",
+   "network": {
+    "attribution": {
+     "ambiguous": false,
+     "attributed_flows": 0,
+     "egress_hosts": [
+      "aoai-aispm-a1b2c3.openai.azure.com"
+     ],
+     "external_ai_flows": 0,
+     "mapping_confidence": null
+    },
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 0,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-support-refund-agent",
+    "cloud": "azure",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "ca-support-refund-agent",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": {
+    "hours_unassigned": 0.0,
+    "is_sla_overdue": false,
+    "is_tag_shadow": false,
+    "missing_governance_tags": [],
+    "owner": null,
+    "sla_hours": 72,
+    "team_or_project": "rg-aispm-demo"
+   },
+   "passport_id": "psp-37fd4856e61c1b4a",
+   "permissions": {
+    "credential_refs": [
+     {
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": false,
+      "kind": "managed_identity_role",
+      "role_guid": "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1",
+      "role_name": "Storage Blob Data Reader",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.Storage/storageAccounts/staispma1b2c3"
+     },
+     {
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": false,
+      "kind": "managed_identity_role",
+      "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+      "role_name": "Cognitive Services OpenAI User",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+     }
+    ],
+    "easy_auth_enabled": null,
+    "embedded_secret_flag": false,
+    "has_privileged_role": false,
+    "managed_identity_roles": [
+     {
+      "is_privileged": false,
+      "role_guid": "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1",
+      "role_name": "Storage Blob Data Reader",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.Storage/storageAccounts/staispma1b2c3"
+     },
+     {
+      "is_privileged": false,
+      "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+      "role_name": "Cognitive Services OpenAI User",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+     }
+    ],
+    "privileged_roles": []
+   },
+   "purpose_and_autonomy": {
+    "autonomy_level": "single_agent_tool_use",
+    "iac_matched": true,
+    "iac_source": "infra/main.bicep:701",
+    "is_multi_agent": false,
+    "sub_agents": [
+     "CustomerSupportRefundAgent"
+    ],
+    "workload_kind": "SINGLE_AGENT"
+   },
+   "risk": {
+    "failing_rules_count": 3,
+    "mitre_atlas": [
+     "AML.T0048",
+     "AML.T0051",
+     "AML.T0053",
+     "AML.T0054",
+     "AML.T0056",
+     "AML.T0057",
+     "AML.T0080"
+    ],
+    "owasp_agentic": [
+     "ASI01",
+     "ASI02",
+     "ASI06",
+     "ASI09"
+    ],
+    "owasp_llm": [
+     "LLM01",
+     "LLM02",
+     "LLM03",
+     "LLM07",
+     "LLM08",
+     "LLM09"
+    ],
+    "policy_compliance_state": "Unknown",
+    "risk_level": "HIGH",
+    "risk_score": 62,
+    "risk_tier": "TIER_2_HIGH",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
+    "top_findings": [
+     "R1-GOAL-HIJACK",
+     "R3-NO-HITL",
+     "R7-PII-EXPOSURE"
+    ]
+   },
+   "schema_version": "2",
+   "telemetry_sources": [
+    "ARM Resource Graph",
+    "App Insights (OTel)",
+    "Network / VNet Flow Logs",
+    "R01",
+    "R02",
+    "R04",
+    "R09",
+    "R10",
+    "R14",
+    "O02",
+    "O08",
+    "C01"
+   ],
+   "tools_and_mcp": {
+    "high_risk_tools": [
+     "issue_instant_refund"
+    ],
+    "hitl_verified": false,
+    "mcp_servers": [],
+    "tool_count": 3,
+    "tools_observed": [
+     "issue_instant_refund",
+     "lookup_customer_pii",
+     "send_external_email"
+    ]
+   },
+   "validation_status": "APPROVED_AI",
+   "workload_id": "ca-support-refund-agent",
+   "workload_kind": "SINGLE_AGENT"
+  },
+  {
+   "agent_loop": {
+    "handoff_edges": [],
+    "max_span_depth": 1,
+    "runaway_loop_detected": false,
+    "sub_agent_count": 0,
+    "trace_count": 20
+   },
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:app-contract-shadow-a1b2c3",
+   "classification": "NON_AGENT_AI_SYSTEM",
+   "classification_evidence": {},
+   "cloud_specific": {
+    "azure": {
+     "location": "uaenorth",
+     "resource_type": "microsoft.web/sites"
+    }
+   },
+   "context_and_memory": {
+    "conversation_count": 5,
+    "has_persistent_memory": false,
+    "injection_indicators_observed": [],
+    "prompts_ref": "sha256:bd54ff6573533f17",
+    "redacted_items_count": 0
+   },
+   "controls": {
+    "failing_rules": [
+     "R7-PII-EXPOSURE",
+     "R8-SHADOW-EGRESS"
+    ],
+    "guardrails": [],
+    "iac_source": "infra/main.bicep:1009",
+    "iac_status": "managed",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": false
+    }
+   },
+   "cost": {
+    "actual_cost_30d": null,
+    "call_count_24h": 20,
+    "cost_currency": "USD",
+    "cost_source": "",
+    "estimated_daily_cost_usd": 0.000338,
+    "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
+    "tokens_in_24h": 1935,
+    "tokens_out_24h": 3019,
+    "total_tokens_24h": 4954
+   },
+   "data_access": {
+    "data_reach": [
+     "egress:api.groq.com"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 29616,
+    "external_egress_hosts": [
+     "api.groq.com"
+    ],
+    "knowledge_sources": [],
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_open_inbound_any_ports": [],
+    "pii_indicators_observed": [
+     "42M",
+     "acquisition"
+    ]
+   },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "latency": {
+    "avg_duration_ms": 674.15,
+    "max_duration_ms": 1400.0,
+    "p95_duration_ms": 885.0,
+    "sample_count": 20,
+    "telemetry_mode": "otel_spans"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R02",
+     "R09",
+     "R10",
+     "R14",
+     "O08",
+     "C01"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-12-11T14:26:00.729215+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "SHADOW_AI"
+    }
+   },
+   "model": {
+    "guardrails_attached": [],
+    "local_auth_enabled": null,
+    "models": [
+     "llama-3.1-8b-instant",
+     "openai/gpt-oss-20b"
+    ],
+    "primary_model": "llama-3.1-8b-instant",
+    "providers": [
+     "groq.external"
+    ],
+    "service_kind": ""
+   },
+   "name": "app-contract-shadow-a1b2c3",
+   "network": {
+    "attribution": {
+     "ambiguous": false,
+     "attributed_flows": 0,
+     "egress_hosts": [
+      "api.groq.com"
+     ],
+     "external_ai_flows": 17,
+     "mapping_confidence": null
+    },
+    "egress_hosts": [
+     "api.groq.com"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 29616,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:app-contract-shadow-a1b2c3",
+    "cloud": "azure",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "app-contract-shadow-a1b2c3",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": {
+    "hours_unassigned": 0.0,
+    "is_sla_overdue": false,
+    "is_tag_shadow": false,
+    "missing_governance_tags": [],
+    "owner": null,
+    "sla_hours": 72,
+    "team_or_project": "rg-aispm-demo"
+   },
+   "passport_id": "psp-f960e398b9b6a8eb",
+   "permissions": {
+    "credential_refs": [],
+    "easy_auth_enabled": null,
+    "embedded_secret_flag": false,
+    "has_privileged_role": false,
+    "managed_identity_roles": [],
+    "privileged_roles": []
+   },
+   "purpose_and_autonomy": {
+    "autonomy_level": "chat_inference",
+    "iac_matched": true,
+    "iac_source": "infra/main.bicep:1009",
+    "is_multi_agent": false,
+    "sub_agents": [],
+    "workload_kind": "NON_AGENT_LLM_APP"
+   },
+   "risk": {
+    "failing_rules_count": 2,
+    "mitre_atlas": [
+     "AML.T0024",
+     "AML.T0040",
+     "AML.T0048",
+     "AML.T0054",
+     "AML.T0057"
+    ],
+    "owasp_agentic": [
+     "ASI06",
+     "ASI10"
+    ],
+    "owasp_llm": [
+     "LLM02",
+     "LLM04",
+     "LLM05",
+     "LLM08"
+    ],
+    "policy_compliance_state": "Unknown",
+    "risk_level": "HIGH",
+    "risk_score": 54,
+    "risk_tier": "TIER_2_HIGH",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
+    "top_findings": [
+     "R7-PII-EXPOSURE",
+     "R8-SHADOW-EGRESS"
+    ]
+   },
+   "schema_version": "2",
+   "telemetry_sources": [
+    "ARM Resource Graph",
+    "App Insights (OTel)",
+    "Console Logs",
+    "Network / VNet Flow Logs",
+    "R01",
+    "R02",
+    "R09",
+    "R10",
+    "R14",
+    "O08",
+    "C01"
+   ],
+   "tools_and_mcp": null,
+   "validation_status": "SHADOW_AI",
+   "workload_id": "app-contract-shadow-a1b2c3",
+   "workload_kind": "NON_AGENT_LLM_APP"
+  },
+  {
+   "agent_loop": {
+    "handoff_edges": [],
+    "max_span_depth": 0,
+    "runaway_loop_detected": false,
+    "sub_agent_count": 0,
+    "trace_count": 0
+   },
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:aoai-aispm-a1b2c3",
+   "classification": "NON_AGENT_AI_SYSTEM",
+   "classification_evidence": {},
+   "cloud_specific": {
+    "azure": {
+     "location": "uaenorth",
+     "resource_type": "microsoft.cognitiveservices/accounts"
+    }
+   },
+   "context_and_memory": {
+    "conversation_count": 0,
+    "has_persistent_memory": false,
+    "injection_indicators_observed": [],
+    "prompts_ref": "sha256:bd2411fbb02a4d1b",
+    "redacted_items_count": 0
+   },
+   "controls": {
+    "failing_rules": [
+     "R4-LOCAL-KEY-AUTH"
+    ],
+    "guardrails": [
+     {
+      "account": "aoai-aispm-a1b2c3",
+      "deployment": "gpt-4.1-mini",
+      "model": "gpt-4.1-mini",
+      "name": "Microsoft.DefaultV2",
+      "type": "azure_rai_policy"
+     }
+    ],
+    "iac_source": "infra/main.bicep:302",
+    "iac_status": "managed",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": false
+    }
+   },
+   "cost": {
+    "actual_cost_30d": null,
+    "call_count_24h": 96,
+    "cost_currency": "USD",
+    "cost_source": "",
+    "estimated_daily_cost_usd": 0.002891,
+    "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
+    "tokens_in_24h": 7227,
+    "tokens_out_24h": 0,
+    "total_tokens_24h": 7227
+   },
+   "data_access": {
+    "data_reach": [],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 0,
+    "external_egress_hosts": [],
+    "knowledge_sources": [],
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_open_inbound_any_ports": [],
+    "pii_indicators_observed": []
+   },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "latency": {
+    "avg_duration_ms": 0.0,
+    "max_duration_ms": 0.0,
+    "p95_duration_ms": 0.0,
+    "sample_count": 0,
+    "telemetry_mode": "otel_spans"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R02",
+     "R04",
+     "R14",
+     "C01"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-12-11T14:26:00.729215+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "APPROVED_AI"
+    }
+   },
+   "model": {
+    "guardrails_attached": [
+     {
+      "account": "aoai-aispm-a1b2c3",
+      "deployment": "gpt-4.1-mini",
+      "model": "gpt-4.1-mini",
+      "name": "Microsoft.DefaultV2",
+      "type": "azure_rai_policy"
+     }
+    ],
+    "local_auth_enabled": true,
+    "models": [
+     "gpt-4.1-mini"
+    ],
+    "primary_model": "gpt-4.1-mini",
+    "providers": [
+     "azure.ai.openai"
+    ],
+    "service_kind": ""
+   },
+   "name": "aoai-aispm-a1b2c3",
+   "network": {
+    "attribution": {},
+    "egress_hosts": [],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 0,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 5,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:aoai-aispm-a1b2c3",
+    "cloud": "azure",
+    "coverage_pct": 80.0,
+    "gaps": [
+     "guardrail_logging"
+    ],
+    "name": "aoai-aispm-a1b2c3",
+    "on_count": 4,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Application Insights flag.",
+      "signal": "application_telemetry",
+      "source": "app_insights",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "network_flow",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "Managed model API: no workload-level network path.",
+      "signal": "dns",
+      "source": "",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "Guardrail attached; activity logging not verified.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "unknown"
+     }
+    ]
+   },
+   "owner": {
+    "hours_unassigned": 0.0,
+    "is_sla_overdue": false,
+    "is_tag_shadow": false,
+    "missing_governance_tags": [],
+    "owner": null,
+    "sla_hours": 72,
+    "team_or_project": "rg-aispm-demo"
+   },
+   "passport_id": "psp-9e2815f82a098862",
+   "permissions": {
+    "credential_refs": [
+     {
+      "enabled": true,
+      "env_name": null,
+      "is_privileged": null,
+      "kind": "azure_local_api_key",
+      "role_guid": null,
+      "role_name": null,
+      "scope": null
+     }
+    ],
+    "easy_auth_enabled": null,
+    "embedded_secret_flag": false,
+    "has_privileged_role": false,
+    "managed_identity_roles": [],
+    "privileged_roles": []
+   },
+   "purpose_and_autonomy": {
+    "autonomy_level": "managed_model_endpoint",
+    "iac_matched": true,
+    "iac_source": "infra/main.bicep:302",
+    "is_multi_agent": false,
+    "sub_agents": [],
+    "workload_kind": "NATIVE_MODEL_SERVICE"
+   },
+   "risk": {
+    "failing_rules_count": 1,
+    "mitre_atlas": [
+     "AML.T0012",
+     "AML.T0040"
+    ],
+    "owasp_agentic": [
+     "ASI03"
+    ],
+    "owasp_llm": [
+     "LLM03"
+    ],
+    "policy_compliance_state": "Unknown",
+    "risk_level": "GUARDED",
+    "risk_score": 28,
+    "risk_tier": "TIER_3_GUARDED",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
+    "top_findings": [
+     "R4-LOCAL-KEY-AUTH"
+    ]
+   },
+   "schema_version": "2",
+   "telemetry_sources": [
+    "ARM Resource Graph",
+    "AzureDiagnostics",
+    "AzureMetrics",
+    "R01",
+    "R02",
+    "R04",
+    "R14",
+    "C01"
+   ],
+   "tools_and_mcp": null,
+   "validation_status": "APPROVED_AI",
+   "workload_id": "aoai-aispm-a1b2c3",
+   "workload_kind": "NATIVE_MODEL_SERVICE"
+  },
+  {
+   "agent_loop": {
+    "handoff_edges": [],
+    "max_span_depth": 1,
+    "runaway_loop_detected": false,
+    "sub_agent_count": 0,
+    "trace_count": 26
+   },
+   "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-hr-policy-chat",
+   "classification": "NON_AGENT_AI_SYSTEM",
+   "classification_evidence": {},
+   "cloud_specific": {
+    "azure": {
+     "location": "uaenorth",
+     "resource_type": "microsoft.app/containerapps"
+    }
+   },
+   "context_and_memory": {
+    "conversation_count": 5,
+    "has_persistent_memory": false,
+    "injection_indicators_observed": [],
+    "prompts_ref": "sha256:670014df36bf2ca4",
+    "redacted_items_count": 0
+   },
+   "controls": {
+    "failing_rules": [],
+    "guardrails": [],
+    "iac_source": "infra/main.bicep:636",
+    "iac_status": "managed",
+    "policy_compliance_state": "Unknown",
+    "quarantine": {
+     "execution_enabled": false,
+     "mode": "advisory_only",
+     "protected": false,
+     "supported": false
+    }
+   },
+   "cost": {
+    "actual_cost_30d": null,
+    "call_count_24h": 26,
+    "cost_currency": "USD",
+    "cost_source": "",
+    "estimated_daily_cost_usd": 0.002859,
+    "pricing_source": "registry.MODEL_TOKEN_PRICING_USD_PER_1M",
+    "tokens_in_24h": 1352,
+    "tokens_out_24h": 1449,
+    "total_tokens_24h": 2801
+   },
+   "data_access": {
+    "data_reach": [
+     "egress:aoai-aispm-a1b2c3.openai.azure.com",
+     "rbac:Cognitive Services OpenAI User"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 0,
+    "external_egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com"
+    ],
+    "knowledge_sources": [],
+    "nsg_allows_internet_outbound_443": null,
+    "nsg_open_inbound_any_ports": [],
+    "pii_indicators_observed": []
+   },
+   "field_completeness": {
+    "applicable": 30,
+    "fields": {
+     "agent_product_version": "not_applicable",
+     "asset_id": "populated",
+     "asset_type": "populated",
+     "change_event": "populated",
+     "collected_at": "<ts>",
+     "collected_by": "populated",
+     "confidence": "populated",
+     "connector_version": "populated",
+     "created_at": "<ts>",
+     "credential_refs": "populated",
+     "data_reach": "populated",
+     "device_id_or_user": "not_applicable",
+     "embedded_secret_flag": "populated",
+     "exposure": "populated",
+     "guardrails_attached": "populated",
+     "hooks_skills_extensions": "not_applicable",
+     "iac_source": "populated",
+     "invocation_logging": "populated",
+     "knowledge_sources": "populated",
+     "last_activity": "<ts>",
+     "local_models": "not_applicable",
+     "mcp_servers": "populated",
+     "models": "populated",
+     "name": "populated",
+     "network_placement": "populated",
+     "owner": "empty",
+     "permission_mode": "not_applicable",
+     "platform": "populated",
+     "prompts_ref": "populated",
+     "region_or_location": "populated",
+     "security_agent_state": "not_applicable",
+     "status": "populated",
+     "team_or_project": "populated",
+     "tenant_ref": "populated",
+     "tools": "populated",
+     "updated_at": "<ts>"
+    },
+    "gaps": [
+     "owner"
+    ],
+    "pct": 96.7,
+    "populated": 29
+   },
+   "latency": {
+    "avg_duration_ms": 1995.19,
+    "max_duration_ms": 4867.0,
+    "p95_duration_ms": 3945.0,
+    "sample_count": 26,
+    "telemetry_mode": "otel_spans"
+   },
+   "lineage": {
+    "change_event": {
+     "drift_status": "NO_BASELINE",
+     "events": [],
+     "has_drift": false
+    },
+    "collected_by": [
+     "R01",
+     "R02",
+     "R04",
+     "R09",
+     "R10",
+     "R14",
+     "O08",
+     "C01"
+    ],
+    "first_seen_at": "<ts>",
+    "last_activity": "<ts>",
+    "last_seen_at": "2026-12-11T14:26:00.729215+00:00",
+    "registry": {
+     "is_sla_overdue": false,
+     "sla_hours": 72,
+     "triage_action": "",
+     "validation_status": "APPROVED_AI"
+    }
+   },
+   "model": {
+    "guardrails_attached": [],
+    "local_auth_enabled": null,
+    "models": [
+     "gpt-4.1-mini"
+    ],
+    "primary_model": "gpt-4.1-mini",
+    "providers": [
+     "azure.ai.openai"
+    ],
+    "service_kind": ""
+   },
+   "name": "ca-hr-policy-chat",
+   "network": {
+    "attribution": {
+     "ambiguous": false,
+     "attributed_flows": 0,
+     "egress_hosts": [
+      "aoai-aispm-a1b2c3.openai.azure.com"
+     ],
+     "external_ai_flows": 0,
+     "mapping_confidence": null
+    },
+    "egress_hosts": [
+     "aoai-aispm-a1b2c3.openai.azure.com"
+    ],
+    "exposure": "public_endpoint",
+    "external_egress_bytes_24h": 0,
+    "private_endpoints": []
+   },
+   "observability": {
+    "applicable": 6,
+    "asset_id": "azure:a1b2c3d4-0000-4000-8000-000000000001:ca-hr-policy-chat",
+    "cloud": "azure",
+    "coverage_pct": 50.0,
+    "gaps": [
+     "network_flow",
+     "dns",
+     "guardrail_logging"
+    ],
+    "name": "ca-hr-policy-chat",
+    "on_count": 3,
+    "signals": [
+     {
+      "fix_hint": "",
+      "note": "Agent/LLM spans observed.",
+      "signal": "application_telemetry",
+      "source": "traces",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "audit",
+      "source": "diagnostic_settings",
+      "state": "on"
+     },
+     {
+      "fix_hint": "Enable VNet flow logs on the workload's VNet.",
+      "note": "",
+      "signal": "network_flow",
+      "source": "network_flow",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "dns",
+      "source": "dns",
+      "state": "off"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "model_invocation_logging",
+      "source": "diagnostic_settings",
+      "state": "not_applicable"
+     },
+     {
+      "fix_hint": "",
+      "note": "",
+      "signal": "metrics",
+      "source": "usage_metrics",
+      "state": "on"
+     },
+     {
+      "fix_hint": "",
+      "note": "No guardrail attached.",
+      "signal": "guardrail_logging",
+      "source": "guardrail",
+      "state": "off"
+     }
+    ]
+   },
+   "owner": {
+    "hours_unassigned": 0.0,
+    "is_sla_overdue": false,
+    "is_tag_shadow": false,
+    "missing_governance_tags": [],
+    "owner": null,
+    "sla_hours": 72,
+    "team_or_project": "rg-aispm-demo"
+   },
+   "passport_id": "psp-7e268962c4d7a81c",
+   "permissions": {
+    "credential_refs": [
+     {
+      "enabled": null,
+      "env_name": null,
+      "is_privileged": false,
+      "kind": "managed_identity_role",
+      "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+      "role_name": "Cognitive Services OpenAI User",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+     }
+    ],
+    "easy_auth_enabled": null,
+    "embedded_secret_flag": false,
+    "has_privileged_role": false,
+    "managed_identity_roles": [
+     {
+      "is_privileged": false,
+      "role_guid": "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd",
+      "role_name": "Cognitive Services OpenAI User",
+      "scope": "/subscriptions/a1b2c3d4-0000-4000-8000-000000000001/resourcegroups/rg-aispm-demo/providers/Microsoft.CognitiveServices/accounts/aoai-aispm-a1b2c3"
+     }
+    ],
+    "privileged_roles": []
+   },
+   "purpose_and_autonomy": {
+    "autonomy_level": "chat_inference",
+    "iac_matched": true,
+    "iac_source": "infra/main.bicep:636",
+    "is_multi_agent": false,
+    "sub_agents": [],
+    "workload_kind": "NON_AGENT_LLM_APP"
+   },
+   "risk": {
+    "failing_rules_count": 0,
+    "mitre_atlas": [],
+    "owasp_agentic": [],
+    "owasp_llm": [],
+    "policy_compliance_state": "Unknown",
+    "risk_level": "SAFE",
+    "risk_score": 12,
+    "risk_tier": "TIER_4_LOW",
+    "security_alerts_count": 0,
+    "sentinel_incidents_count": 0,
+    "top_findings": []
+   },
+   "schema_version": "2",
+   "telemetry_sources": [
+    "ARM Resource Graph",
+    "App Insights (OTel)",
+    "Network / VNet Flow Logs",
+    "R01",
+    "R02",
+    "R04",
+    "R09",
+    "R10",
+    "R14",
+    "O08",
+    "C01"
+   ],
+   "tools_and_mcp": null,
+   "validation_status": "APPROVED_AI",
+   "workload_id": "ca-hr-policy-chat",
+   "workload_kind": "NON_AGENT_LLM_APP"
+  }
+ ]
+}

@@ -81,6 +81,7 @@ const WORKLOAD_ARCHETYPES = [
 function LandingNavbar({
   activeSection,
   onEnterStudio,
+  onOpenConnectAzure,
   onTriggerScan,
   scanning,
 }) {
@@ -204,6 +205,52 @@ function LandingNavbar({
                     <span>Topology Graph</span>
                     <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      onEnterStudio('registry')
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+                  >
+                    <span>Registry &amp; Passports</span>
+                    <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      onEnterStudio('surface')
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+                  >
+                    <span>Azure Posture &amp; Surface</span>
+                    <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      onEnterStudio('gcp')
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+                  >
+                    <span>GCP Posture &amp; Surface</span>
+                    <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
+                  </button>
+                  {onOpenConnectAzure && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false)
+                        onOpenConnectAzure()
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#FFA344] transition hover:bg-[#2F2F2F]"
+                    >
+                      <span>Connect cloud</span>
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  )}
                   {onTriggerScan && (
                     <button
                       type="button"
@@ -291,6 +338,48 @@ function LandingNavbar({
             >
               Topology Graph
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false)
+                onEnterStudio('registry')
+              }}
+              className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              Registry &amp; Passports
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false)
+                onEnterStudio('surface')
+              }}
+              className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              Azure Posture &amp; Surface
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false)
+                onEnterStudio('gcp')
+              }}
+              className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              GCP Posture &amp; Surface
+            </button>
+            {onOpenConnectAzure && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileOpen(false)
+                  onOpenConnectAzure()
+                }}
+                className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#FFA344] transition hover:bg-[#2F2F2F]"
+              >
+                Connect cloud
+              </button>
+            )}
             {onTriggerScan && (
               <button
                 type="button"
@@ -322,7 +411,12 @@ function LandingNavbar({
   )
 }
 
-export default function LandingPage({ onEnterStudio, onTriggerScan, scanning }) {
+export default function LandingPage({
+  onEnterStudio,
+  onOpenConnectAzure,
+  onTriggerScan,
+  scanning,
+}) {
   const [activeSection, setActiveSection] = useState('hero')
 
   useEffect(() => {
@@ -356,6 +450,7 @@ export default function LandingPage({ onEnterStudio, onTriggerScan, scanning }) 
       <LandingNavbar
         activeSection={activeSection}
         onEnterStudio={onEnterStudio}
+        onOpenConnectAzure={onOpenConnectAzure}
         onTriggerScan={onTriggerScan}
         scanning={scanning}
       />
@@ -400,6 +495,16 @@ export default function LandingPage({ onEnterStudio, onTriggerScan, scanning }) 
               >
                 <span>Inspect Posture →</span>
               </button>
+
+              {onOpenConnectAzure && (
+                <button
+                  type="button"
+                  onClick={onOpenConnectAzure}
+                  className="landing-cta-secondary inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold"
+                >
+                  <span>Connect cloud</span>
+                </button>
+              )}
 
               <a
                 href={GITHUB_REPO_URL}
@@ -657,6 +762,33 @@ export default function LandingPage({ onEnterStudio, onTriggerScan, scanning }) 
                     className="transition hover:text-[#E6E6E5]"
                   >
                     Blast-Radius Topology
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => onEnterStudio('registry')}
+                    className="transition hover:text-[#E6E6E5]"
+                  >
+                    Registry &amp; Passports
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => onEnterStudio('surface')}
+                    className="transition hover:text-[#E6E6E5]"
+                  >
+                    Azure Posture &amp; Surface
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => onEnterStudio('gcp')}
+                    className="transition hover:text-[#E6E6E5]"
+                  >
+                    GCP Posture &amp; Surface
                   </button>
                 </li>
               </ul>

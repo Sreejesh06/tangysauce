@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { CloudBadge, ConfidenceBar, CoverageMeter, StatusPill } from '../shared/ui'
 import {
   Activity,
   AlertTriangle,
@@ -30,6 +31,23 @@ import {
   UserCheck,
   Wrench,
 } from 'lucide-react'
+
+const ASSET_TYPE_LABELS = {
+  model: 'ML Model',
+  training_job: 'Training Job',
+  bot_service: 'Bot Service',
+  workflow_agent: 'Workflow Agent',
+  agent: 'AI Agent',
+  model_service: 'Model Service',
+  ai_application: 'AI App',
+}
+
+function formatAssetTypeLabel(assetType, isAgent) {
+  const key = String(assetType || '').toLowerCase()
+  if (ASSET_TYPE_LABELS[key]) return ASSET_TYPE_LABELS[key]
+  if (key) return key.replace(/_/g, ' ')
+  return isAgent ? 'AI Agent' : 'Non-Agent AI'
+}
 
 const VALIDATION_BADGE = {
   APPROVED_AI: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
@@ -157,6 +175,39 @@ function formatScalarValue(value) {
   return String(value)
 }
 
+function formatObjectChip(item) {
+  if (!item || typeof item !== 'object') return String(item ?? '')
+  if (item.alert_display_name || item.title) {
+    const label = item.alert_display_name || item.title
+    return item.severity ? `[${item.severity}] ${label}` : String(label)
+  }
+  if (item.from && item.to) {
+    return `${item.from} → ${item.to}${item.count ? ` (${item.count}x)` : ''}`
+  }
+  if (item.handoff_from && item.handoff_to) {
+    return `${item.handoff_from} → ${item.handoff_to}`
+  }
+  if (item.role_name) {
+    return `${item.role_name}${item.is_privileged ? ' (privileged)' : ''}`
+  }
+  if (item.kind || item.auth_type) {
+    const head = item.kind || item.auth_type
+    const tail = item.name || item.env_var || item.status || item.detail || item.scope
+    return tail ? `${head}: ${tail}` : String(head)
+  }
+  return (
+    item.name ||
+    item.id ||
+    item.host ||
+    item.model ||
+    item.type ||
+    Object.entries(item)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]) => `${formatFieldLabel(k)}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+      .join(' · ')
+  )
+}
+
 function renderValueNode(value) {
   if (value === null || value === undefined || value === '') {
     return <span className="text-[#6E6D6A]">—</span>
@@ -184,18 +235,9 @@ function renderValueNode(value) {
   if (Array.isArray(value)) {
     if (value.length === 0) return <span className="text-[#6E6D6A]">None</span>
     return (
-      <div className="flex flex-wrap gap-1">
+      <div className="flex flex-wrap gap-1 sm:justify-end">
         {value.map((item, idx) => {
-          const text =
-            item && typeof item === 'object'
-              ? item.name ||
-                item.id ||
-                item.host ||
-                item.role_name ||
-                item.model ||
-                item.type ||
-                JSON.stringify(item)
-              : String(item)
+          const text = formatObjectChip(item)
           return (
             <span
               key={`${text}-${idx}`}
@@ -212,19 +254,35 @@ function renderValueNode(value) {
     const entries = Object.entries(value)
     if (entries.length === 0) return <span className="text-[#6E6D6A]">—</span>
     return (
-      <div className="space-y-1">
+      <div className="space-y-1.5">
         {entries.map(([k, v]) => (
-          <div key={k} className="flex flex-wrap items-baseline justify-between gap-2 text-[11px]">
+          <div key={k} className="flex flex-wrap items-start justify-between gap-2 text-[11px]">
             <span className="text-[#9B9A97]">{formatFieldLabel(k)}</span>
-            <span className="font-mono text-[#E6E6E5] tabular-nums">
-              {Array.isArray(v)
-                ? v.length === 0
-                  ? 'None'
-                  : v.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', ')
-                : typeof v === 'object' && v !== null
-                  ? JSON.stringify(v)
-                  : formatScalarValue(v)}
-            </span>
+            {Array.isArray(v) ? (
+              v.length === 0 ? (
+                <span className="font-mono text-[#6E6D6A]">None</span>
+              ) : (
+                <div className="flex flex-wrap justify-end gap-1">
+                  {v.map((x, i) => {
+                    const chip = formatObjectChip(x)
+                    return (
+                      <span
+                        key={`${chip}-${i}`}
+                        className="rounded-md border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[10px] text-[#E6E6E5]"
+                      >
+                        {chip}
+                      </span>
+                    )
+                  })}
+                </div>
+              )
+            ) : typeof v === 'object' && v !== null ? (
+              <span className="font-mono text-[#E6E6E5]">{formatObjectChip(v)}</span>
+            ) : (
+              <span className="font-mono text-[#E6E6E5] tabular-nums">
+                {formatScalarValue(v)}
+              </span>
+            )}
           </div>
         ))}
       </div>
@@ -315,6 +373,69 @@ function PassportSectionCard({ title, icon: Icon, accent = 'text-[#529CCA]', dat
   )
 }
 
+function PassportExportBar({ passport }) {
+  if (!passport?.passport_id) return null
+  const id = encodeURIComponent(passport.passport_id)
+  const link = 'rounded-lg border border-white/[0.12] bg-[#252525] px-2.5 py-1 text-[11px] font-semibold text-[#E6E6E5] hover:bg-[#2F2F2F]'
+  return (
+    <div className="flex flex-wrap items-center gap-2" data-testid="passport-export" data-tour="passport-export">
+      <span className="text-[11px] font-semibold text-[#9B9A97]">Export passport:</span>
+      <a className={link} href={`/api/passports/${id}?format=html`} target="_blank" rel="noreferrer">Printable page (PDF via Print)</a>
+      <a className={link} href={`/api/passports/${id}?format=md`} target="_blank" rel="noreferrer">Markdown</a>
+      <a className={link} href={`/api/passports/${id}`} target="_blank" rel="noreferrer">JSON</a>
+      <a className={link} href={`/api/aibom?cloud=${encodeURIComponent(String(passport.asset_id || '').split(':')[0])}`} target="_blank" rel="noreferrer">AI-BOM (this cloud)</a>
+    </div>
+  )
+}
+
+/* Passport v2: sections that are the same for every cloud. Missing/unknown data is shown as such, never as "on". */
+function PassportV2Sections({ passport }) {
+  if (!passport || passport.schema_version !== '2') return null
+  const ev = passport.classification_evidence || {}
+  const obs = passport.observability || {}
+  const net = passport.network || {}
+  const { attribution, ...netRest } = net
+  return (
+    <div className="grid grid-cols-1 gap-3 md:grid-cols-2" data-testid="passport-v2">
+      <div className="studio-well rounded-xl p-3.5">
+        <h4 className="mb-2 text-xs font-semibold text-[#F0F0EF]">12. Classification evidence</h4>
+        {!ev.signals ? <p className="text-xs italic text-[#9B9A97]">No classification evidence recorded for this cloud's collector.</p> : (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs"><StatusPill state="on" label={ev.classification || 'unclassified'} />{ev.strength && <span className="text-[#9B9A97]">strength {ev.strength}</span>}{ev.confidence != null && <ConfidenceBar value={ev.confidence} />}{ev.telemetry_incomplete && <StatusPill state="unknown" label="telemetry incomplete" />}</div>
+            <ul className="space-y-1">{ev.signals.map((sg, i) => <li key={i} className="text-[11px] text-[#E6E6E5]"><span className="font-mono text-[#529CCA]">{sg.signal}</span> <span className="text-[#6E6D6A]">({sg.strength}, {sg.source})</span> {sg.summary}</li>)}</ul>
+          </div>
+        )}
+      </div>
+      <div className="studio-well rounded-xl p-3.5">
+        <h4 className="mb-2 text-xs font-semibold text-[#F0F0EF]">13. Network</h4>
+        <dl className="space-y-1.5 text-xs">
+          {Object.entries(netRest).map(([k, v]) => <div key={k} className="flex justify-between gap-3"><dt className="text-[#9B9A97]">{formatFieldLabel(k)}</dt><dd className="text-right text-[#E6E6E5]">{renderValueNode(v)}</dd></div>)}
+          {attribution && Object.keys(attribution).length > 0 && <div className="flex items-center justify-between gap-3"><dt className="text-[#9B9A97]">Attribution</dt><dd>{attribution.mapping_confidence != null ? <ConfidenceBar value={attribution.mapping_confidence} uncertain={attribution.ambiguous} /> : <StatusPill state="unknown" />}</dd></div>}
+        </dl>
+      </div>
+      <div className="studio-well rounded-xl p-3.5">
+        <div className="mb-2 flex items-center justify-between"><h4 className="text-xs font-semibold text-[#F0F0EF]">14. Observability</h4>{obs.coverage_pct != null && <CoverageMeter pct={obs.coverage_pct} />}</div>
+        <ul className="space-y-1">{(obs.signals || []).map((sg) => <li key={sg.signal} className="flex items-center justify-between gap-2 text-[11px]" title={sg.note}><span className="text-[#E6E6E5]">{formatFieldLabel(sg.signal)}</span><StatusPill state={sg.state} /></li>)}</ul>
+        {(obs.gaps || []).length > 0 && <p className="mt-2 text-[10.5px] text-[#F2C94C]">Gaps: {obs.gaps.map(formatFieldLabel).join(', ')}</p>}
+      </div>
+      <PassportSectionCard title="15. Controls" icon={ShieldCheck} accent="text-[#4DAB9A]" data={passport.controls} />
+      <PassportSectionCard title="16. Lineage" icon={Clock} accent="text-[#529CCA]" data={passport.lineage} />
+      <PassportSectionCard title="17. Cloud specific" icon={Layers} accent="text-[#9A6DD7]" data={passport.cloud_specific} />
+      {passport.field_completeness?.fields && (
+        <div className="studio-well rounded-xl p-3.5 md:col-span-2" data-testid="record-completeness">
+          <div className="mb-2 flex items-center justify-between"><h4 className="text-xs font-semibold text-[#F0F0EF]">18. Common Asset Record completeness</h4><CoverageMeter pct={passport.field_completeness.pct} label={`${passport.field_completeness.populated} of ${passport.field_completeness.applicable} applicable fields populated`} /></div>
+          <div className="flex flex-wrap gap-1.5">
+            {Object.entries(passport.field_completeness.fields).map(([k, st]) => (
+              <span key={k} title={st === 'not_applicable' ? 'Endpoint-only field: a cloud-hosted agent has no device' : st === 'empty' ? 'Could not be determined' : 'Populated'}><StatusPill state={st === 'populated' ? 'on' : st === 'empty' ? 'unknown' : 'not_applicable'} label={k} /></span>
+            ))}
+          </div>
+          {passport.field_completeness.gaps?.length > 0 && <p className="mt-2 text-[10.5px] text-[#F2C94C]">Gaps: {passport.field_completeness.gaps.map(formatFieldLabel).join(', ')}</p>}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function AssetGroupCard({ title, icon: Icon, fields, fieldEvidence = {} }) {
   return (
     <div className="studio-well rounded-xl p-4">
@@ -371,6 +492,9 @@ export default function RegistryPassportsView({
   posture,
   selectedId,
   onSelectWorkload,
+  runtimeMode,
+  cloudFilter = 'all',
+  onChangeCloudFilter,
 }) {
   const [assets, setAssets] = useState([])
   const [passports, setPassports] = useState([])
@@ -439,7 +563,7 @@ export default function RegistryPassportsView({
 
   useEffect(() => {
     fetchAll()
-  }, [fetchAll, posture?.scanned_at])
+  }, [fetchAll, posture?.scanned_at, runtimeMode])
 
   // Merge assets, passports, and registry records by workload_id
   const unifiedItems = useMemo(() => {
@@ -502,14 +626,36 @@ export default function RegistryPassportsView({
         passport?.risk?.risk_level ||
         'GUARDED'
 
+      const cloud = String(
+        asset?.cloud ||
+          asset?.platform ||
+          (String(asset?.asset_id || '').startsWith('gcp:') ? 'gcp' : String(asset?.asset_id || '').startsWith('aws:') ? 'aws' : 'azure')
+      ).toLowerCase()
+
       return {
         workloadId,
         name: passport?.name || reg?.name || asset?.name || workloadId,
+        cloud: cloud === 'gcp' ? 'gcp' : cloud === 'aws' ? 'aws' : 'azure',
         asset,
         passport,
         registry: reg,
         validationStatus,
         isAgent,
+        assetType: asset?.asset_type || '',
+        securityAlertsCount: Array.isArray(asset?.security_alerts)
+          ? asset.security_alerts.length
+          : (passport?.risk?.security_alerts_count ?? 0),
+        sentinelIncidentsCount: Array.isArray(asset?.sentinel_incidents)
+          ? asset.sentinel_incidents.length
+          : (passport?.risk?.sentinel_incidents_count ?? 0),
+        actualCost30d:
+          typeof asset?.actual_cost_30d === 'number'
+            ? asset.actual_cost_30d
+            : (typeof passport?.cost?.actual_cost_30d === 'number' ? passport.cost.actual_cost_30d : null),
+        costCurrency: asset?.cost_currency || passport?.cost?.cost_currency || 'USD',
+        guardrailsCount: Array.isArray(asset?.guardrails_attached)
+          ? asset.guardrails_attached.length
+          : 0,
         isSlaOverdue: Boolean(reg?.is_sla_overdue),
         riskTier: String(riskTier).toUpperCase(),
         riskScore: asset?.risk_score ?? passport?.risk?.score ?? passport?.risk?.risk_score ?? 0,
@@ -517,25 +663,32 @@ export default function RegistryPassportsView({
     })
   }, [assets, passports, registryData])
 
+  const cloudScopedItems = useMemo(() => {
+    if (!cloudFilter || cloudFilter === 'all') return unifiedItems
+    const target = String(cloudFilter).toLowerCase()
+    return unifiedItems.filter((item) => item.cloud === target)
+  }, [unifiedItems, cloudFilter])
+
   const filteredItems = useMemo(() => {
-    return unifiedItems.filter((item) => {
+    return cloudScopedItems.filter((item) => {
       if (railFilter === 'SHADOW') return item.validationStatus === 'SHADOW_AI'
       if (railFilter === 'APPROVED') return item.validationStatus === 'APPROVED_AI'
       if (railFilter === 'OVERDUE') return item.isSlaOverdue
       if (railFilter === 'AGENTS') return item.isAgent
       return true
     })
-  }, [unifiedItems, railFilter])
+  }, [cloudScopedItems, railFilter])
 
   const activeWorkloadId = selectedId || localSelectedId
   const selectedItem = useMemo(() => {
     return (
-      unifiedItems.find((item) => item.workloadId === activeWorkloadId) ||
+      filteredItems.find((item) => item.workloadId === activeWorkloadId) ||
+      cloudScopedItems.find((item) => item.workloadId === activeWorkloadId) ||
       filteredItems[0] ||
-      unifiedItems[0] ||
+      cloudScopedItems[0] ||
       null
     )
-  }, [unifiedItems, filteredItems, activeWorkloadId])
+  }, [cloudScopedItems, filteredItems, activeWorkloadId])
 
   useEffect(() => {
     if (selectedItem) {
@@ -653,27 +806,31 @@ export default function RegistryPassportsView({
 
   // Derived KPI counts
   const summary = registryData?.summary || {}
-  const approvedCount =
-    summary.approved_count ??
-    unifiedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
-  const shadowCount =
-    summary.shadow_count ??
-    unifiedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
-  const agentsCount = unifiedItems.filter((i) => i.isAgent).length
-  const nonAgentsCount = Math.max(0, unifiedItems.length - agentsCount)
-  const overdueCount =
-    summary.sla_overdue_count ?? unifiedItems.filter((i) => i.isSlaOverdue).length
+  const isCloudFiltered = cloudFilter && cloudFilter !== 'all'
+  const approvedCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
+    : summary.approved_count ??
+      cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
+  const shadowCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
+    : summary.shadow_count ??
+      cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
+  const agentsCount = cloudScopedItems.filter((i) => i.isAgent).length
+  const nonAgentsCount = Math.max(0, cloudScopedItems.length - agentsCount)
+  const overdueCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.isSlaOverdue).length
+    : summary.sla_overdue_count ?? cloudScopedItems.filter((i) => i.isSlaOverdue).length
   const methodsCount = (capabilities?.supported_methods || []).length
 
   const railCounts = useMemo(
     () => ({
-      ALL: unifiedItems.length,
-      SHADOW: unifiedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length,
-      APPROVED: unifiedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length,
-      OVERDUE: unifiedItems.filter((i) => i.isSlaOverdue).length,
-      AGENTS: unifiedItems.filter((i) => i.isAgent).length,
+      ALL: cloudScopedItems.length,
+      SHADOW: cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length,
+      APPROVED: cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length,
+      OVERDUE: cloudScopedItems.filter((i) => i.isSlaOverdue).length,
+      AGENTS: cloudScopedItems.filter((i) => i.isAgent).length,
     }),
-    [unifiedItems]
+    [cloudScopedItems]
   )
 
   // Selected workload policy evaluation entry + alerts
@@ -871,6 +1028,22 @@ export default function RegistryPassportsView({
                 </span>
               </>
             )}
+            {Array.isArray(capabilities?.optional_dataplanes) &&
+              capabilities.optional_dataplanes.map((dp) => (
+                <React.Fragment key={dp.name}>
+                  <span className="text-[#6E6D6A]">·</span>
+                  <span
+                    title={dp.rbac_tradeoff_note}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                      dp.enabled
+                        ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                        : 'border-white/[0.08] bg-[#252525] text-[#9B9A97]'
+                    }`}
+                  >
+                    {dp.name}: {dp.enabled ? 'opt-in ON' : 'Reader-only (off)'}
+                  </span>
+                </React.Fragment>
+              ))}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -909,9 +1082,36 @@ export default function RegistryPassportsView({
               AI Asset Inventory
             </h3>
             <span className="font-mono text-[11px] text-[#9B9A97] tabular-nums">
-              {filteredItems.length}/{unifiedItems.length}
+              {filteredItems.length}/{cloudScopedItems.length}
             </span>
           </div>
+
+          {onChangeCloudFilter && (
+            <div className="studio-well mt-2.5 grid grid-cols-3 gap-1 rounded-xl p-1">
+              {[
+                { key: 'all', label: 'All Clouds' },
+                { key: 'azure', label: 'Azure' },
+                { key: 'gcp', label: 'GCP' },
+                { key: 'aws', label: 'AWS' },
+              ].map((c) => {
+                const active = cloudFilter === c.key
+                return (
+                  <button
+                    key={c.key}
+                    type="button"
+                    onClick={() => onChangeCloudFilter(c.key)}
+                    className={`rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
+                      active
+                        ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
+                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                    }`}
+                  >
+                    {c.label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
 
           {/* Filter Pills */}
           <div className="studio-well mt-3 flex flex-wrap gap-1 rounded-xl p-1">
@@ -967,7 +1167,7 @@ export default function RegistryPassportsView({
                         ) : (
                           <Cpu className="h-2.5 w-2.5" />
                         )}
-                        <span>{item.isAgent ? 'AI Agent' : 'Non-Agent AI'}</span>
+                        <span>{formatAssetTypeLabel(item.assetType, item.isAgent)}</span>
                       </span>
 
                       <span
@@ -985,12 +1185,33 @@ export default function RegistryPassportsView({
 
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <span
+                        className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
+                          item.cloud === 'gcp'
+                            ? 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]'
+                            : item.cloud === 'aws'
+                              ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                              : 'border-white/[0.10] bg-[#252525] text-[#9B9A97]'
+                        }`}
+                      >
+                        {item.cloud === 'gcp' ? 'GCP' : item.cloud === 'aws' ? 'AWS' : 'Azure'}
+                      </span>
+                      <span
                         className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
                           VALIDATION_BADGE[item.validationStatus] || VALIDATION_BADGE.SHADOW_AI
                         }`}
                       >
                         {item.validationStatus}
                       </span>
+
+                      {(item.securityAlertsCount > 0 || item.sentinelIncidentsCount > 0) && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FF7369]">
+                          <ShieldAlert className="h-2.5 w-2.5" />
+                          <span>
+                            {item.securityAlertsCount + item.sentinelIncidentsCount} alert
+                            {item.securityAlertsCount + item.sentinelIncidentsCount === 1 ? '' : 's'}
+                          </span>
+                        </span>
+                      )}
 
                       {item.isSlaOverdue && (
                         <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FF7369]">
@@ -1045,11 +1266,69 @@ export default function RegistryPassportsView({
                         </span>
                       </span>
                     )}
+                    {selectedItem.securityAlertsCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FF7369]">
+                        <ShieldAlert className="h-3 w-3" />
+                        <span>{selectedItem.securityAlertsCount} Defender Alert(s)</span>
+                      </span>
+                    )}
+                    {selectedItem.sentinelIncidentsCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#FFA344]/35 bg-[#3F2A1D] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FFA344]">
+                        <ShieldAlert className="h-3 w-3" />
+                        <span>{selectedItem.sentinelIncidentsCount} Sentinel Incident(s)</span>
+                      </span>
+                    )}
+                    {selectedItem.guardrailsCount > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#4DAB9A]/35 bg-[#1F352E] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#4DAB9A]">
+                        <ShieldCheck className="h-3 w-3" />
+                        <span>{selectedItem.guardrailsCount} Guardrail(s)</span>
+                      </span>
+                    )}
+                    {(selectedItem.actualCost30d !== null ||
+                      typeof selectedItem.passport?.cost?.estimated_daily_cost_usd === 'number') && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-white/[0.12] bg-[#252525] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#E6E6E5] tabular-nums">
+                        {selectedItem.actualCost30d !== null
+                          ? `30d Actual: ${selectedItem.actualCost30d.toFixed(2)} ${selectedItem.costCurrency}`
+                          : `Est: $${Number(selectedItem.passport.cost.estimated_daily_cost_usd).toFixed(2)}/d`}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#9B9A97]">
                     <span>{selectedItem.asset?.asset_id || selectedItem.workloadId}</span>
+                    {selectedItem.assetType && (
+                      <>
+                        <span>·</span>
+                        <span className="text-[#E6E6E5]">
+                          {formatAssetTypeLabel(selectedItem.assetType, selectedItem.isAgent)}
+                        </span>
+                      </>
+                    )}
                     <span>·</span>
                     <span>{selectedItem.passport?.classification || 'NON_AGENT_AI_SYSTEM'}</span>
+                    {selectedItem.passport?.model?.service_kind && (
+                      <>
+                        <span>·</span>
+                        <span className="text-[#529CCA]">
+                          {selectedItem.passport.model.service_kind}
+                        </span>
+                      </>
+                    )}
+                    {selectedItem.passport?.owner?.is_tag_shadow && (
+                      <>
+                        <span>·</span>
+                        <span className="text-[#FFA344]">
+                          Missing tags ({(selectedItem.passport.owner.missing_governance_tags || []).join(', ')})
+                        </span>
+                      </>
+                    )}
+                    {selectedItem.passport?.risk?.policy_compliance_state && (
+                      <>
+                        <span>·</span>
+                        <span className="text-[#E6E6E5]">
+                          Policy: {selectedItem.passport.risk.policy_compliance_state}
+                        </span>
+                      </>
+                    )}
                     {selectedItem.registry?.iac_matched && (
                       <>
                         <span>·</span>
@@ -1109,47 +1388,51 @@ export default function RegistryPassportsView({
                       )}
                     </div>
 
-                    <div className="mt-3 flex flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        value={ownerInput}
-                        onChange={(e) => setOwnerInput(e.target.value)}
-                        placeholder="Owner email (e.g. ml-ops@org.example)"
-                        aria-label="Assign owner"
-                        className="min-w-[200px] flex-1 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={teamInput}
-                        onChange={(e) => setTeamInput(e.target.value)}
-                        placeholder="Team / project"
-                        aria-label="Assign team"
-                        className="w-40 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        disabled={triageBusy}
-                        onClick={() => handleTriage('ASSIGN_OWNER')}
-                        className="rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-xs font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-50"
-                      >
-                        Assign Owner
-                      </button>
-                      <button
-                        type="button"
-                        disabled={triageBusy}
-                        onClick={() => handleTriage('APPROVE')}
-                        className="rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-xs font-semibold text-[#4DAB9A] transition hover:bg-[#254038] disabled:opacity-50"
-                      >
-                        Approve &amp; Register
-                      </button>
-                      <button
-                        type="button"
-                        disabled={triageBusy}
-                        onClick={() => handleTriage('RETIRE')}
-                        className="rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:border-[#FF7369]/40 hover:text-[#FF7369] disabled:opacity-50"
-                      >
-                        Retire
-                      </button>
+                    <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <div className="flex flex-1 flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={ownerInput}
+                          onChange={(e) => setOwnerInput(e.target.value)}
+                          placeholder="Owner email (e.g. ml-ops@org.example)"
+                          aria-label="Assign owner"
+                          className="min-w-[180px] flex-1 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={teamInput}
+                          onChange={(e) => setTeamInput(e.target.value)}
+                          placeholder="Team / project"
+                          aria-label="Assign team"
+                          className="w-36 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={triageBusy}
+                          onClick={() => handleTriage('ASSIGN_OWNER')}
+                          className="whitespace-nowrap rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-xs font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-50"
+                        >
+                          Assign Owner
+                        </button>
+                        <button
+                          type="button"
+                          disabled={triageBusy}
+                          onClick={() => handleTriage('APPROVE')}
+                          className="whitespace-nowrap rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-xs font-semibold text-[#4DAB9A] transition hover:bg-[#254038] disabled:opacity-50"
+                        >
+                          Approve &amp; Register
+                        </button>
+                        <button
+                          type="button"
+                          disabled={triageBusy}
+                          onClick={() => handleTriage('RETIRE')}
+                          className="whitespace-nowrap rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:border-[#FF7369]/40 hover:text-[#FF7369] disabled:opacity-50"
+                        >
+                          Retire
+                        </button>
+                      </div>
                     </div>
 
                     {triageFeedback && (
@@ -1174,6 +1457,11 @@ export default function RegistryPassportsView({
                         </span>
                       ))
                     )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <PassportExportBar passport={selectedItem.passport} />
+                    {selectedItem.asset?.cloud && <CloudBadge cloud={selectedItem.asset.cloud} />}
                   </div>
 
                   {/* 11 Passport Sections in 2-Column Grid */}
@@ -1248,6 +1536,7 @@ export default function RegistryPassportsView({
                       />
                     </div>
                   </div>
+                  <PassportV2Sections passport={selectedItem.passport} />
                 </div>
               )}
 
@@ -1399,6 +1688,52 @@ export default function RegistryPassportsView({
                         value: selectedItem.asset.invocation_logging,
                       },
                       { key: 'iac_source', evidenceKey: 'iac_source', label: 'IaC Source', value: selectedItem.asset.iac_source },
+                    ]}
+                  />
+
+                  <AssetGroupCard
+                    title="Cost, Alerts & Guardrails"
+                    icon={ShieldAlert}
+                    fieldEvidence={selectedItem.asset.field_evidence}
+                    fields={[
+                      {
+                        key: 'actual_cost_30d',
+                        evidenceKey: 'identity',
+                        label: 'Actual Spend (30d)',
+                        value:
+                          typeof selectedItem.asset.actual_cost_30d === 'number'
+                            ? `${selectedItem.asset.actual_cost_30d.toFixed(2)} ${selectedItem.asset.cost_currency || 'USD'}${
+                                selectedItem.asset.cost_source ? ` (${selectedItem.asset.cost_source})` : ''
+                              }`
+                            : null,
+                      },
+                      {
+                        key: 'estimated_daily_cost_usd',
+                        evidenceKey: 'identity',
+                        label: 'Estimated Daily Cost',
+                        value:
+                          typeof selectedItem.passport?.cost?.estimated_daily_cost_usd === 'number'
+                            ? `$${Number(selectedItem.passport.cost.estimated_daily_cost_usd).toFixed(2)} / day`
+                            : null,
+                      },
+                      {
+                        key: 'security_alerts',
+                        evidenceKey: 'logging',
+                        label: 'Defender Security Alerts',
+                        value: selectedItem.asset.security_alerts || [],
+                      },
+                      {
+                        key: 'sentinel_incidents',
+                        evidenceKey: 'logging',
+                        label: 'Sentinel Incidents',
+                        value: selectedItem.asset.sentinel_incidents || [],
+                      },
+                      {
+                        key: 'guardrails_attached',
+                        evidenceKey: 'models',
+                        label: 'Guardrails & APIM Policies',
+                        value: selectedItem.asset.guardrails_attached || [],
+                      },
                     ]}
                   />
 

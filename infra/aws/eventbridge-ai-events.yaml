@@ -1,0 +1,128 @@
+# EventBridge real-time capture for the AI-SPM connector (read-only: forwards events, changes nothing in your account).
+#
+# Forwards to POST <ConnectorEventsUrl> (the connector's /api/aws/events). API destinations need a PUBLIC HTTPS endpoint;
+# for a private connector, front it with an API Gateway/Lambda in your account instead and point ConnectorEventsUrl at it.
+# Requires CloudTrail management events in the region (AgentCore calls arrive as "AWS API Call via CloudTrail").
+#
+#   aws cloudformation deploy --stack-name aispm-eventbridge --template-file eventbridge-ai-events.yaml \
+#     --capabilities CAPABILITY_IAM \
+#     --parameter-overrides ConnectorEventsUrl=https://aispm.example.com/api/aws/events EventToken=<same value as AWS_EVENT_TOKEN>
+AWSTemplateFormatVersion: '2010-09-09'
+Description: AI-SPM EventBridge capture for Bedrock AgentCore and SageMaker training job events
+
+Parameters:
+  ConnectorEventsUrl:
+    Type: String
+    AllowedPattern: '^https://.+'
+  EventToken:
+    Type: String
+    NoEcho: true
+    MinLength: 24
+    Description: Shared secret sent as the X-AISPM-Token header (must equal AWS_EVENT_TOKEN on the connector)
+
+Resources:
+  ConnectorConnection:
+    Type: AWS::Events::Connection
+    Properties:
+      Name: aispm-connector
+      AuthorizationType: API_KEY
+      AuthParameters:
+        ApiKeyAuthParameters:
+          ApiKeyName: X-AISPM-Token
+          ApiKeyValue: !Ref EventToken
+
+  ConnectorDestination:
+    Type: AWS::Events::ApiDestination
+    Properties:
+      Name: aispm-connector-events
+      ConnectionArn: !GetAtt ConnectorConnection.Arn
+      InvocationEndpoint: !Ref ConnectorEventsUrl
+      HttpMethod: POST
+      InvocationRateLimitPerSecond: 10
+
+  InvokeDestinationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeAispmDestination
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: events:InvokeApiDestination
+                Resource: !GetAtt ConnectorDestination.Arn
+
+  AgentCoreResourceRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: aispm-agentcore-resources
+      Description: New/removed AgentCore runtimes, gateways and policy engines
+      EventPattern:
+        source: [aws.bedrock-agentcore]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [bedrock-agentcore.amazonaws.com]
+          eventName:
+            - CreateAgentRuntime
+            - DeleteAgentRuntime
+            - CreateGateway
+            - DeleteGateway
+            - CreatePolicyEngine
+            - DeletePolicyEngine
+      Targets:
+        - Id: aispm-connector
+          Arn: !GetAtt ConnectorDestination.Arn
+          RoleArn: !GetAtt InvokeDestinationRole.Arn
+          # Forward only identity fields; request bodies (env values, instructions) never leave the account.
+          InputTransformer:
+            InputPathsMap:
+              id: $.id
+              region: $.region
+              dt: $.detail-type
+              src: $.detail.eventSource
+              name: $.detail.eventName
+              eid: $.detail.eventID
+              reqname: $.detail.requestParameters.name
+              reqrt: $.detail.requestParameters.agentRuntimeName
+              role: $.detail.requestParameters.roleArn
+              netmode: $.detail.requestParameters.networkConfiguration.networkMode
+              auth: $.detail.requestParameters.authorizerType
+              rtarn: $.detail.responseElements.agentRuntimeArn
+              rtid: $.detail.responseElements.agentRuntimeId
+              gwarn: $.detail.responseElements.gatewayArn
+              gwid: $.detail.responseElements.gatewayId
+              pearn: $.detail.responseElements.policyEngineArn
+              peid: $.detail.responseElements.policyEngineId
+            InputTemplate: >-
+              {"id":"<id>","region":"<region>","detail-type":"<dt>","detail":{"eventSource":"<src>","eventName":"<name>","eventID":"<eid>","awsRegion":"<region>",
+              "requestParameters":{"name":"<reqname>","agentRuntimeName":"<reqrt>","roleArn":"<role>","networkConfiguration":{"networkMode":"<netmode>"},"authorizerType":"<auth>"},
+              "responseElements":{"agentRuntimeArn":"<rtarn>","agentRuntimeId":"<rtid>","gatewayArn":"<gwarn>","gatewayId":"<gwid>","policyEngineArn":"<pearn>","policyEngineId":"<peid>"}}}
+
+  SageMakerTrainingRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: aispm-sagemaker-training
+      Description: Short-lived SageMaker training jobs that polling would miss
+      EventPattern:
+        source: [aws.sagemaker]
+        detail-type: [SageMaker Training Job State Change]
+      Targets:
+        - Id: aispm-connector
+          Arn: !GetAtt ConnectorDestination.Arn
+          RoleArn: !GetAtt InvokeDestinationRole.Arn
+          InputTransformer:
+            InputPathsMap:
+              id: $.id
+              region: $.region
+              dt: $.detail-type
+              jobname: $.detail.TrainingJobName
+              jobarn: $.detail.TrainingJobArn
+              status: $.detail.TrainingJobStatus
+            InputTemplate: >-
+              {"id":"<id>","region":"<region>","detail-type":"<dt>","detail":{"TrainingJobName":"<jobname>","TrainingJobArn":"<jobarn>","TrainingJobStatus":"<status>"}}

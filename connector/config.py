@@ -56,6 +56,165 @@ def load_env(env_path: Path | None = None) -> None:
             os.environ[key] = v.strip()
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def is_foundry_dataplane_enabled() -> bool:
+    """Return True only when CONNECTOR_ENABLE_FOUNDRY_DATAPLANE is explicitly opted in."""
+    return _env_flag("CONNECTOR_ENABLE_FOUNDRY_DATAPLANE", default=False)
+
+
+def is_cost_management_enabled() -> bool:
+    """Return True unless CONNECTOR_ENABLE_COST_MANAGEMENT is explicitly disabled."""
+    return _env_flag("CONNECTOR_ENABLE_COST_MANAGEMENT", default=True)
+
+
+def is_graph_identity_enabled() -> bool:
+    """Return True when CONNECTOR_ENABLE_GRAPH_IDENTITY is opted in (requires Graph read scopes)."""
+    return _env_flag("CONNECTOR_ENABLE_GRAPH_IDENTITY", default=False)
+
+
+def is_acr_sbom_enabled() -> bool:
+    """Return True when CONNECTOR_ENABLE_ACR_SBOM is opted in (requires AcrPull role)."""
+    return _env_flag("CONNECTOR_ENABLE_ACR_SBOM", default=False)
+
+
+def is_aks_k8s_enabled() -> bool:
+    """Return True when CONNECTOR_ENABLE_AKS_K8S is opted in (requires K8s read-only kubeconfig/RBAC)."""
+    return _env_flag("CONNECTOR_ENABLE_AKS_K8S", default=False)
+
+
+def is_gcp_configured() -> bool:
+    """Return True only when GCP_PROJECT_IDS is configured in env (loads .env first if needed)."""
+    load_env()
+    return bool(os.getenv("GCP_PROJECT_IDS", "").strip())
+
+
+def is_aws_configured() -> bool:
+    """Return True only when AWS_REGIONS or AWS_ROLE_ARN is configured (loads .env first if needed)."""
+    load_env()
+    return bool(os.getenv("AWS_REGIONS", "").strip() or os.getenv("AWS_ROLE_ARN", "").strip())
+
+
+@dataclass(frozen=True)
+class AWSConfig:
+    """AWS connector settings. Never holds permanent access keys (credential chain / SSO / STS only)."""
+
+    regions: tuple[str, ...] = ("us-east-1",)
+    profile: str = ""
+    role_arn: str = ""
+    external_id: str = ""
+    role_session_name: str = "aispm-readonly-connector"
+    lookback_hours: int = 24
+    network_lookback_minutes: int = 60
+    checkpoint_file: str = ""
+    max_events_per_group: int = 200
+    # Organizations multi-account (opt-in). Member accounts are entered via STS AssumeRole with the SAME ExternalId.
+    org_enabled: bool = False
+    org_role_name: str = "AISPMReader"
+    org_account_ids: tuple[str, ...] = ()
+    org_exclude_account_ids: tuple[str, ...] = ()
+    org_max_accounts: int = 50
+    # Optional local IaC paths (Terraform / plan JSON / CloudFormation / CDK synth output) for the shadow-asset cross-check.
+    iac_paths: tuple[str, ...] = ()
+
+    @classmethod
+    def from_env(cls) -> "AWSConfig":
+        load_env()
+        raw_regions = os.getenv("AWS_REGIONS", "").strip() or os.getenv("AWS_DEFAULT_REGION", "").strip()
+        regions = tuple(r.strip() for r in raw_regions.split(",") if r.strip()) or ("us-east-1",)
+
+        def _int(name: str, default: int) -> int:
+            try:
+                return max(1, int(os.getenv(name, "") or default))
+            except ValueError:
+                return default
+
+        cfg = cls(
+            regions=regions,
+            profile=os.getenv("AWS_PROFILE", "").strip(),
+            role_arn=os.getenv("AWS_ROLE_ARN", "").strip(),
+            external_id=os.getenv("AWS_EXTERNAL_ID", "").strip(),
+            role_session_name=os.getenv("AWS_ROLE_SESSION_NAME", "aispm-readonly-connector").strip()
+            or "aispm-readonly-connector",
+            lookback_hours=_int("AWS_LOOKBACK_HOURS", 24),
+            network_lookback_minutes=_int("AWS_NETWORK_LOOKBACK_MINUTES", 60),
+            checkpoint_file=os.getenv("AWS_CHECKPOINT_FILE", "").strip(),
+            max_events_per_group=_int("AWS_MAX_EVENTS_PER_GROUP", 200),
+            org_enabled=os.getenv("AWS_ORG_ENABLED", "").strip().lower() in {"1", "true", "yes"},
+            org_role_name=os.getenv("AWS_ORG_ROLE_NAME", "AISPMReader").strip() or "AISPMReader",
+            org_account_ids=tuple(a.strip() for a in os.getenv("AWS_ORG_ACCOUNT_IDS", "").split(",") if a.strip()),
+            org_exclude_account_ids=tuple(a.strip() for a in os.getenv("AWS_ORG_EXCLUDE_ACCOUNT_IDS", "").split(",") if a.strip()),
+            org_max_accounts=_int("AWS_ORG_MAX_ACCOUNTS", 50),
+            iac_paths=tuple(p.strip() for p in os.getenv("AWS_IAC_PATHS", "").split(",") if p.strip()),
+        )
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        """Cross-account AssumeRole requires an ExternalId (confused-deputy protection)."""
+        if self.role_arn and not self.external_id:
+            raise ValueError(
+                "AWS_ROLE_ARN is set but AWS_EXTERNAL_ID is empty: cross-account AssumeRole requires an ExternalId."
+            )
+        if self.org_enabled and not self.external_id:
+            raise ValueError(
+                "AWS_ORG_ENABLED is set but AWS_EXTERNAL_ID is empty: member-account AssumeRole requires an ExternalId."
+            )
+
+
+@dataclass(frozen=True)
+class GCPConfig:
+    project_ids: tuple[str, ...]
+    org_id: str = ""
+    wif_audience: str = ""
+    reader_sa: str = ""
+    auth_mode: str = "wif_entra"  # wif_entra | impersonate | adc
+    tenant_id: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    regions: tuple[str, ...] = ()
+    entra_token_scope: str = ""
+    iac_paths: tuple[str, ...] = ()  # local Terraform / plan-JSON paths for the shadow-asset cross-check
+
+    @classmethod
+    def from_env(cls) -> "GCPConfig":
+        load_env()
+        raw_projects = os.getenv("GCP_PROJECT_IDS", "")
+        projects = tuple(p.strip() for p in raw_projects.split(",") if p.strip())
+        if not projects:
+            raise KeyError("GCP_PROJECT_IDS")
+        raw_regions = os.getenv("GCP_REGIONS", "")
+        regions = tuple(r.strip() for r in raw_regions.split(",") if r.strip())
+        return cls(
+            project_ids=projects,
+            org_id=os.getenv("GCP_ORG_ID", "").strip(),
+            wif_audience=os.getenv("GCP_WIF_AUDIENCE", "").strip(),
+            reader_sa=os.getenv("GCP_READER_SA", "").strip(),
+            auth_mode=(os.getenv("GCP_AUTH_MODE", "wif_entra").strip().lower() or "wif_entra"),
+            tenant_id=os.getenv("CONNECTOR_TENANT_ID", "").strip(),
+            client_id=os.getenv("CONNECTOR_CLIENT_ID", "").strip(),
+            client_secret=os.getenv("CONNECTOR_CLIENT_SECRET", "").strip(),
+            regions=regions,
+            entra_token_scope=os.getenv("GCP_ENTRA_TOKEN_SCOPE", "").strip(),
+            iac_paths=tuple(p.strip() for p in os.getenv("GCP_IAC_PATHS", "").split(",") if p.strip()),
+        )
+
+    def build_entra_credential(self) -> ClientSecretCredential | None:
+        """Build explicit Entra ClientSecretCredential for WIF subject token exchange."""
+        if not (self.tenant_id and self.client_id and self.client_secret):
+            return None
+        return ClientSecretCredential(
+            tenant_id=self.tenant_id,
+            client_id=self.client_id,
+            client_secret=self.client_secret,
+        )
+
+
 @dataclass(frozen=True)
 class ConnectorConfig:
     tenant_id: str
@@ -81,7 +240,7 @@ class ConnectorConfig:
 
         rg_present = "AZURE_RESOURCE_GROUP" in os.environ
         resource_group = os.getenv("AZURE_RESOURCE_GROUP", "rg-aispm-demo").strip()
-        mg_id = os.getenv("AZURE_MANAGEMENT_GROUP_ID", "").strip()
+        mg_id = (os.getenv("AZURE_MANAGEMENT_GROUP_ID", "") or os.getenv("CONNECTOR_MANAGEMENT_GROUP_ID", "")).strip()
         explicit_scope = os.getenv("AISPM_SCOPE_MODE", "").strip().lower()
 
         if explicit_scope in {"rg", "subscription", "multi_sub", "management_group"}:

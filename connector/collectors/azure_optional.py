@@ -53,6 +53,7 @@ from collectors.azure_rest import (
     parse_retry_after,
 )
 from collectors.telemetry import record_collector_error, record_telemetry
+from config import is_acr_sbom_enabled, is_aks_k8s_enabled, is_graph_identity_enabled
 from registry import AI_PACKAGE_HINTS
 
 STAGE = "control_plane"
@@ -119,6 +120,33 @@ _ML_IMAGE_AND_CONFIG_HINTS = tuple(
     )
 )
 
+
+def _record_opt_telemetry(
+    telemetry_out: list[dict[str, Any]] | None,
+    *,
+    collector: str,
+    api_or_table: str,
+    api_version: str,
+    status: str,
+    start_ts: float,
+    row_count: int = 0,
+    note: str = "",
+) -> None:
+    if telemetry_out is None:
+        return
+    telemetry_out.append(
+        {
+            "stage": "control_plane",
+            "collector": collector,
+            "api_or_table": api_or_table,
+            "api_version": api_version,
+            "status": status,
+            "duration_ms": round(max(0.0, (time.perf_counter() - start_ts) * 1000.0), 2),
+            "row_count": int(row_count),
+            "note": note[:240],
+        }
+    )
+
 # Entra principal types (role assignment `principalType`, Graph `servicePrincipalType`
 # and `@odata.type` leaf names) that denote an Entra Agent ID identity.
 AGENT_PRINCIPAL_TYPES = frozenset(
@@ -141,30 +169,8 @@ _LINK_NEXT_RE = re.compile(r"<([^>]+)>\s*;\s*rel=\"?next\"?", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
-# Opt-in flags (PRODUCT config.py has no helpers for these; kept local)
+# Opt-in flags (is_*_enabled come from config.py; re-exported here)
 # ---------------------------------------------------------------------------
-
-def _env_flag(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-def is_graph_identity_enabled() -> bool:
-    """True only when CONNECTOR_ENABLE_GRAPH_IDENTITY is opted in (needs Graph read scopes)."""
-    return _env_flag(ENV_GRAPH_IDENTITY, False)
-
-
-def is_acr_sbom_enabled() -> bool:
-    """True only when CONNECTOR_ENABLE_ACR_SBOM is opted in (needs AcrPull)."""
-    return _env_flag(ENV_ACR_SBOM, False)
-
-
-def is_aks_k8s_enabled() -> bool:
-    """True only when CONNECTOR_ENABLE_AKS_K8S is opted in (needs read-only K8s RBAC)."""
-    return _env_flag(ENV_AKS_K8S, False)
-
 
 def acr_max_repos() -> int:
     """Explicit per-registry repository bound for image inspection (0 or less = unbounded)."""
@@ -471,6 +477,45 @@ def collect_entra_identity_posture(
         oauth_ai_grants=oauth_grants,
         agent_identities=agent_identities,
     )
+
+
+def _exchange_acr_refresh_token(login_server: str, tenant_id: str, arm_token: str, client: httpx.Client) -> str | None:
+    """Exchange an Entra ARM access token for an ACR OAuth2 refresh token."""
+    resp = client.post(
+        f"https://{login_server}/oauth2/exchange",
+        data={
+            "grant_type": "access_token",
+            "service": login_server,
+            "tenant": tenant_id,
+            "access_token": arm_token,
+        },
+        headers={"Accept": "application/json"},
+    )
+    if resp.status_code != 200:
+        return None
+    try:
+        return str(resp.json().get("refresh_token") or "").strip() or None
+    except ValueError:
+        return None
+
+
+def _get_acr_scoped_token(login_server: str, refresh_token: str, scope: str, client: httpx.Client) -> str | None:
+    resp = client.post(
+        f"https://{login_server}/oauth2/token",
+        data={
+            "grant_type": "refresh_token",
+            "service": login_server,
+            "scope": scope,
+            "refresh_token": refresh_token,
+        },
+        headers={"Accept": "application/json"},
+    )
+    if resp.status_code != 200:
+        return None
+    try:
+        return str(resp.json().get("access_token") or "").strip() or None
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------

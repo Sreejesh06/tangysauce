@@ -12,6 +12,7 @@ export function CommandPalette({
   onSelectWorkload,
   onOpenBenchmarks,
   onOpenRbacProof,
+  onOpenConnectAzure,
   onOpenSimulate,
   onStartTour,
   onScan,
@@ -60,6 +61,27 @@ export function CommandPalette({
         run: () => onNavigateTab('topology'),
       },
       {
+        id: 'view-registry',
+        group: 'Views',
+        title: '5. Registry & Passports',
+        subtitle: '11-section AI Passports, Common Asset Records, Policy-as-Code & CycloneDX AI-BOM',
+        run: () => onNavigateTab('registry'),
+      },
+      {
+        id: 'view-surface',
+        group: 'Views',
+        title: '6. Azure Posture & Surface',
+        subtitle: 'Foundry projects, Azure ML, Cognitive kinds, Policy compliance, Tag Shadow AI & Activity feed',
+        run: () => onNavigateTab('surface'),
+      },
+      {
+        id: 'view-gcp',
+        group: 'Views',
+        title: '7. GCP Posture & Surface',
+        subtitle: 'Vertex AI, Discovery Engine, Cloud Run & Functions, API Keys, Label Shadow AI & Audit feed',
+        run: () => onNavigateTab('gcp'),
+      },
+      {
         id: 'view-cover',
         group: 'Views',
         title: 'Overview cover',
@@ -78,6 +100,17 @@ export function CommandPalette({
               subtitle:
                 'Self-guided 8-stop walkthrough of RBAC scope, OTel spans, stealth VNet flows & OWASP/MITRE fixes',
               run: () => onStartTour(),
+            },
+          ]
+        : []),
+      ...(onOpenConnectAzure
+        ? [
+            {
+              id: 'act-connect-azure',
+              group: 'Actions',
+              title: 'Connect cloud (Azure & GCP)',
+              subtitle: 'Azure Reader SP + GCP keyless Entra WIF setup and live identity status',
+              run: () => onOpenConnectAzure(),
             },
           ]
         : []),
@@ -149,6 +182,7 @@ export function CommandPalette({
     onSelectWorkload,
     onOpenBenchmarks,
     onOpenRbacProof,
+    onOpenConnectAzure,
     onOpenSimulate,
     onStartTour,
     onScan,
@@ -269,7 +303,14 @@ export function CommandPalette({
   )
 }
 
-export function RbacProofModal({ open, onClose, identity }) {
+export function RbacProofModal({
+  open,
+  onClose,
+  identity,
+  gcpIdentity = null,
+  foundryPosture = null,
+  onOpenConnectAzure,
+}) {
   useEffect(() => {
     if (!open) return
     const onKey = (e) => {
@@ -393,9 +434,67 @@ export function RbacProofModal({ open, onClose, identity }) {
             {idInfo.control_vs_data_plane_note ||
               'Verified: Reader role grants control-plane */read with DataActions=[] — zero write or storage-blob access.'}
           </div>
+
+          {(idInfo.secret_expires_at || idInfo.recommended_auth_note) && (
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
+              {idInfo.secret_expires_at && (
+                <div className="font-mono text-[#FFA344]">
+                  Azure SP secret expires: {String(idInfo.secret_expires_at).slice(0, 10)}
+                  {typeof idInfo.secret_days_remaining === 'number'
+                    ? ` (${idInfo.secret_days_remaining} days remaining)`
+                    : ''}
+                </div>
+              )}
+              {idInfo.recommended_auth_note && (
+                <p className="mt-1 text-[#9B9A97]">{idInfo.recommended_auth_note}</p>
+              )}
+            </div>
+          )}
+
+          {gcpIdentity && (
+            <div className="rounded-xl border border-[#4DAB9A]/22 bg-[#1B2825] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#4DAB9A]">
+                <span>GCP Keyless WIF Reader ({gcpIdentity.auth_mode || 'wif_entra'})</span>
+                <span className="font-mono text-[10px]">
+                  User SA keys: {gcpIdentity.user_managed_sa_keys_count ?? 0} · Write perms:{' '}
+                  {(gcpIdentity.granted_write_permissions || []).length}
+                </span>
+              </div>
+              <div className="mt-1 font-mono text-[10.5px] text-[#E6E6E5]">
+                {gcpIdentity.reader_sa}
+              </div>
+              {gcpIdentity.note && (
+                <p className="mt-1 text-[#9B9A97]">{gcpIdentity.note}</p>
+              )}
+            </div>
+          )}
+
+          {foundryPosture && (
+            <div className="rounded-xl border border-[#529CCA]/22 bg-[#1B252E] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
+              <span className="font-semibold text-[#529CCA]">Foundry Data-Plane Opt-In:</span>{' '}
+              {foundryPosture.dataplane_opt_in_enabled
+                ? `Enabled via ${foundryPosture.dataplane_env_var || 'CONNECTOR_ENABLE_FOUNDRY_DATAPLANE'}=1.`
+                : foundryPosture.rbac_tradeoff_note ||
+                  'Disabled by default to preserve DataActions=[]. Set CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1 with Azure AI User role to list Foundry agents.'}
+            </div>
+          )}
         </div>
 
-        <div className="mt-4 flex justify-end">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          {onOpenConnectAzure ? (
+            <button
+              type="button"
+              onClick={() => {
+                onClose()
+                onOpenConnectAzure()
+              }}
+              className="rounded-xl border border-white/[0.12] bg-[#252525] px-3.5 py-2 text-xs font-semibold text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              Connect cloud (Azure &amp; GCP) →
+            </button>
+          ) : (
+            <span />
+          )}
           <button
             type="button"
             onClick={onClose}

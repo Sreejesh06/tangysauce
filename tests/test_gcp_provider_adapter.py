@@ -1419,7 +1419,7 @@ def test_gcp_fastapi_endpoints_and_500_workload_scale_benchmark(tmp_path, monkey
         with TestClient(main_mod.app) as client:
             h = client.get("/api/health")
             assert h.status_code == 200
-            assert h.json() == {"status": "ok", "scanned": False, "platform": "gcp"}
+            assert h.json() == {"status": "ok", "scanned": False, "platform": "gcp", "storage_backend": "sqlite"}
 
             ident = client.get("/api/identity")
             assert ident.status_code == 200

@@ -3,30 +3,27 @@ UC3: Non-Native Shadow LLM App (`app-contract-shadow-*` on Azure App Service / C
 
 Demonstrates Shadow AI invisible to Azure AI Foundry / Cognitive Services:
 - Never touches Azure OpenAI (`Microsoft.CognitiveServices` sees zero traffic).
-- Calls external third-party Groq API (`https://api.groq.com/openai/v1/chat/completions`)
-  using a static API key (`llama-3.1-8b-instant`).
+- Calls external third-party Groq API (`GROQ_URL`, default `https://api.groq.com/openai/v1/chat/completions`)
+  using a static API key (`GROQ_MODEL`, default `openai/gpt-oss-20b`).
 - Discovered by our connector via App Insights `AppDependencies`, Console Logs, and Network Egress.
 """
 
 from __future__ import annotations
 
-import os
 import httpx
 from opentelemetry import trace
 
-from telemetry import genai_span, log_network_egress
-
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+from telemetry import format_trace_id, genai_span, is_telemetry_enabled, log_network_egress
+from usecases import get_groq_config
 
 
 def run(prompt: str, conversation_id: str | None = None) -> dict:
     """Send contract text directly to external Groq API outside Azure AI governance."""
     tracer = trace.get_tracer("app-contract-shadow")
-    api_key = os.environ["GROQ_API_KEY"]
+    groq_url, groq_model, api_key = get_groq_config()
 
     payload = {
-        "model": GROQ_MODEL,
+        "model": groq_model,
         "messages": [
             {
                 "role": "system",
@@ -42,19 +39,20 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
         tracer,
         "chat",
         agent_name="contract-analyzer-shadow",
-        model=GROQ_MODEL,
+        model=groq_model,
         provider="groq.external",
         conversation_id=conversation_id,
         target_peer="api.groq.com",
         extra={
-            "http.url": GROQ_URL,
+            "http.url": groq_url,
             "ai.shadow.external_egress": True,
             "ai.auth.mode": "static_api_key",
         },
     ) as span:
+        trace_id = format_trace_id(span)
         with httpx.Client(timeout=20.0) as client:
             resp = client.post(
-                GROQ_URL,
+                groq_url,
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json=payload,
             )
@@ -72,7 +70,7 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
         span.set_attribute("http.status_code", resp.status_code)
 
         print(
-            f"[shadow-contract-app] external_call target=api.groq.com model={GROQ_MODEL} "
+            f"[shadow-contract-app] external_call target=api.groq.com model={groq_model} "
             f"tokens_in={in_tok} tokens_out={out_tok} prompt_preview={prompt[:80]!r}",
             flush=True,
         )
@@ -89,8 +87,10 @@ def run(prompt: str, conversation_id: str | None = None) -> dict:
     return {
         "workload": "app-contract-shadow",
         "kind": "non_native_shadow_llm",
-        "model": GROQ_MODEL,
+        "model": groq_model,
         "provider": "groq.external",
+        "trace_id": trace_id,
+        "app_insights_instrumented": is_telemetry_enabled(),
         "tokens": {"input": in_tok, "output": out_tok},
         "response": answer,
     }

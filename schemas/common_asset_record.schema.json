@@ -1,6 +1,7 @@
 {
   "$defs": {
     "ChangeEvent": {
+      "additionalProperties": true,
       "properties": {
         "has_drift": {
           "default": false,
@@ -24,6 +25,7 @@
       "type": "object"
     },
     "CredentialRefAsset": {
+      "additionalProperties": true,
       "properties": {
         "kind": {
           "title": "Kind",
@@ -145,6 +147,7 @@
       "type": "object"
     },
     "IaCSource": {
+      "additionalProperties": true,
       "properties": {
         "iac_matched": {
           "default": false,
@@ -171,6 +174,7 @@
       "type": "object"
     },
     "InvocationLogging": {
+      "additionalProperties": true,
       "properties": {
         "app_insights_enabled": {
           "default": false,
@@ -203,12 +207,37 @@
           "default": 0,
           "title": "Call Count 24H",
           "type": "integer"
+        },
+        "runtime_stack": {
+          "default": "",
+          "title": "Runtime Stack",
+          "type": "string"
+        },
+        "function_names": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Function Names",
+          "type": "array"
+        },
+        "diagnostic_destinations": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Diagnostic Destinations",
+          "type": "array"
+        },
+        "appsettings_blocked_for_reader": {
+          "default": false,
+          "title": "Appsettings Blocked For Reader",
+          "type": "boolean"
         }
       },
       "title": "InvocationLogging",
       "type": "object"
     },
     "KnowledgeSourceAsset": {
+      "additionalProperties": true,
       "properties": {
         "name": {
           "title": "Name",
@@ -229,6 +258,30 @@
           ],
           "default": null,
           "title": "Role"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target"
+        },
+        "auth_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth Type"
         }
       },
       "required": [
@@ -239,6 +292,7 @@
       "type": "object"
     },
     "McpServerAsset": {
+      "additionalProperties": true,
       "properties": {
         "name": {
           "title": "Name",
@@ -253,6 +307,30 @@
           "default": false,
           "title": "Verified",
           "type": "boolean"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target"
+        },
+        "auth_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth Type"
         }
       },
       "required": [
@@ -262,6 +340,7 @@
       "type": "object"
     },
     "ModelAsset": {
+      "additionalProperties": true,
       "properties": {
         "name": {
           "title": "Name",
@@ -297,6 +376,7 @@
       "type": "object"
     },
     "NetworkPlacement": {
+      "additionalProperties": true,
       "properties": {
         "fqdn": {
           "default": "",
@@ -309,9 +389,7 @@
           "type": "string"
         },
         "private_endpoints": {
-          "items": {
-            "type": "object"
-          },
+          "items": {},
           "title": "Private Endpoints",
           "type": "array"
         },
@@ -326,12 +404,56 @@
           "default": 0,
           "title": "External Egress Bytes 24H",
           "type": "integer"
+        },
+        "easy_auth_enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Easy Auth Enabled"
+        },
+        "easy_auth_unauthenticated_action": {
+          "default": "",
+          "title": "Easy Auth Unauthenticated Action",
+          "type": "string"
+        },
+        "nsg_allows_internet_outbound_443": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Nsg Allows Internet Outbound 443"
+        },
+        "nsg_open_inbound_any_ports": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Nsg Open Inbound Any Ports",
+          "type": "array"
+        },
+        "nsg_custom_outbound_deny_rules": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Nsg Custom Outbound Deny Rules",
+          "type": "array"
         }
       },
       "title": "NetworkPlacement",
       "type": "object"
     },
     "ToolAsset": {
+      "additionalProperties": true,
       "properties": {
         "name": {
           "title": "Name",
@@ -372,7 +494,11 @@
         "ai_agent",
         "stealth_shadow_llm",
         "llm_application",
-        "ai_workload"
+        "ai_workload",
+        "model",
+        "training_job",
+        "bot_service",
+        "workflow_agent"
       ],
       "title": "Asset Type",
       "type": "string"
@@ -655,10 +781,6 @@
     },
     "cloud": {
       "default": "azure",
-      "enum": [
-        "azure",
-        "gcp"
-      ],
       "title": "Cloud",
       "type": "string"
     },
@@ -676,11 +798,6 @@
     },
     "missing_governance_tags": {
       "items": {
-        "enum": [
-          "owner",
-          "agent",
-          "repo"
-        ],
         "type": "string"
       },
       "title": "Missing Governance Tags",
@@ -693,12 +810,6 @@
     },
     "policy_compliance_state": {
       "default": "Unknown",
-      "enum": [
-        "Compliant",
-        "NonCompliant",
-        "Exempt",
-        "Unknown"
-      ],
       "title": "Policy Compliance State",
       "type": "string"
     },
@@ -738,6 +849,63 @@
       ],
       "title": "Risk Tier",
       "type": "string"
+    },
+    "security_alerts": {
+      "items": {
+        "type": "object"
+      },
+      "title": "Security Alerts",
+      "type": "array"
+    },
+    "sentinel_incidents": {
+      "items": {
+        "type": "object"
+      },
+      "title": "Sentinel Incidents",
+      "type": "array"
+    },
+    "actual_cost_30d": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Actual Cost 30D"
+    },
+    "cost_currency": {
+      "default": "USD",
+      "title": "Cost Currency",
+      "type": "string"
+    },
+    "cost_source": {
+      "default": "",
+      "title": "Cost Source",
+      "type": "string"
+    },
+    "observability": {
+      "title": "Observability",
+      "type": "object"
+    },
+    "classification_evidence": {
+      "title": "Classification Evidence",
+      "type": "object"
+    },
+    "network_attribution": {
+      "title": "Network Attribution",
+      "type": "object"
+    },
+    "connector_version": {
+      "default": "azure-aispm/0.2.0",
+      "title": "Connector Version",
+      "type": "string"
+    },
+    "field_completeness": {
+      "title": "Field Completeness",
+      "type": "object"
     }
   },
   "required": [

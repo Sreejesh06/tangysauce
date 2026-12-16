@@ -20,10 +20,15 @@ from typing import Any
 
 from azure.monitor.query import LogsQueryClient
 
-from collectors.app_log_miner import run_kql
+from collectors.app_log_miner import execute_kql_with_telemetry, run_kql
 from config import ConnectorConfig
 from models import NetworkFlowRecord
-from registry import DEFAULT_WORKLOAD_SUBNET_CIDR, format_kql_string_list, get_external_ai_domains
+from registry import (
+    DEFAULT_WORKLOAD_SUBNET_CIDR,
+    NATIVE_AZURE_AI_KQL_TOKENS,
+    format_kql_string_list,
+    get_external_ai_domains,
+)
 
 
 def _resolve_ai_edge_ips(extra_hosts: list[str]) -> dict[str, list[str]]:
@@ -47,6 +52,7 @@ def mine_network_flows(
     cfg: ConnectorConfig,
     workspace_ids: list[str],
     aoai_hosts: list[str],
+    telemetry_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Query VNet Flow Logs (`NTANetAnalytics`) and correlate with L4/TLS egress records."""
     cred = cfg.build_credential()
@@ -58,6 +64,8 @@ def mine_network_flows(
     azfw_flows: list[NetworkFlowRecord] = []
     egress_by_workload: dict[str, list[NetworkFlowRecord]] = {}
     ext_domains_kql = format_kql_string_list(ext_domains)
+    firewall_signals: list[dict[str, Any]] = []
+    dns_signals: list[dict[str, Any]] = []
 
     for ws_id in workspace_ids:
         if not ws_id:
@@ -77,7 +85,16 @@ def mine_network_flows(
         | order by BytesTx desc
         | take 100
         """
-        for row in run_kql(client, ws_id, nta_kql):
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            nta_kql,
+            telemetry_out=telemetry_out,
+            stage="network_flow",
+            collector="vnet_flow_logs",
+            table_name="NTANetAnalytics",
+        ):
             dst_ip = str(row.get("DestIP") or "")
             matched_hosts = edge_ip_map.get(dst_ip, [])
             is_ext = any(h in ext_domains for h in matched_hosts) or str(row.get("FlowType", "")) == "ExternalPublic"
@@ -143,8 +160,20 @@ def mine_network_flows(
         | order by TimeGenerated desc
         | take 200
         """
-        for egress_kql in (ca_egress_kql, web_egress_kql):
-            for row in run_kql(client, ws_id, egress_kql):
+        for collector_name, table_label, egress_kql in (
+            ("container_app_egress", "ContainerAppConsoleLogs_CL", ca_egress_kql),
+            ("app_service_egress", "AppServiceConsoleLogs", web_egress_kql),
+        ):
+            for row in execute_kql_with_telemetry(
+                run_kql,
+                client,
+                ws_id,
+                egress_kql,
+                telemetry_out=telemetry_out,
+                stage="network_flow",
+                collector=collector_name,
+                table_name=table_label,
+            ):
                 line = str(row.get("Line") or "")
                 try:
                     payload = json.loads(line.split("NETFLOW_EGRESS ", 1)[1])
@@ -171,9 +200,76 @@ def mine_network_flows(
                 )
                 egress_by_workload.setdefault(wl, []).append(rec)
 
+        # 3. Azure Firewall & DNS query logs (if Firewall / DNS diagnostics are configured)
+        fw_kql = """
+        AzureDiagnostics
+        | where TimeGenerated > ago(24h)
+        | where Category in ("AZFWApplicationRule", "AZFWNetworkRule", "AZFWDnsQuery")
+        | extend Msg = tostring(column_ifexists("msg_s", "")),
+                 Fqdn = tostring(column_ifexists("Fqdn_s", "")),
+                 Action = tostring(column_ifexists("Action_s", ""))
+        | project TimeGenerated, Category, Fqdn, Action, Msg, _ResourceId
+        | take 100
+        """
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            fw_kql,
+            telemetry_out=telemetry_out,
+            stage="network_flow",
+            collector="azure_firewall_logs",
+            table_name="AzureDiagnostics(AZFW)",
+        ):
+            fqdn = str(row.get("Fqdn") or "")
+            msg = str(row.get("Msg") or "")
+            is_ai = any(d in f"{fqdn} {msg}".lower() for d in (*ext_domains, *NATIVE_AZURE_AI_KQL_TOKENS))
+            firewall_signals.append(
+                {
+                    "timestamp": str(row.get("TimeGenerated") or ""),
+                    "category": str(row.get("Category") or ""),
+                    "fqdn": fqdn,
+                    "action": str(row.get("Action") or ""),
+                    "message": msg[:200],
+                    "resource_id": str(row.get("_ResourceId") or ""),
+                    "is_ai_domain": is_ai,
+                }
+            )
+
+        dns_kql = """
+        DnsEvents
+        | where TimeGenerated > ago(24h)
+        | extend Name = tostring(column_ifexists("Name", "")),
+                 ClientIP = tostring(column_ifexists("ClientIP", ""))
+        | summarize QueryCount = count() by Name, ClientIP
+        | take 100
+        """
+        for row in execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            dns_kql,
+            telemetry_out=telemetry_out,
+            stage="network_flow",
+            collector="dns_events",
+            table_name="DnsEvents",
+        ):
+            qname = str(row.get("Name") or "")
+            is_ai = any(d in qname.lower() for d in (*ext_domains, *NATIVE_AZURE_AI_KQL_TOKENS))
+            dns_signals.append(
+                {
+                    "query_name": qname,
+                    "client_ip": str(row.get("ClientIP") or ""),
+                    "query_count": int(row.get("QueryCount") or 0),
+                    "is_ai_domain": is_ai,
+                }
+            )
+
     return {
         "resolved_ai_edge_ips": edge_ip_map,
         "nta_flows": nta_flows,
         "azfw_flows": azfw_flows,
         "egress_by_workload": egress_by_workload,
+        "firewall_signals": firewall_signals,
+        "dns_signals": dns_signals,
     }

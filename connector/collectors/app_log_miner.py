@@ -13,11 +13,12 @@ to execute KQL queries via `LogsQueryClient` against:
 from __future__ import annotations
 
 import contextvars
+import inspect
 import json
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from azure.core.exceptions import HttpResponseError
 from azure.mgmt.monitor import MonitorManagementClient
@@ -28,8 +29,7 @@ from config import ConnectorConfig
 from models import AgentSpanNode, TraceExecution
 from registry import (
     CONSOLE_LOG_EXTRA_MARKERS,
-    EXTERNAL_AI_DOMAINS,
-    NATIVE_AZURE_AI_KQL_TOKEN,
+    NATIVE_AZURE_AI_KQL_TOKENS,
     RUNAWAY_SPAN_THRESHOLD,
     WORKLOAD_ROLE_ALIASES,
     format_kql_string_list,
@@ -48,6 +48,13 @@ _MONITORED_ACTIVITY_RPS = frozenset(
         "MICROSOFT.CONTAINERSERVICE",
         "MICROSOFT.CONTAINERREGISTRY",
         "MICROSOFT.SEARCH",
+        "MICROSOFT.NETWORK",
+        "MICROSOFT.PURVIEW",
+        "MICROSOFT.BOTSERVICE",
+        "MICROSOFT.LOGIC",
+        "MICROSOFT.DATABRICKS",
+        "MICROSOFT.SYNAPSE",
+        "MICROSOFT.CONTAINERINSTANCE",
     }
 )
 
@@ -141,6 +148,51 @@ _PERMISSION_WARNINGS_CTX: contextvars.ContextVar[list[str] | None] = contextvars
 )
 
 
+_MISSING_TABLE_MARKERS = (
+    "sem0100",
+    "semantic error",
+    "failed to resolve table",
+    "could not be resolved",
+    "table or scalar expression",
+    "badargument",
+    "not found",
+)
+
+
+def is_missing_kql_table_error(exc: Exception) -> bool:
+    """Return True when Log Analytics indicates a table does not exist yet in the workspace."""
+    parts = [str(exc), str(getattr(exc, "message", "") or ""), str(getattr(exc, "error", "") or "")]
+    combined = " ".join(parts).lower()
+    return any(marker in combined for marker in _MISSING_TABLE_MARKERS)
+
+
+def _append_kql_telemetry(
+    telemetry_out: list[dict[str, Any]] | None,
+    *,
+    stage: str,
+    collector: str,
+    table_name: str,
+    status: str,
+    start_ts: float,
+    row_count: int = 0,
+    note: str = "",
+) -> None:
+    if telemetry_out is None:
+        return
+    telemetry_out.append(
+        {
+            "stage": stage,
+            "collector": collector,
+            "api_or_table": table_name,
+            "api_version": "logs-v1",
+            "status": status,
+            "duration_ms": round(max(0.0, (time.perf_counter() - start_ts) * 1000.0), 2),
+            "row_count": int(row_count),
+            "note": note[:240],
+        }
+    )
+
+
 def run_kql(
     client: LogsQueryClient,
     workspace_id: str,
@@ -148,8 +200,31 @@ def run_kql(
     hours: int = 24,
     *,
     permission_warnings: list[str] | None = None,
+    telemetry_out: list[dict[str, Any]] | None = None,
+    stage: str = "telemetry",
+    collector: str = "log_analytics",
+    table_name: str = "",
 ) -> list[dict[str, Any]]:
-    """Run a KQL query safely; missing or unpopulated tables return [] instead of crashing."""
+    """Run a KQL query safely; missing or unpopulated tables return [] instead of crashing.
+
+    Telemetry (when requested) tells an unprovisioned table apart from a real query error;
+    403s are also recorded as permission warnings for the scan report.
+    """
+    start_ts = time.perf_counter()
+    tel_table = table_name or collector
+
+    def _tel(status: str, row_count: int = 0, note: str = "") -> None:
+        _append_kql_telemetry(
+            telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=tel_table,
+            status=status,
+            start_ts=start_ts,
+            row_count=row_count,
+            note=note,
+        )
+
     try:
         resp = client.query_workspace(
             workspace_id=workspace_id,
@@ -158,21 +233,85 @@ def run_kql(
         )
         tables = resp.tables if resp.status == LogsQueryStatus.SUCCESS else getattr(resp, "partial_data", [])
         if not tables:
+            _tel("empty")
             return []
         table = tables[0]
         cols = [c.name if hasattr(c, "name") else str(c) for c in table.columns]
-        return [dict(zip(cols, row)) for row in table.rows]
+        rows = [dict(zip(cols, row)) for row in table.rows]
+        _tel("ok" if rows else "empty", len(rows))
+        return rows
     except HttpResponseError as exc:
+        msg = str(exc)
         target_warnings = permission_warnings if permission_warnings is not None else _PERMISSION_WARNINGS_CTX.get()
         if target_warnings is not None:
-            msg = str(exc)
             status_code = getattr(exc, "status_code", None)
             if status_code == 403 or any(
                 tok in msg for tok in ("InsufficientAccess", "AuthorizationFailed", "Forbidden", "403")
             ):
                 target_warnings.append(f"Workspace {workspace_id} denied KQL query: {msg[:180]}")
+        _tel("table_not_present" if is_missing_kql_table_error(exc) else "error", note=msg)
         return []
-    except Exception:
+    except Exception as exc:
+        _tel("table_not_present" if is_missing_kql_table_error(exc) else "error", note=str(exc))
+        return []
+
+
+def execute_kql_with_telemetry(
+    run_fn: Callable[..., list[dict[str, Any]]],
+    client: LogsQueryClient,
+    workspace_id: str,
+    kql: str,
+    *,
+    hours: int = 24,
+    telemetry_out: list[dict[str, Any]] | None = None,
+    stage: str = "telemetry",
+    collector: str = "log_analytics",
+    table_name: str = "",
+) -> list[dict[str, Any]]:
+    """Invoke `run_fn` preserving 3/4-arg test doubles while emitting telemetry when requested."""
+    if telemetry_out is None:
+        return run_fn(client, workspace_id, kql) if hours == 24 else run_fn(client, workspace_id, kql, hours=hours)
+
+    params = inspect.signature(run_fn).parameters
+    if "telemetry_out" in params:
+        return run_fn(
+            client,
+            workspace_id,
+            kql,
+            hours=hours,
+            telemetry_out=telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name,
+        )
+
+    start_ts = time.perf_counter()
+    try:
+        if hours != 24 and "hours" in params:
+            rows = run_fn(client, workspace_id, kql, hours=hours)
+        else:
+            rows = run_fn(client, workspace_id, kql)
+        _append_kql_telemetry(
+            telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name or collector,
+            status="ok" if rows else "empty",
+            start_ts=start_ts,
+            row_count=len(rows),
+        )
+        return rows
+    except Exception as exc:
+        _append_kql_telemetry(
+            telemetry_out,
+            stage=stage,
+            collector=collector,
+            table_name=table_name or collector,
+            status="table_not_present" if is_missing_kql_table_error(exc) else "error",
+            start_ts=start_ts,
+            row_count=0,
+            note=str(exc),
+        )
         return []
 
 
@@ -207,7 +346,9 @@ SECURITY_ALERTS_KQL = """
 SecurityAlert
 | where TimeGenerated > ago(168h)
 | summarize arg_max(TimeGenerated, *) by SystemAlertId
-| project TimeGenerated, AlertName, AlertType, AlertSeverity, Status, ProductName, CompromisedEntity, Tactics, ResourceId
+| extend ResourceId = tostring(column_ifexists("ResourceId", "")),
+         AltResourceId = tostring(column_ifexists("_ResourceId", ""))
+| project TimeGenerated, SystemAlertId, AlertName, AlertType, AlertSeverity, Status, ProductName, CompromisedEntity, Tactics, ResourceId, AltResourceId
 | order by TimeGenerated desc
 | take 200
 """
@@ -216,7 +357,8 @@ SENTINEL_INCIDENTS_KQL = """
 SecurityIncident
 | where TimeGenerated > ago(168h)
 | summarize arg_max(TimeGenerated, *) by IncidentNumber
-| project TimeGenerated, IncidentNumber, Title, Severity, Status, Classification, Owner = tostring(Owner.assignedTo)
+| extend AlertIds = column_ifexists("AlertIds", dynamic([]))
+| project TimeGenerated, IncidentNumber, Title, Severity, Status, Classification, Owner = tostring(Owner.assignedTo), AlertIds
 | order by TimeGenerated desc
 | take 200
 """
@@ -278,16 +420,15 @@ def _finalize_metrics(metrics_by_resource: dict[str, dict[str, float]]) -> dict[
 def mine_application_logs(
     cfg: ConnectorConfig,
     workspace_ids: list[str],
-    *,
     telemetry_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Query Log Analytics workspaces for Azure OpenAI diagnostics, OTel GenAI spans, and console AI hits."""
     cred = cfg.build_credential()
     client = LogsQueryClient(cred)
     ext_domains = get_external_ai_domains()
-    otel_targets_kql = format_kql_string_list((*ext_domains, NATIVE_AZURE_AI_KQL_TOKEN))
+    otel_targets_kql = format_kql_string_list((*ext_domains, *NATIVE_AZURE_AI_KQL_TOKENS))
     log_markers_kql = format_kql_string_list(
-        (*ext_domains, NATIVE_AZURE_AI_KQL_TOKEN, *CONSOLE_LOG_EXTRA_MARKERS)
+        (*ext_domains, *NATIVE_AZURE_AI_KQL_TOKENS, *CONSOLE_LOG_EXTRA_MARKERS)
     )
 
     aoai_diag_summary: list[dict[str, Any]] = []
@@ -307,18 +448,35 @@ def mine_application_logs(
         """run_kql + one telemetry row per (workspace, query)."""
         t0 = time.perf_counter()
         warn_before = len(permission_warnings)
-        rows = run_kql(client, ws_id, kql, hours=hours) if hours != 24 else run_kql(client, ws_id, kql)
+        query_tel: list[dict[str, Any]] = []
+        rows = execute_kql_with_telemetry(
+            run_kql,
+            client,
+            ws_id,
+            kql,
+            hours=hours,
+            telemetry_out=query_tel if telemetry_out is not None else None,
+            stage="app_logs",
+            collector=collector,
+            table_name=table,
+        )
         denied = len(permission_warnings) > warn_before
+        status = str(query_tel[-1].get("status") or "") if query_tel else ""
+        if denied:
+            status = "skipped"
+        elif status not in ("table_not_present", "error"):
+            status = "ok" if rows else "empty"
         record_telemetry(
             telemetry_out,
             stage="app_logs",
             collector=collector,
             api_or_table=table,
             api_version=LOG_ANALYTICS_API,
-            status="skipped" if denied else ("ok" if rows else "empty"),
+            status=status,
             start_ts=t0,
             row_count=len(rows),
-            note=f"workspace={ws_id[:8]}... window={hours}h" + (" permission denied" if denied else ""),
+            note=f"workspace={ws_id[:8]}... window={hours}h" + (" permission denied" if denied else "")
+            + (" table not provisioned" if status == "table_not_present" else ""),
         )
         return rows
     try:
@@ -346,8 +504,10 @@ def mine_application_logs(
             aoai_diag_kql = """
             AzureDiagnostics
             | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
-            | summarize Calls = count(), Errors = countif(toint(ResultSignature) >= 400) by OperationName, Category, _ResourceId
-            | take 25
+            | extend CallerIp = tostring(column_ifexists("CallerIpAddress", "")),
+                     Identity = coalesce(tostring(column_ifexists("CallerIdentity_s", "")), tostring(column_ifexists("Identity_s", "")), tostring(column_ifexists("AADObjectId_g", "")), "")
+            | summarize Calls = count(), Errors = countif(toint(ResultSignature) >= 400) by OperationName, Category, _ResourceId, CallerIp, Identity
+            | take 50
             """
             aoai_diag_summary.extend(_q(ws_id, aoai_diag_kql, "aoai_diagnostics", "AzureDiagnostics"))
 
@@ -565,7 +725,21 @@ def mine_application_logs(
             | extend RP = toupper(iff(isnotempty(tostring(column_ifexists("ResourceProviderValue", ""))), tostring(column_ifexists("ResourceProviderValue", "")), tostring(column_ifexists("ResourceProvider", "")))),
                      OpVal = iff(isnotempty(tostring(column_ifexists("OperationNameValue", ""))), tostring(column_ifexists("OperationNameValue", "")), tostring(column_ifexists("OperationName", ""))),
                      ResourceId = tolower(tostring(_ResourceId))
-            | where RP in ("MICROSOFT.COGNITIVESERVICES", "MICROSOFT.MACHINELEARNINGSERVICES", "MICROSOFT.APP", "MICROSOFT.WEB", "MICROSOFT.AUTHORIZATION")
+            | where RP in (
+                "MICROSOFT.COGNITIVESERVICES",
+                "MICROSOFT.MACHINELEARNINGSERVICES",
+                "MICROSOFT.APP",
+                "MICROSOFT.WEB",
+                "MICROSOFT.AUTHORIZATION",
+                "MICROSOFT.APIMANAGEMENT",
+                "MICROSOFT.NETWORK",
+                "MICROSOFT.PURVIEW",
+                "MICROSOFT.BOTSERVICE",
+                "MICROSOFT.LOGIC",
+                "MICROSOFT.DATABRICKS",
+                "MICROSOFT.SYNAPSE",
+                "MICROSOFT.CONTAINERINSTANCE"
+            )
             | where isnotempty(ResourceId)
             | summarize LastEvent = max(TimeGenerated), Caller = take_any(Caller), Operations = make_set(OpVal, 10) by ResourceId
             | take 500
@@ -601,7 +775,8 @@ def mine_application_logs(
                         "status": str(row.get("Status") or ""),
                         "product_name": str(row.get("ProductName") or ""),
                         "compromised_entity": str(row.get("CompromisedEntity") or ""),
-                        "resource_id": str(row.get("ResourceId") or "").lower(),
+                        "resource_id": str(row.get("ResourceId") or row.get("AltResourceId") or "").lower(),
+                        "system_alert_id": str(row.get("SystemAlertId") or ""),
                         "intent": str(row.get("Tactics") or ""),
                         "source": "law_security_alert",
                     }
@@ -609,6 +784,17 @@ def mine_application_logs(
 
             # 6. Microsoft Sentinel incidents (latest state per incident)
             for row in _q(ws_id, SENTINEL_INCIDENTS_KQL, "sentinel_incidents_kql", "SecurityIncident", hours=168):
+                raw_alert_ids = row.get("AlertIds") or []
+                if isinstance(raw_alert_ids, str):
+                    try:
+                        parsed_ids = json.loads(raw_alert_ids)
+                        alert_ids = [str(x) for x in parsed_ids if x] if isinstance(parsed_ids, list) else []
+                    except ValueError:
+                        alert_ids = [raw_alert_ids] if raw_alert_ids else []
+                elif isinstance(raw_alert_ids, (list, tuple, set)):
+                    alert_ids = [str(x) for x in raw_alert_ids if x]
+                else:
+                    alert_ids = []
                 sentinel_incidents_kql.append(
                     {
                         "time_generated_utc": str(row.get("TimeGenerated") or ""),
@@ -618,6 +804,7 @@ def mine_application_logs(
                         "status": str(row.get("Status") or ""),
                         "classification": str(row.get("Classification") or ""),
                         "owner": str(row.get("Owner") or ""),
+                        "alert_ids": alert_ids,
                         "source": "law_sentinel_incident",
                     }
                 )

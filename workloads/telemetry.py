@@ -22,18 +22,34 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
 _TRACER_PROVIDER: TracerProvider | None = None
+_TELEMETRY_ENABLED: bool = False
+
+
+def is_telemetry_enabled() -> bool:
+    """Return True when Azure Monitor OTel export is active."""
+    return _TELEMETRY_ENABLED
+
+
+def format_trace_id(span: trace.Span | None = None) -> str | None:
+    """Return the 32-char lowercase hex trace_id (App Insights OperationId), or None."""
+    target = span if span is not None else trace.get_current_span()
+    ctx = target.get_span_context() if target is not None else None
+    if ctx is not None and ctx.trace_id:
+        return f"{ctx.trace_id:032x}"
+    return None
 
 
 def init_telemetry(service_name: str) -> trace.Tracer:
     """Initialize OTel tracer; intentionally disabled if DISABLE_APP_INSIGHTS=true."""
-    global _TRACER_PROVIDER
+    global _TRACER_PROVIDER, _TELEMETRY_ENABLED
     if _TRACER_PROVIDER is not None:
         return trace.get_tracer(service_name)
 
+    role_name = os.getenv("APP_ROLE_NAME", service_name).strip() or service_name
     resource = Resource.create(
         {
-            "service.name": service_name,
-            "cloud.role.name": service_name,
+            "service.name": role_name,
+            "cloud.role.name": role_name,
             "workload.role": os.getenv("WORKLOAD_ROLE", service_name),
         }
     )
@@ -48,10 +64,12 @@ def init_telemetry(service_name: str) -> trace.Tracer:
         exporter = AzureMonitorTraceExporter(connection_string=conn_str)
         # SimpleSpanProcessor exports immediately before scale-to-zero containers sleep.
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        print(f"[telemetry] App Insights OTel enabled for {service_name}", flush=True)
+        _TELEMETRY_ENABLED = True
+        print(f"[telemetry] App Insights OTel enabled for {role_name}", flush=True)
     else:
+        _TELEMETRY_ENABLED = False
         print(
-            f"[telemetry] App Insights DISABLED for {service_name} (un-instrumented mode)",
+            f"[telemetry] App Insights DISABLED for {role_name} (un-instrumented mode)",
             flush=True,
         )
 

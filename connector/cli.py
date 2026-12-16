@@ -26,6 +26,7 @@ else:
 
 import auth_verifier  # noqa: E402
 import config  # noqa: E402
+import demo_replay  # noqa: E402
 import gcp_auth_verifier  # noqa: E402
 import gcp_config  # noqa: E402
 import main as main_mod  # noqa: E402
@@ -37,6 +38,8 @@ from provider_contract import GCPProviderAdapter  # noqa: E402
 from registry import FAIL_ON_THRESHOLDS  # noqa: E402
 from registry_store import AIRegistryStore  # noqa: E402
 
+# `--platform gcp` runs the single-project GCP adapter (provider_contract.GCPProviderAdapter);
+# the default path is the multi-cloud scan in main.py (`--cloud azure|gcp|aws|all`).
 _live_gcp_posture: PostureSummary | None = None
 _last_gcp_data: dict | None = None
 
@@ -60,6 +63,16 @@ def _load_or_scan_gcp() -> PostureSummary:
     return _execute_gcp_live_scan()
 
 
+
+def _apply_cli_runtime_flags(args: argparse.Namespace) -> None:
+    _apply_env_file(getattr(args, "env_file", None))
+    if getattr(args, "demo", False):
+        os.environ["AISPM_DEMO_MODE"] = "1"
+        demo_replay.set_demo_mode(True)
+    if getattr(args, "demo_aws", False):
+        os.environ["AISPM_DEMO_INCLUDE_AWS"] = "1"
+
+
 def _apply_env_file(env_file: str | None) -> None:
     if env_file:
         os.environ["AISPM_ENV_FILE"] = str(Path(env_file))
@@ -79,10 +92,12 @@ def _failing_framework_ids(workload) -> str:
 
 
 def _format_scan_table(summary, *, platform: str = "azure") -> str:
+    is_gcp_platform = platform == "gcp"
+    clouds_label = ",".join(getattr(summary, "clouds_scanned", None) or ["azure"])
     header_title = (
         f"GCP AI-SPM Posture Scan — {summary.resource_group} ({summary.location})"
-        if platform == "gcp"
-        else f"Azure AI-SPM Posture Scan — {summary.resource_group} ({summary.location})"
+        if is_gcp_platform
+        else f"Multi-Cloud AI-SPM Posture Scan [{clouds_label}] — {summary.resource_group} ({summary.location})"
     )
     lines = [
         header_title,
@@ -101,9 +116,10 @@ def _format_scan_table(summary, *, platform: str = "azure") -> str:
         "",
     ]
 
-    headers = ("Workload", "Risk", "Score", "Kind", "Discovery Sources", "Failing OWASP / MITRE")
+    headers = ("Cloud", "Workload", "Risk", "Score", "Kind", "Discovery Sources", "Failing OWASP / MITRE")
     rows = [
         (
+            "gcp" if is_gcp_platform else getattr(w, "cloud", "azure"),
             w.name,
             w.risk_level,
             str(w.risk_score),
@@ -191,7 +207,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_identity(args: argparse.Namespace) -> int:
-    _apply_env_file(args.env_file)
+    _apply_cli_runtime_flags(args)
     platform = getattr(args, "platform", "azure")
     if platform == "gcp":
         try:
@@ -217,45 +233,162 @@ def _cmd_verify_identity(args: argparse.Namespace) -> int:
                 print(f"Note                    : {identity.control_vs_data_plane_note}")
         return 0 if identity.is_least_privilege_reader else 1
 
-    try:
-        cfg = config.ConnectorConfig.from_env()
-    except KeyError as exc:
-        print(
-            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
-            file=sys.stderr,
-        )
-        return 1
+    cloud = getattr(args, "cloud", "azure") or "azure"
+    if demo_replay.is_demo_mode() and cloud == "aws":
+        aws_demo = demo_replay.get_demo_aws_identity()
+        print(json.dumps(aws_demo, indent=2) if args.json else f"[AWS]   Account                 : {aws_demo.get('account_id', '')}")
+        return 0 if aws_demo.get("is_least_privilege_reader") else 1
+    if demo_replay.is_demo_mode():
+        identity = demo_replay.get_demo_identity()
+        if args.json:
+            print(identity.model_dump_json(indent=2))
+        else:
+            print(f"Client ID               : {identity.client_id}")
+            print(f"Least-Privilege Reader  : {identity.is_least_privilege_reader}")
+        return 0 if identity.is_least_privilege_reader else 1
 
-    identity = auth_verifier.verify_reader_only_access(cfg)
+    az_identity = None
+    gcp_identity = None
+    aws_identity = None
+
+    if cloud in ("azure", "all"):
+        try:
+            cfg = config.ConnectorConfig.from_env()
+        except KeyError as exc:
+            print(
+                f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_*.",
+                file=sys.stderr,
+            )
+            return 1
+        az_identity = auth_verifier.verify_reader_only_access(cfg)
+
+    if cloud in ("gcp", "all"):
+        try:
+            gcp_cfg = config.GCPConfig.from_env()
+        except KeyError as exc:
+            print(
+                f"Error: Missing required GCP environment variable {exc}. Set GCP_PROJECT_IDS.",
+                file=sys.stderr,
+            )
+            return 1
+        gcp_mod = main_mod._load_gcp_collector()
+        gcp_identity = gcp_mod.verify_gcp_reader_access(gcp_cfg)
+
+    if cloud == "aws" or (cloud == "all" and config.is_aws_configured()):
+        try:
+            aws_cfg = config.AWSConfig.from_env()
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        aws_identity = main_mod._load_aws_collector().verify_aws_reader_access(aws_cfg)
+
     if args.json:
-        print(identity.model_dump_json(indent=2))
+        if cloud == "azure" and az_identity is not None:
+            print(az_identity.model_dump_json(indent=2))
+        elif cloud == "gcp" and gcp_identity is not None:
+            print(json.dumps(gcp_identity, indent=2))
+        elif cloud == "aws" and aws_identity is not None:
+            print(json.dumps(aws_identity, indent=2))
+        else:
+            print(
+                json.dumps(
+                    {
+                        "azure": az_identity.model_dump() if az_identity else None,
+                        "gcp": gcp_identity,
+                        "aws": aws_identity,
+                    },
+                    indent=2,
+                )
+            )
     else:
-        roles = ", ".join(r.get("role_name", "") for r in identity.assigned_roles) or "none"
-        print(f"Client ID               : {identity.client_id}")
-        print(f"Principal Object ID     : {identity.principal_object_id}")
-        print(f"Subscription ID         : {identity.subscription_id}")
-        print(f"Assigned Roles          : {roles}")
-        print(f"Actions                 : {', '.join(identity.actions) or 'none'}")
-        print(f"DataActions             : {', '.join(identity.data_actions) or '[]'}")
-        print(f"Least-Privilege Reader  : {identity.is_least_privilege_reader}")
-        if identity.control_vs_data_plane_note:
-            print(f"Note                    : {identity.control_vs_data_plane_note}")
-    return 0 if identity.is_least_privilege_reader else 1
+        if az_identity is not None:
+            roles = ", ".join(r.get("role_name", "") for r in az_identity.assigned_roles) or "none"
+            print(f"[Azure] Client ID               : {az_identity.client_id}")
+            print(f"[Azure] Principal Object ID     : {az_identity.principal_object_id}")
+            print(f"[Azure] Subscription ID         : {az_identity.subscription_id}")
+            print(f"[Azure] Credential Type         : {az_identity.credential_type}")
+            if az_identity.secret_expires_at:
+                rem = (
+                    f" ({az_identity.secret_days_remaining}d remaining)"
+                    if az_identity.secret_days_remaining is not None
+                    else ""
+                )
+                print(f"[Azure] Secret Expires          : {az_identity.secret_expires_at}{rem}")
+            print(f"[Azure] Assigned Roles          : {roles}")
+            print(f"[Azure] Actions                 : {', '.join(az_identity.actions) or 'none'}")
+            print(f"[Azure] DataActions             : {', '.join(az_identity.data_actions) or '[]'}")
+            print(f"[Azure] Least-Privilege Reader  : {az_identity.is_least_privilege_reader}")
+            if az_identity.control_vs_data_plane_note:
+                print(f"[Azure] Note                    : {az_identity.control_vs_data_plane_note}")
+            print(f"[Azure] Recommendation          : {az_identity.recommended_auth_note}")
+
+        if gcp_identity is not None:
+            print(f"[GCP]   Auth Mode               : {gcp_identity.get('auth_mode', '')}")
+            print(f"[GCP]   Reader SA               : {gcp_identity.get('reader_sa', '')}")
+            print(f"[GCP]   WIF Audience            : {gcp_identity.get('wif_audience', '')}")
+            print(f"[GCP]   Assigned Roles          : {', '.join(str(r.get('role', r)) if isinstance(r, dict) else str(r) for r in (gcp_identity.get('assigned_roles') or [])) or 'none'}")
+            print(f"[GCP]   Zero Write Verified     : {gcp_identity.get('zero_write_permissions_verified')}")
+            print(f"[GCP]   User-Managed SA Keys    : {gcp_identity.get('user_managed_sa_keys_count')}")
+            print(f"[GCP]   Least-Privilege Reader  : {gcp_identity.get('is_least_privilege_reader')}")
+            if gcp_identity.get("warning"):
+                print(f"[GCP]   Warning                 : {gcp_identity['warning']}")
+            if gcp_identity.get("note"):
+                print(f"[GCP]   Note                    : {gcp_identity['note']}")
+
+        if aws_identity is not None:
+            print(f"[AWS]   Account                 : {aws_identity.get('account_id', '')}")
+            print(f"[AWS]   Caller ARN              : {aws_identity.get('caller_arn', '')}")
+            print(f"[AWS]   Credential Type         : {aws_identity.get('credential_type', '')}")
+            print(f"[AWS]   Regions                 : {', '.join(aws_identity.get('regions') or [])}")
+            print(f"[AWS]   Zero Write Verified     : {aws_identity.get('zero_write_permissions_verified')}")
+            print(f"[AWS]   Privileged Policies     : {', '.join(aws_identity.get('privileged_policies') or []) or 'none'}")
+            for pe in aws_identity.get("permission_errors") or []:
+                print(f"[AWS]   Permission Error        : {pe.get('service')}: {pe.get('error_code')}")
+            print(f"[AWS]   Least-Privilege Reader  : {aws_identity.get('is_least_privilege_reader')}")
+            if aws_identity.get("warning"):
+                print(f"[AWS]   Warning                 : {aws_identity['warning']}")
+            if aws_identity.get("note"):
+                print(f"[AWS]   Note                    : {aws_identity['note']}")
+
+    az_ok = az_identity.is_least_privilege_reader if az_identity is not None else True
+    gcp_ok = bool(gcp_identity.get("is_least_privilege_reader")) if gcp_identity is not None else True
+    aws_ok = bool(aws_identity.get("is_least_privilege_reader")) if aws_identity is not None else True
+    return 0 if (az_ok and gcp_ok and aws_ok) else 1
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    _apply_env_file(args.env_file)
+    _apply_cli_runtime_flags(args)
     platform = getattr(args, "platform", "azure")
+    cloud_arg = getattr(args, "cloud", None)
+    if platform == "gcp":
+        try:
+            summary = _execute_gcp_live_scan()
+        except (KeyError, RuntimeError) as exc:
+            print(
+                f"Error: Missing or invalid configuration ({exc}). Run `aispm init --platform gcp` or set GCP_*.",
+                file=sys.stderr,
+            )
+            return 1
+        return _emit_scan(args, summary, platform)
     try:
-        summary = _execute_gcp_live_scan() if platform == "gcp" else main_mod.execute_live_scan()
-    except (KeyError, RuntimeError) as exc:
-        hint = "GCP_*" if platform == "gcp" else "CONNECTOR_*"
+        summary = (
+            main_mod.execute_live_scan(cloud=cloud_arg)
+            if cloud_arg is not None
+            else main_mod.execute_live_scan()
+        )
+    except KeyError as exc:
         print(
-            f"Error: Missing or invalid configuration ({exc}). Run `aispm init --platform {platform}` or set {hint}.",
+            f"Error: Missing required environment variable {exc}. Run `aispm init` or set CONNECTOR_* / GCP_* / AWS_*.",
             file=sys.stderr,
         )
         return 1
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return _emit_scan(args, summary, platform)
 
+
+def _emit_scan(args: argparse.Namespace, summary: PostureSummary, platform: str) -> int:
     payload_json = summary.model_dump_json(indent=2)
     if args.output:
         out_path = Path(args.output)
@@ -274,10 +407,16 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    _apply_env_file(args.env_file)
+    _apply_cli_runtime_flags(args)
     platform = getattr(args, "platform", "azure")
     os.environ["AISPM_PLATFORM"] = "gcp" if platform == "gcp" else "azure"
     import uvicorn
+
+    if demo_replay.is_demo_mode():
+        print(
+            f"Starting Azure AI-SPM Studio in DEMO REPLAY mode ($0.00/day · {demo_replay.DEMO_SOURCE_LABEL})...",
+            flush=True,
+        )
 
     if args.open_browser:
         url = f"http://{args.host}:{args.port}"
@@ -290,7 +429,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    _apply_env_file(args.env_file)
+    _apply_cli_runtime_flags(args)
     platform = getattr(args, "platform", "azure")
     if platform == "gcp":
         try:
@@ -370,7 +509,7 @@ def _unconfigured_summary(platform: str) -> PostureSummary:
 
 
 def _cmd_capabilities(args: argparse.Namespace) -> int:
-    _apply_env_file(args.env_file)
+    _apply_cli_runtime_flags(args)
     platform = getattr(args, "platform", "azure")
     if platform == "gcp":
         try:
@@ -381,9 +520,10 @@ def _cmd_capabilities(args: argparse.Namespace) -> int:
             platform_data = {"platform": "gcp"}
         report = build_capabilities_report(summary, arm_data=platform_data, platform="gcp")
     else:
+        # Without credentials, still describe the connector (identity marked unconfigured).
         try:
             summary = main_mod.load_or_scan()
-            platform_data = main_mod._last_arm_data
+            platform_data = None if demo_replay.is_demo_mode() else main_mod._last_arm_data
         except Exception:
             summary = _unconfigured_summary("azure")
             platform_data = None
@@ -428,32 +568,59 @@ def build_parser() -> argparse.ArgumentParser:
         "--platform",
         choices=["azure", "gcp"],
         default=default_platform,
-        help="Target cloud provider adapter (default: azure)",
+        help="Provider adapter: azure (multi-cloud scan, see --cloud) or gcp (single-project GCP adapter)",
     )
 
     subparsers = parser.add_subparsers(dest="command")
 
-    p_init = subparsers.add_parser("init", help="Write a starter .env template for the Read-Only identity")
-    p_init.add_argument("--platform", choices=["azure", "gcp"], default=argparse.SUPPRESS)
+    p_init = subparsers.add_parser("init", help="Write a starter .env template for the Reader SP")
     p_init.add_argument("--env-file", default=".env", help="Target .env path (default: .env)")
     p_init.add_argument("--subscription-id", default="", help="Azure Subscription ID")
-    p_init.add_argument("--project-id", default="", help="GCP Project ID")
+    p_init.add_argument("--project-id", default="", help="GCP Project ID (with --platform gcp)")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing .env file")
 
     p_verify = subparsers.add_parser(
         "verify-identity",
-        help="Prove the connector identity holds only least-privilege read permissions",
+        help="Prove the connector Service Principal holds only the Azure Reader role",
     )
     p_verify.add_argument("--platform", choices=["azure", "gcp"], default=argparse.SUPPRESS)
+    p_init.add_argument("--platform", choices=["azure", "gcp"], default=argparse.SUPPRESS)
     p_verify.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_verify.add_argument(
+        "--demo",
+        action="store_true",
+        help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
+    )
     p_verify.add_argument("--json", action="store_true", help="Print JSON output")
+    p_verify.add_argument(
+        "--cloud",
+        choices=["azure", "gcp", "aws", "all"],
+        default="azure",
+        help="Cloud identity posture to verify (default: azure)",
+    )
 
     p_scan = subparsers.add_parser(
         "scan",
-        help="Run the 3-stage AI-SPM crawl and MITRE ATLAS / OWASP benchmark",
+        help="Run the multi-cloud AI-SPM crawl and MITRE ATLAS / OWASP benchmark",
     )
     p_scan.add_argument("--platform", choices=["azure", "gcp"], default=argparse.SUPPRESS)
+    p_scan.add_argument(
+        "--cloud",
+        choices=["azure", "gcp", "aws", "all"],
+        default=None,
+        help="Target cloud(s) to scan (default: all if GCP_PROJECT_IDS or AWS_REGIONS/AWS_ROLE_ARN is set, else azure)",
+    )
     p_scan.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_scan.add_argument(
+        "--demo-aws",
+        action="store_true",
+        help="Include the synthetic AWS discovery replay in demo mode",
+    )
+    p_scan.add_argument(
+        "--demo",
+        action="store_true",
+        help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
+    )
     p_scan.add_argument(
         "--format",
         choices=["table", "json"],
@@ -478,6 +645,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     p_serve.add_argument("--env-file", default=None, help="Optional .env file path")
     p_serve.add_argument(
+        "--demo-aws",
+        action="store_true",
+        help="Include the synthetic AWS discovery replay in demo mode",
+    )
+    p_serve.add_argument(
+        "--demo",
+        action="store_true",
+        help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
+    )
+    p_serve.add_argument(
         "--open-browser",
         action="store_true",
         help="Open the UI in the default browser after startup",
@@ -494,15 +671,35 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Normalized artifact kind to export",
     )
+    p_export.add_argument(
+        "--demo",
+        action="store_true",
+        help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
+    )
     p_export.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_export.add_argument(
+        "--demo-aws",
+        action="store_true",
+        help="Include the synthetic AWS discovery replay in demo mode",
+    )
     p_export.add_argument("--output", default=None, help="Optional path to save exported JSON")
 
     p_caps = subparsers.add_parser(
         "capabilities",
-        help="Display connector identity posture, supported discovery methods, cloud surfaces, and framework coverage",
+        help="Display connector identity posture, supported discovery methods, Azure surfaces, and framework coverage",
     )
     p_caps.add_argument("--platform", choices=["azure", "gcp"], default=argparse.SUPPRESS)
+    p_caps.add_argument(
+        "--demo",
+        action="store_true",
+        help="Replay real captured Azure telemetry offline at $0.00 cloud cost",
+    )
     p_caps.add_argument("--env-file", default=None, help="Optional .env file path")
+    p_caps.add_argument(
+        "--demo-aws",
+        action="store_true",
+        help="Include the synthetic AWS discovery replay in demo mode",
+    )
     p_caps.add_argument("--json", action="store_true", help="Print JSON output")
 
     return parser

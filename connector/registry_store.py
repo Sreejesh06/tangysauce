@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -381,6 +382,11 @@ def _is_gcp_workload(w: DiscoveredWorkload) -> bool:
 
 
 def _extract_asset_id(w: DiscoveredWorkload, fallback_tenant: str) -> str:
+    w_cloud = str(getattr(w, "cloud", "") or "").lower()
+    if w_cloud and w_cloud not in ("azure", "gcp"):
+        raw = w.raw_evidence or {}
+        tenant = str(raw.get("account_id") or raw.get("project_id") or "") or fallback_tenant
+        return f"{w_cloud}:{tenant}:{w.id}"
     if _is_gcp_workload(w):
         m = re.search(r"projects/([^/]+)", str(w.resource_id or ""))
         pid = m.group(1) if m else fallback_tenant
@@ -455,23 +461,63 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
                 pass
 
     infra_dir = Path(root_dir) / "infra"
-    if not infra_dir.is_dir():
-        return {}
+    if infra_dir.is_dir():
+        bicep_files = sorted(infra_dir.glob("*.bicep"))
+        tf_files = sorted([*infra_dir.rglob("*.tf"), *infra_dir.rglob("*.tf.json")])
+        arm_files = sorted(
+            p
+            for p in infra_dir.rglob("*.json")
+            if not p.name.endswith(".tf.json") and p.name not in _NON_ARM_JSON_FILES
+        )
+    elif Path(root_dir).is_dir():
+        # No infra/ folder: walk the repository (vendored/build dirs pruned) for IaC files.
+        from collectors.repo_scanner import _iter_repo_files
 
-    bicep_files = sorted(infra_dir.glob("*.bicep"))
-    tf_files = sorted([*infra_dir.rglob("*.tf"), *infra_dir.rglob("*.tf.json")])
-    iac_sig = tuple((str(p), p.stat().st_mtime_ns) for p in [*bicep_files, *tf_files])
+        repo_files = [fp for fp, _rel in _iter_repo_files(Path(root_dir))]
+        bicep_files = sorted(fp for fp in repo_files if fp.name.endswith(".bicep"))
+        tf_files = sorted(fp for fp in repo_files if fp.name.endswith((".tf", ".tf.json")))
+        arm_files = sorted(
+            fp
+            for fp in repo_files
+            if fp.name.endswith(".json") and not fp.name.endswith(".tf.json") and fp.name not in _NON_ARM_JSON_FILES
+        )
+    else:
+        from collectors.repo_scanner import discover_remote_iac_declarations
+
+        return discover_remote_iac_declarations()
+    iac_sig = tuple((str(p), p.stat().st_mtime_ns) for p in [*bicep_files, *tf_files, *arm_files])
     cache_key = ("iac", str(Path(root_dir).resolve()), iac_sig)
     if cache_key in _IAC_DECL_CACHE:
-        return _IAC_DECL_CACHE[cache_key]
+        local = _IAC_DECL_CACHE[cache_key]
+    else:
+        local = {}
+        for bicep_file in bicep_files:
+            local.update(_parse_bicep_file(bicep_file, Path(root_dir)))
+        for tf_file in tf_files:
+            local.update(_parse_tf_file(tf_file, Path(root_dir)))
+        for arm_file in arm_files:
+            local.update(_parse_arm_file(arm_file, Path(root_dir)))
+        _IAC_DECL_CACHE[cache_key] = local
 
-    declarations: dict[str, dict[str, str]] = {}
-    for bicep_file in bicep_files:
-        declarations.update(_parse_bicep_file(bicep_file, Path(root_dir)))
-    for tf_file in tf_files:
-        declarations.update(_parse_tf_file(tf_file, Path(root_dir)))
-    _IAC_DECL_CACHE[cache_key] = declarations
+    # Remote GitHub / Azure DevOps IaC (opt-in via env, TTL-cached in repo_scanner).
+    from collectors.repo_scanner import discover_remote_iac_declarations
+
+    declarations = dict(local)
+    declarations.update(discover_remote_iac_declarations())
     return declarations
+
+
+_NON_ARM_JSON_FILES = frozenset({"package.json", "package-lock.json", "tsconfig.json"})
+
+
+def _parse_arm_file(arm_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
+    from collectors.repo_scanner import parse_arm_template_json
+
+    try:
+        text = arm_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return {}
+    return parse_arm_template_json(text, _rel_path(arm_path, root_dir))
 
 
 def match_iac_declaration(
@@ -562,6 +608,7 @@ class AIRegistryStore:
         self.backend, self.database_url = resolve_backend(db_path, database_url)
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_REGISTRY_DB_FILE
         self.sla_hours = max(1, int(sla_hours))
+        self._lock = threading.RLock()
         if self.backend == "sqlite":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
@@ -573,7 +620,7 @@ class AIRegistryStore:
         return adapt_sql(sql, self.backend)
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ai_registry (
@@ -647,7 +694,7 @@ class AIRegistryStore:
     ) -> RegistryRecord | None:
         """Fetch a single registry record by `workload_id`."""
         ref_now = _normalize_ref_now(reference_now)
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             row = conn.execute(
                 self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
                 (workload_id,),
@@ -675,7 +722,7 @@ class AIRegistryStore:
         inserts: list[tuple[Any, ...]] = []
         updates: list[tuple[Any, ...]] = []
 
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             existing_rows = conn.execute("SELECT * FROM ai_registry").fetchall()
             existing_by_id = {str(r["workload_id"]): r for r in existing_rows}
 
@@ -805,12 +852,20 @@ class AIRegistryStore:
                     "retired_with_active_traffic, notes, actor) VALUES "
                 )
                 row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                upsert_sql = (
+                    " ON CONFLICT(workload_id) DO UPDATE SET "
+                    "asset_id = excluded.asset_id, name = excluded.name, "
+                    "workload_kind = excluded.workload_kind, is_agent = excluded.is_agent, "
+                    "iac_matched = excluded.iac_matched, iac_source = excluded.iac_source, "
+                    "updated_at = excluded.updated_at"
+                )
                 chunk_size = 50
                 for start in range(0, len(inserts), chunk_size):
                     chunk = inserts[start : start + chunk_size]
                     placeholders = ", ".join(row_placeholder for _ in chunk)
                     flat_params = [val for tup in chunk for val in tup]
-                    conn.execute(self._sql(cols_sql + placeholders), flat_params)
+                    # Upsert: a concurrent scan may have inserted the same workload since our read.
+                    conn.execute(self._sql(cols_sql + placeholders + upsert_sql), flat_params)
             if updates:
                 conn.cursor().executemany(
                     self._sql(
@@ -876,7 +931,7 @@ class AIRegistryStore:
         retired_traffic = val_status == "RETIRED" and active_traffic
         now_iso = ref_now.isoformat()
 
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             conn.execute(
                 self._sql(
                     """

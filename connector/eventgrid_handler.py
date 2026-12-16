@@ -66,6 +66,9 @@ AI_RESOURCE_PROVIDER_MARKERS: tuple[str, ...] = (
     "microsoft.dbforpostgresql",
 )
 
+# Name used by callers written against the earlier module layout.
+_AI_SUBJECT_MARKERS = AI_RESOURCE_PROVIDER_MARKERS
+
 RescanCallback = Callable[[dict[str, Any]], Any]
 
 
@@ -260,7 +263,16 @@ class EventGridEventStore:
             conn.commit()
 
     def ingest_batch(self, events: list[dict[str, Any]]) -> dict[str, Any]:
-        """Persist already-normalized events (see `parse_payload`)."""
+        """Persist already-normalized events (see `parse_payload`).
+
+        A batch holding a subscription-validation event is answered with its
+        `validationResponse` and nothing is stored.
+        """
+        if not isinstance(events, list):
+            raise ValueError("Event Grid payload must be a JSON array of event objects.")
+        validation_code = find_validation_code([ev for ev in events if isinstance(ev, dict)])
+        if validation_code is not None:
+            return {"validationResponse": validation_code, "status": "validated"}
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
         stored: list[dict[str, Any]] = []

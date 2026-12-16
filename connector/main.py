@@ -8,25 +8,62 @@ holds the latest live scan only in memory, and serves the React UI.
 
 from __future__ import annotations
 
+import copy
+import hmac
+import inspect
 import os
 import sys
 import threading
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import time
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from aibom import build_cyclonedx_aibom
+from analyzer.benchmark_engine import build_posture_summary
+from analyzer.correlator import correlate_ai_inventory, correlate_aws_inventory, correlate_gcp_inventory
 from analyzer.drift_tracker import compare_posture_snapshots
+from analyzer.causal_graph import build_causal_graph, filter_graph
+from analyzer.observability import cloud_observability
+from pipeline_status import PipelineTracker, replay_snapshot
+from passport_export import passport_to_html, passport_to_markdown
+from workflow_remediation import build_remediation_workflow
+from workflow_store import WorkflowError, WorkflowStore, WorkflowTransitionRequest
 from analyzer.policy_engine import PolicyMode, evaluate_runtime_policies
 from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
+from collectors.app_log_miner import mine_application_logs
+from collectors.arm_discovery import apply_cost_metric_fallback, discover_control_plane
+from collectors.network_flow_miner import mine_network_flows
+from collectors.repo_scanner import scan_repository_ai_inventory
+from config import AWSConfig, ConnectorConfig, DEFAULT_DATA_DIR, GCPConfig, ROOT_DIR, is_aws_configured, is_gcp_configured
+import demo_replay
+from eventgrid_handler import EventGridEventStore, verify_webhook_secret
+from history_store import ScanHistoryStore
+from models import (
+    AssistedRemediationRequest,
+    IdentityVerification,
+    ModeSwitchRequest,
+    PostureDriftReport,
+    PostureSummary,
+)
+from normalizer import (
+    AIPassport,
+    CommonAssetRecord,
+    build_capabilities_report,
+    build_passports,
+    normalize_posture,
+)
+from registry import WORKLOAD_ENV_HINTS
+from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from fastapi.responses import FileResponse, Response
 from config import ConnectorConfig, ROOT_DIR
 from eventgrid_handler import (
     EventGridEventStore,
@@ -38,20 +75,11 @@ from eventgrid_handler import (
 )
 from gcp_auth_verifier import verify_gcp_readonly_access
 from gcp_config import GCPConnectorConfig
-from history_store import ScanHistoryStore
 from models import AssistedRemediationRequest, PostureDriftReport, PostureSummary
-from normalizer import (
-    AIPassport,
-    CommonAssetRecord,
-    build_capabilities_report,
-    build_passports,
-    normalize_posture,
-)
-from provider_contract import AzureProviderAdapter, GCPProviderAdapter
+from provider_contract import GCPProviderAdapter
 from redactor import install_access_log_redaction
-from registry import WORKLOAD_ENV_HINTS
-from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest
 
+# Query-string secrets (e.g. Event Grid `?code=`) must never reach the access log.
 install_access_log_redaction()
 
 
@@ -73,14 +101,28 @@ app.add_middleware(
 WORKLOAD_HINTS = WORKLOAD_ENV_HINTS
 
 _scan_lock = threading.Lock()
+_store_lock = threading.Lock()
 _live_posture: PostureSummary | None = None
+_live_inputs: dict[str, Any] | None = None  # unscored inputs of the last live scan (EventBridge incremental updates)
+_demo_posture: PostureSummary | None = None
 _last_arm_data: dict[str, Any] | None = None
+
+
 _last_platform: Literal["azure", "gcp"] | None = None
-_history_store = ScanHistoryStore()
-_registry_store = AIRegistryStore()
+_history_store: ScanHistoryStore | None = None
+_demo_history_store: ScanHistoryStore | None = None
+_registry_store: AIRegistryStore | None = None
+
+
 _context_cache_lock = threading.Lock()
+
+
 _context_cache_key: tuple[Any, ...] | None = None
+
+
 _context_cache_val: tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]] | None = None
+
+
 _registry_revision: int = 0
 
 
@@ -89,6 +131,9 @@ def _invalidate_normalized_cache() -> None:
     with _context_cache_lock:
         _context_cache_key = None
         _context_cache_val = None
+_demo_registry_store: AIRegistryStore | None = None
+_eventgrid_store: EventGridEventStore | None = None
+_demo_eventgrid_store: EventGridEventStore | None = None
 
 
 class PolicyEvalRequest(BaseModel):
@@ -96,63 +141,415 @@ class PolicyEvalRequest(BaseModel):
     client_policy: str | dict[str, Any] | None = None
 
 
-def get_history_store() -> ScanHistoryStore:
-    """Return app-scoped history store if injected (e.g., tests), else default store."""
-    return getattr(app.state, "history_store", None) or _history_store
+def get_history_store(demo: bool | None = None) -> ScanHistoryStore:
+    """Return app-scoped history store (isolated demo SQLite DB when in demo mode)."""
+    global _history_store, _demo_history_store
+    use_demo = demo_replay.is_demo_mode() if demo is None else demo
+    if use_demo:
+        override = getattr(app.state, "demo_history_store", None)
+        if override is not None:
+            return override
+        with _store_lock:
+            if _demo_history_store is None:
+                _demo_history_store = ScanHistoryStore(db_path=DEFAULT_DATA_DIR / "demo_scan_history.sqlite3")
+            return _demo_history_store
+
+    override = getattr(app.state, "history_store", None)
+    if override is not None:
+        return override
+    with _store_lock:
+        if _history_store is None:
+            _history_store = ScanHistoryStore()
+        return _history_store
 
 
-def get_registry_store() -> AIRegistryStore:
-    """Return app-scoped AI registry store if injected (e.g., tests), else default store."""
-    return getattr(app.state, "registry_store", None) or _registry_store
+def get_registry_store(demo: bool | None = None) -> AIRegistryStore:
+    """Return app-scoped AI registry store (isolated demo SQLite DB when in demo mode)."""
+    global _registry_store, _demo_registry_store
+    use_demo = demo_replay.is_demo_mode() if demo is None else demo
+    if use_demo:
+        override = getattr(app.state, "demo_registry_store", None)
+        if override is not None:
+            return override
+        with _store_lock:
+            if _demo_registry_store is None:
+                _demo_registry_store = AIRegistryStore(db_path=DEFAULT_DATA_DIR / "demo_ai_registry.sqlite3")
+            return _demo_registry_store
+
+    override = getattr(app.state, "registry_store", None)
+    if override is not None:
+        return override
+    with _store_lock:
+        if _registry_store is None:
+            _registry_store = AIRegistryStore()
+        return _registry_store
 
 
 def _active_platform() -> Literal["azure", "gcp"]:
     return "gcp" if os.getenv("AISPM_PLATFORM", "azure").strip().lower() == "gcp" else "azure"
 
 
-def _execute_live_scan_unlocked() -> PostureSummary:
-    """Run full 3-stage crawl using ONLY the configured read-only identity."""
+def get_eventgrid_store(demo: bool | None = None) -> EventGridEventStore:
+    """Return app-scoped Event Grid webhook store (PostgreSQL in SaaS, SQLite in demo/local)."""
+    global _eventgrid_store, _demo_eventgrid_store
+    use_demo = demo_replay.is_demo_mode() if demo is None else demo
+    if use_demo:
+        override = getattr(app.state, "demo_eventgrid_store", None)
+        if override is not None:
+            return override
+        with _store_lock:
+            if _demo_eventgrid_store is None:
+                _demo_eventgrid_store = EventGridEventStore(db_path=DEFAULT_DATA_DIR / "demo_eventgrid_events.sqlite3")
+            return _demo_eventgrid_store
+
+    override = getattr(app.state, "eventgrid_store", None)
+    if override is not None:
+        return override
+    with _store_lock:
+        if _eventgrid_store is None:
+            _eventgrid_store = EventGridEventStore()
+        return _eventgrid_store
+
+
+def _run_eventgrid_rescan(reason: dict[str, Any]) -> None:
+    """Full live rescan triggered by Event Grid; tests may inject `app.state.eventgrid_rescan_callback`."""
+    override = getattr(app.state, "eventgrid_rescan_callback", None)
+    if override is not None:
+        override(reason)
+        return
+    with _scan_lock:
+        _execute_live_scan_unlocked()
+
+
+_eventgrid_rescanner = RescanCoordinator(_run_eventgrid_rescan)
+
+
+@app.options("/api/events/eventgrid", include_in_schema=False)
+def eventgrid_cloudevents_handshake(
+    webhook_request_origin: str | None = Header(default=None),
+) -> Response:
+    """CloudEvents 1.0 webhook abuse-protection validation handshake."""
+    return Response(status_code=200, headers=cloudevents_options_response(webhook_request_origin))
+
+
+@app.post("/api/events/eventgrid")
+async def receive_eventgrid_events(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_eventgrid_secret: str | None = Header(default=None),
+    code: str | None = Query(default=None),
+    auto_scan: bool | None = Query(default=None),
+) -> dict:
+    """Receive Azure Event Grid (Event Grid or CloudEvents 1.0 schema) notifications."""
+    if not verify_webhook_secret(x_eventgrid_secret, code):
+        raise HTTPException(status_code=401, detail="Invalid Event Grid webhook secret")
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    rescan_enabled = auto_rescan_enabled() if auto_scan is None else auto_scan
+
+    def _schedule(reason: dict[str, Any]) -> bool:
+        if not rescan_enabled:
+            return False
+        if _eventgrid_rescanner.request(reason):
+            background_tasks.add_task(_eventgrid_rescanner.run, reason)
+        return True
+
+    try:
+        return handle_eventgrid_payload(payload, get_eventgrid_store(), schedule_rescan=_schedule)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+CloudTarget = Literal["azure", "gcp", "aws", "all"]
+
+
+def _load_gcp_collector():
+    from collectors import gcp as gcp_mod
+
+    return gcp_mod
+
+
+def _load_aws_collector():
+    from collectors import aws as aws_mod
+
+    return aws_mod
+
+
+def _resolve_cloud_target(cloud: CloudTarget | None) -> CloudTarget:
+    if cloud in ("azure", "gcp", "aws", "all"):
+        return cloud
+    return "all" if (is_gcp_configured() or is_aws_configured()) else "azure"
+
+
+def _expected_clouds(cloud: CloudTarget) -> set[str]:
+    """Clouds a scan of `cloud` produces (`all` = Azure + GCP, plus AWS only when AWS is configured)."""
+    if cloud == "all":
+        return {"azure", "gcp"} | ({"aws"} if is_aws_configured() else set())
+    return {cloud}
+
+
+def _gcp_identity_placeholder(gcp_cfg: GCPConfig, gcp_auth: dict[str, Any]) -> IdentityVerification:
+    return IdentityVerification(
+        cloud="gcp",
+        client_id=str(gcp_auth.get("reader_sa") or gcp_cfg.reader_sa or ""),
+        principal_object_id=str(gcp_auth.get("wif_audience") or gcp_cfg.wif_audience or ""),
+        subscription_id=",".join(gcp_cfg.project_ids),
+        assigned_roles=[{"role_name": str(r), "scope": ",".join(gcp_cfg.project_ids)} for r in (gcp_auth.get("assigned_roles") or [])],
+        actions=["*/read"],
+        data_actions=[],
+        is_least_privilege_reader=bool(gcp_auth.get("is_least_privilege_reader", False)),
+        control_vs_data_plane_note=str(gcp_auth.get("note") or ""),
+        credential_type=str(gcp_auth.get("credential_type") or gcp_cfg.auth_mode or "workload_identity_federation"),
+    )
+
+
+def _scan_aws() -> tuple[dict[str, Any], IdentityVerification, list]:
+    """Run the AWS collector and correlate it into `DiscoveredWorkload(cloud="aws")`."""
+    from collectors.aws.identity import build_identity_verification
+
+    aws_cfg = AWSConfig.from_env()
+    collector = _load_aws_collector()
+    discover = collector.discover_aws_organization if aws_cfg.org_enabled else collector.discover_aws
+    aws_data = discover(aws_cfg)
+    if aws_cfg.iac_paths:
+        from collectors.aws.iac_scanner import run_iac_cross_check
+
+        aws_data["iac"] = run_iac_cross_check(aws_data, aws_cfg.iac_paths)
+    from integrations.cnapp_siem import run_integrations
+
+    integ = run_integrations(aws_data)
+    if integ is not None:
+        aws_data["integrations"] = integ
+    return aws_data, build_identity_verification(aws_data.get("auth") or {}), correlate_aws_inventory(aws_data)
+
+
+_pipeline = PipelineTracker()
+
+
+def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSummary:
     global _live_posture, _last_arm_data, _last_platform
-    platform = _active_platform()
-    if platform == "gcp":
+    if cloud is None and not demo_replay.is_demo_mode() and _active_platform() == "gcp":
+        # Single-project GCP scan (AISPM_PLATFORM=gcp, collectors/gcp_discovery.py).
         cfg = GCPConnectorConfig.from_env()
         adapter = GCPProviderAdapter()
         identity = adapter.verify_identity(cfg)
         cp_data, app_logs, net_flows = adapter.collect(cfg)
         _last_arm_data = cp_data
-        _last_platform = "gcp"
         correlated = adapter.correlate(cp_data, app_logs, net_flows)
         summary = adapter.build_summary(cfg, identity, correlated, arm_data=cp_data)
-    else:
-        cfg = ConnectorConfig.from_env()
-        adapter = AzureProviderAdapter()
-        identity = adapter.verify_identity(cfg)
-        arm_data, app_logs, net_flows = adapter.collect(cfg)
-        _last_arm_data = arm_data
+        _live_posture = summary
+        _last_platform = "gcp"
+        get_history_store(demo=False).record_scan(summary)
+        _invalidate_normalized_cache()
+        return summary
+    try:
+        summary = _execute_live_scan_tracked(cloud)
+    except BaseException as exc:  # recorded for /api/pipeline, then re-raised unchanged
+        _pipeline.fail(exc)
+        raise
+    if not demo_replay.is_demo_mode():
         _last_platform = "azure"
-        correlated = adapter.correlate(arm_data, app_logs, net_flows)
-        summary = adapter.build_summary(cfg, identity, correlated, arm_data=arm_data)
-    _live_posture = summary
-    get_history_store().record_scan(summary)
     _invalidate_normalized_cache()
     return summary
 
 
-def execute_live_scan() -> PostureSummary:
-    """Always perform a fresh live scan and update in-memory posture."""
-    with _scan_lock:
-        return _execute_live_scan_unlocked()
+def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSummary:
+    """Run full crawl across Azure and/or GCP using Reader-only credentials."""
+    global _live_posture, _demo_posture, _last_arm_data, _live_inputs
+    if demo_replay.is_demo_mode():
+        summary = demo_replay.execute_demo_scan(get_history_store(demo=True))
+        _demo_posture = summary
+        _last_arm_data = None
+        return summary
+
+    target = _resolve_cloud_target(cloud)
+    run_azure = target in ("azure", "all")
+    run_gcp = target in ("gcp", "all")
+    run_aws = target == "aws" or (target == "all" and is_aws_configured())
+    _pipeline.begin([c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on])
+
+    cfg: ConnectorConfig | None = None
+    identity: IdentityVerification | None = None
+    arm_data: dict[str, Any] | None = None
+    app_logs: dict[str, Any] | None = None
+    net_flows: dict[str, Any] | None = None
+    correlated = []
+
+    collector_telemetry: list[dict[str, Any]] = []
+    if run_azure:
+        with _pipeline.stage("azure", "collect"):
+            cfg = ConnectorConfig.from_env()
+            identity = verify_reader_only_access(cfg)
+            arm_data = discover_control_plane(cfg)
+            _last_arm_data = arm_data
+            collector_telemetry.extend(arm_data.get("collector_telemetry") or [])
+            ws_ids = [w["customer_id"] for w in arm_data.get("workspaces", []) if w.get("customer_id")]
+            aoai_hosts = [
+                acct.get("endpoint", "").replace("https://", "").rstrip("/")
+                for acct in arm_data.get("ai_accounts", [])
+            ]
+            if "telemetry_out" in inspect.signature(mine_application_logs).parameters:
+                app_logs = mine_application_logs(cfg, ws_ids, telemetry_out=collector_telemetry)
+            else:
+                app_logs = mine_application_logs(cfg, ws_ids)
+            apply_cost_metric_fallback(arm_data, app_logs)
+            if "telemetry_out" in inspect.signature(mine_network_flows).parameters:
+                net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts, telemetry_out=collector_telemetry)
+            else:
+                net_flows = mine_network_flows(cfg, ws_ids, aoai_hosts)
+        with _pipeline.stage("azure", "correlate"):
+            correlated.extend(correlate_ai_inventory(arm_data, app_logs, net_flows))
+    else:
+        _last_arm_data = None
+
+    gcp_data: dict[str, Any] | None = None
+    gcp_identity: dict[str, Any] | None = None
+    if run_gcp:
+        with _pipeline.stage("gcp", "collect"):
+            gcp_cfg = GCPConfig.from_env()
+            gcp_mod = _load_gcp_collector()
+            gcp_data = gcp_mod.discover_gcp(gcp_cfg)
+            gcp_identity = dict(gcp_data.get("auth") or {})
+        with _pipeline.stage("gcp", "correlate"):
+            correlated.extend(correlate_gcp_inventory(gcp_data))
+        if cfg is None:
+            cfg = ConnectorConfig(
+                tenant_id=gcp_cfg.tenant_id,
+                client_id=gcp_cfg.client_id,
+                client_secret="",
+                subscription_id=",".join(gcp_cfg.project_ids),
+                resource_group=gcp_cfg.project_ids[0],
+                location=(gcp_cfg.regions[0] if gcp_cfg.regions else "global"),
+            )
+        if identity is None:
+            identity = _gcp_identity_placeholder(gcp_cfg, gcp_identity)
+
+    aws_data: dict[str, Any] | None = None
+    aws_identity: dict[str, Any] | None = None
+    if run_aws:
+        with _pipeline.stage("aws", "collect"):
+            aws_data, aws_id_model, aws_workloads = _scan_aws()
+        aws_identity = dict(aws_data.get("auth") or {})
+        with _pipeline.stage("aws", "correlate"):
+            correlated.extend(aws_workloads)
+        if cfg is None:
+            regions = aws_data.get("regions") or ["us-east-1"]
+            cfg = ConnectorConfig(
+                tenant_id="", client_id="", client_secret="",
+                subscription_id=str(aws_data.get("account_id") or ""),
+                resource_group=str(aws_data.get("account_id") or "aws-account"),
+                location=",".join(regions),
+            )
+        if identity is None:
+            identity = aws_id_model
+
+    assert cfg is not None and identity is not None
+    repo_t0 = time.perf_counter()
+    repo_scan_data = scan_repository_ai_inventory()
+    collector_telemetry.append(
+        {
+            "stage": "repo_scan",
+            "collector": "repo_scanner",
+            "api_or_table": "local+github+ado",
+            "api_version": "v1",
+            "status": "ok" if repo_scan_data.get("status") == "scanned" else "empty",
+            "duration_ms": round(max(0.0, (time.perf_counter() - repo_t0) * 1000.0), 2),
+            "row_count": (
+                len(repo_scan_data.get("ai_sdks_detected") or [])
+                + len(repo_scan_data.get("github_repos_scanned") or [])
+                + len(repo_scan_data.get("ado_repos_scanned") or [])
+            ),
+            "note": (
+                f"bicep={repo_scan_data.get('bicep_files_count', 0)}, "
+                f"tf={repo_scan_data.get('terraform_files_count', 0)}, "
+                f"gh={len(repo_scan_data.get('github_repos_scanned') or [])}, "
+                f"ado={len(repo_scan_data.get('ado_repos_scanned') or [])}"
+            ),
+        }
+    )
+    recent_eg_events = get_eventgrid_store(demo=False).list_recent(limit=50)
+    _live_inputs = {
+        "cfg": cfg, "identity": identity, "base_workloads": copy.deepcopy([w for w in correlated if w.cloud not in ("aws", "gcp")]),
+        "arm_data": arm_data, "app_logs": app_logs, "net_flows": net_flows, "gcp_data": copy.deepcopy(gcp_data), "gcp_identity": gcp_identity,
+        "aws_data": copy.deepcopy(aws_data), "aws_identity": aws_identity,
+    } if (aws_data is not None or gcp_data is not None) else None
+    _clouds_run = [c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on]
+    with _pipeline.stage(_clouds_run[0], "benchmark"):
+        summary = build_posture_summary(
+            cfg,
+            identity,
+            correlated,
+            arm_data=arm_data,
+            app_logs=app_logs,
+            net_flows=net_flows,
+            gcp_data=gcp_data,
+            gcp_identity=gcp_identity,
+            telemetry_out=collector_telemetry,
+            repo_scan=repo_scan_data,
+            eventgrid_events=recent_eg_events,
+            aws_data=aws_data,
+            aws_identity=aws_identity,
+        )
+    for _c in _clouds_run[1:]:
+        _pipeline.skip(_c, "benchmark", f"scored together with {_clouds_run[0]} in one pass")
+    _live_posture = summary
+    with _pipeline.stage(_clouds_run[0], "persist"):
+        get_history_store(demo=False).record_scan(summary)
+    for _c in _clouds_run[1:]:
+        _pipeline.skip(_c, "persist", f"stored together with {_clouds_run[0]}")
+    _pipeline.finish(summary)
+    return summary
 
 
-def load_or_scan() -> PostureSummary:
-    """Return in-memory live posture if present for active platform, else execute a live scan."""
-    active_plat = _active_platform()
-    if _live_posture is not None and (_last_platform is None or _last_platform == active_plat):
-        return _live_posture
+def execute_live_scan(cloud: CloudTarget | None = None) -> PostureSummary:
+    """Always perform a fresh scan (live Azure/GCP or Demo Replay) and update posture."""
     with _scan_lock:
-        if _live_posture is not None and (_last_platform is None or _last_platform == active_plat):
+        return _execute_live_scan_unlocked(cloud=cloud)
+
+
+def load_or_scan(cloud: CloudTarget | None = None) -> PostureSummary:
+    """Return in-memory posture for active mode, else seed demo or run live scan."""
+    global _live_posture, _demo_posture
+    if demo_replay.is_demo_mode():
+        if _demo_posture is not None:
+            return _demo_posture
+        with _scan_lock:
+            if _demo_posture is not None:
+                return _demo_posture
+            _demo_posture = demo_replay.ensure_demo_history_seeded(get_history_store(demo=True))
+            return _demo_posture
+
+    if cloud is None and _active_platform() == "gcp":
+        if _live_posture is not None and _last_platform == "gcp":
             return _live_posture
-        return _execute_live_scan_unlocked()
+        with _scan_lock:
+            if _live_posture is not None and _last_platform == "gcp":
+                return _live_posture
+            return _execute_live_scan_unlocked()
+
+    # A posture from the single-project GCP scan never answers a multi-cloud/Azure request.
+    cached = _live_posture if _last_platform != "gcp" else None
+    if cached is not None and (
+        cloud is None
+        or (cloud == "all" and set(cached.clouds_scanned) == _expected_clouds("all"))
+        or (cloud in ("azure", "gcp", "aws") and cached.clouds_scanned == [cloud])
+    ):
+        return cached
+    with _scan_lock:
+        cached = _live_posture if _last_platform != "gcp" else None
+        if cached is not None and cloud is None:
+            return cached
+        if cloud is None:
+            store = get_history_store(demo=False)
+            if store.backend == "postgresql":
+                latest = store.get_latest_two()
+                if latest:
+                    _live_posture = latest[0][1]
+                    return _live_posture
+        return _execute_live_scan_unlocked(cloud=cloud)
 
 
 def _import_run_testcases():
@@ -166,30 +563,98 @@ def _import_run_testcases():
 
 @app.get("/api/health")
 def health() -> dict:
-    platform = _active_platform()
-    payload: dict[str, Any] = {"status": "ok", "scanned": _live_posture is not None}
-    if platform == "gcp":
+    active_posture = _demo_posture if demo_replay.is_demo_mode() else _live_posture
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "scanned": active_posture is not None,
+        "storage_backend": get_history_store().backend,
+    }
+    if _active_platform() == "gcp":
         payload["platform"] = "gcp"
     return payload
 
 
+@app.get("/api/mode")
+def get_runtime_mode() -> dict:
+    return {
+        "mode": "demo" if demo_replay.is_demo_mode() else "live",
+        "demo_available": demo_replay.demo_assets_available(),
+        "source": demo_replay.DEMO_SOURCE_LABEL,
+    }
+
+
+@app.post("/api/mode")
+def set_runtime_mode(req: ModeSwitchRequest) -> dict:
+    demo_replay.set_demo_mode(req.mode == "demo")
+    if req.mode == "demo":
+        load_or_scan()
+    return {
+        "mode": req.mode,
+        "demo_available": demo_replay.demo_assets_available(),
+        "source": demo_replay.DEMO_SOURCE_LABEL,
+    }
+
+
+def _verify_aws_identity() -> dict[str, Any]:
+    try:
+        aws_cfg = AWSConfig.from_env()
+    except ValueError as exc:  # e.g. AssumeRole configured without ExternalId
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _load_aws_collector().verify_aws_reader_access(aws_cfg)
+
+
 @app.get("/api/identity")
-def get_identity() -> dict:
-    if _active_platform() == "gcp":
-        cfg = GCPConnectorConfig.from_env()
-        return verify_gcp_readonly_access(cfg).model_dump()
+def get_identity(cloud: CloudTarget = "azure") -> dict:
+    if demo_replay.is_demo_mode():
+        if cloud == "azure":
+            return demo_replay.get_demo_identity().model_dump()
+        if cloud == "gcp":
+            return {"cloud": "gcp", "auth_mode": "demo", "is_least_privilege_reader": True}
+        if cloud == "aws":
+            return demo_replay.get_demo_aws_identity()
+        return {
+            "azure": demo_replay.get_demo_identity().model_dump(),
+            "gcp": {"cloud": "gcp", "auth_mode": "demo", "is_least_privilege_reader": True},
+            "aws": demo_replay.get_demo_aws_identity(),
+        }
+
+    if cloud == "azure" and _active_platform() == "gcp":
+        # Single-project GCP platform: the default identity is the GCP reader.
+        return verify_gcp_readonly_access(GCPConnectorConfig.from_env()).model_dump()
+
+    if cloud == "azure":
+        cfg = ConnectorConfig.from_env()
+        return verify_reader_only_access(cfg).model_dump()
+
+    if cloud == "aws":
+        return _verify_aws_identity()
+
+    gcp_cfg = GCPConfig.from_env()
+    gcp_mod = _load_gcp_collector()
+    gcp_res = gcp_mod.verify_gcp_reader_access(gcp_cfg)
+    if cloud == "gcp":
+        return gcp_res
+
     cfg = ConnectorConfig.from_env()
-    return verify_reader_only_access(cfg).model_dump()
+    az_res = verify_reader_only_access(cfg).model_dump()
+    out = {"azure": az_res, "gcp": gcp_res}
+    if is_aws_configured():
+        out["aws"] = _verify_aws_identity()
+    return out
 
 
 @app.post("/api/scan")
-def run_scan() -> dict:
-    return execute_live_scan().model_dump()
+def run_scan(cloud: CloudTarget | None = None) -> dict:
+    return execute_live_scan(cloud=cloud).model_dump()
 
 
 @app.get("/api/posture")
-def get_posture() -> dict:
-    return load_or_scan().model_dump()
+def get_posture(cloud: CloudTarget | None = None) -> dict:
+    if demo_replay.is_demo_mode() and cloud == "aws":
+        if not demo_replay.aws_demo_available():
+            raise HTTPException(status_code=404, detail="AWS demo replay data is not bundled.")
+        return demo_replay.get_demo_aws_posture(refresh_timestamp=True).model_dump()
+    return load_or_scan(cloud=cloud).model_dump()
 
 
 @app.get("/api/workloads")
@@ -319,6 +784,8 @@ def _build_normalized_context(
     hist_store = get_history_store()
     reg_store = get_registry_store()
     active_plat = _active_platform()
+    demo = demo_replay.is_demo_mode()
+    arm_data = None if demo else _last_arm_data
     explicit_plat = "gcp" if active_plat == "gcp" else None
     cache_key = (
         id(summary),
@@ -328,8 +795,9 @@ def _build_normalized_context(
         hist_store.count_scans(),
         id(reg_store),
         _registry_revision,
-        id(_last_arm_data),
+        id(arm_data),
         active_plat,
+        demo,
     )
     with _context_cache_lock:
         if _context_cache_key == cache_key and _context_cache_val is not None:
@@ -341,7 +809,7 @@ def _build_normalized_context(
         summary,
         drift=drift,
         registry_records=registry_records,
-        arm_data=_last_arm_data,
+        arm_data=arm_data,
         platform=explicit_plat,
     )
     passports = build_passports(summary, assets, registry_records=registry_records)
@@ -420,7 +888,10 @@ def list_ai_passports() -> list[dict]:
 
 
 @app.get("/api/passports/{workload_id}")
-def get_ai_passport(workload_id: str) -> dict:
+def get_ai_passport(workload_id: str, format: str = "json"):
+    """One passport. `format=json` (default) | `md` | `html` (self-contained, printable; use Print -> Save as PDF)."""
+    if format not in ("json", "md", "html"):
+        raise HTTPException(status_code=400, detail="format must be json, md or html")
     summary = load_or_scan()
     _, _, _, passports = _build_normalized_context(summary)
     for passport in passports:
@@ -429,15 +900,50 @@ def get_ai_passport(workload_id: str) -> dict:
             or passport.asset_id == workload_id
             or passport.passport_id == workload_id
         ):
+            if format == "md":
+                return PlainTextResponse(passport_to_markdown(passport), media_type="text/markdown; charset=utf-8")
+            if format == "html":
+                return HTMLResponse(passport_to_html(passport))
             return passport.model_dump()
     raise HTTPException(status_code=404, detail=f"Passport {workload_id} not found")
 
 
 @app.get("/api/aibom")
-def get_cyclonedx_aibom() -> dict:
+def get_cyclonedx_aibom(cloud: str | None = None) -> dict:
     summary = load_or_scan()
     _, _, assets, passports = _build_normalized_context(summary)
-    return build_cyclonedx_aibom(summary, assets, passports)
+    return build_cyclonedx_aibom(summary, assets, passports, cloud=cloud)
+
+
+@app.get("/api/pipeline")
+def get_scan_pipeline() -> dict:
+    """Stages of the most recent scan per cloud (collect, correlate, benchmark, persist): ok | partial | failed | skipped, with timings."""
+    snap = None if demo_replay.is_demo_mode() else _pipeline.snapshot()
+    return snap if snap is not None else replay_snapshot(load_or_scan())
+
+
+@app.get("/api/causal-graph")
+def get_causal_graph(cloud: str | None = None, workload: str | None = None, depth: int = Query(3, ge=1, le=6)) -> dict:
+    """Cross-cloud causal graph: every edge carries evidence, confidence and an `uncertain` flag. `blast_radius` keeps the legacy shape."""
+    summary = load_or_scan()
+    _, _, assets, _ = _build_normalized_context(summary)
+    graph = filter_graph(build_causal_graph(summary, assets), cloud=cloud, workload=workload, depth=depth)
+    body = graph.model_dump()
+    body["blast_radius"] = {
+        "nodes": [n.model_dump() for n in summary.graph_nodes if not cloud or any(x.id == n.id for x in graph.nodes)],
+        "edges": [e.model_dump() for e in summary.graph_edges if not cloud or (e.source in {x.id for x in graph.nodes} and e.target in {x.id for x in graph.nodes})],
+    }
+    return body
+
+
+@app.get("/api/observability")
+def get_cross_cloud_observability(cloud: str | None = None) -> dict:
+    """Per-cloud and per-workload observability coverage (on / off / silent / unknown / not_applicable). Missing data is never 'on'."""
+    summary = load_or_scan()
+    _, _, assets, _ = _build_normalized_context(summary)
+    if cloud:
+        assets = [a for a in assets if a.cloud == cloud.lower()]
+    return cloud_observability(assets, summary)
 
 
 @app.get("/api/registry")
@@ -455,16 +961,402 @@ def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) ->
         record = get_registry_store().apply_triage(workload_id, req, summary)
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    get_workflow_store().record_triage(summary, workload_id, req.action, req.actor, req.notes)
     _registry_revision += 1
     _invalidate_normalized_cache()
     return record.model_dump()
 
 
+def get_workflow_store() -> WorkflowStore:
+    """Workflow event log lives in the same database as the (demo or live) registry it belongs to."""
+    reg = get_registry_store()
+    store = getattr(reg, "_workflow_store", None)
+    if store is None:
+        store = WorkflowStore(reg)
+        reg._workflow_store = store  # type: ignore[attr-defined]
+    return store
+
+
+@app.get("/api/workflow/summary")
+def workflow_summary(cloud: str | None = None) -> dict:
+    """Governance lifecycle board: workloads per state (all clouds), allowed transitions and SLA breaches."""
+    return get_workflow_store().board(load_or_scan(), cloud)
+
+
+@app.get("/api/workflow/{workload_id}")
+def workflow_detail(workload_id: str) -> dict:
+    try:
+        return get_workflow_store().describe(load_or_scan(), workload_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/workflow/{workload_id}/remediation")
+def workflow_remediation(workload_id: str) -> dict:
+    """advice -> plan -> dry-run -> confirm -> verify for one workload. Advisory; reports whether execution is enabled, never executes."""
+    try:
+        return build_remediation_workflow(load_or_scan(), workload_id, demo=demo_replay.is_demo_mode())
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/workflow/{workload_id}/transition")
+def workflow_transition(workload_id: str, req: WorkflowTransitionRequest) -> dict:
+    try:
+        return get_workflow_store().transition(load_or_scan(), workload_id, req)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except WorkflowError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.get("/api/capabilities")
 def get_connector_capabilities() -> dict:
     summary = load_or_scan()
+    arm_data = None if demo_replay.is_demo_mode() else _last_arm_data
     explicit_plat = "gcp" if _active_platform() == "gcp" else None
-    return build_capabilities_report(summary, arm_data=_last_arm_data, platform=explicit_plat).model_dump()
+    return build_capabilities_report(
+        summary,
+        arm_data=arm_data,
+        storage_backend=get_history_store().backend,
+        platform=explicit_plat,
+    ).model_dump()
+
+
+@app.get("/api/azure-surface")
+def get_azure_surface_posture() -> dict:
+    """Return expanded Azure 2.2 control-plane, compliance, activity, tag, and network posture."""
+    summary = load_or_scan()
+    return {
+        "scanned_at": summary.scanned_at,
+        "subscription_id": summary.subscription_id,
+        "foundry_posture": summary.foundry_posture.model_dump(),
+        "aml_posture": summary.aml_posture.model_dump(),
+        "cognitive_services_posture": summary.cognitive_services_posture.model_dump(),
+        "policy_compliance": summary.policy_compliance.model_dump(),
+        "activity_feed": summary.activity_feed,
+        "activity_feed_source": summary.activity_feed_source,
+        "tag_governance": summary.tag_governance.model_dump(),
+        "runtime_network_posture": summary.runtime_network_posture.model_dump(),
+        "apim_and_acr_posture": summary.apim_and_acr_posture.model_dump(),
+        "data_and_secrets_posture": summary.data_and_secrets_posture.model_dump(),
+        "security_ops_posture": summary.security_ops_posture.model_dump(),
+        "cost_by_asset": summary.cost_by_asset,
+        "total_actual_cost_30d": summary.total_actual_cost_30d,
+        "collector_errors": summary.collector_errors,
+        "collector_telemetry": summary.collector_telemetry,
+    }
+
+
+@app.post("/api/webhooks/azure-eventgrid")
+async def receive_azure_eventgrid_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_eventgrid_secret: str | None = Header(default=None),
+    code: str | None = Query(default=None),
+    auto_scan: bool = Query(default=False),
+) -> dict:
+    """Receive Azure Event Grid handshake and real-time AI/AML resource/job notifications."""
+    if not verify_webhook_secret(x_eventgrid_secret, code):
+        raise HTTPException(status_code=401, detail="Invalid Event Grid webhook secret")
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+
+    events = payload if isinstance(payload, list) else [payload]
+    try:
+        result = get_eventgrid_store().ingest_batch(events)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if auto_scan and result.get("triggers_rescan") and not demo_replay.is_demo_mode():
+        background_tasks.add_task(execute_live_scan, "azure")
+        result["rescan_scheduled"] = True
+    return result
+
+
+@app.get("/api/events/eventgrid")
+@app.get("/api/webhooks/events")
+def list_eventgrid_events(limit: int = 50) -> dict:
+    store = get_eventgrid_store()
+    return {
+        "storage_backend": store.backend,
+        "total_count": store.count_events(),
+        "events": store.list_recent(limit=limit),
+    }
+
+
+@app.get("/api/repo-scan")
+def get_repo_ai_scan() -> dict:
+    """Scan local repository (and optional GitHub repos) for Terraform/Bicep IaC and AI SDKs."""
+    return scan_repository_ai_inventory()
+
+
+@app.get("/api/gcp-surface")
+def get_gcp_surface_posture() -> dict:
+    """Return GCP AI-SPM surface posture, WIF auth status, network, audit feed, and org policies."""
+    summary = load_or_scan()
+    return {
+        "scanned_at": summary.scanned_at,
+        "clouds_scanned": summary.clouds_scanned,
+        "gcp_identity": summary.gcp_identity,
+        "gcp_posture": summary.gcp_posture.model_dump(),
+    }
+
+
+def _rebuild_aws_posture_from_inputs() -> PostureSummary:
+    """Recompute the live posture after the AWS or GCP inventory changed (EventBridge / Pub/Sub event)."""
+    global _live_posture
+    inp = _live_inputs
+    assert inp is not None
+    from collectors.aws import reclassify_inventory
+
+    aws_data = reclassify_inventory(inp["aws_data"]) if inp.get("aws_data") is not None else None
+    gcp_data = inp.get("gcp_data")
+    workloads = [
+        *copy.deepcopy(inp["base_workloads"]),
+        *(correlate_gcp_inventory(gcp_data) if gcp_data is not None else []),
+        *(correlate_aws_inventory(aws_data) if aws_data is not None else []),
+    ]
+    summary = build_posture_summary(
+        inp["cfg"], inp["identity"], workloads, arm_data=inp["arm_data"], app_logs=inp["app_logs"], net_flows=inp["net_flows"],
+        gcp_data=gcp_data, gcp_identity=inp["gcp_identity"], aws_data=aws_data, aws_identity=inp["aws_identity"],
+    )
+    _live_posture = summary
+    return summary
+
+
+def _control_auth(token: str | None, env_name: str = "AWS_CONTROL_TOKEN") -> None:
+    """Fail-closed token check for control endpoints (separate from the event token)."""
+    expected = os.getenv(env_name, "")
+    if not expected:
+        raise HTTPException(status_code=503, detail=f"Control endpoints are disabled (set {env_name}).")
+    if not token or not hmac.compare_digest(token, expected):
+        raise HTTPException(status_code=401, detail="Invalid control token.")
+
+
+@app.get("/api/aws/controls/plan")
+def aws_control_plan() -> dict:
+    """Advisory control plan (SCPs, guardrails, least-privilege, network). Read-only: generates documents, executes nothing."""
+    from controls.aws import build_control_plan
+
+    return build_control_plan(load_or_scan())
+
+
+class QuarantineRequest(BaseModel):
+    kind: str
+    name: str
+    region: str
+    account_id: str
+    role_name: str = ""
+    isolation_sg_id: str = ""
+    allow_destructive: bool = False
+    dry_run: bool = True
+    confirm_token: str = ""
+
+
+@app.post("/api/aws/controls/quarantine")
+def aws_quarantine(req: QuarantineRequest, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """Opt-in quarantine. Dry run by default; a real run needs AWS_CONTROL_ENABLED, a write role, and the dry-run fingerprint as confirm_token."""
+    from controls.aws import ControlRefused, execute_quarantine, plan_quarantine
+
+    _control_auth(x_aispm_token)
+    if demo_replay.is_demo_mode():
+        raise HTTPException(status_code=409, detail="Control execution is unavailable in demo mode.")
+    try:
+        plan = plan_quarantine(kind=req.kind, name=req.name, region=req.region, account_id=req.account_id, role_name=req.role_name,
+                               allow_destructive=req.allow_destructive, isolation_sg_id=req.isolation_sg_id)
+        return execute_quarantine(AWSConfig.from_env(), plan, confirm_token=req.confirm_token, dry_run=req.dry_run, allow_destructive=req.allow_destructive)
+    except ControlRefused as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/gcp/controls/plan")
+def gcp_control_plan() -> dict:
+    """Advisory GCP control plan (Org Policy, VPC-SC, Model Armor, egress blocks, identities). Read-only: executes nothing."""
+    from controls.gcp import build_control_plan
+
+    return build_control_plan(load_or_scan())
+
+
+class GcpQuarantineRequest(BaseModel):
+    kind: str
+    project: str
+    name: str
+    location: str = ""
+    deployed_model_id: str = ""
+    allow_destructive: bool = False
+    dry_run: bool = True
+    confirm_token: str = ""
+
+
+@app.post("/api/gcp/controls/quarantine")
+def gcp_quarantine(req: GcpQuarantineRequest, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """Opt-in quarantine. Dry run by default; a real run needs GCP_CONTROL_ENABLED, a write SA, and the dry-run fingerprint as confirm_token."""
+    from controls.gcp import ControlRefused, execute_quarantine, plan_quarantine
+
+    _control_auth(x_aispm_token, "GCP_CONTROL_TOKEN")
+    if demo_replay.is_demo_mode():
+        raise HTTPException(status_code=409, detail="Control execution is unavailable in demo mode.")
+    try:
+        plan = plan_quarantine(kind=req.kind, project=req.project, name=req.name, location=req.location, allow_destructive=req.allow_destructive, deployed_model_id=req.deployed_model_id)
+        return execute_quarantine(GCPConfig.from_env(), plan, confirm_token=req.confirm_token, dry_run=req.dry_run, allow_destructive=req.allow_destructive)
+    except ControlRefused as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/integrations/alert")
+async def ingest_integration_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """CNAPP / SIEM alert webhook. Fail-closed (AWS_ALERT_TOKEN). Records the alert; quarantine only per AWS_ALERT_QUARANTINE_MODE."""
+    from integrations.alerts import handle_alert
+
+    expected = os.getenv("AWS_ALERT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Alert webhook is disabled (set AWS_ALERT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid alert token.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Alert must be a JSON object.")
+    inputs = _live_inputs
+    try:
+        return handle_alert(payload, (inputs or {}).get("aws_data"), cfg=AWSConfig.from_env())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/integrations/alerts")
+def list_integration_alerts() -> dict:
+    from integrations.alerts import gcp_mode, mode, recent_alerts, recent_gcp_alerts
+
+    return {"quarantine_mode": mode(), "alerts": recent_alerts(), "gcp_quarantine_mode": gcp_mode(), "gcp_alerts": recent_gcp_alerts()}
+
+
+@app.post("/api/gcp/alerts")
+async def ingest_gcp_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """CNAPP / SCC / SIEM alert webhook for GCP. Fail-closed (GCP_ALERT_TOKEN). Defaults to dry_run."""
+    from integrations.alerts import handle_gcp_alert
+
+    expected = os.getenv("GCP_ALERT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="GCP alert webhook is disabled (set GCP_ALERT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid alert token.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Alert must be a JSON object.")
+    inputs = _live_inputs
+    try:
+        return handle_gcp_alert(payload, (inputs or {}).get("gcp_data"), cfg=(inputs or {}).get("cfg"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/aws/events")
+async def ingest_aws_event(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """EventBridge API-destination target. Fails closed: disabled unless AWS_EVENT_TOKEN is set; token must match.
+
+    Events update the last AWS scan's inventory in place (marked provisional). `AWS_EVENT_VERIFY=1` additionally
+    checks each event against CloudTrail and reports `verified`; `AWS_EVENT_REQUIRE_VERIFY=1` drops unverified events.
+    """
+    from integrations.aws_events import apply_aws_event, verify_with_cloudtrail
+
+    expected = os.getenv("AWS_EVENT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="AWS event ingestion is disabled (set AWS_EVENT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid event token.")
+    if demo_replay.is_demo_mode():
+        raise HTTPException(status_code=409, detail="Event ingestion is unavailable in demo mode.")
+    payload = await request.json()
+    events = payload if isinstance(payload, list) else [payload]
+    with _scan_lock:
+        if _live_inputs is None or _live_inputs.get("aws_data") is None:
+            raise HTTPException(status_code=409, detail="No AWS scan is loaded; run a scan first (POST /api/scan?cloud=aws).")
+        verify = os.getenv("AWS_EVENT_VERIFY", "") in {"1", "true", "yes"}
+        require = os.getenv("AWS_EVENT_REQUIRE_VERIFY", "") in {"1", "true", "yes"}
+        sm = None
+        if verify or require:
+            from collectors.aws.auth import AWSSessionManager
+
+            try:
+                sm = AWSSessionManager(AWSConfig.from_env())
+            except Exception:  # noqa: BLE001
+                sm = None
+        results = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                results.append({"applied": False, "reason": "invalid_event"})
+                continue
+            verified = None
+            if sm is not None:
+                eid = str(ev.get("id") or (ev.get("detail") or {}).get("eventID") or "")
+                verified = verify_with_cloudtrail(sm, eid, str(ev.get("region") or sm.default_region))
+            if require and verified is not True:
+                results.append({"applied": False, "reason": "unverified_event", "verified": verified})
+                continue
+            res = apply_aws_event(_live_inputs["aws_data"], ev)
+            res["verified"] = verified
+            results.append(res)
+        if any(r.get("applied") for r in results):
+            summary = _rebuild_aws_posture_from_inputs()
+            return {"results": results, "total_workloads": summary.total_workloads, "scanned_at": summary.scanned_at}
+    return {"results": results}
+
+
+@app.post("/api/gcp/events")
+async def ingest_gcp_event(request: Request, x_aispm_token: str | None = Header(default=None), token: str | None = None) -> dict:
+    """Pub/Sub PUSH target for Cloud Asset Inventory feeds and Cloud Audit Log sinks. Fails closed.
+
+    Auth, in order: (1) Google-signed OIDC JWT (`Authorization: Bearer`) verified against `GCP_EVENT_AUDIENCE` and, when set,
+    the push service account `GCP_EVENT_SA_EMAIL`; (2) shared secret `GCP_EVENT_TOKEN` via `X-AISPM-Token` or `?token=`
+    (Pub/Sub cannot set custom headers, so the query form exists for it; prefer JWT). 503 when neither is configured.
+    Returns 2xx for handled/duplicate/unsupported messages so Pub/Sub does not redeliver them forever.
+    """
+    from integrations.gcp_events import apply_gcp_event, verify_push_jwt
+
+    audience = os.getenv("GCP_EVENT_AUDIENCE", "")
+    shared = os.getenv("GCP_EVENT_TOKEN", "")
+    if not audience and not shared:
+        raise HTTPException(status_code=503, detail="GCP event ingestion is disabled (set GCP_EVENT_AUDIENCE or GCP_EVENT_TOKEN).")
+    auth = request.headers.get("authorization")
+    if auth and audience:
+        if not verify_push_jwt(auth, audience=audience, expected_email=os.getenv("GCP_EVENT_SA_EMAIL", "")):
+            raise HTTPException(status_code=401, detail="Invalid Pub/Sub push token.")
+    else:
+        supplied = x_aispm_token or token or ""
+        if not shared or not supplied or not hmac.compare_digest(supplied, shared):
+            raise HTTPException(status_code=401, detail="Invalid event token.")
+    if demo_replay.is_demo_mode():
+        raise HTTPException(status_code=409, detail="Event ingestion is unavailable in demo mode.")
+    body = await request.json()
+    with _scan_lock:
+        if _live_inputs is None or _live_inputs.get("gcp_data") is None:
+            raise HTTPException(status_code=409, detail="No GCP scan is loaded; run a scan first (POST /api/scan?cloud=gcp).")
+        res = apply_gcp_event(_live_inputs["gcp_data"], body)
+        if res.get("applied"):
+            summary = _rebuild_aws_posture_from_inputs()
+            return {"result": res, "total_workloads": summary.total_workloads, "scanned_at": summary.scanned_at}
+    return {"result": res}
+
+
+@app.get("/api/aws-surface")
+def get_aws_surface_posture() -> dict:
+    """Return AWS AI-SPM surface posture: Bedrock, SageMaker, compute, runtime network and identity."""
+    summary = load_or_scan()
+    if demo_replay.is_demo_mode() and not summary.aws_posture.enabled and demo_replay.aws_demo_available():
+        summary = demo_replay.get_demo_aws_posture()
+    return {
+        "scanned_at": summary.scanned_at,
+        "clouds_scanned": summary.clouds_scanned,
+        "aws_identity": summary.aws_identity,
+        "aws_posture": summary.aws_posture.model_dump(),
+    }
 
 
 @app.get("/api/policies/evaluate")
@@ -477,86 +1369,10 @@ def evaluate_policies_post(req: PolicyEvalRequest) -> dict:
     return _evaluate_policies_for_posture(mode=req.mode, client_policy=req.client_policy)
 
 
-_eventgrid_store: EventGridEventStore | None = None
-_eventgrid_store_lock = threading.Lock()
-
-
-def get_eventgrid_store() -> EventGridEventStore:
-    """Return app-scoped Event Grid store if injected (e.g., tests), else a lazily created default."""
-    global _eventgrid_store
-    override = getattr(app.state, "eventgrid_store", None)
-    if override is not None:
-        return override
-    with _eventgrid_store_lock:
-        if _eventgrid_store is None:
-            _eventgrid_store = EventGridEventStore()
-        return _eventgrid_store
-
-
-def _run_eventgrid_rescan(reason: dict[str, Any]) -> None:
-    """Full live rescan triggered by Event Grid; tests may inject `app.state.eventgrid_rescan_callback`."""
-    override = getattr(app.state, "eventgrid_rescan_callback", None)
-    if override is not None:
-        override(reason)
-        return
-    with _scan_lock:
-        _execute_live_scan_unlocked()
-
-
-_eventgrid_rescanner = RescanCoordinator(_run_eventgrid_rescan)
-
-
-@app.options("/api/events/eventgrid", include_in_schema=False)
-def eventgrid_cloudevents_handshake(
-    webhook_request_origin: str | None = Header(default=None),
-) -> Response:
-    """CloudEvents 1.0 webhook abuse-protection validation handshake."""
-    return Response(status_code=200, headers=cloudevents_options_response(webhook_request_origin))
-
-
-@app.post("/api/events/eventgrid")
-async def receive_eventgrid_events(
-    request: Request,
-    background_tasks: BackgroundTasks,
-    x_eventgrid_secret: str | None = Header(default=None),
-    code: str | None = Query(default=None),
-    auto_scan: bool | None = Query(default=None),
-) -> dict:
-    """Receive Azure Event Grid (Event Grid or CloudEvents 1.0 schema) notifications."""
-    if not verify_webhook_secret(x_eventgrid_secret, code):
-        raise HTTPException(status_code=401, detail="Invalid Event Grid webhook secret")
-    try:
-        payload = await request.json()
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
-
-    rescan_enabled = auto_rescan_enabled() if auto_scan is None else auto_scan
-
-    def _schedule(reason: dict[str, Any]) -> bool:
-        if not rescan_enabled:
-            return False
-        if _eventgrid_rescanner.request(reason):
-            background_tasks.add_task(_eventgrid_rescanner.run, reason)
-        return True
-
-    try:
-        return handle_eventgrid_payload(payload, get_eventgrid_store(), schedule_rescan=_schedule)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.get("/api/events/eventgrid")
-def list_eventgrid_events(limit: int = 50) -> dict:
-    store = get_eventgrid_store()
-    return {
-        "storage_backend": store.backend,
-        "total_count": store.count_events(),
-        "events": store.list_recent(limit=limit),
-    }
-
-
 @app.get("/api/testcases")
 def list_testcases() -> list[dict]:
+    if demo_replay.is_demo_mode():
+        return demo_replay.list_demo_testcases()
     try:
         run_testcases = _import_run_testcases()
     except (ModuleNotFoundError, ImportError):
@@ -591,6 +1407,11 @@ def list_testcases() -> list[dict]:
 
 @app.post("/api/run-testcase/{tc_id}")
 def run_single_testcase(tc_id: str) -> dict:
+    if demo_replay.is_demo_mode():
+        try:
+            return demo_replay.replay_single_testcase(tc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Test case {tc_id} not found") from exc
     try:
         run_testcases = _import_run_testcases()
     except (ModuleNotFoundError, ImportError) as exc:
@@ -632,6 +1453,8 @@ def run_single_testcase(tc_id: str) -> dict:
 
 @app.post("/api/run-testcases")
 def trigger_live_testcases() -> dict:
+    if demo_replay.is_demo_mode():
+        return demo_replay.replay_all_testcases()
     try:
         run_testcases = _import_run_testcases()
     except (ModuleNotFoundError, ImportError) as exc:

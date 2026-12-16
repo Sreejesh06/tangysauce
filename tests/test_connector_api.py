@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 import pytest
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 
 import main as connector_main
 from history_store import ScanHistoryStore
+from registry_store import AIRegistryStore
 
 
 @pytest.fixture
@@ -65,10 +67,10 @@ def isolated_api_client(
 
     monkeypatch.setattr(connector_main.ConnectorConfig, "from_env", classmethod(lambda cls: sample_config))
     monkeypatch.setattr(connector_main, "verify_reader_only_access", lambda _cfg: sample_identity)
-    monkeypatch.setattr(provider_contract, "verify_reader_only_access", lambda _cfg: sample_identity)
-    monkeypatch.setattr(provider_contract, "discover_control_plane", fake_discover_control_plane)
-    monkeypatch.setattr(provider_contract, "mine_application_logs", lambda _cfg, _ws, **_kw: deepcopy(logs_base))
-    monkeypatch.setattr(provider_contract, "mine_network_flows", fake_mine_network_flows)
+    monkeypatch.setattr(connector_main, "discover_control_plane", fake_discover_control_plane)
+    monkeypatch.setattr(connector_main, "mine_application_logs", lambda _cfg, _ws: deepcopy(logs_base))
+    monkeypatch.setattr(connector_main, "mine_network_flows", fake_mine_network_flows)
+    monkeypatch.setattr(connector_main, "is_gcp_configured", lambda: False)
     monkeypatch.setattr(connector_main, "_live_posture", None)
 
     test_store = ScanHistoryStore(db_path=tmp_path / "api_history.sqlite3", max_history=20)
@@ -84,7 +86,7 @@ def test_health_scan_posture_workloads_and_drift_flow(isolated_api_client: TestC
     # Initial health before first scan
     res = isolated_api_client.get("/api/health")
     assert res.status_code == 200
-    assert res.json() == {"status": "ok", "scanned": False}
+    assert res.json() == {"status": "ok", "scanned": False, "storage_backend": "sqlite"}
 
     # First scan establishes baseline
     scan1 = isolated_api_client.post("/api/scan")
@@ -146,8 +148,31 @@ def test_workload_detail_and_testcase_catalog_endpoints(isolated_api_client: Tes
     testcases = isolated_api_client.get("/api/testcases")
     assert testcases.status_code == 200
     items = testcases.json()
-    assert len(items) == 26
+    assert len(items) == 29
     assert items[0]["id"] == "TC-01"
+    assert any(i["id"] == "TC-27" and i["env_var"] == "UC6_FOUNDRY_AGENT_URL" for i in items)
 
     missing_tc = isolated_api_client.post("/api/run-testcase/TC-999")
     assert missing_tc.status_code == 404
+
+
+def test_concurrent_registry_assets_passports_and_policy_requests(
+    tmp_path, monkeypatch, isolated_api_client: TestClient
+):
+    """Verify concurrent Tab 5 calls on a fresh SQLite registry DB never hit UNIQUE constraint 500."""
+    fresh_reg = AIRegistryStore(db_path=tmp_path / "concurrent_reg.sqlite3")
+    connector_main.app.state.registry_store = fresh_reg
+    try:
+        # Ensure posture is loaded before concurrent calls hit reconcile_posture
+        assert isolated_api_client.post("/api/scan").status_code == 200
+        endpoints = [
+            "/api/policies/evaluate?mode=merged",
+            "/api/assets",
+            "/api/passports",
+            "/api/registry",
+        ] * 4
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            responses = list(pool.map(isolated_api_client.get, endpoints))
+        assert all(r.status_code == 200 for r in responses)
+    finally:
+        connector_main.app.state.registry_store = None

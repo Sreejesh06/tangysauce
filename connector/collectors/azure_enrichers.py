@@ -52,6 +52,8 @@ API_VERSIONS: dict[str, str] = {
     "activity_log": "2015-04-01",
     "cost_management": "2026-08-01",
     "foundry_agents": "v1",
+    # Older Foundry projects reject api-version=v1 with HTTP 400; the classic assistants API answers.
+    "foundry_agents_legacy": "2025-05-01",
 }
 
 ACTIVITY_TRACKED_PROVIDERS = frozenset(
@@ -508,7 +510,12 @@ def enrich_foundry_projects_and_agents(
             proj["agent_discovery_note"] = "Missing Foundry project data-plane endpoint."
             return []
         try:
-            raw = dp.get_paginated(f"{ep}/agents?api-version={API_VERSIONS['foundry_agents']}").items
+            try:
+                raw = dp.get_paginated(f"{ep}/agents?api-version={API_VERSIONS['foundry_agents']}").items
+            except AzureRestError as exc:
+                if exc.status_code not in (400, 404):
+                    raise
+                raw = dp.get_paginated(f"{ep}/assistants?api-version={API_VERSIONS['foundry_agents_legacy']}").items
         except AzureRestError as exc:
             if exc.status_code in (401, 403):
                 # Missing data-plane role is an expected state for an opt-in collector,
@@ -801,7 +808,8 @@ def enrich_container_registries(
                     )
     for reg in container_registries:
         login = str(reg.get("login_server") or "").lower()
-        images = [str(i) for a in compute_apps for i in (a.get("container_images") or [])]
+        # App Service reports images as linuxFxVersion "DOCKER|<image>"; compare the image part.
+        images = [str(i).split("|", 1)[-1] for a in compute_apps for i in (a.get("container_images") or [])]
         mine = [i for i in images if login and i.lower().startswith(login)]
         reg["observed_images"] = _unique(mine)
         reg["ai_package_hints"] = _unique(h for i in mine for h in hints if h in i.lower())
@@ -983,11 +991,18 @@ def collect_defender_alerts(ctx: EnrichContext) -> list[dict[str, Any]]:
             continue
         for item in res.items:
             props = item.get("properties") or {}
+            assoc_rid = str(props.get("associatedResource") or props.get("resourceId") or "").strip()
+            if not assoc_rid:
+                for ident in props.get("resourceIdentifiers") or []:
+                    if isinstance(ident, dict) and (ident.get("azureResourceId") or ident.get("$id")):
+                        assoc_rid = str(ident.get("azureResourceId") or ident.get("$id")).strip()
+                        break
             alerts.append(
                 {
                     "id": str(item.get("id") or ""),
                     "name": str(item.get("name") or ""),
                     "subscription_id": sub,
+                    "resource_id": assoc_rid,
                     "alert_display_name": str(props.get("alertDisplayName") or item.get("name") or ""),
                     "severity": str(props.get("severity") or ""),
                     "status": str(props.get("status") or ""),
@@ -1002,6 +1017,14 @@ def collect_defender_alerts(ctx: EnrichContext) -> list[dict[str, Any]]:
     return alerts
 
 
+def _rg_from_resource_id(resource_id: str) -> str:
+    parts = str(resource_id or "").split("/")
+    for i, part in enumerate(parts[:-1]):
+        if part.lower() == "resourcegroups":
+            return parts[i + 1]
+    return ""
+
+
 def _empty_cost(status: str, note: str, **extra: Any) -> dict[str, Any]:
     return {
         "status": status,
@@ -1009,6 +1032,8 @@ def _empty_cost(status: str, note: str, **extra: Any) -> dict[str, Any]:
         "total_ai_spend_30d": 0.0,
         "total_subscription_spend_30d": 0.0,
         "by_service": [],
+        "by_resource": {},
+        "by_asset": [],
         "note": note,
         **extra,
     }
@@ -1028,9 +1053,11 @@ def _cost_for_subscription(ctx: EnrichContext, sub: str, now: datetime) -> dict[
         "dataset": {
             "granularity": "None",
             "aggregation": {"totalCost": {"name": "Cost", "function": "Sum"}},
+            # Cost Management allows at most two grouping dimensions; ResourceId gives per-asset spend
+            # (the resource group is read from the id).
             "grouping": [
+                {"type": "Dimension", "name": "ResourceId"},
                 {"type": "Dimension", "name": "ServiceName"},
-                {"type": "Dimension", "name": "ResourceGroupName"},
             ],
         },
     }
@@ -1056,33 +1083,44 @@ def _cost_for_subscription(ctx: EnrichContext, sub: str, now: datetime) -> dict[
         record_collector_error(ctx.errors, "cost_management", sub, exc)
         return _empty_cost("error", str(exc))
 
-    by_service: list[dict[str, Any]] = []
+    by_service_agg: dict[tuple[str, str], dict[str, Any]] = {}
+    by_resource: dict[str, dict[str, Any]] = {}
     total = total_ai = 0.0
     currency = "USD"
     for row in res.items:
         cost = float(row.get("Cost") or row.get("PreTaxCost") or 0.0)
         svc = str(row.get("ServiceName") or "")
+        rid = str(row.get("ResourceId") or "").strip().lower()
+        rg = str(row.get("ResourceGroupName") or _rg_from_resource_id(rid))
         currency = str(row.get("Currency") or currency)
-        is_ai = any(k in svc.lower() for k in AI_COST_SERVICE_KEYWORDS)
+        is_ai = any(k in f"{svc} {rid}".lower() for k in AI_COST_SERVICE_KEYWORDS)
         total += cost
         total_ai += cost if is_ai else 0.0
-        by_service.append(
-            {
-                "service_name": svc,
-                "resource_group": str(row.get("ResourceGroupName") or ""),
-                "subscription_id": sub,
-                "cost_30d": round(cost, 4),
-                "currency": currency,
-                "is_ai_related": is_ai,
-            }
+        svc_row = by_service_agg.setdefault(
+            (svc, rg),
+            {"service_name": svc, "resource_group": rg, "subscription_id": sub, "cost_30d": 0.0,
+             "currency": currency, "is_ai_related": is_ai},
         )
+        svc_row["cost_30d"] = round(svc_row["cost_30d"] + cost, 4)
+        if rid:
+            rec = by_resource.setdefault(
+                rid,
+                {"resource_id": rid, "asset_name": rid.rsplit("/", 1)[-1], "resource_group": rg, "service_name": svc,
+                 "actual_cost_30d": 0.0, "cost_30d": 0.0, "currency": currency, "is_ai_related": is_ai,
+                 "source": "azure_cost_management"},
+            )
+            rec["actual_cost_30d"] = rec["cost_30d"] = round(float(rec["actual_cost_30d"]) + cost, 4)
+    by_service = sorted(by_service_agg.values(), key=lambda x: (-x["cost_30d"], x["service_name"]))
+    by_asset = sorted(by_resource.values(), key=lambda x: (-float(x["actual_cost_30d"]), x["asset_name"]))
     result = {
         "status": "collected" if by_service else "empty",
         "currency": currency,
         "total_ai_spend_30d": round(total_ai, 4),
         "total_subscription_spend_30d": round(total, 4),
         "by_service": by_service,
-        "note": f"30-day ActualCost via Microsoft.CostManagement ({len(by_service)} rows).",
+        "by_resource": by_resource,
+        "by_asset": by_asset[:50],
+        "note": f"30-day ActualCost via Microsoft.CostManagement ({len(by_service)} service/RG rows, {len(by_asset)} assets).",
     }
     _COST_CACHE[sub] = (time.monotonic(), result)
     return result
@@ -1106,12 +1144,15 @@ def collect_cost_management(ctx: EnrichContext, *, now: datetime | None = None) 
         (row for r in per_sub.values() for row in r.get("by_service") or []),
         key=lambda x: (-x["cost_30d"], x["service_name"]),
     )
+    by_resource = {rid: rec for r in per_sub.values() for rid, rec in (r.get("by_resource") or {}).items()}
     merged = {
-        **{k: v for k, v in worst.items() if k not in ("by_service", "total_ai_spend_30d", "total_subscription_spend_30d", "cached")},
+        **{k: v for k, v in worst.items() if k not in ("by_service", "by_resource", "by_asset", "total_ai_spend_30d", "total_subscription_spend_30d", "cached")},
         "currency": next((r["currency"] for r in per_sub.values() if r.get("by_service")), "USD"),
         "total_ai_spend_30d": round(sum(float(r.get("total_ai_spend_30d") or 0) for r in per_sub.values()), 4),
         "total_subscription_spend_30d": round(sum(float(r.get("total_subscription_spend_30d") or 0) for r in per_sub.values()), 4),
         "by_service": by_service,
+        "by_resource": by_resource,
+        "by_asset": sorted(by_resource.values(), key=lambda x: (-float(x["actual_cost_30d"]), x["asset_name"]))[:50],
         "by_subscription": {s: r.get("status") for s, r in per_sub.items()},
     }
     if all(r.get("status") == "collected" for r in per_sub.values()):
@@ -1127,6 +1168,26 @@ def apply_cost_metric_fallback(arm_data: dict[str, Any], app_logs: dict[str, Any
     metrics = (app_logs or {}).get("aoai_metrics") or {}
     cost["fallback_estimated_ai_spend"] = float(metrics.get("estimated_cost") or 0.0)
     cost["fallback_window_hours"] = int(metrics.get("window_hours") or 24)
-    cost["fallback_by_resource"] = {
-        rid: vals.get("estimated_cost") for rid, vals in (metrics.get("by_resource") or {}).items() if vals.get("estimated_cost")
-    }
+    fallback_by_res: dict[str, float] = {}
+    by_resource: dict[str, dict[str, Any]] = {}
+    for rid, vals in (metrics.get("by_resource") or {}).items():
+        est = (vals or {}).get("estimated_cost")
+        if not est:
+            continue
+        rid_low = str(rid).strip().lower()
+        est_f = round(float(est), 4)
+        fallback_by_res[rid_low] = est_f
+        by_resource[rid_low] = {
+            "resource_id": rid_low,
+            "asset_name": rid_low.rsplit("/", 1)[-1],
+            "resource_group": _rg_from_resource_id(rid_low),
+            "service_name": "Azure OpenAI / Foundry",
+            "actual_cost_30d": est_f,
+            "cost_30d": est_f,
+            "currency": str(cost.get("currency") or "USD"),
+            "is_ai_related": True,
+            "source": "azure_monitor_metric:FoundryModelEstimatedCost",
+        }
+    cost["fallback_by_resource"] = fallback_by_res
+    cost["by_resource"] = by_resource
+    cost["by_asset"] = sorted(by_resource.values(), key=lambda x: (-float(x["actual_cost_30d"]), x["asset_name"]))[:50]
