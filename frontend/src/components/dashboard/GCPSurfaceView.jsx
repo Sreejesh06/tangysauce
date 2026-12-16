@@ -18,6 +18,7 @@ import {
   Sparkles,
   Tag,
 } from 'lucide-react'
+import CloudExtrasPanel from './CloudExtrasPanel'
 
 const SECTION_FILTERS = [
   { key: 'ALL', label: 'All Surfaces' },
@@ -1415,6 +1416,8 @@ export default function GCPSurfaceView({
           </div>
         </SectionCard>
       )}
+      {section === 'ALL' && <CloudExtrasPanel cloud="gcp" data={gcp} />}
     </div>
   )
 }
+

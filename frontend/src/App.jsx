@@ -12,7 +12,10 @@ import { LottieSignal } from './components/shared/CardArtworks'
 import { TangyWordmark } from './components/landing/TangyMascotEmblem'
 import { filterPostureByCloud, summarizeLogScopes } from './utils/postureAdapter'
 import LandingPage from './components/landing/LandingPage'
-import InteractiveFlowchart from './components/dashboard/InteractiveFlowchart'
+import CausalGraphView from './components/dashboard/CausalGraphView'
+import CrossCloudOverview from './components/dashboard/CrossCloudOverview'
+import ObservabilityView from './components/dashboard/ObservabilityView'
+import WorkflowView from './components/dashboard/WorkflowView'
 import TriageOverview from './components/dashboard/TriageOverview'
 import RegistryPassportsView from './components/dashboard/RegistryPassportsView'
 import AzureSurfaceView from './components/dashboard/AzureSurfaceView'
@@ -25,17 +28,19 @@ import ConnectAzureModal from './components/dashboard/ConnectAzureModal'
 import { CommandPalette, RbacProofModal } from './components/dashboard/CommandPaletteAndModals'
 import GuidedWalkthrough from './components/dashboard/GuidedWalkthrough'
 
-const VALID_TABS = ['overview', 'registry', 'surface', 'gcp', 'aws', 'benchmarks', 'xray', 'topology']
+const VALID_TABS = ['overview', 'registry', 'surface', 'gcp', 'aws', 'benchmarks', 'xray', 'topology', 'observability', 'workflow']
 
 const EXEC_TABS = [
   { id: 'overview', step: '1', label: 'Risky vs Safe' },
   { id: 'benchmarks', step: '2', label: 'MITRE & OWASP' },
   { id: 'xray', step: '3', label: 'Agent & Log X-Ray' },
-  { id: 'topology', step: '4', label: 'Topology' },
-  { id: 'registry', step: '5', label: 'Registry & Passports' },
-  { id: 'surface', step: '6', label: 'Azure Posture' },
-  { id: 'gcp', step: '7', label: 'GCP Posture' },
-  { id: 'aws', step: '8', label: 'AWS Posture' },
+  { id: 'topology', step: '4', label: 'Causal Graph' },
+  { id: 'observability', step: '5', label: 'Observability' },
+  { id: 'registry', step: '6', label: 'Registry & Passports' },
+  { id: 'workflow', step: '7', label: 'Workflow' },
+  { id: 'surface', step: '8', label: 'Azure Posture' },
+  { id: 'gcp', step: '9', label: 'GCP Posture' },
+  { id: 'aws', step: '10', label: 'AWS Posture' },
 ]
 
 function readInitialMode() {
@@ -369,7 +374,7 @@ export default function App() {
   }, [filteredPosture])
 
   const readerVerified = Boolean(posture?.identity?.is_least_privilege_reader)
-  const shellMaxW = activeTab === 'topology' ? 'max-w-[1360px]' : 'max-w-[1260px]'
+  const shellMaxW = ['topology', 'observability', 'workflow', 'overview'].includes(activeTab) ? 'max-w-[1480px]' : 'max-w-[1360px]'
   const scannedTime = posture?.scanned_at
     ? new Date(posture.scanned_at).toLocaleTimeString([], {
         hour: '2-digit',
@@ -746,6 +751,12 @@ export default function App() {
                 </div>
               </div>
             ) : activeTab === 'overview' ? (
+              <>
+              <CrossCloudOverview
+                posture={posture}
+                onOpenTab={(tab) => handleEnterStudio(tab)}
+                onSelectWorkload={(id) => handleOpenXray(id, 'proof')}
+              />
               <TriageOverview
                 posture={filteredPosture}
                 drift={drift}
@@ -757,6 +768,11 @@ export default function App() {
                 onOpenGcpSurface={handleOpenGcpSurface}
                 onOpenAwsSurface={handleOpenAwsSurface}
               />
+              </>
+            ) : activeTab === 'observability' ? (
+              <ObservabilityView posture={posture} onSelectWorkload={(id) => handleOpenXray(id, 'proof')} />
+            ) : activeTab === 'workflow' ? (
+              <WorkflowView posture={posture} selectedId={selectedId} onSelectWorkload={setSelectedId} />
             ) : activeTab === 'registry' ? (
               <RegistryPassportsView
                 posture={posture}
@@ -806,11 +822,9 @@ export default function App() {
                 onOpenTopology={() => handleEnterStudio('topology')}
               />
             ) : (
-              <InteractiveFlowchart
-                nodes={filteredPosture.graph_nodes || []}
-                edges={filteredPosture.graph_edges || []}
-                workloads={filteredPosture.workloads || []}
-                selectedWorkloadId={selectedWorkload?.id}
+              <CausalGraphView
+                posture={filteredPosture}
+                selectedWorkload={selectedWorkload}
                 onSelectWorkload={setSelectedId}
                 onOpenXray={(id) => handleOpenXray(id || selectedWorkload?.id, 'proof')}
                 onOpenBenchmarks={(id) => handleOpenBenchmarks(id || selectedWorkload?.id)}

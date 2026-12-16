@@ -11,6 +11,7 @@ import {
   Sparkles,
   Tag,
 } from 'lucide-react'
+import CloudExtrasPanel from './CloudExtrasPanel'
 
 const SECTION_FILTERS = [
   { key: 'ALL', label: 'All Surfaces' },
@@ -544,6 +545,8 @@ export default function AWSSurfaceView({ posture, initialSection = 'ALL', onOpen
           />
         </SectionCard>
       )}
+      {section === 'ALL' && <CloudExtrasPanel cloud="aws" data={aws} />}
     </div>
   )
 }
+

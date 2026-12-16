@@ -118,6 +118,31 @@ function buildAllStops() {
       ],
     },
     {
+      id: 'cross-cloud-overview',
+      quick: true,
+      mascot: 'discover',
+      shortTitle: 'Three Clouds, One Model',
+      sectionBadge: 'Cross-Cloud Overview',
+      title: 'Azure, AWS and GCP Compared on One Normalised Model',
+      preferredSide: 'below-left',
+      scrollToTop: true,
+      selectors: ['[data-tour="cross-cloud-overview"]'],
+      fallbackSelectors: [],
+      summary:
+        'Every cloud is normalised through the same adapter layer, so workloads, agents, shadow AI, risk, observability and governance line up side by side.',
+      lookFor: [
+        'The comparison matrix shows the same columns for each cloud; click a cloud badge to open its detailed posture tab.',
+        'Observability counts only signals that are verifiably on. Silent and unknown signals count as gaps.',
+      ],
+      underTheHood:
+        'Per-cloud adapters (Azure, AWS, GCP) feed one CommonAssetRecord. Adding a cloud means adding one adapter, not editing the pipeline.',
+      onEnter: (ctx) => {
+        ctx.closeOverlays()
+        ctx.navigateTab('overview')
+      },
+      actions: () => [],
+    },
+    {
       id: 'triage-drift',
       quick: false,
       mascot: 'discover',
@@ -341,11 +366,11 @@ function buildAllStops() {
       mascot: 'agents',
       shortTitle: 'Blast-Radius Topology',
       sectionBadge: 'Causal Graph',
-      title: 'Interactive 4-Column Blast-Radius Topology',
+      title: 'Cross-Cloud Causal Graph (with classic blast-radius view)',
       preferredSide: 'right',
       scrollToTop: false,
       selectors: ['[data-tour="topology-graph-stage"]'],
-      fallbackSelectors: ['[data-tour="topology-canvas"]'],
+      fallbackSelectors: ['[data-tour="topology-canvas"]', '[data-tour="causal-graph-view"]'],
       summary:
         'Traces causal blast radius from your Azure subscription to Container Apps and App Services, cooperating sub-agents, SQL/shell tools, external hosts, and privileged RBAC roles.',
       lookFor: [
@@ -358,6 +383,81 @@ function buildAllStops() {
         ctx.closeOverlays()
         const multi = findMultiAgentWorkload(ctx.workloads)
         ctx.openTopology(multi?.id)
+      },
+      actions: () => [],
+    },
+    {
+      id: 'observability-coverage',
+      quick: false,
+      mascot: 'guard',
+      shortTitle: 'Observability Coverage',
+      sectionBadge: 'Can We See It?',
+      title: 'Observability Coverage: On, Silent, Off or Unknown',
+      preferredSide: 'below-left',
+      scrollToTop: true,
+      selectors: ['[data-tour="observability-view"]'],
+      fallbackSelectors: [],
+      summary:
+        'For each workload and each cloud: application telemetry, audit logs, network flow, DNS, model invocation logging, usage metrics and guardrail logging.',
+      lookFor: [
+        'Silent means deployed but nothing seen, which is not the same as safe. Unknown means it could not be read.',
+        'Hover a cell for the note and the fix hint.',
+      ],
+      underTheHood:
+        'States are derived from existing collectors; missing data is always reported as unknown, never as on.',
+      onEnter: (ctx) => {
+        ctx.closeOverlays()
+        ctx.navigateTab('observability')
+      },
+      actions: () => [],
+    },
+    {
+      id: 'workflow-lifecycle',
+      quick: false,
+      mascot: 'guard',
+      shortTitle: 'Governance Workflow',
+      sectionBadge: 'Lifecycle & Remediation',
+      title: 'Governance Lifecycle, Remediation Path and Scan Pipeline',
+      preferredSide: 'below-left',
+      scrollToTop: true,
+      selectors: ['[data-tour="workflow-view"]'],
+      fallbackSelectors: [],
+      summary:
+        'Move each workload from discovered to verified with owners, approvals and an audit trail; follow the advice, plan, dry-run, confirm and verify steps; see how complete the last scan was.',
+      lookFor: [
+        'Cards show the 72-hour ownership SLA; the buttons show only transitions allowed from the current state.',
+        'The remediation tab never executes anything: it reports whether the server has execution enabled.',
+      ],
+      underTheHood:
+        'An append-only event log records who moved what and why; approval needs an owner and verification needs an evidence note.',
+      onEnter: (ctx) => {
+        ctx.closeOverlays()
+        ctx.navigateTab('workflow')
+      },
+      actions: () => [],
+    },
+    {
+      id: 'passport-export',
+      quick: true,
+      mascot: 'discover',
+      shortTitle: 'AI Passport & Export',
+      sectionBadge: 'Final AI Passport',
+      title: 'Cloud-Neutral AI Passport with Export',
+      preferredSide: 'below-left',
+      scrollToTop: true,
+      selectors: ['[data-tour="passport-export"]'],
+      fallbackSelectors: [],
+      summary:
+        'One passport per AI workload with 17 sections: ownership, model, permissions, data, cost, risk, classification evidence, network, observability, controls, lineage and cloud-specific facts.',
+      lookFor: [
+        'Export as a printable page (Print to PDF), Markdown or JSON, or as a CycloneDX AI-BOM for the cloud.',
+        'Exports are redacted: no prompts, secret values or environment values.',
+      ],
+      underTheHood:
+        'The first 11 sections are unchanged for existing consumers; sections 12-17 are additive and built through the cloud adapters.',
+      onEnter: (ctx) => {
+        ctx.closeOverlays()
+        ctx.navigateTab('registry')
       },
       actions: () => [],
     },

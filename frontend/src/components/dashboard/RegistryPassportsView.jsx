@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { CloudBadge, ConfidenceBar, CoverageMeter, StatusPill } from '../shared/ui'
 import {
   Activity,
   AlertTriangle,
@@ -367,6 +368,69 @@ function PassportSectionCard({ title, icon: Icon, accent = 'text-[#529CCA]', dat
             </div>
           ))}
         </dl>
+      )}
+    </div>
+  )
+}
+
+function PassportExportBar({ passport }) {
+  if (!passport?.passport_id) return null
+  const id = encodeURIComponent(passport.passport_id)
+  const link = 'rounded-lg border border-white/[0.12] bg-[#252525] px-2.5 py-1 text-[11px] font-semibold text-[#E6E6E5] hover:bg-[#2F2F2F]'
+  return (
+    <div className="flex flex-wrap items-center gap-2" data-testid="passport-export" data-tour="passport-export">
+      <span className="text-[11px] font-semibold text-[#9B9A97]">Export passport:</span>
+      <a className={link} href={`/api/passports/${id}?format=html`} target="_blank" rel="noreferrer">Printable page (PDF via Print)</a>
+      <a className={link} href={`/api/passports/${id}?format=md`} target="_blank" rel="noreferrer">Markdown</a>
+      <a className={link} href={`/api/passports/${id}`} target="_blank" rel="noreferrer">JSON</a>
+      <a className={link} href={`/api/aibom?cloud=${encodeURIComponent(String(passport.asset_id || '').split(':')[0])}`} target="_blank" rel="noreferrer">AI-BOM (this cloud)</a>
+    </div>
+  )
+}
+
+/* Passport v2: sections that are the same for every cloud. Missing/unknown data is shown as such, never as "on". */
+function PassportV2Sections({ passport }) {
+  if (!passport || passport.schema_version !== '2') return null
+  const ev = passport.classification_evidence || {}
+  const obs = passport.observability || {}
+  const net = passport.network || {}
+  const { attribution, ...netRest } = net
+  return (
+    <div className="grid grid-cols-1 gap-3 md:grid-cols-2" data-testid="passport-v2">
+      <div className="studio-well rounded-xl p-3.5">
+        <h4 className="mb-2 text-xs font-semibold text-[#F0F0EF]">12. Classification evidence</h4>
+        {!ev.signals ? <p className="text-xs italic text-[#9B9A97]">No classification evidence recorded for this cloud's collector.</p> : (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs"><StatusPill state="on" label={ev.classification || 'unclassified'} />{ev.strength && <span className="text-[#9B9A97]">strength {ev.strength}</span>}{ev.confidence != null && <ConfidenceBar value={ev.confidence} />}{ev.telemetry_incomplete && <StatusPill state="unknown" label="telemetry incomplete" />}</div>
+            <ul className="space-y-1">{ev.signals.map((sg, i) => <li key={i} className="text-[11px] text-[#E6E6E5]"><span className="font-mono text-[#529CCA]">{sg.signal}</span> <span className="text-[#6E6D6A]">({sg.strength}, {sg.source})</span> {sg.summary}</li>)}</ul>
+          </div>
+        )}
+      </div>
+      <div className="studio-well rounded-xl p-3.5">
+        <h4 className="mb-2 text-xs font-semibold text-[#F0F0EF]">13. Network</h4>
+        <dl className="space-y-1.5 text-xs">
+          {Object.entries(netRest).map(([k, v]) => <div key={k} className="flex justify-between gap-3"><dt className="text-[#9B9A97]">{formatFieldLabel(k)}</dt><dd className="text-right text-[#E6E6E5]">{renderValueNode(v)}</dd></div>)}
+          {attribution && Object.keys(attribution).length > 0 && <div className="flex items-center justify-between gap-3"><dt className="text-[#9B9A97]">Attribution</dt><dd>{attribution.mapping_confidence != null ? <ConfidenceBar value={attribution.mapping_confidence} uncertain={attribution.ambiguous} /> : <StatusPill state="unknown" />}</dd></div>}
+        </dl>
+      </div>
+      <div className="studio-well rounded-xl p-3.5">
+        <div className="mb-2 flex items-center justify-between"><h4 className="text-xs font-semibold text-[#F0F0EF]">14. Observability</h4>{obs.coverage_pct != null && <CoverageMeter pct={obs.coverage_pct} />}</div>
+        <ul className="space-y-1">{(obs.signals || []).map((sg) => <li key={sg.signal} className="flex items-center justify-between gap-2 text-[11px]" title={sg.note}><span className="text-[#E6E6E5]">{formatFieldLabel(sg.signal)}</span><StatusPill state={sg.state} /></li>)}</ul>
+        {(obs.gaps || []).length > 0 && <p className="mt-2 text-[10.5px] text-[#F2C94C]">Gaps: {obs.gaps.map(formatFieldLabel).join(', ')}</p>}
+      </div>
+      <PassportSectionCard title="15. Controls" icon={ShieldCheck} accent="text-[#4DAB9A]" data={passport.controls} />
+      <PassportSectionCard title="16. Lineage" icon={Clock} accent="text-[#529CCA]" data={passport.lineage} />
+      <PassportSectionCard title="17. Cloud specific" icon={Layers} accent="text-[#9A6DD7]" data={passport.cloud_specific} />
+      {passport.field_completeness?.fields && (
+        <div className="studio-well rounded-xl p-3.5 md:col-span-2" data-testid="record-completeness">
+          <div className="mb-2 flex items-center justify-between"><h4 className="text-xs font-semibold text-[#F0F0EF]">18. Common Asset Record completeness</h4><CoverageMeter pct={passport.field_completeness.pct} label={`${passport.field_completeness.populated} of ${passport.field_completeness.applicable} applicable fields populated`} /></div>
+          <div className="flex flex-wrap gap-1.5">
+            {Object.entries(passport.field_completeness.fields).map(([k, st]) => (
+              <span key={k} title={st === 'not_applicable' ? 'Endpoint-only field: a cloud-hosted agent has no device' : st === 'empty' ? 'Could not be determined' : 'Populated'}><StatusPill state={st === 'populated' ? 'on' : st === 'empty' ? 'unknown' : 'not_applicable'} label={k} /></span>
+            ))}
+          </div>
+          {passport.field_completeness.gaps?.length > 0 && <p className="mt-2 text-[10.5px] text-[#F2C94C]">Gaps: {passport.field_completeness.gaps.map(formatFieldLabel).join(', ')}</p>}
+        </div>
       )}
     </div>
   )
@@ -1395,6 +1459,11 @@ export default function RegistryPassportsView({
                     )}
                   </div>
 
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <PassportExportBar passport={selectedItem.passport} />
+                    {selectedItem.asset?.cloud && <CloudBadge cloud={selectedItem.asset.cloud} />}
+                  </div>
+
                   {/* 11 Passport Sections in 2-Column Grid */}
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                     <PassportSectionCard
@@ -1467,6 +1536,7 @@ export default function RegistryPassportsView({
                       />
                     </div>
                   </div>
+                  <PassportV2Sections passport={selectedItem.passport} />
                 </div>
               )}
 
