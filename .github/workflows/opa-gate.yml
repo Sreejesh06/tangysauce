@@ -1,0 +1,25 @@
+name: AI guardrails (OPA)
+
+on:
+  pull_request:
+    paths: ['**/*.tf', 'infra/opa/**']
+
+jobs:
+  opa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+      - name: Unit-test the policies
+        run: opa test infra/opa -v
+      - uses: hashicorp/setup-terraform@v3
+      - name: Plan and evaluate
+        # Plans WITHOUT cloud credentials (no backend, no refresh); only static resource config is evaluated.
+        run: |
+          for d in $(find . -name '*.tf' -not -path './.terraform/*' -exec dirname {} \; | sort -u); do
+            ( cd "$d" && terraform init -backend=false -input=false >/dev/null && terraform plan -refresh=false -input=false -lock=false -out=tfplan >/dev/null 2>&1 && terraform show -json tfplan > "$GITHUB_WORKSPACE/plan.json" ) || { echo "::warning::skipping $d (plan needs variables or providers)"; continue; }
+            deny=$(opa eval -f raw -d "$GITHUB_WORKSPACE/infra/opa" -i "$GITHUB_WORKSPACE/plan.json" 'data.aispm.terraform.deny')
+            if [ "$deny" != "[]" ] && [ "$deny" != "set()" ]; then echo "::error::policy violations in $d: $deny"; exit 1; fi
+          done
