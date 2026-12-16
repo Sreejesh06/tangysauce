@@ -34,6 +34,17 @@ SIGNALS = (
     "metrics",
     "guardrail_logging",
 )
+OPTIONAL_SIGNALS = ("ai_interaction_audit",)
+SIGNAL_LABELS: dict[str, str] = {
+    "application_telemetry": "App telemetry",
+    "audit": "Audit log",
+    "network_flow": "Network flow",
+    "dns": "DNS",
+    "model_invocation_logging": "Model invocation",
+    "metrics": "Usage metrics",
+    "guardrail_logging": "Guardrail log",
+    "ai_interaction_audit": "AI interaction audit",
+}
 
 
 class SignalState(BaseModel):
@@ -42,6 +53,7 @@ class SignalState(BaseModel):
     source: str = ""
     note: str = ""
     fix_hint: str = ""
+    label: str = ""
 
 
 class ObservabilityCoverage(BaseModel):
@@ -49,6 +61,7 @@ class ObservabilityCoverage(BaseModel):
     asset_id: str = ""
     name: str = ""
     signals: list[SignalState] = Field(default_factory=list)
+    optional_signals: list[SignalState] = Field(default_factory=list)
     coverage_pct: float = 0.0
     applicable: int = 0
     on_count: int = 0
@@ -62,6 +75,26 @@ def _component(state: Any, *, none_means: State = "unknown") -> State:
 
 def _bool_state(val: Any) -> State:
     return bool_to_obs_state(val)
+
+
+def ai_interaction_audit_signal(
+    summary: Any,
+    asset: Any | None = None,
+    *,
+    cloud: str | None = None,
+) -> SignalState:
+    """Evaluate the optional `AI interaction audit` signal via the workload's cloud adapter."""
+    resolved_cloud = str(cloud or getattr(asset, "cloud", None) or "azure").lower()
+    for entry in adapter_for(resolved_cloud).observability_optional_signals(summary, asset):
+        if entry.get("signal") == "ai_interaction_audit":
+            return SignalState(**entry)
+    return SignalState(
+        signal="ai_interaction_audit",
+        label=SIGNAL_LABELS["ai_interaction_audit"],
+        state="not_applicable",
+        source="purview_ai_audit",
+        note="AI interaction audit is not applicable for this cloud provider.",
+    )
 
 
 def cloud_components(summary: Any, cloud: str) -> dict[str, tuple[State, str]]:
@@ -118,8 +151,18 @@ def workload_observability(
     for sig in SIGNALS:
         st, src, note = states.get(sig, ("unknown", sig, ""))
         hint = fix_hints.get(sig, "") if st not in ("on", "not_applicable") else ""
-        signals.append(SignalState(signal=sig, state=st, source=src, note=note, fix_hint=hint))
+        signals.append(
+            SignalState(
+                signal=sig,
+                label=SIGNAL_LABELS.get(sig, sig),
+                state=st,
+                source=src,
+                note=note,
+                fix_hint=hint,
+            )
+        )
 
+    optional_signals = [SignalState(**d) for d in adapter.observability_optional_signals(summary, asset)]
     applicable = [s for s in signals if s.state != "not_applicable"]
     on = [s for s in applicable if s.state == "on"]
     return ObservabilityCoverage(
@@ -127,6 +170,7 @@ def workload_observability(
         asset_id=str(getattr(asset, "asset_id", "")),
         name=str(getattr(asset, "name", "")),
         signals=signals,
+        optional_signals=optional_signals,
         coverage_pct=round(100.0 * len(on) / len(applicable), 1) if applicable else 0.0,
         applicable=len(applicable),
         on_count=len(on),
@@ -150,19 +194,33 @@ def cloud_observability(assets: list[Any], summary: Any) -> dict[str, Any]:
             s: {"on": 0, "off": 0, "silent": 0, "unknown": 0, "not_applicable": 0}
             for s in SIGNALS
         }
+        opt_per_signal: dict[str, dict[str, int]] = {
+            s: {"on": 0, "off": 0, "silent": 0, "unknown": 0, "not_applicable": 0}
+            for s in OPTIONAL_SIGNALS
+        }
         for c in covs:
             for s in c.signals:
                 per_signal[s.signal][s.state] += 1
+            for s in c.optional_signals:
+                if s.signal in opt_per_signal:
+                    opt_per_signal[s.signal][s.state] += 1
         clouds[cloud] = {
             "workloads": len(covs),
             "coverage_pct": round(sum(c.coverage_pct for c in covs) / len(covs), 1) if covs else 0.0,
             "per_signal": per_signal,
+            "optional_signals": opt_per_signal,
+            "tenant_signals": [
+                SignalState(**d).model_dump()
+                for d in adapter_for(cloud).observability_optional_signals(summary)
+            ],
             "workload_detail": [c.model_dump() for c in covs],
         }
     allc = [c for covs in by_cloud.values() for c in covs]
     return {
         "overall_coverage_pct": round(sum(c.coverage_pct for c in allc) / len(allc), 1) if allc else 0.0,
         "signals": list(SIGNALS),
+        "optional_signals": list(OPTIONAL_SIGNALS),
+        "signal_labels": dict(SIGNAL_LABELS),
         "states": ["on", "off", "silent", "unknown", "not_applicable"],
         "clouds": clouds,
     }

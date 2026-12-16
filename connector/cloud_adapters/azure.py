@@ -36,6 +36,7 @@ from collectors.aws.confidence import (
     classify_workload,
     make_evidence_id,
 )
+from config import is_foundry_dataplane_enabled, is_purview_ai_enabled
 from models import DiscoveredWorkload, PostureSummary
 
 _AZURE_AI_HOST_SUFFIXES: tuple[str, ...] = (
@@ -332,6 +333,7 @@ class AzureAdapter(CloudAdapter):
         "audit": "Enable diagnostic settings on the resource and send to Log Analytics.",
         "application_telemetry": "Enable Application Insights / OpenTelemetry on the app.",
         "network_flow": "Enable VNet flow logs on the workload's VNet.",
+        "ai_interaction_audit": "Set CONNECTOR_ENABLE_PURVIEW_AI=1 with Graph AuditLogsQuery.Read.All to enable Microsoft Purview AI interaction audit.",
     }
 
     # ---- scan & workload setup
@@ -659,6 +661,8 @@ class AzureAdapter(CloudAdapter):
             meta.get("diagnostic_destinations") or meta.get("diagnostic_workspace_ids") or []
         )
         logging["appsettings_blocked_for_reader"] = bool(meta.get("appsettings_blocked_for_reader", False))
+        if isinstance(raw.get("purview_ai"), dict) and raw["purview_ai"]:
+            logging["purview_ai_audit"] = raw["purview_ai"]
 
     # ---- provenance, classification & observability
     def methods_and_confidence(
@@ -1117,6 +1121,118 @@ class AzureAdapter(CloudAdapter):
             [item.model_dump() for item in ev],
         )
 
+    def _ai_interaction_audit_signal_dict(
+        self,
+        summary: Any,
+        asset: Any | None = None,
+    ) -> dict[str, Any]:
+        label = "AI interaction audit"
+        fix_hint = self.observability_fix_hints["ai_interaction_audit"]
+
+        if asset is not None:
+            inv: Any = getattr(asset, "invocation_logging", None)
+            log: dict[str, Any] = (
+                inv.model_dump() if (inv is not None and hasattr(inv, "model_dump")) else dict(inv or {})
+            )
+            raw = getattr(asset, "raw_evidence", None)
+            wl_purview = log.get("purview_ai_audit") or (raw.get("purview_ai") if isinstance(raw, dict) else None) or {}
+            if isinstance(wl_purview, dict) and int(wl_purview.get("interaction_count") or 0) > 0:
+                cnt = int(wl_purview["interaction_count"])
+                return {
+                    "signal": "ai_interaction_audit",
+                    "label": label,
+                    "state": "on",
+                    "source": "purview_ai_audit",
+                    "note": f"Purview AI interaction audit observed {cnt} interaction(s) for this workload.",
+                    "fix_hint": "",
+                }
+
+        purview_ai = getattr(summary, "purview_ai", None)
+        if not isinstance(purview_ai, dict) or not purview_ai:
+            secops = getattr(summary, "security_ops_posture", None)
+            purview_ai = getattr(secops, "purview_ai", None) if secops is not None else None
+        if not isinstance(purview_ai, dict) or not purview_ai:
+            return {
+                "signal": "ai_interaction_audit",
+                "label": label,
+                "state": "off",
+                "source": "purview_ai_audit",
+                "note": "Purview AI interaction audit is off (CONNECTOR_ENABLE_PURVIEW_AI=1 not enabled).",
+                "fix_hint": fix_hint,
+            }
+
+        top_status = str(purview_ai.get("status") or "").strip().lower()
+        raw_audit_q = purview_ai.get("audit_query")
+        audit_q: dict[str, Any] = raw_audit_q if isinstance(raw_audit_q, dict) else {}
+        raw_summary = purview_ai.get("summary")
+        summary_dict: dict[str, Any] = raw_summary if isinstance(raw_summary, dict) else {}
+        audit_status = str(audit_q.get("status") or top_status).strip().lower()
+        rec_count = int(
+            audit_q.get("record_count")
+            or summary_dict.get("total_interactions")
+            or 0
+        )
+
+        if top_status == "disabled_by_default" or audit_status == "disabled_by_default":
+            return {
+                "signal": "ai_interaction_audit",
+                "label": label,
+                "state": "off",
+                "source": "purview_ai_audit",
+                "note": "Purview AI interaction audit is off (CONNECTOR_ENABLE_PURVIEW_AI=1 not enabled).",
+                "fix_hint": fix_hint,
+            }
+        if audit_status in ("collected", "ok") and rec_count > 0:
+            return {
+                "signal": "ai_interaction_audit",
+                "label": label,
+                "state": "on",
+                "source": "purview_ai_audit",
+                "note": f"Purview AI interaction audit active ({rec_count} record(s) observed in window).",
+                "fix_hint": "",
+            }
+        if audit_status in ("empty", "collected", "ok") and rec_count == 0:
+            return {
+                "signal": "ai_interaction_audit",
+                "label": label,
+                "state": "silent",
+                "source": "purview_ai_audit",
+                "note": "Purview AI interaction audit query succeeded with 0 records in the window.",
+                "fix_hint": fix_hint,
+            }
+        if audit_status in (
+            "rbac_required",
+            "timeout",
+            "filter_rejected",
+            "degraded",
+            "error",
+            "failed",
+            "unavailable",
+        ):
+            return {
+                "signal": "ai_interaction_audit",
+                "label": label,
+                "state": "unknown",
+                "source": "purview_ai_audit",
+                "note": f"Purview AI interaction audit could not be read ({audit_status}).",
+                "fix_hint": fix_hint,
+            }
+        return {
+            "signal": "ai_interaction_audit",
+            "label": label,
+            "state": "off",
+            "source": "purview_ai_audit",
+            "note": "Purview AI interaction audit is off.",
+            "fix_hint": fix_hint,
+        }
+
+    def observability_optional_signals(
+        self,
+        summary: Any,
+        asset: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        return [self._ai_interaction_audit_signal_dict(summary, asset)]
+
     def observability_cloud_components(
         self,
         summary: PostureSummary,
@@ -1134,6 +1250,8 @@ class AzureAdapter(CloudAdapter):
             )
         except AttributeError:
             pass
+        ai_sig = self._ai_interaction_audit_signal_dict(summary)
+        out["ai_interaction_audit"] = (ai_sig["state"], str(ai_sig["note"]))
         return out
 
     def observability_signal_states(
@@ -1297,6 +1415,7 @@ class AzureAdapter(CloudAdapter):
                     len(summary.data_and_secrets_posture.purview_accounts) > 0
                     or len(summary.data_and_secrets_posture.databricks_workspaces) > 0
                     or len(summary.data_and_secrets_posture.synapse_workspaces) > 0
+                    or (summary.purview_ai or summary.security_ops_posture.purview_ai).get("status") == "collected"
                 ),
             },
             {
@@ -1307,6 +1426,34 @@ class AzureAdapter(CloudAdapter):
                     or summary.security_ops_posture.sentinel_incidents_count > 0
                     or len(summary.cost_by_asset) > 0
                     or bool((summary.security_ops_posture.cost_management or {}).get("by_service"))
+                ),
+            },
+        ]
+
+    def optional_dataplanes(self, summary: PostureSummary) -> list[dict[str, Any]]:
+        dp_enabled = summary.foundry_posture.dataplane_opt_in_enabled or is_foundry_dataplane_enabled()
+        purview_summary = summary.purview_ai or summary.security_ops_posture.purview_ai or {}
+        purview_enabled = is_purview_ai_enabled() or (
+            isinstance(purview_summary, dict)
+            and purview_summary.get("status") not in (None, "", "disabled_by_default")
+        )
+        return [
+            {
+                "name": "Microsoft Foundry Agent Service Data Plane",
+                "env_var": "CONNECTOR_ENABLE_FOUNDRY_DATAPLANE",
+                "enabled": dp_enabled,
+                "scope": "https://ai.azure.com/.default",
+                "rbac_tradeoff_note": summary.foundry_posture.rbac_tradeoff_note,
+            },
+            {
+                "name": "Microsoft Purview DSPM for AI & AI Interaction Audit",
+                "env_var": "CONNECTOR_ENABLE_PURVIEW_AI",
+                "enabled": purview_enabled,
+                "scope": "https://graph.microsoft.com/.default (AuditLogsQuery.Read.All, InformationProtectionPolicy.Read.All, SecurityAlert.Read.All) + https://purview.azure.net/.default",
+                "rbac_tradeoff_note": (
+                    "Opt-in read-only Graph audit log search job, sensitivity label lookup, Purview DLP/Insider Risk "
+                    "alerts_v2, and optional Purview Data Map datasource listing. DSPM for AI dashboard/policies, "
+                    "DLP policy inventory, and Insider Risk policies have no public API."
                 ),
             },
         ]

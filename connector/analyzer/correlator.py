@@ -12,6 +12,7 @@ import os
 import re
 from typing import Any
 
+from collectors.purview_ai import attach_purview_ai_evidence
 from models import AgentSpanNode, DiscoveredWorkload, NetworkFlowRecord, RoleAssignmentInfo, TraceExecution
 from registry import (
     AGENT_TAG_KEYS,
@@ -865,6 +866,12 @@ def correlate_ai_inventory(
 
     apply_governance_context(workloads, arm_data)
     _attach_azure_secops_and_cost(workloads, arm_data, app_logs)
+    if isinstance(arm_data.get("purview_ai"), dict):
+        attach_purview_ai_evidence(
+            workloads,
+            arm_data["purview_ai"],
+            entra_identity=arm_data.get("entra_identity") if isinstance(arm_data.get("entra_identity"), dict) else None,
+        )
     return workloads
 
 

@@ -147,10 +147,20 @@ OUT_OF_SCOPE_ABOVE_READER: tuple[dict[str, str], ...] = (
         "reader_boundary": "Not exposed via Azure Resource Manager Reader (DataActions: []).",
     },
     {
-        "surface": "Microsoft Purview DSPM for AI Data-Plane",
+        "surface": "Microsoft Purview DSPM for AI & AI Interaction Audit",
         "cloud": "azure",
-        "required_permission": "Purview Data Reader",
-        "reader_boundary": "ARM Reader discovers Microsoft.Purview/accounts control-plane posture only.",
+        "required_permission": (
+            "Opt-in (CONNECTOR_ENABLE_PURVIEW_AI=1): Microsoft Graph AuditLogsQuery.Read.All, "
+            "InformationProtectionPolicy.Read.All, SecurityAlert.Read.All; Purview Data Reader "
+            "(for optional Data Map datasources)"
+        ),
+        "reader_boundary": (
+            "ARM Reader discovers Microsoft.Purview/accounts control-plane posture only. "
+            "AI interaction audit records, sensitivity labels, Purview DLP/Insider Risk alerts, "
+            "and Data Map datasources require opt-in Graph/Purview read permissions. "
+            "No public API exists for the DSPM for AI dashboard, DSPM recommendations/policies, "
+            "Purview DLP policy inventory, or Insider Risk Management policies."
+        ),
     },
     {
         "surface": "GKE Pod & In-Cluster Workload Inspection",

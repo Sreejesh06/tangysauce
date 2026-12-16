@@ -295,6 +295,7 @@ class AzureSecurityOpsPosture(BaseModel):
     entra_identity: dict[str, Any] = Field(default_factory=dict)
     acr_sbom: dict[str, Any] = Field(default_factory=dict)
     aks_gpu: dict[str, Any] = Field(default_factory=dict)
+    purview_ai: dict[str, Any] = Field(default_factory=dict)
     repo_scan: dict[str, Any] = Field(default_factory=dict)
     eventgrid_events_count: int = 0
     recent_eventgrid_events: list[dict[str, Any]] = Field(default_factory=list)
@@ -562,6 +563,7 @@ class PostureSummary(BaseModel):
     apim_and_acr_posture: GatewayAndRegistryPosture = Field(default_factory=GatewayAndRegistryPosture)
     data_and_secrets_posture: DataAndSecretsPosture = Field(default_factory=DataAndSecretsPosture)
     security_ops_posture: AzureSecurityOpsPosture = Field(default_factory=AzureSecurityOpsPosture)
+    purview_ai: dict[str, Any] = Field(default_factory=dict)
     cost_by_asset: list[dict[str, Any]] = Field(default_factory=list)
     total_actual_cost_30d: float | None = None
     collector_errors: list[dict[str, str]] = Field(default_factory=list)
