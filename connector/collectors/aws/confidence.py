@@ -23,6 +23,7 @@ class EvidenceSource(str, Enum):
     RESOURCE_CONFIG = "resource_config"
     APPLICATION_TELEMETRY = "application_telemetry"
     AWS_AUDIT = "aws_audit"
+    GCP_AUDIT = "gcp_audit"
     NETWORK_METADATA = "network_metadata"
 
 
@@ -95,16 +96,13 @@ class TelemetryCoverage(BaseModel):
     application_telemetry_inspected: bool = False
     aws_audit_inspected: bool = False
     network_metadata_inspected: bool = False
+    audit_inspected: bool | None = None  # cloud-neutral override of `aws_audit_inspected` (set by the GCP classifier)
     partial_failures: list[str] = Field(default_factory=list)
 
     @property
     def complete(self) -> bool:
-        return (
-            self.resource_config_inspected
-            and self.application_telemetry_inspected
-            and self.aws_audit_inspected
-            and not self.partial_failures
-        )
+        audit = self.aws_audit_inspected if self.audit_inspected is None else self.audit_inspected
+        return self.resource_config_inspected and self.application_telemetry_inspected and audit and not self.partial_failures
 
 
 class ClassifiedWorkload(BaseModel):
@@ -140,6 +138,9 @@ _SIGNAL_TO_BEHAVIOURS: dict[str, tuple[Behaviour, ...]] = {
     "agent_framework_log": (Behaviour.MULTI_STEP_EXECUTION, Behaviour.STATE_TRANSITIONS),
     "mcp_tool_event": (Behaviour.TOOL_DISCOVERY, Behaviour.TOOL_INVOCATION),
     "agent_tool_execution_log": (Behaviour.TOOL_SELECTION, Behaviour.TOOL_INVOCATION),
+    # GCP signals (collectors/gcp/classification.py)
+    "gcp_audit_model_invoke": (Behaviour.MODEL_INVOCATION,),
+    "gcp_audit_agent_query": (Behaviour.MODEL_INVOCATION, Behaviour.EXTERNAL_API_ACCESS),  # a client of an agent is not itself an agent
 }
 
 _DETAIL_PATTERNS: tuple[tuple[Behaviour, re.Pattern[str]], ...] = (
