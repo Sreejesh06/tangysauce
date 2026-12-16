@@ -75,7 +75,11 @@ READ_ONLY_ROLES=(
   roles/orgpolicy.policyViewer
   roles/documentai.viewer
   roles/artifactregistry.reader
+  roles/containeranalysis.occurrences.viewer
+  roles/billing.viewer
 )
+# Optional (only when GCP_BILLING_BQ_TABLE BigQuery billing export is configured):
+# grant roles/bigquery.dataViewer on the billing export dataset + roles/bigquery.jobUser on the query project.
 
 for role in "${READ_ONLY_ROLES[@]}"; do
   gcmd projects add-iam-policy-binding "$PROJECT_ID" \

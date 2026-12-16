@@ -436,9 +436,31 @@ def collect_asset_inventory(cfg: Any, token: str) -> dict[str, Any]:
 
     scc_status = _check_scc_status(org_id, token, collector_errors)
 
+    gke_clusters: list[dict[str, Any]] = []
+    for asset in assets_by_id.values():
+        if asset.get("asset_type") == "container.googleapis.com/Cluster":
+            props = as_dict(asset.get("properties"))
+            gke_clusters.append(
+                {
+                    "id": asset["id"],
+                    "name": asset["name"],
+                    "project_id": asset["project_id"],
+                    "location": asset["location"],
+                    "labels": asset["labels"],
+                    "state": str(props.get("state") or ""),
+                    "pod_inspection_status": "requires_kubernetes_rbac",
+                    "note": (
+                        "Control-plane cluster discovered via Cloud Asset Inventory; "
+                        "pod-level workload inspection requires in-cluster Kubernetes RBAC "
+                        "(beyond cloud Reader)."
+                    ),
+                }
+            )
+
     return {
         "assets": list(assets_by_id.values()),
         "ai_services": list(ai_services_by_id.values()),
+        "gke_clusters": gke_clusters,
         "api_keys": api_keys,
         "org_policies": {
             "status": overall_pol_status,

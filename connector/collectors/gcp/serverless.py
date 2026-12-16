@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from collectors.gcp.artifact_analysis import canonical_image_uri, normalize_image_uri
 from collectors.gcp.auth import (
     GcpRestError,
     as_dict,
@@ -275,6 +276,7 @@ def _collect_cloud_run_services(
                 "vpc_egress": str(vpc_access.get("egress") or ""),
                 "vpc_connector": str(vpc_access.get("connector") or ""),
                 "container_images": images,
+                "canonical_images": [canonical_image_uri(img) for img in images],
                 "labels": _normalize_labels(svc.get("labels")),
                 "create_time": str(svc.get("createTime") or ""),
                 "update_time": str(svc.get("updateTime") or ""),
@@ -357,6 +359,7 @@ def _collect_cloud_functions(
                 "ingress": str(svc_cfg.get("ingressSettings") or ""),
                 "vpc_egress": str(svc_cfg.get("vpcConnectorEgressSettings") or ""),
                 "container_images": [image_uri] if image_uri else [],
+                "canonical_images": [canonical_image_uri(image_uri)] if image_uri else [],
                 "labels": _normalize_labels(fn.get("labels")),
                 "update_time": str(fn.get("updateTime") or ""),
                 **env_info,
@@ -465,11 +468,45 @@ def _collect_artifact_registries(
     return results
 
 
+def match_image_vulnerabilities(
+    container_images: list[str],
+    artifact_analysis: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Match Cloud Run / Function container URIs to Artifact Analysis image summaries."""
+    if not container_images or not isinstance(artifact_analysis, dict):
+        return None
+    images_map = artifact_analysis.get("images")
+    if not isinstance(images_map, dict) or not images_map:
+        return None
+
+    by_norm: dict[str, dict[str, Any]] = {}
+    by_canonical: dict[str, dict[str, Any]] = {}
+    for raw_key, summary in images_map.items():
+        if not isinstance(summary, dict):
+            continue
+        norm = normalize_image_uri(str(summary.get("uri") or raw_key))
+        can = str(summary.get("canonical_uri") or canonical_image_uri(norm))
+        if norm:
+            by_norm[norm] = summary
+        if can and can not in by_canonical:
+            by_canonical[can] = summary
+
+    for raw_img in container_images:
+        norm_img = normalize_image_uri(raw_img)
+        if norm_img in by_norm:
+            return by_norm[norm_img]
+        can_img = canonical_image_uri(raw_img)
+        if can_img in by_canonical:
+            return by_canonical[can_img]
+    return None
+
+
 def collect_serverless(
     cfg: Any,
     token: str,
     *,
     regions: list[str] | None = None,
+    artifact_analysis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Collect Cloud Run services, Cloud Functions v2, and Artifact Registry ML hints."""
     project_ids = parse_project_ids(cfg)
@@ -484,6 +521,12 @@ def collect_serverless(
         cloud_run_services.extend(_collect_cloud_run_services(pid, target_regions, token, collector_errors))
         cloud_functions.extend(_collect_cloud_functions(pid, target_regions, token, collector_errors))
         artifact_registries.extend(_collect_artifact_registries(pid, target_regions, token, collector_errors))
+
+    if artifact_analysis is not None:
+        for item in (*cloud_run_services, *cloud_functions):
+            matched = match_image_vulnerabilities(item.get("container_images") or [], artifact_analysis)
+            if matched is not None:
+                item["image_vulnerabilities"] = matched
 
     return {
         "cloud_run_services": cloud_run_services,

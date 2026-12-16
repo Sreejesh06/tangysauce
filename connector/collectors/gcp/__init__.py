@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from collectors.gcp.artifact_analysis import collect_artifact_analysis
 from collectors.gcp.asset_inventory import collect_asset_inventory
 from collectors.gcp.auth import (
     GcpRestError,
@@ -27,6 +28,7 @@ from collectors.gcp.auth import (
     parse_project_ids,
     record_collector_error,
 )
+from collectors.gcp.billing import collect_gcp_billing
 from collectors.gcp.discovery_engine import collect_discovery_engine
 from collectors.gcp.identity import verify_gcp_reader_access
 from collectors.gcp.logs_miner import collect_logs_and_traces
@@ -101,7 +103,28 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
                 "artifact_registries": [],
             },
             "ai_services": [],
+            "gke_clusters": [],
             "api_keys": [],
+            "artifact_analysis": {
+                "status": "rbac_or_api_required",
+                "occurrences_count": 0,
+                "vulnerable_images_count": 0,
+                "critical_total": 0,
+                "high_total": 0,
+                "images": {},
+                "vulnerable_images": [],
+                "note": "GCP authentication failed before Artifact Analysis check.",
+            },
+            "billing": {
+                "status": "rbac_or_api_required",
+                "projects": [],
+                "bq_export_status": "not_configured",
+                "currency": "USD",
+                "total_cost_30d": None,
+                "by_service": [],
+                "by_resource": {},
+                "note": "GCP authentication failed before billing check.",
+            },
             "network": {
                 "vpcs": [],
                 "firewall_rules": [],
@@ -146,6 +169,7 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
         {
             "assets": [],
             "ai_services": [],
+            "gke_clusters": [],
             "api_keys": [],
             "org_policies": {"status": "unavailable", "policies": []},
             "scc_status": {
@@ -203,9 +227,46 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
         collector_errors,
     )
 
+    artifact_analysis_result = _run_isolated(
+        "gcp.artifact_analysis",
+        lambda: collect_artifact_analysis(cfg, token, regions=regions),
+        {
+            "status": "rbac_or_api_required",
+            "occurrences_count": 0,
+            "vulnerable_images_count": 0,
+            "critical_total": 0,
+            "high_total": 0,
+            "images": {},
+            "vulnerable_images": [],
+            "note": "Artifact Analysis collector failed.",
+        },
+        collector_errors,
+    )
+
+    billing_result = _run_isolated(
+        "gcp.billing",
+        lambda: collect_gcp_billing(cfg, token),
+        {
+            "status": "rbac_or_api_required",
+            "projects": [],
+            "bq_export_status": "not_configured",
+            "currency": "USD",
+            "total_cost_30d": None,
+            "by_service": [],
+            "by_resource": {},
+            "note": "Billing collector failed.",
+        },
+        collector_errors,
+    )
+
     serverless_result = _run_isolated(
         "gcp.serverless",
-        lambda: collect_serverless(cfg, token, regions=regions),
+        lambda: collect_serverless(
+            cfg,
+            token,
+            regions=regions,
+            artifact_analysis=artifact_analysis_result,
+        ),
         {
             "cloud_run_services": [],
             "cloud_functions": [],
@@ -241,7 +302,10 @@ def discover_gcp(cfg: Any) -> dict[str, Any]:
         "discovery_engine": discovery_result,
         "serverless": serverless_result,
         "ai_services": cai_result.get("ai_services", []),
+        "gke_clusters": cai_result.get("gke_clusters", []),
         "api_keys": cai_result.get("api_keys", []),
+        "artifact_analysis": artifact_analysis_result,
+        "billing": billing_result,
         "network": network_result,
         "logs": logs_result,
         "org_policies": cai_result.get("org_policies", {"status": "unavailable", "policies": []}),
