@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ from registry_store import (  # noqa: E402
     AIRegistryStore,
     RegistryTriageRequest,
     _extract_tags_ownership,
+    discover_iac_declarations,
 )
 
 
@@ -363,5 +365,63 @@ def test_extract_tags_ownership_case_insensitive(
     records = store.reconcile_posture(_make_summary([w]), root_dir=tmp_path)
     assert records[0].owner == "alice@example.com"
     assert records[0].team == "ai-security"
+
+
+def test_discover_iac_declarations_does_not_default_to_product_repo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no manifest, explicit root, or CONNECTOR_LOCAL_REPO_PATH, never scan product infra/*.bicep."""
+    monkeypatch.delenv("AISPM_IAC_MANIFEST", raising=False)
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+
+    decls = discover_iac_declarations()
+    assert "ca-hr-policy-chat" not in decls
+    assert decls == {}
+
+
+def test_discover_iac_declarations_uses_manifest_env_or_explicit_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """IaC discovery honors AISPM_IAC_MANIFEST, CONNECTOR_LOCAL_REPO_PATH, and explicit root_dir."""
+    monkeypatch.delenv("AISPM_IAC_MANIFEST", raising=False)
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+
+    env_repo = tmp_path / "env_repo"
+    _write_bicep(env_repo, "ca-from-env-repo")
+    monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", str(env_repo))
+    env_decls = discover_iac_declarations()
+    assert "ca-from-env-repo" in env_decls
+    assert "ca-hr-policy-chat" not in env_decls
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"ca-from-manifest": {"resource_type": "microsoft.app/containerapps", "source": "ci/manifest.json"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AISPM_IAC_MANIFEST", str(manifest))
+    manifest_decls = discover_iac_declarations()
+    assert list(manifest_decls.keys()) == ["ca-from-manifest"]
+
+    monkeypatch.delenv("AISPM_IAC_MANIFEST", raising=False)
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+    explicit_repo = tmp_path / "explicit_repo"
+    _write_bicep(explicit_repo, "ca-from-explicit-root")
+    explicit_decls = discover_iac_declarations(root_dir=explicit_repo)
+    assert "ca-from-explicit-root" in explicit_decls
+    assert "ca-hr-policy-chat" not in explicit_decls
+
+
+def test_reconcile_posture_does_not_match_product_repo_iac_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """reconcile_posture without root_dir/env must not match workloads against product repo infra/*.bicep."""
+    monkeypatch.delenv("AISPM_IAC_MANIFEST", raising=False)
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+
+    store = AIRegistryStore(db_path=tmp_path / "reg.sqlite3")
+    w = _make_azure_workload("ca-hr-policy-chat", is_shadow_ai=False, app_insights_enabled=True)
+    records = store.reconcile_posture(_make_summary([w]))
+    assert records[0].iac_matched is False
+    assert records[0].validation_status == "SHADOW_AI"
 
 

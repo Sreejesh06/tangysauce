@@ -21,7 +21,7 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 import registry
-from config import DEFAULT_DATA_DIR, ROOT_DIR
+from config import DEFAULT_DATA_DIR
 from db import StorageBackend, adapt_sql, open_db_connection, resolve_backend
 from models import DiscoveredWorkload, PostureSummary
 
@@ -437,8 +437,8 @@ def _match_workload_in_summary(
     return None, False
 
 
-def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
-    """Parse `AISPM_IAC_MANIFEST` JSON or `infra/*.bicep` for declared AI/compute resources (cached by mtime)."""
+def discover_iac_declarations(root_dir: Path | None = None) -> dict[str, dict[str, str]]:
+    """Parse `AISPM_IAC_MANIFEST` JSON or an explicit/configured repo's IaC declarations (cached by mtime)."""
     manifest_env = os.getenv("AISPM_IAC_MANIFEST", "").strip()
     if manifest_env:
         manifest_path = Path(manifest_env)
@@ -502,7 +502,20 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
             except (OSError, ValueError):
                 pass
 
-    infra_dir = Path(root_dir) / "infra"
+    effective_root: Path | None = None
+    if root_dir is not None and str(root_dir).strip():
+        effective_root = Path(root_dir)
+    else:
+        env_root = os.getenv("CONNECTOR_LOCAL_REPO_PATH", "").strip()
+        if env_root:
+            effective_root = Path(env_root)
+
+    if effective_root is None:
+        from collectors.repo_scanner import discover_remote_iac_declarations
+
+        return discover_remote_iac_declarations()
+
+    infra_dir = effective_root / "infra"
     if infra_dir.is_dir():
         bicep_files = sorted(infra_dir.glob("*.bicep"))
         tf_files = sorted([*infra_dir.rglob("*.tf"), *infra_dir.rglob("*.tf.json")])
@@ -511,11 +524,11 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
             for p in infra_dir.rglob("*.json")
             if not p.name.endswith(".tf.json") and p.name not in _NON_ARM_JSON_FILES
         )
-    elif Path(root_dir).is_dir():
+    elif effective_root.is_dir():
         # No infra/ folder: walk the repository (vendored/build dirs pruned) for IaC files.
         from collectors.repo_scanner import _iter_repo_files
 
-        repo_files = [fp for fp, _rel in _iter_repo_files(Path(root_dir))]
+        repo_files = [fp for fp, _rel in _iter_repo_files(effective_root)]
         bicep_files = sorted(fp for fp in repo_files if fp.name.endswith(".bicep"))
         tf_files = sorted(fp for fp in repo_files if fp.name.endswith((".tf", ".tf.json")))
         arm_files = sorted(
@@ -528,17 +541,17 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
 
         return discover_remote_iac_declarations()
     iac_sig = tuple((str(p), p.stat().st_mtime_ns) for p in [*bicep_files, *tf_files, *arm_files])
-    cache_key = ("iac", str(Path(root_dir).resolve()), iac_sig)
+    cache_key = ("iac", str(effective_root.resolve()), iac_sig)
     if cache_key in _IAC_DECL_CACHE:
         local = _IAC_DECL_CACHE[cache_key]
     else:
         local = {}
         for bicep_file in bicep_files:
-            local.update(_parse_bicep_file(bicep_file, Path(root_dir)))
+            local.update(_parse_bicep_file(bicep_file, effective_root))
         for tf_file in tf_files:
-            local.update(_parse_tf_file(tf_file, Path(root_dir)))
+            local.update(_parse_tf_file(tf_file, effective_root))
         for arm_file in arm_files:
-            local.update(_parse_arm_file(arm_file, Path(root_dir)))
+            local.update(_parse_arm_file(arm_file, effective_root))
         _IAC_DECL_CACHE[cache_key] = local
 
     # Remote GitHub / Azure DevOps IaC (opt-in via env, TTL-cached in repo_scanner).
@@ -861,7 +874,7 @@ class AIRegistryStore:
         summary: PostureSummary,
         *,
         reference_now: datetime | None = None,
-        root_dir: Path = ROOT_DIR,
+        root_dir: Path | None = None,
     ) -> list[RegistryRecord]:
         """Reconcile current discovered workloads against IaC declarations and persisted triage state."""
         ref_now = _normalize_ref_now(reference_now)
@@ -1083,7 +1096,7 @@ class AIRegistryStore:
         summary: PostureSummary,
         *,
         reference_now: datetime | None = None,
-        root_dir: Path = ROOT_DIR,
+        root_dir: Path | None = None,
     ) -> RegistryRecord:
         """Apply stakeholder triage decision (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`)."""
         ref_now = _normalize_ref_now(reference_now)
