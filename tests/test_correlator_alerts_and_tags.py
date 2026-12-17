@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from analyzer.correlator import correlate_ai_inventory
+from analyzer.correlator import correlate_ai_inventory, correlate_aws_inventory
 from conftest import FAKE_SUBSCRIPTION_ID
 
 _RG = f"/subscriptions/{FAKE_SUBSCRIPTION_ID}/resourceGroups/rg-aispm-demo"
@@ -164,3 +164,75 @@ def test_defender_alerts_dedup_handles_timestamp_format_difference():
     )
     assert len(workloads) == 1
     assert len(workloads[0].security_alerts) == 1
+
+
+def _aws_data_for_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
+    wl_id = candidate["workload_id"]
+    return {
+        "account_id": "123456789012",
+        "inventory": {},
+        "candidates": [candidate],
+        "classified": {wl_id: {"classification": "confirmed_ai_application", "behaviours": []}},
+        "evidence_by_workload": {wl_id: []},
+        "coverage": {
+            wl_id: {
+                "resource_config_inspected": True,
+                "application_telemetry_inspected": True,
+                "aws_audit_inspected": True,
+            }
+        },
+        "logs": {},
+        "network": {},
+        "metrics": {},
+        "iac": {},
+    }
+
+
+def _aws_sagemaker_candidate(**extra: Any) -> dict[str, Any]:
+    arn = "arn:aws:sagemaker:us-east-1:123456789012:endpoint/ep-prod"
+    cand: dict[str, Any] = {
+        "workload_id": f"aws:sagemaker:us-east-1:{arn}",
+        "name": "ep-prod",
+        "service": "sagemaker",
+        "resource_type": "endpoint",
+        "resource_id": arn,
+        "arn": arn,
+        "region": "us-east-1",
+        "account_id": "123456789012",
+        "resource": {"name": "ep-prod", "arn": arn, "region": "us-east-1", "data_capture_enabled": True},
+    }
+    cand.update(extra)
+    return cand
+
+
+def test_aws_unknown_tags_not_marked_tag_shadow_or_shadow_ai():
+    cand = _aws_sagemaker_candidate()  # "tags" key omitted -> unknown
+    assert "tags" not in cand
+    workloads = correlate_aws_inventory(_aws_data_for_candidate(cand))
+    assert len(workloads) == 1
+    wl = workloads[0]
+    assert wl.tags == {}
+    assert wl.is_tag_shadow is False
+    assert wl.is_shadow_ai is False
+
+
+def test_aws_explicit_empty_tags_marked_tag_shadow_and_shadow_ai():
+    cand = _aws_sagemaker_candidate(tags={})  # "tags" key present and empty -> confirmed untagged
+    workloads = correlate_aws_inventory(_aws_data_for_candidate(cand))
+    assert len(workloads) == 1
+    wl = workloads[0]
+    assert wl.tags == {}
+    assert wl.missing_governance_tags == ["owner", "agent", "repo"]
+    assert wl.is_tag_shadow is True
+    assert wl.is_shadow_ai is True
+
+
+def test_aws_explicit_non_empty_tags_not_tag_shadow():
+    cand = _aws_sagemaker_candidate(tags={"owner": "ml-platform"})
+    workloads = correlate_aws_inventory(_aws_data_for_candidate(cand))
+    assert len(workloads) == 1
+    wl = workloads[0]
+    assert wl.tags == {"owner": "ml-platform"}
+    assert wl.missing_governance_tags == ["agent", "repo"]
+    assert wl.is_tag_shadow is False
+    assert wl.is_shadow_ai is False
