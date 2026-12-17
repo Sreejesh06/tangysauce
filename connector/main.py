@@ -373,9 +373,13 @@ def _resolve_cloud_target(cloud: CloudTarget | None) -> CloudTarget:
 
 
 def _expected_clouds(cloud: CloudTarget) -> set[str]:
-    """Clouds a scan of `cloud` produces (`all` = Azure + GCP, plus AWS only when AWS is configured)."""
+    """Clouds a scan of `cloud` produces (`all` = Azure, plus GCP/AWS only when configured)."""
     if cloud == "all":
-        return {"azure", "gcp"} | ({"aws"} if is_aws_configured() else set())
+        return (
+            {"azure"}
+            | ({"gcp"} if is_gcp_configured() else set())
+            | ({"aws"} if is_aws_configured() else set())
+        )
     return {cloud}
 
 
@@ -455,7 +459,7 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
 
     target = _resolve_cloud_target(cloud)
     run_azure = target in ("azure", "all")
-    run_gcp = target in ("gcp", "all")
+    run_gcp = target == "gcp" or (target == "all" and is_gcp_configured())
     run_aws = target == "aws" or (target == "all" and is_aws_configured())
     _pipeline.begin([c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on])
 
