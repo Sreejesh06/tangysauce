@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 import demo_replay
 import main as connector_main
@@ -203,3 +204,136 @@ def test_repo_scan_honors_local_repo_path_env_and_explicit_root_arg(
         assert summary.security_ops_posture.repo_scan["ai_sdks_detected"] == ["cohere"]
     finally:
         connector_main.app.state.history_store = None
+
+
+FRONTEND_REPO_SCAN_KEYS = {
+    "status",
+    "bicep_files_count",
+    "terraform_files_count",
+    "arm_templates_count",
+    "remote_iac_declarations_count",
+    "ai_sdks_detected",
+    "github_repos_scanned",
+    "ado_repos_scanned",
+    "dockerfiles_count",
+}
+
+
+def test_repo_scan_endpoint_demo_mode_never_scans_disk_or_remotes(tmp_path, monkeypatch) -> None:
+    local_repo = tmp_path / "should-not-be-read"
+    local_repo.mkdir()
+    (local_repo / "requirements.txt").write_text("openai\n", encoding="utf-8")
+
+    monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", str(local_repo))
+    monkeypatch.setenv("CONNECTOR_GITHUB_REPOS", "acme/private-repo")
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: True)
+    monkeypatch.setattr(connector_main, "_demo_posture", None)
+
+    def forbid_scan(*_args, **_kwargs):
+        raise AssertionError("GET /api/repo-scan must not run a live scan in demo mode")
+
+    monkeypatch.setattr(connector_main, "scan_repository_ai_inventory", forbid_scan)
+
+    with TestClient(connector_main.app) as client:
+        # Without demo posture repo_scan, returns empty frontend-compatible payload marked as demo.
+        resp = client.get("/api/repo-scan")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert FRONTEND_REPO_SCAN_KEYS <= set(body)
+        assert body["status"] == "demo"
+        assert body["demo"] is True
+        assert body["mode"] == "demo"
+        assert body["ai_sdks_detected"] == []
+        assert body["bicep_files_count"] == 0
+        assert body["github_repos_scanned"] == []
+
+        # With demo posture carrying repo_scan data, returns that data without mutating it or scanning.
+        demo_summary = demo_replay.get_demo_active_posture()
+        demo_repo_payload = {
+            "status": "scanned",
+            "bicep_files_count": 3,
+            "ai_sdks_detected": ["openai"],
+            "github_repos_scanned": [{"repo": "demo/repo"}],
+        }
+        demo_summary = demo_summary.model_copy(
+            update={
+                "security_ops_posture": demo_summary.security_ops_posture.model_copy(
+                    update={"repo_scan": dict(demo_repo_payload)}
+                )
+            }
+        )
+        monkeypatch.setattr(connector_main, "_demo_posture", demo_summary)
+
+        resp2 = client.get("/api/repo-scan")
+        assert resp2.status_code == 200
+        body2 = resp2.json()
+        assert FRONTEND_REPO_SCAN_KEYS <= set(body2)
+        assert body2["demo"] is True
+        assert body2["mode"] == "demo"
+        assert body2["bicep_files_count"] == 3
+        assert body2["ai_sdks_detected"] == ["openai"]
+        assert body2["github_repos_scanned"] == [{"repo": "demo/repo"}]
+        assert "demo" not in demo_summary.security_ops_posture.repo_scan
+
+
+def test_repo_scan_endpoint_live_mode_reuses_last_live_scan_cache(
+    tmp_path, monkeypatch, sample_config, sample_identity
+) -> None:
+    calls = {"count": 0}
+
+    def fake_repo_scan(*_args, **_kwargs):
+        calls["count"] += 1
+        res = repo_scanner.empty_repo_scan_result(status="scanned", root_dir="customer-app")
+        res["ai_sdks_detected"] = [f"sdk-run-{calls['count']}"]
+        res["bicep_files_count"] = calls["count"]
+        return res
+
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    _stub_azure_collectors(monkeypatch, sample_config, sample_identity)
+    monkeypatch.setattr(connector_main, "scan_repository_ai_inventory", fake_repo_scan)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    monkeypatch.setattr(connector_main, "_demo_posture", None)
+
+    connector_main.app.state.history_store = ScanHistoryStore(db_path=tmp_path / "b6_live_hist.sqlite3")
+    try:
+        with TestClient(connector_main.app) as client:
+            scan_resp = client.post("/api/scan?cloud=azure")
+            assert scan_resp.status_code == 200
+            assert calls["count"] == 1
+
+            r1 = client.get("/api/repo-scan")
+            r2 = client.get("/api/repo-scan")
+            assert r1.status_code == 200 and r2.status_code == 200
+            assert calls["count"] == 1
+            assert FRONTEND_REPO_SCAN_KEYS <= set(r1.json())
+            assert r1.json()["ai_sdks_detected"] == ["sdk-run-1"]
+            assert r2.json()["ai_sdks_detected"] == ["sdk-run-1"]
+    finally:
+        connector_main.app.state.history_store = None
+
+
+def test_repo_scan_endpoint_live_mode_scans_once_when_no_live_scan_cached(monkeypatch) -> None:
+    calls = {"count": 0}
+
+    def fake_repo_scan(*_args, **_kwargs):
+        calls["count"] += 1
+        res = repo_scanner.empty_repo_scan_result(status="scanned", root_dir="")
+        res["ai_sdks_detected"] = ["anthropic"]
+        return res
+
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+    monkeypatch.delenv("CONNECTOR_GITHUB_REPOS", raising=False)
+    monkeypatch.delenv("CONNECTOR_ADO_REPOS", raising=False)
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    monkeypatch.setattr(connector_main, "scan_repository_ai_inventory", fake_repo_scan)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    if hasattr(connector_main, "_last_repo_scan"):
+        monkeypatch.setattr(connector_main, "_last_repo_scan", None)
+
+    with TestClient(connector_main.app) as client:
+        r1 = client.get("/api/repo-scan")
+        r2 = client.get("/api/repo-scan")
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert calls["count"] == 1
+        assert r1.json()["ai_sdks_detected"] == ["anthropic"]
+        assert r2.json()["ai_sdks_detected"] == ["anthropic"]
