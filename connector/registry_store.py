@@ -773,8 +773,11 @@ class AIRegistryStore:
                     sla_hours = int(existing["sla_hours"])
                     notes = str(existing["notes"] or "")
 
-                    if existing_action in {"APPROVE", "RETIRE", "FLAG_SHADOW", "ASSIGN_OWNER"}:
+                    if existing_action in {"APPROVE", "RETIRE", "FLAG_SHADOW"}:
                         val_status = existing_status
+                        triage_action = existing_action
+                    elif existing_action == "ASSIGN_OWNER":
+                        val_status, _ = _default_validation(w, iac_matched)
                         triage_action = existing_action
                     else:
                         val_status, triage_action = _default_validation(w, iac_matched)
