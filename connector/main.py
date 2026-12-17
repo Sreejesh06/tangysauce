@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from aibom import build_cyclonedx_aibom
+from compliance_crosswalk import build_compliance_summary
 from analyzer.benchmark_engine import build_posture_summary
 from analyzer.correlator import correlate_ai_inventory, correlate_aws_inventory, correlate_gcp_inventory
 from analyzer.drift_tracker import compare_posture_snapshots
@@ -1005,6 +1006,13 @@ def get_cyclonedx_aibom(cloud: str | None = None) -> dict:
     summary = load_or_scan()
     _, _, assets, passports = _build_normalized_context(summary)
     return build_cyclonedx_aibom(summary, assets, passports, cloud=cloud)
+
+
+@app.get("/api/compliance")
+def get_compliance_crosswalk(cloud: str | None = Query(default=None)) -> dict[str, Any]:
+    """Return regulatory & assurance compliance breakdown across EU AI Act, NIST AI RMF, ISO 42001, and SOC2/HIPAA/DPDP."""
+    summary = load_or_scan()
+    return build_compliance_summary(summary, cloud=cloud)
 
 
 @app.get("/api/pipeline")

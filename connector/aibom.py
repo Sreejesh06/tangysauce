@@ -13,6 +13,7 @@ import re
 import uuid
 from typing import Any
 
+from compliance_crosswalk import compliance_control_url
 from models import PostureSummary
 from normalizer import AIPassport, CONNECTOR_VERSION, CommonAssetRecord
 from redactor import redact_sensitive_text
@@ -79,6 +80,9 @@ def _advisory_url(tag: str) -> str:
         return f"https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications/#{clean.lower()}"
     if upper.startswith("AML."):
         return f"https://atlas.mitre.org/techniques/{clean}"
+    reg_url = compliance_control_url(clean)
+    if reg_url:
+        return reg_url
     return "https://cyclonedx.org/docs/1.7/json/"
 
 
@@ -160,6 +164,17 @@ def build_cyclonedx_aibom(
         if psp is not None:
             asset_props.append({"name": "aispm:classification", "value": psp.classification})
             asset_props.append({"name": "aispm:passport_id", "value": psp.passport_id})
+            comp_fw = getattr(psp, "compliance_frameworks", None) or {}
+            prop_map = (
+                ("eu_ai_act", "aispm:eu_ai_act"),
+                ("nist_ai_rmf", "aispm:nist_ai_rmf"),
+                ("iso_42001", "aispm:iso_42001"),
+                ("privacy_and_assurance", "aispm:privacy_assurance"),
+            )
+            for fw_key, prop_name in prop_map:
+                vals = [str(v) for v in (comp_fw.get(fw_key) or []) if v]
+                if vals:
+                    asset_props.append({"name": prop_name, "value": ",".join(vals)})
 
         _add_component(
             {
@@ -347,9 +362,15 @@ def build_cyclonedx_aibom(
             seen_vuln_refs.add(vuln_ref)
             clean_desc, _ = redact_sensitive_text(f.evidence)
             clean_rec, _ = redact_sensitive_text(f.remediation_cli)
+            comp_fw = getattr(f, "compliance_frameworks", None) or {}
+            reg_tags = [
+                cid
+                for fw_key in ("eu_ai_act", "nist_ai_rmf", "iso_42001", "privacy_and_assurance")
+                for cid in (comp_fw.get(fw_key) or [])
+            ]
             advisories = [
                 {"title": tag, "url": _advisory_url(tag)}
-                for tag in [*f.owasp_llm, *f.owasp_agentic, *f.mitre_atlas]
+                for tag in dict.fromkeys([*f.owasp_llm, *f.owasp_agentic, *f.mitre_atlas, *reg_tags])
             ]
             vulnerabilities.append(
                 {
