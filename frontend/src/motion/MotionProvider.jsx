@@ -159,6 +159,9 @@ export function CustomCursor() {
   const { prefersReducedMotion, freezeTime } = useMotion();
   const followerRef = useRef(null);
   const wasHoveringRef = useRef(false);
+  const visibleRef = useRef(false);
+  const labelRef = useRef('');
+  const toneRef = useRef('apricot');
   const [enabled, setEnabled] = useState(false);
   const [visible, setVisible] = useState(false);
   const [label, setLabel] = useState('');
@@ -182,6 +185,21 @@ export function CustomCursor() {
     const xTo = gsap.quickTo(el, 'x', { duration: 0.12, ease: 'power2.out' });
     const yTo = gsap.quickTo(el, 'y', { duration: 0.12, ease: 'power2.out' });
 
+    const syncCursorState = (nextVisible, nextLabel, nextTone) => {
+      if (visibleRef.current !== nextVisible) {
+        visibleRef.current = nextVisible;
+        setVisible(nextVisible);
+      }
+      if (labelRef.current !== nextLabel) {
+        labelRef.current = nextLabel;
+        setLabel(nextLabel);
+      }
+      if (nextTone !== undefined && toneRef.current !== nextTone) {
+        toneRef.current = nextTone;
+        setTone(nextTone);
+      }
+    };
+
     const isTextInput = (target) => {
       if (!(target instanceof Element)) return false;
       const tag = target.tagName;
@@ -192,8 +210,7 @@ export function CustomCursor() {
     const onMove = (event) => {
       if (isTextInput(event.target)) {
         wasHoveringRef.current = false;
-        setVisible(false);
-        setLabel('');
+        syncCursorState(false, '');
         return;
       }
 
@@ -214,21 +231,18 @@ export function CustomCursor() {
         }
         xTo(nextX);
         yTo(nextY);
-        const nextTone = host.getAttribute('data-cursor-tone') || 'apricot';
-        setVisible(true);
-        setLabel(nextLabel);
-        setTone(CURSOR_TONE_STYLES[nextTone] ? nextTone : 'apricot');
+        const rawTone = host.getAttribute('data-cursor-tone') || 'apricot';
+        const validTone = CURSOR_TONE_STYLES[rawTone] ? rawTone : 'apricot';
+        syncCursorState(true, nextLabel, validTone);
       } else {
         wasHoveringRef.current = false;
-        setVisible(false);
-        setLabel('');
+        syncCursorState(false, '');
       }
     };
 
     const onLeave = () => {
       wasHoveringRef.current = false;
-      setVisible(false);
-      setLabel('');
+      syncCursorState(false, '');
     };
 
     window.addEventListener('pointermove', onMove, { passive: true });
@@ -236,6 +250,8 @@ export function CustomCursor() {
     return () => {
       window.removeEventListener('pointermove', onMove);
       document.removeEventListener('mouseleave', onLeave);
+      wasHoveringRef.current = false;
+      syncCursorState(false, '');
     };
   }, [enabled]);
 
