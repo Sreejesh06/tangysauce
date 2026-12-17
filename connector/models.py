@@ -5,7 +5,7 @@ Pydantic Data Contracts for Azure AI-SPM Discovery & Risk Benchmarking.
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class IdentityVerification(BaseModel):
@@ -113,6 +113,22 @@ class BenchmarkFinding(BaseModel):
     finding_type: str = "RISK_INDICATOR"  # VERIFIED_MISCONFIG | OBSERVED_EVENT | RISK_INDICATOR
     remediation_kind: str = "AZURE_CLI"  # AZURE_CLI | CODE_GUARDRAIL | NONE
     advisory_only: bool = True
+    compliance_frameworks: dict[str, list[str]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _populate_compliance_frameworks(self) -> "BenchmarkFinding":
+        if not self.compliance_frameworks and (
+            self.owasp_agentic or self.owasp_llm or self.mitre_atlas or self.rule_id
+        ):
+            from compliance_crosswalk import resolve_compliance_frameworks
+
+            self.compliance_frameworks = resolve_compliance_frameworks(
+                owasp_agentic=self.owasp_agentic,
+                owasp_llm=self.owasp_llm,
+                mitre_atlas=self.mitre_atlas,
+                rule_id=self.rule_id,
+            )
+        return self
 
 
 class DiscoveredWorkload(BaseModel):

@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import registry
 from cloud_adapters import Confidence, Exposure, adapter_for
 from cloud_adapters.gcp import GcpAdapter
+from compliance_crosswalk import workload_compliance_frameworks
 from config import ROOT_DIR
 from models import DiscoveredWorkload, PostureDriftReport, PostureSummary
 from redactor import hash_ref, sanitize_evidence_payload
@@ -386,6 +387,7 @@ class AIPassport(BaseModel):
     lineage: dict[str, Any] = Field(default_factory=dict)
     cloud_specific: dict[str, Any] = Field(default_factory=dict)
     field_completeness: dict[str, Any] = Field(default_factory=dict)
+    compliance_frameworks: dict[str, list[str]] = Field(default_factory=dict)
     schema_version: str = "2"
 
 
@@ -1283,6 +1285,7 @@ def build_passports(
                     "sentinel_incidents_count": len(asset.sentinel_incidents),
                 },
                 telemetry_sources=list(dict.fromkeys([*w.discovery_sources, *asset.collected_by])),
+                compliance_frameworks=workload_compliance_frameworks(w),
                 **_passport_v2_sections(asset, w, reg, failing),
             )
         )
