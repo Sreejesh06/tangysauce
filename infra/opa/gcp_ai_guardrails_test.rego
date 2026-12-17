@@ -51,3 +51,74 @@ test_denies_subnet_without_flow_logs if count(gcp.deny) == 1 with input as subne
 test_denies_unrestricted_api_key if count(gcp.deny) == 1 with input as apikey_open
 
 test_ignores_deletes if count(gcp.deny) == 0 with input as delete_only
+
+test_denies_subnet_log_config_null if {
+	plan := {"resource_changes": [{"address": "google_compute_subnetwork.s", "type": "google_compute_subnetwork", "change": {"actions": ["create"], "after": {"name": "s", "log_config": null}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_denies_subnet_log_config_empty_array if {
+	plan := {"resource_changes": [{"address": "google_compute_subnetwork.s", "type": "google_compute_subnetwork", "change": {"actions": ["create"], "after": {"name": "s", "log_config": []}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_denies_subnet_log_config_empty_object if {
+	plan := {"resource_changes": [{"address": "google_compute_subnetwork.s", "type": "google_compute_subnetwork", "change": {"actions": ["create"], "after": {"name": "s", "log_config": {}}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_allows_subnet_with_flow_logs if {
+	plan := {"resource_changes": [{"address": "google_compute_subnetwork.s", "type": "google_compute_subnetwork", "change": {"actions": ["create"], "after": {"name": "s", "log_config": [{"aggregation_interval": "INTERVAL_5_SEC"}]}}}]}
+	count(gcp.deny) == 0 with input as plan
+}
+
+test_denies_vertex_logging_null if {
+	plan := {"resource_changes": [{"address": "google_vertex_ai_endpoint.e", "type": "google_vertex_ai_endpoint", "change": {"actions": ["create"], "after": {"labels": {"owner": "a", "agent": "b", "repo": "c"}, "predict_request_response_logging_config": null}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_denies_vertex_logging_empty_array if {
+	plan := {"resource_changes": [{"address": "google_vertex_ai_endpoint.e", "type": "google_vertex_ai_endpoint", "change": {"actions": ["create"], "after": {"labels": {"owner": "a", "agent": "b", "repo": "c"}, "predict_request_response_logging_config": []}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_denies_vertex_logging_empty_object if {
+	plan := {"resource_changes": [{"address": "google_vertex_ai_endpoint.e", "type": "google_vertex_ai_endpoint", "change": {"actions": ["create"], "after": {"labels": {"owner": "a", "agent": "b", "repo": "c"}, "predict_request_response_logging_config": {}}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_allows_vertex_with_logging if {
+	plan := {"resource_changes": [{"address": "google_vertex_ai_endpoint.e", "type": "google_vertex_ai_endpoint", "change": {"actions": ["create"], "after": {"labels": {"owner": "a", "agent": "b", "repo": "c"}, "predict_request_response_logging_config": [{"enabled": true}]}}}]}
+	count(gcp.deny) == 0 with input as plan
+}
+
+test_denies_api_key_restrictions_null if {
+	plan := {"resource_changes": [{"address": "google_apikeys_key.k", "type": "google_apikeys_key", "change": {"actions": ["create"], "after": {"name": "k", "restrictions": null}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_denies_api_key_restrictions_empty_array if {
+	plan := {"resource_changes": [{"address": "google_apikeys_key.k", "type": "google_apikeys_key", "change": {"actions": ["create"], "after": {"name": "k", "restrictions": []}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_denies_api_key_restrictions_empty_object if {
+	plan := {"resource_changes": [{"address": "google_apikeys_key.k", "type": "google_apikeys_key", "change": {"actions": ["create"], "after": {"name": "k", "restrictions": {}}}}]}
+	count(gcp.deny) == 1 with input as plan
+}
+
+test_allows_restricted_api_key if {
+	plan := {"resource_changes": [{"address": "google_apikeys_key.k", "type": "google_apikeys_key", "change": {"actions": ["create"], "after": {"name": "k", "restrictions": [{"api_targets": [{"service": "aiplatform.googleapis.com"}]}]}}}]}
+	count(gcp.deny) == 0 with input as plan
+}
+
+test_denies_undefined_null_and_empty_array_labels if {
+	plan_undef := {"resource_changes": [{"address": "google_cloud_run_v2_service.s", "type": "google_cloud_run_v2_service", "change": {"actions": ["create"], "after": {}}}]}
+	count(gcp.deny) == 1 with input as plan_undef
+
+	plan_null := {"resource_changes": [{"address": "google_cloud_run_v2_service.s", "type": "google_cloud_run_v2_service", "change": {"actions": ["create"], "after": {"labels": null}}}]}
+	count(gcp.deny) == 1 with input as plan_null
+
+	plan_arr := {"resource_changes": [{"address": "google_cloud_run_v2_service.s", "type": "google_cloud_run_v2_service", "change": {"actions": ["create"], "after": {"labels": []}}}]}
+	count(gcp.deny) == 1 with input as plan_arr
+}
