@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from collectors.aws.auth import AWSSessionManager, as_dict, call_with_retry, paginate_manual
-from collectors.aws.common import _isolated, iso
+from collectors.aws.common import _isolated, iso, tags_to_dict
 
 # (service, client name, operation, response key, resource_type, name key, arn key, extra paging)
 MANAGED_AI_OPS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
@@ -61,9 +61,19 @@ def collect_managed_ai(sm: AWSSessionManager, region: str, acct: str, E: list, P
                 "arn": ident if ident.startswith("arn:") else "", "id": ident, "region": region,
                 "status": item.get("Status") or item.get("status") or item.get("botStatus") or "",
                 "created_at": iso(item.get("SubmitTime") or item.get("CreationTime") or item.get("creationDateTime") or item.get("CreatedAt")),
-                "tags": {},
             })
     return out
+
+
+def _normalize_tags(raw: Any) -> dict[str, str]:
+    if isinstance(raw, dict):
+        return tags_to_dict(raw)
+    if isinstance(raw, list):
+        return tags_to_dict([
+            {"Key": t.get("Key") if "Key" in t else t.get("key"), "Value": t.get("Value") if "Value" in t else t.get("value", "")}
+            for t in raw if isinstance(t, dict)
+        ])
+    return {}
 
 
 def collect_amazon_q(sm: AWSSessionManager, region: str, acct: str, E: list, P: list) -> dict[str, Any]:
@@ -79,12 +89,20 @@ def collect_amazon_q(sm: AWSSessionManager, region: str, acct: str, E: list, P: 
             for ds in _isolated("qbusiness:ListDataSources", lambda i=aid, x=iid: paginate_manual(q, "list_data_sources", "dataSources", service="qbusiness", region=region, applicationId=i, indexId=x), E, P, region=region, default=[]):
                 sources.append({"id": ds.get("dataSourceId"), "name": ds.get("displayName"), "type": ds.get("type"), "status": ds.get("status")})
         arn = f"arn:aws:qbusiness:{region}:{acct}:application/{aid}"
-        apps.append({
+        tag_resp = _isolated(
+            "qbusiness:ListTagsForResource",
+            lambda r=arn: call_with_retry(q.list_tags_for_resource, service="qbusiness", region=region, resourceARN=r),
+            E, P, region=region, default=None,
+        ) if aid else None
+        app_rec: dict[str, Any] = {
             "id": aid, "name": a.get("displayName") or d.get("displayName") or aid, "arn": arn, "region": region,
             "status": a.get("status") or d.get("status"), "role_arn": d.get("roleArn") or "",
             "identity_type": d.get("identityType") or "", "kms_key": as_dict(d.get("encryptionConfiguration")).get("kmsKeyId") or "",
-            "indices_count": len(indices), "data_sources": sources, "created_at": iso(a.get("createdAt") or d.get("createdAt")), "tags": {},
-        })
+            "indices_count": len(indices), "data_sources": sources, "created_at": iso(a.get("createdAt") or d.get("createdAt")),
+        }
+        if isinstance(tag_resp, dict) and isinstance(tag_resp.get("tags"), (dict, list)):
+            app_rec["tags"] = _normalize_tags(tag_resp["tags"])
+        apps.append(app_rec)
     return {"applications": apps}
 
 
