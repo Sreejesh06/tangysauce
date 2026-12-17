@@ -14,21 +14,16 @@ service, never fatal) from throttling, expired credentials and unsupported-regio
 from __future__ import annotations
 
 import random
+import sys
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
-import boto3
-from botocore.config import Config
-from botocore.exceptions import (
-    BotoCoreError,
-    ClientError,
-    EndpointConnectionError,
-    NoCredentialsError,
-    PartialCredentialsError,
-    ProfileNotFound,
-)
+if TYPE_CHECKING:
+    import boto3
+    from botocore.config import Config
+    from botocore.exceptions import BotoCoreError
 
 T = TypeVar("T")
 
@@ -66,12 +61,55 @@ UNSUPPORTED_ERROR_CODES = frozenset(
     {"OptInRequired", "InvalidAction", "UnknownOperationException", "InvalidRegion", "UnrecognizedClientException_Region"}
 )
 
-DEFAULT_BOTO_CONFIG = Config(
-    retries={"total_max_attempts": 3, "mode": "adaptive"},
-    connect_timeout=5,
-    read_timeout=15,
-    max_pool_connections=25,
-)
+def _get_boto3() -> Any:
+    """Lazily import `boto3` only when live AWS sessions/clients are needed."""
+    cached = globals().get("boto3")
+    if cached is not None:
+        return cached
+    try:
+        import boto3 as _boto3
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "boto3 is required for live AWS discovery. Install it with `pip install boto3`."
+        ) from exc
+    globals()["boto3"] = _boto3
+    return _boto3
+
+
+def _botocore_exceptions() -> Any:
+    """Return `botocore.exceptions` if already imported in this process, else `None`."""
+    return sys.modules.get("botocore.exceptions")
+
+
+def _default_boto_config() -> Any:
+    cached = globals().get("DEFAULT_BOTO_CONFIG")
+    if cached is not None:
+        return cached
+    try:
+        from botocore.config import Config as _BotoConfig
+    except ModuleNotFoundError:
+        return None
+    cfg = _BotoConfig(
+        retries={"total_max_attempts": 3, "mode": "adaptive"},
+        connect_timeout=5,
+        read_timeout=15,
+        max_pool_connections=25,
+    )
+    globals()["DEFAULT_BOTO_CONFIG"] = cfg
+    return cfg
+
+
+def __getattr__(name: str) -> Any:
+    if name == "boto3":
+        return _get_boto3()
+    if name == "DEFAULT_BOTO_CONFIG":
+        return _default_boto_config()
+    if name == "BotoCoreError":
+        from botocore.exceptions import BotoCoreError as _BotoCoreError
+
+        globals()["BotoCoreError"] = _BotoCoreError
+        return _BotoCoreError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Static, long-lived credential providers that this connector flags (it never creates them).
 STATIC_CREDENTIAL_METHODS = frozenset({"env", "shared-credentials-file", "config-file"})
@@ -124,8 +162,11 @@ def as_list(val: Any) -> list[Any]:
 
 
 def extract_error_code(exc: BaseException) -> str:
-    if isinstance(exc, ClientError):
-        return str((exc.response.get("Error") or {}).get("Code") or "")
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        err = resp.get("Error")
+        if isinstance(err, dict):
+            return str(err.get("Code") or "")
     return type(exc).__name__
 
 
@@ -135,12 +176,14 @@ def classify_error(exc: BaseException, *, service: str = "", region: str = "") -
         return exc
     code = extract_error_code(exc)
     msg = str(exc)[:240]
-    if isinstance(exc, EndpointConnectionError):  # service has no endpoint in this region (or the network blocks it)
-        return UnsupportedError("Service endpoint unreachable: not offered in this region, or blocked by the network.", service=service, region=region, error_code="EndpointUnavailable")
-    if isinstance(exc, (NoCredentialsError, PartialCredentialsError)):
-        return ExpiredCredentialsError(msg, service=service, region=region, error_code=code)
-    if isinstance(exc, ProfileNotFound):
-        return ExpiredCredentialsError(msg, service=service, region=region, error_code=code)
+    be = _botocore_exceptions()
+    if be is not None:
+        if isinstance(exc, be.EndpointConnectionError):  # service has no endpoint in this region (or the network blocks it)
+            return UnsupportedError("Service endpoint unreachable: not offered in this region, or blocked by the network.", service=service, region=region, error_code="EndpointUnavailable")
+        if isinstance(exc, (be.NoCredentialsError, be.PartialCredentialsError)):
+            return ExpiredCredentialsError(msg, service=service, region=region, error_code=code)
+        if isinstance(exc, be.ProfileNotFound):
+            return ExpiredCredentialsError(msg, service=service, region=region, error_code=code)
     if code in ACCESS_DENIED_ERROR_CODES:
         return AccessDeniedError(msg, service=service, region=region, error_code=code)
     if code in THROTTLING_ERROR_CODES:
@@ -266,7 +309,7 @@ class AWSSessionManager:
         self.role_arn: str = str(cfg_get(cfg, "role_arn", "") or "")
         self.external_id: str = str(cfg_get(cfg, "external_id", "") or "")
         self.role_session_name: str = str(cfg_get(cfg, "role_session_name", "") or "aispm-readonly-connector")
-        self.boto_config = boto_config or DEFAULT_BOTO_CONFIG
+        self.boto_config = boto_config if boto_config is not None else _default_boto_config()
         self.credential_method: str = ""
         self.assumed_role: bool = False
         self._lock = threading.RLock()
@@ -279,13 +322,18 @@ class AWSSessionManager:
         kwargs: dict[str, Any] = {"region_name": self.default_region}
         if self.profile:
             kwargs["profile_name"] = self.profile
+        b3 = _get_boto3()
+        be = _botocore_exceptions()
+        profile_not_found = getattr(be, "ProfileNotFound", None) if be is not None else None
         try:
-            root = boto3.Session(**kwargs)
-        except ProfileNotFound as exc:
-            raise ExpiredCredentialsError(
-                f"AWS profile '{self.profile}' not found.", service="sts", region=self.default_region,
-                error_code="ProfileNotFound",
-            ) from exc
+            root = b3.Session(**kwargs)
+        except Exception as exc:
+            if (profile_not_found is not None and isinstance(exc, profile_not_found)) or type(exc).__name__ == "ProfileNotFound":
+                raise ExpiredCredentialsError(
+                    f"AWS profile '{self.profile}' not found.", service="sts", region=self.default_region,
+                    error_code="ProfileNotFound",
+                ) from exc
+            raise
         creds = root.get_credentials()
         self.credential_method = str(getattr(creds, "method", "") or "")
         if not self.role_arn:
@@ -307,7 +355,7 @@ class AWSSessionManager:
             c = resp["Credentials"]
             self.assumed_role = True
             self.credential_method = "assume-role"
-            return boto3.Session(
+            return _get_boto3().Session(
                 aws_access_key_id=c["AccessKeyId"],
                 aws_secret_access_key=c["SecretAccessKey"],
                 aws_session_token=c["SessionToken"],
@@ -338,7 +386,7 @@ class AWSSessionManager:
                 f"STS AssumeRole failed for '{role_arn}': {exc.message}", service="sts", region=self.default_region, error_code=exc.error_code,
             ) from exc
         c = resp["Credentials"]
-        session = boto3.Session(
+        session = _get_boto3().Session(
             aws_access_key_id=c["AccessKeyId"], aws_secret_access_key=c["SecretAccessKey"], aws_session_token=c["SessionToken"],
             region_name=self.default_region,
         )

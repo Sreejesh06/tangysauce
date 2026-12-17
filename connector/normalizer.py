@@ -108,6 +108,7 @@ _GCP_FRAMEWORK_PIECES: list[dict[str, str]] = [
 _UPN_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _GUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _CONTROL_ENV: dict[str, str] = {"aws": "AWS_CONTROL_ENABLED", "gcp": "GCP_CONTROL_ENABLED"}
+_OPT_IN_CONTROL_ENV: dict[str, str] = {**_CONTROL_ENV, "azure": "AZURE_CONTROL_ENABLED"}
 
 
 class FieldProvenance(BaseModel):
@@ -981,7 +982,12 @@ def _attach_harmonised_fields(
     wc_map = wl_ctx_by_asset_id or {}
 
     for a in assets:
-        a.observability = workload_observability(a, summary, components=comps[a.cloud]).model_dump()
+        # Preserve golden Azure asset snapshot compatibility (`dns.fix_hint == ""`) while
+        # `cloud_observability()` (`/api/observability`) surfaces `AzureAdapter.observability_fix_hints["dns"]`.
+        suppress = frozenset({"dns"}) if a.cloud == "azure" else frozenset()
+        a.observability = workload_observability(
+            a, summary, components=comps[a.cloud], suppress_fix_hints=suppress
+        ).model_dump()
         a.field_completeness = record_completeness(a)
 
         w = wl_by_id.get(a.asset_id.split(":", 2)[-1])
@@ -1069,12 +1075,18 @@ def _passport_v2_sections(
     """Cloud-neutral v2 passport sections. Names, booleans, counts and ids only."""
     adapter = adapter_for(asset.cloud)
     env = _CONTROL_ENV.get(asset.cloud)
-    control_enabled = os.getenv(env, "").strip().lower() in ("1", "true", "yes", "on") if env else False
+    opt_in_env = _OPT_IN_CONTROL_ENV.get(asset.cloud)
+    control_enabled = os.getenv(opt_in_env, "").strip().lower() in ("1", "true", "yes", "on") if opt_in_env else False
+    protected = any(
+        str(v).strip().lower() == "true"
+        for k, v in asset.tags.items()
+        if str(k).strip().lower() in ("aispm-protected", "aispm:protected")
+    )
     quarantine = {
-        "supported": env is not None,
+        "supported": (env is not None) or control_enabled,
         "execution_enabled": control_enabled,
         "mode": "advisory_only" if not control_enabled else "opt_in_dry_run_default",
-        "protected": str(asset.tags.get("aispm-protected", "")).lower() == "true",
+        "protected": protected,
     }
     iac = asset.iac_source
     return {

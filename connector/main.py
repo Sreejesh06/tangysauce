@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -601,10 +601,10 @@ def load_or_scan(cloud: CloudTarget | None = None) -> PostureSummary:
     """Return in-memory posture for active mode, else seed demo or run live scan."""
     global _live_posture, _demo_posture
     if demo_replay.is_demo_mode():
-        if _demo_posture is not None:
+        if _demo_posture is not None and demo_replay.demo_posture_matches_config(_demo_posture):
             return _demo_posture
         with _scan_lock:
-            if _demo_posture is not None:
+            if _demo_posture is not None and demo_replay.demo_posture_matches_config(_demo_posture):
                 return _demo_posture
             _demo_posture = demo_replay.ensure_demo_history_seeded(get_history_store(demo=True))
             return _demo_posture
@@ -737,10 +737,15 @@ def run_scan(cloud: CloudTarget | None = None) -> dict:
 
 @app.get("/api/posture")
 def get_posture(cloud: CloudTarget | None = None) -> dict:
-    if demo_replay.is_demo_mode() and cloud == "aws":
-        if not demo_replay.aws_demo_available():
-            raise HTTPException(status_code=404, detail="AWS demo replay data is not bundled.")
-        return demo_replay.get_demo_aws_posture(refresh_timestamp=True).model_dump()
+    if demo_replay.is_demo_mode():
+        if cloud == "aws":
+            if not demo_replay.aws_demo_available():
+                raise HTTPException(status_code=404, detail="AWS demo replay data is not bundled.")
+            return demo_replay.get_demo_aws_posture(refresh_timestamp=True).model_dump()
+        if cloud == "gcp":
+            return demo_replay.get_demo_gcp_empty_posture(load_or_scan()).model_dump()
+        if cloud == "azure":
+            return demo_replay.get_demo_azure_only_posture().model_dump()
     return load_or_scan(cloud=cloud).model_dump()
 
 
@@ -1608,6 +1613,11 @@ def trigger_live_testcases() -> dict:
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 if (STATIC_DIR / "index.html").is_file() and (STATIC_DIR / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="ui-assets")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    return Response(status_code=204)
 
 
 @app.get("/{full_path:path}", include_in_schema=False)

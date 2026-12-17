@@ -333,6 +333,7 @@ class AzureAdapter(CloudAdapter):
         "audit": "Enable diagnostic settings on the resource and send to Log Analytics.",
         "application_telemetry": "Enable Application Insights / OpenTelemetry on the app.",
         "network_flow": "Enable VNet flow logs on the workload's VNet.",
+        "dns": "Enable Azure DNS Private Resolver security policies or Azure Firewall DNS proxy query logging.",
         "ai_interaction_audit": "Set CONNECTOR_ENABLE_PURVIEW_AI=1 with Graph AuditLogsQuery.Read.All to enable Microsoft Purview AI interaction audit.",
     }
 
@@ -1456,6 +1457,16 @@ class AzureAdapter(CloudAdapter):
             isinstance(purview_summary, dict)
             and purview_summary.get("status") not in (None, "", "disabled_by_default")
         )
+        pp_summary = summary.security_ops_posture.power_platform or {}
+        pp_enabled = is_power_platform_enabled() or (
+            isinstance(pp_summary, dict)
+            and pp_summary.get("status") not in (None, "", "disabled_by_default")
+        )
+        pp_scopes = [
+            "https://api.powerplatform.com/.default",
+            "{dataverse_url}/.default",
+            "https://graph.microsoft.com/.default",
+        ]
         return [
             {
                 "name": "Microsoft Foundry Agent Service Data Plane",
@@ -1478,12 +1489,9 @@ class AzureAdapter(CloudAdapter):
             {
                 "name": "Microsoft Power Platform, Copilot Studio & Agent 365",
                 "env_var": "CONNECTOR_ENABLE_POWER_PLATFORM",
-                "enabled": is_power_platform_enabled(),
-                "scopes": [
-                    "https://api.powerplatform.com/.default",
-                    "{dataverse_url}/.default",
-                    "https://graph.microsoft.com/.default",
-                ],
+                "enabled": pp_enabled,
+                "scope": " + ".join(pp_scopes),
+                "scopes": pp_scopes,
                 "rbac_tradeoff_note": (
                     "Requires Power Platform reader (/tenants/{tenantId}), per-environment Dataverse read-only "
                     "application user (bot, botcomponent, connectionreference, workflow), and Graph read scopes "

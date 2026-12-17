@@ -13,21 +13,27 @@ Every operation is isolated: partial permissions never crash a scan.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from collectors.aws.auth import AWSSessionManager, cfg_get, record_collector_error
-from collectors.aws.aws_discovery import build_workload_candidates, collect_config_evidence, discover_control_plane
-from collectors.aws.confidence import EvidenceItem, EvidenceSource, EvidenceStrength, TelemetryCoverage, classify_workload
-from collectors.aws.identity import build_identity_verification, verify_aws_reader_access
-from collectors.aws.logs_miner import CheckpointStore, mine_application_logs, mine_cloudtrail, mine_insights
-from collectors.aws.metrics_miner import mine_metrics
-from collectors.aws.network_controls_discovery import collect_network_controls, control_findings
-from collectors.aws.network_miner import collect_network
+if TYPE_CHECKING:
+    from collectors.aws.auth import AWSSessionManager
 
 __all__ = ["build_identity_verification", "discover_aws", "discover_aws_organization", "reclassify_inventory", "verify_aws_reader_access"]
 
 
+def __getattr__(name: str) -> Any:
+    if name in ("build_identity_verification", "verify_aws_reader_access"):
+        from collectors.aws import identity as _identity
+
+        val = getattr(_identity, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _empty(cfg: Any, auth: dict[str, Any], errors: list[dict[str, str]]) -> dict[str, Any]:
+    from collectors.aws.auth import cfg_get
+
     regions = [str(r) for r in (cfg_get(cfg, "regions", ()) or ("us-east-1",))]
     return {
         "cloud": "aws", "account_id": str(auth.get("account_id") or ""), "regions": regions, "auth": auth,
@@ -49,10 +55,19 @@ def _empty(cfg: Any, auth: dict[str, Any], errors: list[dict[str, str]]) -> dict
 
 def discover_aws(cfg: Any, *, session_manager: AWSSessionManager | None = None) -> dict[str, Any]:
     """Run all AWS stages with strict isolation and return the raw + classified AWS inventory."""
+    from collectors.aws.auth import AWSSessionManager as _AWSSessionManager, cfg_get, record_collector_error
+    from collectors.aws.aws_discovery import build_workload_candidates, collect_config_evidence, discover_control_plane
+    from collectors.aws.confidence import EvidenceItem, EvidenceStrength, TelemetryCoverage, classify_workload
+    from collectors.aws.identity import verify_aws_reader_access
+    from collectors.aws.logs_miner import CheckpointStore, mine_application_logs, mine_cloudtrail, mine_insights
+    from collectors.aws.metrics_miner import mine_metrics
+    from collectors.aws.network_controls_discovery import collect_network_controls, control_findings
+    from collectors.aws.network_miner import collect_network
+
     errors: list[dict[str, str]] = []
     regions = [str(r) for r in (cfg_get(cfg, "regions", ()) or ("us-east-1",))]
     try:
-        sm = session_manager or AWSSessionManager(cfg)
+        sm = session_manager or _AWSSessionManager(cfg)
     except Exception as exc:  # noqa: BLE001
         record_collector_error(errors, "aws.auth", str(cfg_get(cfg, "role_arn", "") or "aws"), exc)
         auth = verify_aws_reader_access(cfg)
@@ -157,7 +172,8 @@ def reclassify_inventory(aws_data: dict[str, Any]) -> dict[str, Any]:
     Non-config evidence (application/audit/network) and telemetry coverage from the last scan are preserved;
     resources new since the scan get config-only coverage, so they classify honestly as unknown/suspected.
     """
-    from collectors.aws.confidence import EvidenceSource  # local import keeps module import light
+    from collectors.aws.aws_discovery import build_workload_candidates, collect_config_evidence
+    from collectors.aws.confidence import EvidenceItem, EvidenceSource, TelemetryCoverage, classify_workload
 
     inv = aws_data.get("inventory") or {}
     cands = build_workload_candidates(inv, str(aws_data.get("account_id") or ""))
