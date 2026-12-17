@@ -371,6 +371,8 @@ def _extract_sub_from_rid(resource_id: str, fallback: str) -> str:
 
 
 def _is_gcp_workload(w: DiscoveredWorkload) -> bool:
+    if str(getattr(w, "cloud", "") or "").strip().lower() == "gcp":
+        return True
     raw = w.raw_evidence or {}
     if "gcp_resource" in raw:
         return True
@@ -381,18 +383,58 @@ def _is_gcp_workload(w: DiscoveredWorkload) -> bool:
     return rid.startswith("projects/") and "/subscriptions/" not in rid.lower()
 
 
+def _workload_cloud(w: DiscoveredWorkload) -> str:
+    if _is_gcp_workload(w):
+        return "gcp"
+    w_cloud = str(getattr(w, "cloud", "") or "").strip().lower()
+    return w_cloud or "azure"
+
+
 def _extract_asset_id(w: DiscoveredWorkload, fallback_tenant: str) -> str:
-    w_cloud = str(getattr(w, "cloud", "") or "").lower()
+    w_cloud = str(getattr(w, "cloud", "") or "").strip().lower()
+    raw = w.raw_evidence or {}
     if w_cloud and w_cloud not in ("azure", "gcp"):
-        raw = w.raw_evidence or {}
         tenant = str(raw.get("account_id") or raw.get("project_id") or "") or fallback_tenant
         return f"{w_cloud}:{tenant}:{w.id}"
     if _is_gcp_workload(w):
         m = re.search(r"projects/([^/]+)", str(w.resource_id or ""))
-        pid = m.group(1) if m else fallback_tenant
+        pid = m.group(1) if m else (str(raw.get("project_id") or "") or fallback_tenant)
         return f"gcp:{pid}:{w.id}"
     sub_id = _extract_sub_from_rid(w.resource_id, fallback_tenant)
     return f"azure:{sub_id}:{w.id}"
+
+
+def _parse_asset_id(asset_id: str, fallback_wid: str = "") -> tuple[str, str]:
+    """Return `(cloud, bare_workload_id)` parsed from `<cloud>:<tenant>:<wid>`."""
+    parts = str(asset_id or "").split(":", 2)
+    if len(parts) == 3 and parts[0]:
+        return parts[0].lower(), parts[2]
+    return "", fallback_wid
+
+
+def _match_workload_in_summary(
+    summary: PostureSummary, lookup_id: str
+) -> tuple[DiscoveredWorkload | None, bool]:
+    """Resolve `lookup_id` against `summary.workloads` by asset_id, `<cloud>:<id>`, or bare `id`."""
+    for w in summary.workloads:
+        if _extract_asset_id(w, summary.subscription_id) == lookup_id:
+            return w, False
+    if ":" in lookup_id:
+        cloud_prefix, bare_candidate = lookup_id.split(":", 1)
+        cloud_low = cloud_prefix.lower()
+        cloud_matches = [
+            w for w in summary.workloads if _workload_cloud(w) == cloud_low and w.id == bare_candidate
+        ]
+        if len(cloud_matches) == 1:
+            return cloud_matches[0], False
+        if len(cloud_matches) > 1:
+            return None, True
+    bare_matches = [w for w in summary.workloads if w.id == lookup_id]
+    if len(bare_matches) == 1:
+        return bare_matches[0], False
+    if len(bare_matches) > 1:
+        return None, True
+    return None, False
 
 
 def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
@@ -644,7 +686,30 @@ class AIRegistryStore:
                 )
                 """
             )
+            self._migrate_legacy_keys(conn)
             conn.commit()
+
+    def _migrate_legacy_keys(self, conn: Any) -> None:
+        """Upgrade legacy bare `workload_id` primary keys to cloud-qualified `asset_id` keys."""
+        rows = conn.execute(
+            "SELECT workload_id, asset_id FROM ai_registry WHERE workload_id != asset_id"
+        ).fetchall()
+        if not rows:
+            return
+        existing_pks = {
+            str(r["workload_id"])
+            for r in conn.execute("SELECT workload_id FROM ai_registry").fetchall()
+        }
+        for r in rows:
+            old_pk = str(r["workload_id"])
+            new_pk = str(r["asset_id"] or "").strip()
+            if not new_pk or new_pk == old_pk or new_pk in existing_pks:
+                continue
+            conn.execute(
+                self._sql("UPDATE ai_registry SET workload_id = ? WHERE workload_id = ?"),
+                (new_pk, old_pk),
+            )
+            existing_pks.add(new_pk)
 
     @staticmethod
     def _compute_sla(
@@ -659,15 +724,26 @@ class AIRegistryStore:
         hours_unassigned = round(max(0.0, (ref_now - first_dt).total_seconds() / 3600.0), 2)
         return hours_unassigned, hours_unassigned >= sla_hours
 
-    def _row_to_record(self, row: Any, ref_now: datetime) -> RegistryRecord:
+    def _row_to_record(
+        self,
+        row: Any,
+        ref_now: datetime,
+        *,
+        public_workload_id: str | None = None,
+    ) -> RegistryRecord:
         owner = str(row["owner"]) if row["owner"] else None
         team = str(row["team"]) if row["team"] else None
         sla_hours = int(row["sla_hours"])
         first_seen_at = str(row["first_seen_at"])
         hours_unassigned, is_sla_overdue = self._compute_sla(first_seen_at, owner, sla_hours, ref_now)
+        asset_id = str(row["asset_id"])
+        db_pk = str(row["workload_id"])
+        if public_workload_id is None:
+            _, bare = _parse_asset_id(asset_id, db_pk)
+            public_workload_id = bare or db_pk
         return RegistryRecord(
-            workload_id=str(row["workload_id"]),
-            asset_id=str(row["asset_id"]),
+            workload_id=public_workload_id,
+            asset_id=asset_id,
             name=str(row["name"]),
             workload_kind=str(row["workload_kind"]),
             is_agent=bool(row["is_agent"]),
@@ -686,22 +762,89 @@ class AIRegistryStore:
             notes=str(row["notes"] or ""),
         )
 
+    def _has_bare_id_collision(self, conn: Any, bare_id: str) -> bool:
+        if not bare_id:
+            return False
+        siblings = conn.execute(
+            self._sql("SELECT workload_id, asset_id FROM ai_registry WHERE asset_id LIKE ?"),
+            (f"%:{bare_id}",),
+        ).fetchall()
+        distinct_assets = {
+            str(r["asset_id"])
+            for r in siblings
+            if _parse_asset_id(str(r["asset_id"]), str(r["workload_id"]))[1] == bare_id
+        }
+        return len(distinct_assets) > 1
+
+    def _find_row_locked(self, conn: Any, lookup_id: str) -> tuple[Any | None, bool, bool]:
+        """Find a row by PK, `asset_id`, `<cloud>:<id>`, or non-colliding bare `id`.
+
+        Returns `(row, is_ambiguous, is_colliding)`.
+        """
+        row = conn.execute(
+            self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
+            (lookup_id,),
+        ).fetchone()
+        if row is not None:
+            _, bare = _parse_asset_id(str(row["asset_id"]), str(row["workload_id"]))
+            return row, False, self._has_bare_id_collision(conn, bare)
+
+        row = conn.execute(
+            self._sql("SELECT * FROM ai_registry WHERE asset_id = ?"),
+            (lookup_id,),
+        ).fetchone()
+        if row is not None:
+            _, bare = _parse_asset_id(str(row["asset_id"]), str(row["workload_id"]))
+            return row, False, self._has_bare_id_collision(conn, bare)
+
+        if ":" in lookup_id:
+            cloud_prefix, bare_candidate = lookup_id.split(":", 1)
+            cloud_low = cloud_prefix.lower()
+            candidates = conn.execute(
+                self._sql("SELECT * FROM ai_registry WHERE asset_id LIKE ?"),
+                (f"{cloud_low}:%:{bare_candidate}",),
+            ).fetchall()
+            matches = [
+                r
+                for r in candidates
+                if _parse_asset_id(str(r["asset_id"]), str(r["workload_id"])) == (cloud_low, bare_candidate)
+            ]
+            if len(matches) == 1:
+                return matches[0], False, self._has_bare_id_collision(conn, bare_candidate)
+            if len(matches) > 1:
+                return None, True, True
+
+        candidates = conn.execute(
+            self._sql("SELECT * FROM ai_registry WHERE asset_id LIKE ?"),
+            (f"%:{lookup_id}",),
+        ).fetchall()
+        matches = [
+            r
+            for r in candidates
+            if _parse_asset_id(str(r["asset_id"]), str(r["workload_id"]))[1] == lookup_id
+        ]
+        if len(matches) == 1:
+            return matches[0], False, False
+        if len(matches) > 1:
+            return None, True, True
+        return None, False, False
+
     def get_record(
         self,
         workload_id: str,
         *,
         reference_now: datetime | None = None,
     ) -> RegistryRecord | None:
-        """Fetch a single registry record by `workload_id`."""
+        """Fetch a single registry record by `workload_id`, `<cloud>:<id>`, or `asset_id`."""
         ref_now = _normalize_ref_now(reference_now)
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
-                (workload_id,),
-            ).fetchone()
+            row, _ambiguous, colliding = self._find_row_locked(conn, workload_id)
         if row is None:
             return None
-        return self._row_to_record(row, ref_now)
+        db_pk = str(row["workload_id"])
+        _, bare = _parse_asset_id(str(row["asset_id"]), db_pk)
+        public_wid = db_pk if colliding else (bare or db_pk)
+        return self._row_to_record(row, ref_now, public_workload_id=public_wid)
 
     def reconcile_posture(
         self,
@@ -721,19 +864,42 @@ class AIRegistryStore:
         records: list[RegistryRecord] = []
         inserts: list[tuple[Any, ...]] = []
         updates: list[tuple[Any, ...]] = []
+        key_migrations: list[tuple[str, str]] = []
 
         with self._lock, self._connect() as conn:
             existing_rows = conn.execute("SELECT * FROM ai_registry").fetchall()
             existing_by_id = {str(r["workload_id"]): r for r in existing_rows}
+            existing_by_asset = {str(r["asset_id"]): r for r in existing_rows}
+
+            bare_to_assets: dict[str, set[str]] = {}
+            for r in existing_rows:
+                r_asset = str(r["asset_id"])
+                _, r_bare = _parse_asset_id(r_asset, str(r["workload_id"]))
+                if r_bare:
+                    bare_to_assets.setdefault(r_bare, set()).add(r_asset)
+            for w in summary.workloads:
+                w_asset = _extract_asset_id(w, summary.subscription_id)
+                bare_to_assets.setdefault(w.id, set()).add(w_asset)
 
             for w in summary.workloads:
                 asset_id = _extract_asset_id(w, summary.subscription_id)
+                db_key = asset_id
+                public_wid = db_key if len(bare_to_assets.get(w.id, set())) > 1 else w.id
                 decl = match_iac_declaration(w.name, w.resource_type, declarations)
                 iac_matched = decl is not None
                 iac_source = decl["source"] if decl is not None else ""
                 active_traffic = _has_active_traffic(w)
 
-                existing = existing_by_id.get(w.id)
+                existing = existing_by_id.get(db_key)
+                if existing is None:
+                    existing = existing_by_asset.get(asset_id)
+                if existing is None:
+                    cand = existing_by_id.get(w.id)
+                    if cand is not None:
+                        cand_cloud, _ = _parse_asset_id(str(cand["asset_id"]), str(cand["workload_id"]))
+                        if cand_cloud == _workload_cloud(w):
+                            existing = cand
+
                 if existing is None:
                     val_status, triage_action = _default_validation(w, iac_matched)
                     tag_owner, tag_team = _extract_tags_ownership(w)
@@ -745,7 +911,7 @@ class AIRegistryStore:
                     notes = ""
                     inserts.append(
                         (
-                            w.id,
+                            db_key,
                             asset_id,
                             w.name,
                             w.workload_kind,
@@ -765,6 +931,12 @@ class AIRegistryStore:
                         )
                     )
                 else:
+                    existing_pk = str(existing["workload_id"])
+                    if existing_pk != db_key and db_key not in existing_by_id:
+                        key_migrations.append((db_key, existing_pk))
+                        existing_by_id[db_key] = existing
+                    target_pk = db_key if (existing_pk == db_key or db_key in existing_by_id) else existing_pk
+
                     existing_action = str(existing["triage_action"])
                     existing_status = str(existing["validation_status"])
                     existing_owner = str(existing["owner"]) if existing["owner"] else None
@@ -818,14 +990,14 @@ class AIRegistryStore:
                                 team,
                                 now_iso,
                                 int(retired_traffic),
-                                w.id,
+                                target_pk,
                             )
                         )
 
                 hours_unassigned, is_sla_overdue = self._compute_sla(first_seen_at, owner, sla_hours, ref_now)
                 records.append(
                     RegistryRecord(
-                        workload_id=w.id,
+                        workload_id=public_wid,
                         asset_id=asset_id,
                         name=w.name,
                         workload_kind=w.workload_kind,
@@ -846,6 +1018,12 @@ class AIRegistryStore:
                     )
                 )
 
+            if key_migrations:
+                for new_pk, old_pk in key_migrations:
+                    conn.execute(
+                        self._sql("UPDATE ai_registry SET workload_id = ? WHERE workload_id = ?"),
+                        (new_pk, old_pk),
+                    )
             if inserts:
                 cols_sql = (
                     "INSERT INTO ai_registry ("
@@ -883,7 +1061,7 @@ class AIRegistryStore:
                     ),
                     updates,
                 )
-            if inserts or updates:
+            if key_migrations or inserts or updates:
                 conn.commit()
 
         return records
@@ -899,16 +1077,36 @@ class AIRegistryStore:
     ) -> RegistryRecord:
         """Apply stakeholder triage decision (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`)."""
         ref_now = _normalize_ref_now(reference_now)
-        workload = next((w for w in summary.workloads if w.id == workload_id), None)
+        workload, summary_ambiguous = _match_workload_in_summary(summary, workload_id)
+        if summary_ambiguous:
+            raise ValueError(
+                f"Ambiguous workload_id '{workload_id}' matches multiple workloads; qualify with cloud or asset_id"
+            )
 
-        existing = self.get_record(workload_id, reference_now=ref_now)
-        if existing is None:
+        lookup_id = _extract_asset_id(workload, summary.subscription_id) if workload is not None else workload_id
+
+        with self._lock, self._connect() as conn:
+            existing_row, db_ambiguous, colliding = self._find_row_locked(conn, lookup_id)
+        if db_ambiguous:
+            raise ValueError(
+                f"Ambiguous workload_id '{workload_id}' matches multiple workloads; qualify with cloud or asset_id"
+            )
+        if existing_row is None:
             if workload is None:
                 raise KeyError(f"Workload '{workload_id}' not found")
             self.reconcile_posture(summary, reference_now=ref_now, root_dir=root_dir)
-            existing = self.get_record(workload_id, reference_now=ref_now)
-            if existing is None:
+            with self._lock, self._connect() as conn:
+                existing_row, _db_amb, colliding = self._find_row_locked(conn, lookup_id)
+            if existing_row is None:
                 raise KeyError(f"Workload '{workload_id}' not found")
+
+        db_pk = str(existing_row["workload_id"])
+        _, bare = _parse_asset_id(str(existing_row["asset_id"]), db_pk)
+        summary_colliding = len(
+            {_extract_asset_id(w, summary.subscription_id) for w in summary.workloads if w.id == bare}
+        ) > 1
+        public_wid = db_pk if (colliding or summary_colliding) else (bare or db_pk)
+        existing = self._row_to_record(existing_row, ref_now, public_workload_id=public_wid)
 
         owner_in = req.owner.strip()
         team_in = req.team.strip()
@@ -953,14 +1151,14 @@ class AIRegistryStore:
                     int(retired_traffic),
                     notes,
                     req.actor.strip() or "security-reviewer",
-                    workload_id,
+                    db_pk,
                 ),
             )
             conn.commit()
             row = conn.execute(
                 self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
-                (workload_id,),
+                (db_pk,),
             ).fetchone()
 
         assert row is not None
-        return self._row_to_record(row, ref_now)
+        return self._row_to_record(row, ref_now, public_workload_id=public_wid)

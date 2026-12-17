@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
+
+import pytest
 
 CONNECTOR_DIR = Path(__file__).resolve().parent.parent / "connector"
 if str(CONNECTOR_DIR) not in sys.path:
@@ -172,3 +175,165 @@ def test_approve_retire_and_flag_shadow_still_stick_across_reconciles(tmp_path: 
     assert after["ca-approved-shadow"].validation_status == "APPROVED_AI"
     assert after["ca-retired-app"].validation_status == "RETIRED"
     assert after["ca-flagged-app"].validation_status == "SHADOW_AI"
+
+
+def _make_gcp_workload(
+    wid: str,
+    *,
+    project_id: str = "gcp-proj-001",
+    is_shadow_ai: bool = False,
+    app_insights_enabled: bool = True,
+    labels: dict[str, str] | None = None,
+) -> DiscoveredWorkload:
+    label_map = dict(labels or {})
+    return DiscoveredWorkload(
+        id=wid,
+        name=wid,
+        resource_id=f"projects/{project_id}/locations/us-central1/services/{wid}",
+        resource_type="run.googleapis.com/Service",
+        location="us-central1",
+        workload_kind="NON_AGENT_LLM_APP",
+        cloud="gcp",
+        is_shadow_ai=is_shadow_ai,
+        app_insights_enabled=app_insights_enabled,
+        tags=label_map,
+        raw_evidence={"project_id": project_id, "gcp_resource": {"labels": label_map}},
+    )
+
+
+def test_same_name_azure_and_gcp_workloads_persist_independently(tmp_path: Path) -> None:
+    """Azure and GCP workloads sharing the same name/id must both persist with independent status/owner."""
+    db_path = tmp_path / "registry.sqlite3"
+    store = AIRegistryStore(db_path=db_path)
+
+    az_w = _make_azure_workload("shared-chat-svc", subscription_id="sub-az-1", is_shadow_ai=True)
+    gcp_w = _make_gcp_workload("shared-chat-svc", project_id="gcp-proj-1", is_shadow_ai=True)
+    summary = _make_summary([az_w, gcp_w], subscription_id="sub-az-1")
+
+    records = store.reconcile_posture(summary, root_dir=tmp_path)
+    assert len(records) == 2
+    by_asset = {r.asset_id: r for r in records}
+    assert "azure:sub-az-1:shared-chat-svc" in by_asset
+    assert "gcp:gcp-proj-1:shared-chat-svc" in by_asset
+    assert by_asset["azure:sub-az-1:shared-chat-svc"].workload_id != by_asset["gcp:gcp-proj-1:shared-chat-svc"].workload_id
+
+    # Both rows must actually persist in SQLite without overwriting each other
+    with sqlite3.connect(db_path) as conn:
+        row_count = conn.execute("SELECT COUNT(*) FROM ai_registry").fetchone()[0]
+    assert row_count == 2
+
+    az_rec = by_asset["azure:sub-az-1:shared-chat-svc"]
+    gcp_rec = by_asset["gcp:gcp-proj-1:shared-chat-svc"]
+
+    store.apply_triage(
+        az_rec.workload_id,
+        RegistryTriageRequest(action="APPROVE", owner="az-owner@example.com", team="azure-ai"),
+        summary,
+        root_dir=tmp_path,
+    )
+    store.apply_triage(
+        gcp_rec.workload_id,
+        RegistryTriageRequest(action="FLAG_SHADOW", owner="gcp-owner@example.com", team="gcp-ml"),
+        summary,
+        root_dir=tmp_path,
+    )
+
+    # Re-reconcile preserves each cloud's independent status and owner/team
+    again = {r.asset_id: r for r in store.reconcile_posture(summary, root_dir=tmp_path)}
+    assert again["azure:sub-az-1:shared-chat-svc"].validation_status == "APPROVED_AI"
+    assert again["azure:sub-az-1:shared-chat-svc"].owner == "az-owner@example.com"
+    assert again["azure:sub-az-1:shared-chat-svc"].team == "azure-ai"
+    assert again["gcp:gcp-proj-1:shared-chat-svc"].validation_status == "SHADOW_AI"
+    assert again["gcp:gcp-proj-1:shared-chat-svc"].owner == "gcp-owner@example.com"
+    assert again["gcp:gcp-proj-1:shared-chat-svc"].team == "gcp-ml"
+
+    # Cloud-qualified and asset_id lookups resolve the right cloud row
+    az_fetched = store.get_record("azure:shared-chat-svc")
+    gcp_fetched = store.get_record("gcp:shared-chat-svc")
+    assert az_fetched is not None and az_fetched.owner == "az-owner@example.com"
+    assert gcp_fetched is not None and gcp_fetched.owner == "gcp-owner@example.com"
+    assert store.get_record("azure:sub-az-1:shared-chat-svc") is not None
+    assert store.get_record("gcp:gcp-proj-1:shared-chat-svc") is not None
+
+    # Ambiguous bare id triage must fail cleanly instead of corrupting the wrong cloud
+    with pytest.raises(ValueError):
+        store.apply_triage(
+            "shared-chat-svc",
+            RegistryTriageRequest(action="RETIRE", owner="nobody@example.com"),
+            summary,
+            root_dir=tmp_path,
+        )
+
+
+def test_non_colliding_lookup_and_legacy_sqlite_migration(tmp_path: Path) -> None:
+    """Legacy bare-PK SQLite rows migrate cleanly and non-colliding lookups keep working."""
+    db_path = tmp_path / "legacy_registry.sqlite3"
+    # Seed a legacy pre-fix SQLite table with a bare workload_id PK
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE ai_registry (
+                workload_id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                workload_kind TEXT NOT NULL,
+                is_agent INTEGER NOT NULL,
+                iac_matched INTEGER NOT NULL,
+                iac_source TEXT NOT NULL,
+                validation_status TEXT NOT NULL,
+                triage_action TEXT NOT NULL,
+                owner TEXT,
+                team TEXT,
+                first_seen_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sla_hours INTEGER NOT NULL,
+                retired_with_active_traffic INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT 'system'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_registry VALUES (
+                'legacy-app', 'azure:sub-az-1:legacy-app', 'legacy-app', 'NON_AGENT_LLM_APP',
+                0, 0, '', 'APPROVED_AI', 'APPROVE', 'legacy-owner@example.com', 'core-ai',
+                '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', 72, 0, 'grandfathered', 'admin'
+            )
+            """
+        )
+        conn.commit()
+
+    store = AIRegistryStore(db_path=db_path)
+
+    # Non-colliding bare workload_id lookup keeps working after migration
+    existing = store.get_record("legacy-app")
+    assert existing is not None
+    assert existing.workload_id == "legacy-app"
+    assert existing.owner == "legacy-owner@example.com"
+    assert existing.validation_status == "APPROVED_AI"
+
+    # Reconciling a GCP workload with the same name must not overwrite the migrated Azure row
+    az_w = _make_azure_workload("legacy-app", subscription_id="sub-az-1", is_shadow_ai=True)
+    gcp_w = _make_gcp_workload("legacy-app", project_id="gcp-proj-1", is_shadow_ai=True)
+    unique_w = _make_azure_workload("unique-app", subscription_id="sub-az-1", is_shadow_ai=True)
+    summary = _make_summary([az_w, gcp_w, unique_w], subscription_id="sub-az-1")
+
+    records = {r.asset_id: r for r in store.reconcile_posture(summary, root_dir=tmp_path)}
+    assert records["azure:sub-az-1:legacy-app"].validation_status == "APPROVED_AI"
+    assert records["azure:sub-az-1:legacy-app"].owner == "legacy-owner@example.com"
+    assert records["gcp:gcp-proj-1:legacy-app"].validation_status == "SHADOW_AI"
+    assert records["gcp:gcp-proj-1:legacy-app"].owner is None
+
+    # Non-colliding workload retains bare workload_id and supports bare get_record / apply_triage
+    assert records["azure:sub-az-1:unique-app"].workload_id == "unique-app"
+    assert store.get_record("unique-app") is not None
+    triaged = store.apply_triage(
+        "unique-app",
+        RegistryTriageRequest(action="APPROVE", owner="unique@example.com"),
+        summary,
+        root_dir=tmp_path,
+    )
+    assert triaged.workload_id == "unique-app"
+    assert triaged.validation_status == "APPROVED_AI"
+
