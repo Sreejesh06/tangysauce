@@ -545,7 +545,7 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
         {
             "stage": "repo_scan",
             "collector": "repo_scanner",
-            "api_or_table": "local+github+ado",
+            "api_or_table": "local+github+ado" if repo_scan_data.get("root_dir") else "github+ado",
             "api_version": "v1",
             "status": "ok" if repo_scan_data.get("status") == "scanned" else "empty",
             "duration_ms": round(max(0.0, (time.perf_counter() - repo_t0) * 1000.0), 2),

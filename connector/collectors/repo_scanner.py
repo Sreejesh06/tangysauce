@@ -33,7 +33,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-from config import ROOT_DIR
+from config import ROOT_DIR, get_local_repo_path
 from registry_store import parse_bicep_text, parse_terraform_hcl, parse_terraform_json
 
 MAX_FILE_BYTES = 1024 * 1024
@@ -727,19 +727,11 @@ def discover_remote_iac_declarations(*, force_refresh: bool = False) -> dict[str
     return dict(decls)
 
 
-def scan_repository_ai_inventory(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
-    """Scan a local repository for AI SDK usage and IaC declarations.
-
-    Returns a JSON-safe dict with only relative paths, package names and counts.
-    GitHub / Azure DevOps repositories are scanned too when `CONNECTOR_GITHUB_REPOS` /
-    `CONNECTOR_ADO_REPOS` are set; otherwise `github_repos_scanned` and
-    `ado_repos_scanned` stay empty.
-    """
-    base = Path(root_dir)
-    stats = {"files_skipped_oversize": 0, "files_skipped_unreadable": 0}
-    result: dict[str, Any] = {
-        "status": "scanned",
-        "root_dir": base.name,
+def empty_repo_scan_result(*, status: str = "scanned", root_dir: str = "") -> dict[str, Any]:
+    """Return an empty JSON-safe repo-scan payload matching the frontend and telemetry schema."""
+    return {
+        "status": status,
+        "root_dir": root_dir,
         "ai_sdks_detected": [],
         "ai_packages_detected": [],
         "dependency_manifests_with_ai": [],
@@ -758,7 +750,35 @@ def scan_repository_ai_inventory(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
         "github_repos_scanned": [],
         "ado_repos_scanned": [],
         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_source_files": MAX_SOURCE_FILES},
+        "files_skipped_oversize": 0,
+        "files_skipped_unreadable": 0,
     }
+
+
+def scan_repository_ai_inventory(root_dir: Path | str | None = None) -> dict[str, Any]:
+    """Scan an explicitly configured local repository and/or remote repos for AI SDK usage and IaC.
+
+    Returns a JSON-safe dict with only relative paths, package names and counts.
+    Local filesystem scanning only runs when `root_dir` is explicitly passed or
+    `CONNECTOR_LOCAL_REPO_PATH` is set; otherwise only configured GitHub
+    (`CONNECTOR_GITHUB_REPOS`) and Azure DevOps (`CONNECTOR_ADO_REPOS`) repos
+    are scanned.
+    """
+    if root_dir is None:
+        resolved_root = get_local_repo_path()
+    elif isinstance(root_dir, str) and not root_dir.strip():
+        resolved_root = None
+    else:
+        resolved_root = Path(root_dir)
+
+    if resolved_root is None:
+        result = empty_repo_scan_result(status="scanned", root_dir="")
+        result["ai_sdks_detected"] = sorted(_scan_remote_repos(result))
+        return result
+
+    base = resolved_root
+    stats = {"files_skipped_oversize": 0, "files_skipped_unreadable": 0}
+    result = empty_repo_scan_result(status="scanned", root_dir=base.name)
     if not base.is_dir():
         result["status"] = "not_found"
         result.update(stats)

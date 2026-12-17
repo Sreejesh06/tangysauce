@@ -9,6 +9,7 @@ import pytest
 
 import demo_replay
 import main as connector_main
+from collectors import repo_scanner
 from demo_replay import AWS_DEMO_FILE
 from history_store import ScanHistoryStore
 
@@ -97,5 +98,108 @@ def test_explicit_gcp_target_still_requires_gcp_project_ids(
     try:
         with pytest.raises(KeyError, match="GCP_PROJECT_IDS"):
             connector_main.execute_live_scan(cloud="gcp")
+    finally:
+        connector_main.app.state.history_store = None
+
+
+def test_live_scan_skips_product_root_when_local_repo_path_unset(
+    tmp_path, monkeypatch, sample_config, sample_identity
+) -> None:
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+    monkeypatch.delenv("CONNECTOR_GITHUB_REPOS", raising=False)
+    monkeypatch.delenv("CONNECTOR_ADO_REPOS", raising=False)
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    _stub_azure_collectors(monkeypatch, sample_config, sample_identity)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+
+    connector_main.app.state.history_store = ScanHistoryStore(db_path=tmp_path / "b5_hist.sqlite3")
+    try:
+        summary = connector_main.execute_live_scan(cloud="azure")
+        repo_scan = summary.security_ops_posture.repo_scan
+        assert repo_scan["root_dir"] == ""
+        assert repo_scan["bicep_files_count"] == 0
+        assert repo_scan["terraform_files_count"] == 0
+        assert repo_scan["manifests_scanned"] == 0
+        assert repo_scan["source_files_scanned"] == 0
+        assert repo_scan["ai_sdks_detected"] == []
+    finally:
+        connector_main.app.state.history_store = None
+
+
+def test_repo_scan_scans_remote_only_without_local_repo_path(monkeypatch) -> None:
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+    monkeypatch.setenv("CONNECTOR_GITHUB_REPOS", "acme/ai-service")
+    monkeypatch.delenv("CONNECTOR_ADO_REPOS", raising=False)
+    repo_scanner._REMOTE_IAC_CACHE.clear()
+
+    def fail_local_walk(_base):
+        raise AssertionError("local filesystem must not be walked when CONNECTOR_LOCAL_REPO_PATH is unset")
+
+    monkeypatch.setattr(repo_scanner, "_iter_repo_files", fail_local_walk)
+    monkeypatch.setattr(
+        repo_scanner,
+        "_scan_github_repos",
+        lambda _repos, _tok: [
+            {
+                "repo": "acme/ai-service",
+                "source": "github_api",
+                "files_scanned": 2,
+                "ai_sdks": ["anthropic"],
+                "terraform_resources": 1,
+                "bicep_resources": 0,
+                "arm_resources": 0,
+                "remote_declarations": {
+                    "aoai-remote": {
+                        "resource_type": "microsoft.cognitiveservices/accounts",
+                        "source": "acme/ai-service:main.tf:1",
+                    }
+                },
+            }
+        ],
+    )
+
+    result = repo_scanner.scan_repository_ai_inventory()
+    assert result["status"] == "scanned"
+    assert result["root_dir"] == ""
+    assert result["bicep_files_count"] == 0
+    assert result["manifests_scanned"] == 0
+    assert result["ai_sdks_detected"] == ["anthropic"]
+    assert result["remote_iac_declarations_count"] == 1
+    assert [r["repo"] for r in result["github_repos_scanned"]] == ["acme/ai-service"]
+
+
+def test_repo_scan_honors_local_repo_path_env_and_explicit_root_arg(
+    tmp_path, monkeypatch, sample_config, sample_identity
+) -> None:
+    env_repo = tmp_path / "customer-env-repo"
+    env_repo.mkdir()
+    (env_repo / "requirements.txt").write_text("cohere>=5.0\n", encoding="utf-8")
+
+    arg_repo = tmp_path / "explicit-arg-repo"
+    arg_repo.mkdir()
+    (arg_repo / "requirements.txt").write_text("mistralai>=1.0\n", encoding="utf-8")
+
+    monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", str(env_repo))
+    monkeypatch.delenv("CONNECTOR_GITHUB_REPOS", raising=False)
+    monkeypatch.delenv("CONNECTOR_ADO_REPOS", raising=False)
+
+    env_result = repo_scanner.scan_repository_ai_inventory()
+    assert env_result["status"] == "scanned"
+    assert env_result["root_dir"] == "customer-env-repo"
+    assert env_result["ai_sdks_detected"] == ["cohere"]
+
+    arg_result = repo_scanner.scan_repository_ai_inventory(arg_repo)
+    assert arg_result["status"] == "scanned"
+    assert arg_result["root_dir"] == "explicit-arg-repo"
+    assert arg_result["ai_sdks_detected"] == ["mistralai"]
+
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    _stub_azure_collectors(monkeypatch, sample_config, sample_identity)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    connector_main.app.state.history_store = ScanHistoryStore(db_path=tmp_path / "b5_env_hist.sqlite3")
+    try:
+        summary = connector_main.execute_live_scan(cloud="azure")
+        assert summary.security_ops_posture.repo_scan["root_dir"] == "customer-env-repo"
+        assert summary.security_ops_posture.repo_scan["ai_sdks_detected"] == ["cohere"]
     finally:
         connector_main.app.state.history_store = None
