@@ -5,7 +5,6 @@ import {
   Box,
   CheckCircle2,
   Cloud,
-  Cpu,
   CreditCard,
   History,
   KeyRound,
@@ -18,6 +17,8 @@ import {
   Sparkles,
   Tag,
 } from 'lucide-react'
+import { StatusPill } from '../shared/ui'
+import { formatEnumLabel, formatResourceKind, getWorkloadCloud } from '../../utils/postureAdapter'
 import CloudExtrasPanel from './CloudExtrasPanel'
 
 const SECTION_FILTERS = [
@@ -112,6 +113,16 @@ function EmptyNotice({ message }) {
   )
 }
 
+function mapGcpPillState(status) {
+  const key = String(status || '').trim().toLowerCase()
+  if (['available', 'active', 'collected', 'ok', 'enabled', 'verified', 'on', 'configured'].includes(key)) return 'on'
+  if (['partial', 'deployed_no_telemetry', 'silent', 'warning', 'rbac_or_api_required', 'requires_kubernetes_rbac'].includes(key)) return 'partial'
+  if (['not_accessible', 'unknown', 'not_queried'].includes(key)) return 'unknown'
+  if (['not_enabled', 'not_deployed', 'not_configured', 'disabled', 'unavailable'].includes(key)) return 'disabled'
+  if (['error', 'failed', 'off'].includes(key)) return 'off'
+  return key || 'unknown'
+}
+
 export default function GCPSurfaceView({
   posture,
   initialSection = 'ALL',
@@ -121,6 +132,7 @@ export default function GCPSurfaceView({
   const [section, setSection] = useState(initialSection || 'ALL')
   const [labelFilter, setLabelFilter] = useState('ALL')
   const [auditFilter, setAuditFilter] = useState('')
+  const [showEmptySurfaces, setShowEmptySurfaces] = useState(false)
 
   useEffect(() => {
     setSection(initialSection || 'ALL')
@@ -206,31 +218,145 @@ export default function GCPSurfaceView({
 
   const sccMeta = SCC_STATUS_META[scc?.status || 'not_accessible'] || SCC_STATUS_META.not_accessible
 
-  if (!gcp || !gcp.enabled) {
+  const gcpWorkloadsCount = useMemo(
+    () => (posture?.workloads || []).filter((w) => getWorkloadCloud(w) === 'gcp').length,
+    [posture]
+  )
+
+  const hasAnyGcpSurfaceData = useMemo(() => {
+    if (!gcp || !gcp.enabled) return false
+    const vertexTotal =
+      (vertex?.endpoints_count ?? 0) +
+      (vertex?.models_count ?? 0) +
+      (vertex?.reasoning_engines_count ?? 0) +
+      (vertex?.jobs_and_pipelines?.length ?? 0)
+    const discoveryTotal =
+      (discovery?.engines_count ?? 0) +
+      (discovery?.agents_count ?? 0) +
+      (discovery?.data_stores_count ?? 0)
+    const serverlessTotal =
+      (serverless?.cloud_run_count ?? 0) +
+      (serverless?.cloud_functions_count ?? 0) +
+      (serverless?.artifact_registries_count ?? 0)
+    return (
+      gcpWorkloadsCount > 0 ||
+      vertexTotal > 0 ||
+      discoveryTotal > 0 ||
+      serverlessTotal > 0 ||
+      aiServices.length > 0 ||
+      apiKeys.length > 0 ||
+      tagDetails.length > 0 ||
+      gkeClusters.length > 0 ||
+      auditFeed.length > 0 ||
+      billingProjects.length > 0
+    )
+  }, [
+    gcp,
+    gcpWorkloadsCount,
+    vertex,
+    discovery,
+    serverless,
+    aiServices.length,
+    apiKeys.length,
+    tagDetails.length,
+    gkeClusters.length,
+    auditFeed.length,
+    billingProjects.length,
+  ])
+
+  if (!gcp || !gcp.enabled || (!hasAnyGcpSurfaceData && !showEmptySurfaces)) {
+    const isDemoEmpty = !gcp?.enabled || String(auth?.auth_mode || '').toLowerCase() === 'demo'
+    const configuredProjects = Array.isArray(gcp?.project_ids) ? gcp.project_ids.filter(Boolean) : []
     return (
       <div className="space-y-4">
-        <div className="studio-card rounded-2xl p-8 text-center">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-[#529CCA]/30 bg-[#1E3244]">
-            <Cloud className="h-6 w-6 text-[#529CCA]" />
+        <div className="studio-card rounded-2xl p-8">
+          <div className="mx-auto max-w-2xl text-center">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-[#4DAB9A]/30 bg-[#1F352E]">
+              <Cloud className="h-6 w-6 text-[#4DAB9A]" />
+            </div>
+            <div className="mt-3 flex items-center justify-center gap-2">
+              <StatusPill
+                state={gcp?.enabled ? 'silent' : 'disabled'}
+                label={gcp?.enabled ? 'Connected · 0 AI Workloads' : isDemoEmpty ? 'Demo Mode · No GCP Fixture' : 'Not Configured'}
+              />
+            </div>
+            <h2 className="mt-3 text-base font-semibold text-[#F0F0EF]">
+              {gcp?.enabled
+                ? 'No GCP AI Workloads Discovered in Scanned Projects'
+                : 'GCP Posture Not Enabled in This Scan'}
+            </h2>
+            <p className="mx-auto mt-1.5 max-w-xl text-xs leading-relaxed text-[#9B9A97]">
+              {gcp?.enabled
+                ? `Scanned ${configuredProjects.length ? configuredProjects.join(', ') : 'the configured project scope'} with zero Vertex AI, Discovery Engine, Cloud Run/Functions, or GKE AI assets found.`
+                : auth?.note ||
+                  'Demo Replay ships with Azure and optional AWS snapshots; no GCP demo fixture is bundled. Connect a live GCP project via keyless Workload Identity Federation (zero SA JSON keys) to inspect Vertex AI, Gemini Enterprise, Cloud Run, VPC Flow, DNS, and SCC.'}
+            </p>
           </div>
-          <h2 className="mt-4 text-base font-semibold text-[#F0F0EF]">
-            GCP Posture Not Enabled in This Scan
-          </h2>
-          <p className="mx-auto mt-1.5 max-w-xl text-xs leading-relaxed text-[#9B9A97]">
-            Set <code className="text-[#E6E6E5]">GCP_PROJECT_IDS</code>,{' '}
-            <code className="text-[#E6E6E5]">GCP_WIF_AUDIENCE</code>, and{' '}
-            <code className="text-[#E6E6E5]">GCP_READER_SA</code> to scan Google Cloud via keyless Entra-to-GCP Workload Identity Federation (zero SA JSON keys), or switch to Live multi-cloud scan.
-          </p>
-          {onOpenConnectCloud && (
-            <button
-              type="button"
-              onClick={onOpenConnectCloud}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[#E6E6E5] px-4 py-2 text-xs font-semibold text-[#191919] transition hover:bg-[#F2F2F0]"
-            >
-              <Lock className="h-3.5 w-3.5" />
-              <span>Open GCP WIF Setup Guide</span>
-            </button>
+
+          <div className="mx-auto mt-5 grid max-w-2xl grid-cols-1 gap-2.5 text-left sm:grid-cols-3">
+            <div className="studio-well rounded-xl p-3">
+              <div className="text-[11px] font-semibold text-[#F0F0EF]">1. Target Projects</div>
+              <p className="mt-1 text-[11px] text-[#9B9A97]">
+                Set <code className="text-[#E6E6E5]">GCP_PROJECT_IDS</code> (comma-separated project IDs).
+              </p>
+            </div>
+            <div className="studio-well rounded-xl p-3">
+              <div className="text-[11px] font-semibold text-[#F0F0EF]">2. Keyless WIF Auth</div>
+              <p className="mt-1 text-[11px] text-[#9B9A97]">
+                Set <code className="text-[#E6E6E5]">GCP_WIF_AUDIENCE</code> and{' '}
+                <code className="text-[#E6E6E5]">GCP_READER_SA</code> (Entra → GCP WIF).
+              </p>
+            </div>
+            <div className="studio-well rounded-xl p-3">
+              <div className="text-[11px] font-semibold text-[#F0F0EF]">3. Read-Only Scope</div>
+              <p className="mt-1 text-[11px] text-[#9B9A97]">
+                Uses Cloud Asset Viewer, Logging Viewer, and Security Reviewer with zero write IAM.
+              </p>
+            </div>
+          </div>
+
+          {auth?.warning && (
+            <div className="mx-auto mt-4 max-w-2xl rounded-xl border border-[#FFA344]/30 bg-[#2B211B] px-3.5 py-2.5 text-xs text-[#FFA344]">
+              {auth.warning}
+            </div>
           )}
+
+          {collectorErrors.length > 0 && (
+            <div className="mx-auto mt-4 max-w-2xl rounded-xl border border-[#FFA344]/30 bg-[#2B211B] p-3 text-left text-[11px] text-[#FFA344]">
+              <div className="font-semibold">
+                Partial GCP collector notices ({collectorErrors.length})
+              </div>
+              <ul className="mt-1.5 space-y-1 text-[#E6E6E5]">
+                {collectorErrors.slice(0, 5).map((err, idx) => (
+                  <li key={`${err.collector}-${idx}`}>
+                    <span className="font-mono text-[#FFA344]">{formatEnumLabel(err.collector)}</span>: {err.error}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+            {onOpenConnectCloud && (
+              <button
+                type="button"
+                onClick={onOpenConnectCloud}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#E6E6E5] px-4 py-2 text-xs font-semibold text-[#191919] transition hover:bg-[#F2F2F0]"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>Open GCP WIF Setup Guide</span>
+              </button>
+            )}
+            {gcp?.enabled && (
+              <button
+                type="button"
+                onClick={() => setShowEmptySurfaces(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.12] bg-[#252525] px-3.5 py-2 text-xs font-semibold text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+              >
+                <span>Inspect Empty Surface Panels</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     )
@@ -335,7 +461,7 @@ export default function GCPSurfaceView({
               <span className="ml-1.5 text-xs font-normal text-[#9B9A97]">audit events</span>
             </div>
             <div className="mt-1 truncate text-[11px] text-[#9B9A97] tabular-nums">
-              {(orgPolicy?.policies || []).length} org policies · SCC: {scc?.status || 'not_accessible'}
+              {(orgPolicy?.policies || []).length} org policies · SCC: {sccMeta.label}
             </div>
           </div>
         </button>
@@ -387,7 +513,9 @@ export default function GCPSurfaceView({
               }`}
             >
               <Lock className="h-3 w-3" />
-              {auth.auth_mode === 'wif_entra' ? 'Entra → GCP WIF (Keyless)' : `Auth: ${auth.auth_mode || 'wif_entra'}`}
+              {auth.auth_mode === 'wif_entra'
+                ? 'Entra → GCP WIF (Keyless)'
+                : `Auth: ${formatEnumLabel(auth.auth_mode || 'wif_entra')}`}
             </span>
             <span className="font-mono text-[11px] text-[#E6E6E5]">
               {auth.reader_sa || 'sa-aispm-reader'}
@@ -876,7 +1004,9 @@ export default function GCPSurfaceView({
                       >
                         <td className="px-3.5 py-2">
                           <div className="font-semibold text-[#F0F0EF]">{row.name}</div>
-                          <div className="font-mono text-[10px] text-[#6E6D6A]">{row.resource_type}</div>
+                          <div className="text-[10.5px] text-[#6E6D6A]" title={row.resource_type}>
+                            {formatResourceKind(row.resource_type)}
+                          </div>
                         </td>
                         {[row.has_owner_tag, row.has_agent_tag, row.has_repo_tag].map((ok, i) => (
                           <td key={i} className="px-3.5 py-2">
@@ -981,18 +1111,21 @@ export default function GCPSurfaceView({
           icon={PackageSearch}
           iconColor="text-[#FF7369]"
           badge={
-            <span
-              className={`rounded-full border px-2.5 py-0.5 font-mono text-[10.5px] font-semibold ${
-                artifactAnalysis?.status === 'rbac_or_api_required'
-                  ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
-                  : (artifactAnalysis?.critical_total ?? 0) > 0
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StatusPill
+                state={mapGcpPillState(artifactAnalysis?.status || 'not_queried')}
+                label={formatEnumLabel(artifactAnalysis?.status || 'not_queried')}
+              />
+              <span
+                className={`rounded-full border px-2.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${
+                  (artifactAnalysis?.critical_total ?? 0) > 0
                     ? 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]'
                     : 'border-white/[0.10] bg-[#252525] text-[#E6E6E5]'
-              }`}
-            >
-              {artifactAnalysis?.status || 'not_queried'} · {artifactAnalysis?.critical_total ?? 0} crit ·{' '}
-              {artifactAnalysis?.high_total ?? 0} high
-            </span>
+                }`}
+              >
+                {artifactAnalysis?.critical_total ?? 0} crit · {artifactAnalysis?.high_total ?? 0} high
+              </span>
+            </div>
           }
         >
           {!artifactAnalysis || Object.keys(artifactAnalysis).length === 0 ? (
@@ -1125,9 +1258,10 @@ export default function GCPSurfaceView({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-[#F0F0EF]">{cl.name}</span>
-                      <span className="rounded-full border border-[#FFA344]/30 bg-[#3F2A1D] px-2 py-0.5 font-mono text-[9.5px] font-semibold text-[#FFA344]">
-                        {cl.pod_inspection_status || 'requires_kubernetes_rbac'}
-                      </span>
+                      <StatusPill
+                        state={mapGcpPillState(cl.pod_inspection_status || 'requires_kubernetes_rbac')}
+                        label={formatEnumLabel(cl.pod_inspection_status || 'requires_kubernetes_rbac')}
+                      />
                     </div>
                     <div className="mt-1.5 flex flex-wrap gap-3 font-mono text-[10px] text-[#9B9A97]">
                       <span>Project: {cl.project_id || '—'}</span>
@@ -1170,7 +1304,7 @@ export default function GCPSurfaceView({
             <span className="rounded-full border border-white/[0.10] bg-[#252525] px-2.5 py-0.5 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
               {billing?.total_cost_30d !== null && billing?.total_cost_30d !== undefined
                 ? `30d: ${Number(billing.total_cost_30d).toFixed(2)} ${billing.currency || 'USD'}`
-                : `BQ Export: ${billing?.bq_export_status || 'not_configured'}`}
+                : `BQ Export: ${formatEnumLabel(billing?.bq_export_status || 'not_configured')}`}
             </span>
           }
         >
@@ -1198,7 +1332,11 @@ export default function GCPSurfaceView({
                             : 'border-white/[0.12] bg-[#252525] text-[#9B9A97]'
                         }`}
                       >
-                        {proj.billing_enabled ? 'Billing Enabled' : proj.status || 'Disabled / Unknown'}
+                        {proj.billing_enabled
+                          ? 'Billing Enabled'
+                          : proj.status
+                            ? formatEnumLabel(proj.status)
+                            : 'Disabled / Unknown'}
                       </span>
                     </div>
                   ))}
@@ -1209,7 +1347,7 @@ export default function GCPSurfaceView({
                 <EmptyNotice
                   message={
                     billing.note ||
-                    `BigQuery Cloud Billing Export status: ${billing.bq_export_status || 'not_configured'}. Set GCP_BILLING_BQ_TABLE for per-service and per-resource 30d spend.`
+                    `BigQuery Cloud Billing Export status: ${formatEnumLabel(billing.bq_export_status || 'not_configured')}. Set GCP_BILLING_BQ_TABLE for per-service and per-resource 30d spend.`
                   }
                 />
               ) : (
@@ -1317,9 +1455,10 @@ export default function GCPSurfaceView({
                 <span className="text-xs font-semibold text-[#F0F0EF]">
                   Effective Project Org Policies ({(orgPolicy?.policies || []).length})
                 </span>
-                <span className="font-mono text-[10.5px] text-[#9B9A97]">
-                  status: {orgPolicy?.status || 'unknown'}
-                </span>
+                <StatusPill
+                  state={mapGcpPillState(orgPolicy?.status || 'unknown')}
+                  label={formatEnumLabel(orgPolicy?.status || 'unknown')}
+                />
               </div>
               {(orgPolicy?.policies || []).length === 0 ? (
                 <p className="text-[11px] text-[#9B9A97]">
@@ -1336,7 +1475,7 @@ export default function GCPSurfaceView({
                         {p.constraint || p.name}
                       </span>
                       <span className="shrink-0 rounded bg-[#252525] px-1.5 py-0.5 font-mono text-[10px] text-[#4DAB9A]">
-                        {p.enforced ? 'Enforced' : p.status || 'Configured'}
+                        {p.enforced ? 'Enforced' : p.status ? formatEnumLabel(p.status) : 'Configured'}
                       </span>
                     </div>
                   ))}
@@ -1358,8 +1497,13 @@ export default function GCPSurfaceView({
                 <div className="space-y-1.5 text-[11px] text-[#9B9A97]">
                   {Object.entries(gcp?.egress_controls?.component_states || {}).map(([k, st]) => (
                     <div key={k} className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5">
-                      <span className="font-mono text-[#E6E6E5]">{k}</span>
-                      <span className="text-right text-[10.5px]">{st?.note || st?.state || '—'}</span>
+                      <span className="font-medium text-[#E6E6E5]">{formatEnumLabel(k)}</span>
+                      <div className="flex items-center gap-2 text-right">
+                        {st?.state && (
+                          <StatusPill state={mapGcpPillState(st.state)} label={formatEnumLabel(st.state)} />
+                        )}
+                        {st?.note && <span className="text-[10.5px] text-[#9B9A97]">{st.note}</span>}
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1373,11 +1517,19 @@ export default function GCPSurfaceView({
                     {(gcp?.metrics?.series || []).length} series
                   </span>
                 </div>
-                <p className="text-[11px] text-[#9B9A97]">
-                  Metrics status: <span className="font-mono text-[#E6E6E5]">{gcp?.metrics?.status || 'unavailable'}</span>
-                  {' · '}Observability entries: <span className="font-mono text-[#E6E6E5]">{(gcp?.observability || []).length}</span>
-                  {' · '}Privacy review flags: <span className="font-mono text-[#E6E6E5]">{(gcp?.privacy_review_resources || []).length}</span>
-                </p>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9B9A97]">
+                  <span>Metrics:</span>
+                  <StatusPill
+                    state={mapGcpPillState(gcp?.metrics?.status || 'unavailable')}
+                    label={formatEnumLabel(gcp?.metrics?.status || 'unavailable')}
+                  />
+                  <span>
+                    · Observability entries: <span className="font-mono text-[#E6E6E5]">{(gcp?.observability || []).length}</span>
+                  </span>
+                  <span>
+                    · Privacy review flags: <span className="font-mono text-[#E6E6E5]">{(gcp?.privacy_review_resources || []).length}</span>
+                  </span>
+                </div>
                 {(gcp?.privacy_review_resources || []).length > 0 && (
                   <p className="mt-1.5 font-mono text-[10.5px] text-[#F2C94C]">
                     Privacy review: {gcp.privacy_review_resources.join(', ')}
@@ -1392,13 +1544,16 @@ export default function GCPSurfaceView({
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="text-xs font-semibold text-[#F0F0EF]">VPC Flow Attribution</span>
                   <span className="font-mono text-[10.5px] text-[#9B9A97]">
-                    attributed: {gcp?.flow_attribution?.attributed ?? 0} · ambiguous: {gcp?.flow_attribution?.ambiguous ?? 0} · unattributed: {gcp?.flow_attribution?.unattributed ?? 0}
+                    Attributed: {gcp?.flow_attribution?.attributed ?? 0} · Ambiguous: {gcp?.flow_attribution?.ambiguous ?? 0} · Unattributed: {gcp?.flow_attribution?.unattributed ?? 0}
                   </span>
                 </div>
-                <p className="text-[11px] text-[#9B9A97]">
-                  SCC status: <span className="font-mono text-[#E6E6E5]">{gcp?.scc_status?.status || 'not_accessible'}</span>
-                  {' · '}Findings: <span className="font-mono text-[#E6E6E5]">{(gcp?.scc_status?.findings || []).length}</span>
-                </p>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9B9A97]">
+                  <span>SCC:</span>
+                  <StatusPill state={mapGcpPillState(gcp?.scc_status?.status || 'not_accessible')} label={sccMeta.label} />
+                  <span>
+                    · Findings: <span className="font-mono text-[#E6E6E5]">{(gcp?.scc_status?.findings || []).length}</span>
+                  </span>
+                </div>
               </div>
               <div className="studio-well rounded-xl p-3.5">
                 <div className="mb-1.5 flex items-center justify-between">
@@ -1408,8 +1563,8 @@ export default function GCPSurfaceView({
                   </span>
                 </div>
                 <p className="text-[11px] text-[#9B9A97]">
-                  CNAPP/SIEM: <span className="font-mono text-[#E6E6E5]">{gcp?.integrations?.cnapp || gcp?.integrations?.siem ? 'configured' : 'standby (dry_run)'}</span>
-                  {' · '}Quarantine gate: <span className="font-mono text-[#4DAB9A]">separation-of-duties + fingerprint</span>
+                  CNAPP/SIEM: <span className="font-mono text-[#E6E6E5]">{gcp?.integrations?.cnapp || gcp?.integrations?.siem ? 'Configured' : 'Standby (Dry Run)'}</span>
+                  {' · '}Quarantine gate: <span className="font-mono text-[#4DAB9A]">Separation of Duties + Fingerprint</span>
                 </p>
               </div>
             </div>
