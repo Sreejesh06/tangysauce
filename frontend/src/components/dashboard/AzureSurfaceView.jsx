@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
+  ArrowUpRight,
   Bot,
   Box,
   CheckCircle2,
@@ -22,21 +23,25 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Tag,
   Terminal,
-  WifiOff,
 } from 'lucide-react'
+import { StatusPill, useApi } from '../shared/ui'
+import { formatEnumLabel, formatResourceKind } from '../../utils/postureAdapter'
 
 const SECTION_FILTERS = [
   { key: 'ALL', label: 'All Surfaces' },
   { key: 'foundry', label: 'Foundry' },
   { key: 'aml', label: 'Azure ML' },
   { key: 'cognitive', label: 'Cognitive Services' },
-  { key: 'data_secrets', label: 'Data, Secrets & Platforms' },
+  { key: 'data_secrets', label: 'Data, Secrets & Purview' },
+  { key: 'power_platform', label: 'Power Platform & Copilot' },
+  { key: 'controls', label: 'Advisory Controls' },
   { key: 'secops', label: 'Alerts, Cost & Repos' },
   { key: 'policy', label: 'Policy & Defender' },
   { key: 'tags', label: 'Tag Shadow AI' },
-  { key: 'network', label: 'Network, APIM & Compute' },
+  { key: 'network', label: 'Network, DNS & Compute' },
   { key: 'telemetry', label: 'Collector Telemetry' },
   { key: 'boundaries', label: 'Above-Reader Boundaries' },
   { key: 'activity', label: 'Activity Feed' },
@@ -44,40 +49,72 @@ const SECTION_FILTERS = [
 
 const FALLBACK_ABOVE_READER_BOUNDARIES = [
   {
-    surface: 'Copilot Studio / Power Platform / Power Automate / Agent 365',
+    surface: 'Microsoft Copilot Studio, Power Platform & Agent 365 (Opt-In; Power Automate unsupported)',
     cloud: 'azure',
-    required_permission: 'Power Platform / M365 Admin API',
-    reader_boundary: 'Outside ARM Reader scope; requires tenant Power Platform or M365 Admin roles.',
+    status: 'opt_in',
+    opt_in_env_var: 'CONNECTOR_ENABLE_POWER_PLATFORM',
+    required_permission:
+      'Power Platform reader (/tenants/{tenantId}), per-environment Dataverse read-only application user (read on bot, botcomponent, connectionreference, workflow), and Microsoft Graph application permissions CopilotPackages.Read.All, AgentIdentity.Read.All, AgentIdentityBlueprint.Read.All (optional unstable beta: AgentInstance.Read.All)',
+    reader_boundary:
+      'Above ARM Reader (DataActions: []); disabled by default and enabled via CONNECTOR_ENABLE_POWER_PLATFORM=1. Power Automate admin flows remain unsupported (requires admin-equivalent management app registration with no read-only option).',
   },
   {
-    surface: 'Microsoft Purview DSPM for AI (data-plane)',
+    surface: 'Microsoft Purview DSPM for AI & AI Interaction Audit',
     cloud: 'azure',
-    required_permission: 'Purview Data Reader',
-    reader_boundary: 'ARM Microsoft.Purview/accounts posture is inventoried; data-plane DSPM requires Purview Data Reader.',
+    status: 'opt_in',
+    opt_in_env_var: 'CONNECTOR_ENABLE_PURVIEW_AI',
+    required_permission:
+      'Opt-in (CONNECTOR_ENABLE_PURVIEW_AI=1): Microsoft Graph AuditLogsQuery.Read.All, InformationProtectionPolicy.Read.All, SecurityAlert.Read.All; Purview Data Reader (for optional Data Map datasources)',
+    reader_boundary:
+      'ARM Reader discovers Microsoft.Purview/accounts control-plane posture only. AI interaction audit records, sensitivity labels, Purview DLP/Insider Risk alerts, and Data Map datasources require opt-in Graph/Purview read permissions. No public API exists for the DSPM for AI dashboard, DSPM recommendations/policies, Purview DLP policy inventory, or Insider Risk Management policies.',
   },
   {
-    surface: 'GKE Pod & Container Runtime Inspection',
+    surface: 'GKE Pod & In-Cluster Workload Inspection',
     cloud: 'gcp',
-    required_permission: 'In-cluster Kubernetes RBAC',
-    reader_boundary: 'GKE clusters are discovered via Cloud Asset Inventory; pods require in-cluster Kubernetes RBAC.',
+    required_permission: 'In-cluster Kubernetes RBAC (pods/deployments viewer)',
+    reader_boundary: 'Cloud Asset Inventory Viewer discovers GKE control-plane clusters only.',
   },
   {
     surface: 'Gemini for Google Workspace',
     cloud: 'gcp',
     required_permission: 'Google Workspace Admin SDK',
-    reader_boundary: 'Outside GCP project/folder Viewer scope; requires Workspace domain delegation.',
+    reader_boundary: 'Not exposed via GCP Project or Organization Viewer IAM.',
   },
 ]
 
 const TELEMETRY_STATUS_META = {
-  ok: { label: 'ok', cls: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]' },
-  empty: { label: 'empty', cls: 'border-white/[0.12] bg-[#252525] text-[#9B9A97]' },
-  table_not_present: {
-    label: 'table_not_present',
-    cls: 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]',
-  },
-  error: { label: 'error', cls: 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]' },
-  skipped: { label: 'skipped', cls: 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]' },
+  ok: { label: 'OK', pill: 'on' },
+  empty: { label: 'Empty', pill: 'pending' },
+  table_not_present: { label: 'Table Not Present', pill: 'high' },
+  degraded: { label: 'Degraded', pill: 'degraded' },
+  error: { label: 'Error', pill: 'off' },
+  skipped: { label: 'Skipped', pill: 'built' },
+}
+
+function mapAzureStatusPill(status) {
+  const key = String(status || '').trim().toLowerCase()
+  if (['collected', 'available', 'active', 'ok', 'on', 'enabled', 'verified', 'compliant'].includes(key)) {
+    return 'on'
+  }
+  if (['partial', 'degraded', 'timeout', 'deployed_no_telemetry', 'silent'].includes(key)) {
+    return 'partial'
+  }
+  if (['rbac_required', 'filter_rejected', 'high', 'table_not_present'].includes(key)) {
+    return 'high'
+  }
+  if (['critical', 'error', 'failed', 'off', 'noncompliant'].includes(key)) {
+    return 'off'
+  }
+  if (['disabled_by_default', 'disabled_by_config', 'not_configured', 'not_deployed', 'disabled', 'not_run'].includes(key)) {
+    return 'disabled'
+  }
+  if (['unavailable_api', 'unavailable', 'unsupported', 'not_applicable', 'skipped'].includes(key)) {
+    return 'unavailable'
+  }
+  if (['empty', 'not_queried', 'unknown'].includes(key)) {
+    return 'unknown'
+  }
+  return 'pending'
 }
 
 const NETWORK_STATE_META = {
@@ -175,24 +212,17 @@ export default function AzureSurfaceView({
   const [tagFilter, setTagFilter] = useState('ALL')
   const [activityFilter, setActivityFilter] = useState('')
   const [telemetryStatusFilter, setTelemetryStatusFilter] = useState('ALL')
-  const [capabilities, setCapabilities] = useState(null)
 
   useEffect(() => {
     setSection(initialSection || 'ALL')
   }, [initialSection])
 
-  useEffect(() => {
-    let cancelled = false
-    fetch('/api/capabilities')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data) setCapabilities(data)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [])
+  const { data: capabilities } = useApi('/api/capabilities', [posture?.scanned_at])
+  const {
+    data: controlsPlan,
+    loading: controlsLoading,
+    error: controlsError,
+  } = useApi('/api/azure/controls/plan', [posture?.scanned_at])
 
   const foundry = posture?.foundry_posture || null
   const aml = posture?.aml_posture || null
@@ -217,6 +247,15 @@ export default function AzureSurfaceView({
   const eventGrids = Array.isArray(dataSecrets?.event_grid_topics) ? dataSecrets.event_grid_topics : []
   const aiConnections = Array.isArray(dataSecrets?.ai_connections) ? dataSecrets.ai_connections : []
   const purviewAccounts = Array.isArray(dataSecrets?.purview_accounts) ? dataSecrets.purview_accounts : []
+  const rawPurviewAi = secOps?.purview_ai || posture?.purview_ai || null
+  const purviewAi = rawPurviewAi && typeof rawPurviewAi === 'object' && Object.keys(rawPurviewAi).length > 0
+    ? rawPurviewAi
+    : null
+  const rawPowerPlatform = secOps?.power_platform || null
+  const powerPlatform =
+    rawPowerPlatform && typeof rawPowerPlatform === 'object' && Object.keys(rawPowerPlatform).length > 0
+      ? rawPowerPlatform
+      : null
   const databricksWorkspaces = Array.isArray(dataSecrets?.databricks_workspaces)
     ? dataSecrets.databricks_workspaces
     : []
@@ -232,7 +271,8 @@ export default function AzureSurfaceView({
     aiConnections.length +
     purviewAccounts.length +
     databricksWorkspaces.length +
-    synapseWorkspaces.length
+    synapseWorkspaces.length +
+    (purviewAi ? 1 : 0)
 
   const nsgs = Array.isArray(net?.nsgs) ? net.nsgs : []
   const computeApps = Array.isArray(apimAcr?.compute_apps) ? apimAcr.compute_apps : []
@@ -290,10 +330,58 @@ export default function AzureSurfaceView({
       { key: 'azure_firewall', label: 'Azure Firewall', data: net.azure_firewall },
       { key: 'application_gateway', label: 'Application Gateway', data: net.application_gateway },
       { key: 'private_dns', label: 'Private DNS / Resolvers', data: net.private_dns },
+      { key: 'dns_query_logs', label: 'Azure DNS Query Logs', data: net.dns_query_logs },
       { key: 'vnet_flow_logs', label: 'VNet Flow Logs', data: net.vnet_flow_logs },
       { key: 'private_endpoints', label: 'Private Endpoints', data: net.private_endpoints },
     ].filter((item) => item.data)
   }, [net])
+
+  const dnsSignals = Array.isArray(net?.dns_signals) ? net.dns_signals : []
+  const dnsResolverPolicies = Array.isArray(net?.dns_resolver_policies) ? net.dns_resolver_policies : []
+  const dnsPostureGaps = Array.isArray(net?.dns_posture_gaps) ? net.dns_posture_gaps : []
+  const dnsShadowEgress = Array.isArray(net?.dns_shadow_egress) ? net.dns_shadow_egress : []
+
+  const findingSeverityMap = useMemo(() => {
+    const map = new Map()
+    for (const w of posture?.workloads || []) {
+      for (const f of w?.findings || []) {
+        if (w?.id && f?.rule_id) {
+          map.set(`${w.id}::${f.rule_id}`, String(f.severity || 'MEDIUM').toUpperCase())
+        }
+      }
+    }
+    return map
+  }, [posture?.workloads])
+
+  const controlPlanItems = Array.isArray(controlsPlan?.workload_items) ? controlsPlan.workload_items : []
+  const controlPriorityCounts = useMemo(() => {
+    const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, OTHER: 0 }
+    for (const item of controlPlanItems) {
+      const sev = findingSeverityMap.get(`${item.workload_id}::${item.rule_id}`) || 'MEDIUM'
+      if (counts[sev] !== undefined) counts[sev] += 1
+      else counts.OTHER += 1
+    }
+    return counts
+  }, [controlPlanItems, findingSeverityMap])
+
+  const ppEnvironments = Array.isArray(powerPlatform?.environments) ? powerPlatform.environments : []
+  const ppCopilotAgents = Array.isArray(powerPlatform?.copilot_studio_agents)
+    ? powerPlatform.copilot_studio_agents
+    : []
+  const ppAgent365 = powerPlatform?.agent365 && typeof powerPlatform.agent365 === 'object' ? powerPlatform.agent365 : null
+  const ppAgent365List = Array.isArray(ppAgent365?.agents) ? ppAgent365.agents : []
+  const ppUnsupported = Array.isArray(powerPlatform?.unsupported_surfaces) ? powerPlatform.unsupported_surfaces : []
+
+  const azureWorkloadIdByKey = useMemo(() => {
+    const map = new Map()
+    for (const w of posture?.workloads || []) {
+      if (String(w?.cloud || 'azure').toLowerCase() !== 'azure') continue
+      for (const key of [w.id, w.name, w.resource_id, w.raw_evidence?.power_platform_agent?.botid]) {
+        if (key) map.set(String(key).toLowerCase(), w.id)
+      }
+    }
+    return map
+  }, [posture?.workloads])
 
   const tagDetails = Array.isArray(tagGov?.details) ? tagGov.details : []
   const missingTagDetails = useMemo(
@@ -1241,21 +1329,158 @@ export default function AzureSurfaceView({
                 )}
               </div>
 
-              {/* Expanded Data & Analytics Platforms: Purview, Databricks & Synapse */}
+              {/* Expanded Data & Analytics Platforms: Purview AI Audit, Databricks & Synapse */}
               {(purviewAccounts.length > 0 ||
+                Boolean(purviewAi) ||
                 databricksWorkspaces.length > 0 ||
                 synapseWorkspaces.length > 0) && (
                 <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-                  {/* Microsoft Purview */}
-                  <div className="studio-well rounded-xl p-3.5">
-                    <div className="mb-2 flex items-center justify-between gap-2 text-xs font-semibold text-[#F0F0EF]">
-                      <span>Microsoft Purview ({purviewAccounts.length})</span>
-                      <span className="font-mono text-[9.5px] text-[#FFA344]">ARM Reader Only</span>
+                  {/* Microsoft Purview DSPM & AI Interaction Audit (PR #4) */}
+                  <div
+                    className={`studio-well rounded-xl p-3.5 ${
+                      databricksWorkspaces.length === 0 && synapseWorkspaces.length === 0
+                        ? 'lg:col-span-3'
+                        : ''
+                    }`}
+                  >
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#F0F0EF]">
+                      <span>
+                        Microsoft Purview DSPM &amp; AI Audit ({purviewAccounts.length} ARM acct
+                        {purviewAccounts.length === 1 ? '' : 's'})
+                      </span>
+                      <StatusPill
+                        state={mapAzureStatusPill(purviewAi?.status || 'disabled_by_default')}
+                        label={formatEnumLabel(purviewAi?.status || 'disabled_by_default')}
+                      />
                     </div>
-                    {purviewAccounts.length === 0 ? (
-                      <p className="text-[11px] text-[#9B9A97]">No Purview accounts discovered.</p>
+
+                    {purviewAi ? (
+                      <div className="space-y-2.5 text-[11px]">
+                        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                          <div className="rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5">
+                            <div className="text-[9.5px] text-[#9B9A97]">Interactions</div>
+                            <div className="font-mono text-xs font-semibold text-[#F0F0EF] tabular-nums">
+                              {purviewAi.summary?.total_interactions ?? purviewAi.audit_query?.record_count ?? 0}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5">
+                            <div className="text-[9.5px] text-[#9B9A97]">AI Apps</div>
+                            <div className="font-mono text-xs font-semibold text-[#529CCA] tabular-nums">
+                              {purviewAi.summary?.apps_observed ?? (purviewAi.apps || []).length}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5">
+                            <div className="text-[9.5px] text-[#9B9A97]">DLP / IR Alerts</div>
+                            <div className="font-mono text-xs font-semibold text-[#FFA344] tabular-nums">
+                              {purviewAi.alerts?.total_count ?? 0}
+                            </div>
+                          </div>
+                          <div className="rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5">
+                            <div className="text-[9.5px] text-[#9B9A97]">Label Hits</div>
+                            <div className="font-mono text-xs font-semibold text-[#9A6DD7] tabular-nums">
+                              {purviewAi.summary?.total_sensitive_label_hits ?? 0}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {[
+                            { label: 'Audit Query', st: purviewAi.audit_query?.status },
+                            { label: 'Labels', st: purviewAi.sensitivity_labels?.status },
+                            { label: 'Alerts', st: purviewAi.alerts?.status },
+                            { label: 'Data Map', st: purviewAi.data_map?.status },
+                          ]
+                            .filter((x) => x.st)
+                            .map((sub) => (
+                              <StatusPill
+                                key={sub.label}
+                                state={mapAzureStatusPill(sub.st)}
+                                label={`${sub.label}: ${formatEnumLabel(sub.st)}`}
+                              />
+                            ))}
+                        </div>
+
+                        {((purviewAi.summary?.total_jailbreak_count ?? 0) > 0 ||
+                          (purviewAi.summary?.total_xpia_count ?? 0) > 0) && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {(purviewAi.summary?.total_jailbreak_count ?? 0) > 0 && (
+                              <StatusPill
+                                state="critical"
+                                label={`${purviewAi.summary.total_jailbreak_count} Jailbreak Signal(s)`}
+                              />
+                            )}
+                            {(purviewAi.summary?.total_xpia_count ?? 0) > 0 && (
+                              <StatusPill
+                                state="high"
+                                label={`${purviewAi.summary.total_xpia_count} XPIA Signal(s)`}
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        {Array.isArray(purviewAi.apps) && purviewAi.apps.length > 0 && (
+                          <div className="space-y-1">
+                            {purviewAi.apps.slice(0, 4).map((app, idx) => (
+                              <div
+                                key={app.app_key || app.agent_id || idx}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5 text-[10.5px]"
+                              >
+                                <span className="font-semibold text-[#E6E6E5]">
+                                  {app.agent_name || app.app_identity || app.app_key || 'AI App'}
+                                </span>
+                                <span className="font-mono text-[#9B9A97] tabular-nums">
+                                  {app.interaction_count ?? 0} events · {app.sensitive_label_hits ?? 0} label hits
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {purviewAi.note && (
+                          <p className="text-[10.5px] leading-snug text-[#9B9A97]">{purviewAi.note}</p>
+                        )}
+
+                        {(purviewAi.status === 'disabled_by_default' ||
+                          purviewAi.status === 'disabled_by_config' ||
+                          purviewAi.status === 'rbac_required') && (
+                          <div className="rounded-lg border border-[#529CCA]/25 bg-[#1B252E] px-2.5 py-1.5 text-[10.5px] text-[#E6E6E5]">
+                            Enable opt-in audit telemetry with{' '}
+                            <code className="font-mono text-[#529CCA]">
+                              {purviewAi.env_var || 'CONNECTOR_ENABLE_PURVIEW_AI'}=1
+                            </code>{' '}
+                            (Graph <code className="text-[#9B9A97]">AuditLogsQuery.Read.All</code>,{' '}
+                            <code className="text-[#9B9A97]">InformationProtectionPolicy.Read.All</code>,{' '}
+                            <code className="text-[#9B9A97]">SecurityAlert.Read.All</code>).
+                          </div>
+                        )}
+
+                        {Array.isArray(purviewAi.unavailable_surfaces) && purviewAi.unavailable_surfaces.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[10px] text-[#9B9A97]">
+                            <span>No public API:</span>
+                            {purviewAi.unavailable_surfaces.slice(0, 3).map((u, i) => (
+                              <span
+                                key={u.surface || i}
+                                title={u.reason}
+                                className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 text-[#9B9A97]"
+                              >
+                                {u.display_name || formatEnumLabel(u.surface)}
+                              </span>
+                            ))}
+                            {purviewAi.unavailable_surfaces.length > 3 && (
+                              <span>+{purviewAi.unavailable_surfaces.length - 3} more</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     ) : (
-                      <div className="space-y-2">
+                      <div className="mb-2 rounded-lg border border-[#529CCA]/25 bg-[#1B252E] px-2.5 py-1.5 text-[10.5px] text-[#E6E6E5]">
+                        AI interaction audit &amp; Purview DLP alerts are opt-in: set{' '}
+                        <code className="font-mono text-[#529CCA]">CONNECTOR_ENABLE_PURVIEW_AI=1</code>.
+                      </div>
+                    )}
+
+                    {purviewAccounts.length > 0 && (
+                      <div className="mt-2.5 space-y-2 border-t border-white/[0.06] pt-2.5">
                         {purviewAccounts.map((pv, idx) => (
                           <div
                             key={pv.id || pv.name || idx}
@@ -1263,22 +1488,17 @@ export default function AzureSurfaceView({
                           >
                             <div className="flex flex-wrap items-center justify-between gap-1.5">
                               <span className="font-semibold text-[#F0F0EF]">{pv.name}</span>
-                              <span
-                                className={`rounded-full border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
-                                  pv.diagnostic_settings_enabled
-                                    ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
-                                    : 'border-[#FF7369]/30 bg-[#3D2222] text-[#FF7369]'
-                                }`}
-                              >
-                                Diag: {pv.diagnostic_settings_enabled ? 'ON' : 'OFF'}
-                              </span>
+                              <StatusPill
+                                state={pv.diagnostic_settings_enabled ? 'on' : 'off'}
+                                label={`Diag: ${pv.diagnostic_settings_enabled ? 'ON' : 'OFF'}`}
+                              />
                             </div>
                             <div className="mt-1 font-mono text-[10px] text-[#9B9A97]">
                               Public: {pv.public_network_access || '—'} · {pv.location || 'azure'}
                             </div>
-                            <p className="mt-1 text-[10px] leading-snug text-[#FFA344]">
-                              {pv.note || 'DSPM for AI data-plane requires Purview Data Reader.'}
-                            </p>
+                            {pv.note && (
+                              <p className="mt-1 text-[10px] leading-snug text-[#9B9A97]">{pv.note}</p>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -1361,6 +1581,376 @@ export default function AzureSurfaceView({
                   </div>
                 </div>
               )}
+            </div>
+          )}
+        </SectionCard>
+      )}
+
+      {/* 4a. Power Platform, Copilot Studio & Agent 365 (PR #5) */}
+      {show('power_platform') && (
+        <SectionCard
+          id="surface-power-platform"
+          title="Power Platform, Copilot Studio & Agent 365"
+          subtitle="Opt-in tenant discovery of Power Platform environments, Dataverse Copilot Studio bots (auth & knowledge posture, zero prompt columns), and Microsoft Graph Agent 365 / M365 agents."
+          icon={Sparkles}
+          iconColor="text-[#9A6DD7]"
+          badge={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StatusPill
+                state={mapAzureStatusPill(powerPlatform?.status || 'disabled_by_default')}
+                label={formatEnumLabel(powerPlatform?.status || 'disabled_by_default')}
+              />
+              <span className="rounded-full border border-white/[0.10] bg-[#252525] px-2.5 py-0.5 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
+                {ppEnvironments.length} env · {ppCopilotAgents.length} Copilot Studio · {ppAgent365List.length} Agent 365
+              </span>
+            </div>
+          }
+        >
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="studio-well rounded-xl px-3 py-2">
+                <div className="text-[10.5px] text-[#9B9A97]">Environments</div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-[#F0F0EF] tabular-nums">
+                  {ppEnvironments.length}
+                </div>
+              </div>
+              <div className="studio-well rounded-xl px-3 py-2">
+                <div className="text-[10.5px] text-[#9B9A97]">Copilot Studio Agents</div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-[#9A6DD7] tabular-nums">
+                  {ppCopilotAgents.length}
+                </div>
+              </div>
+              <div className="studio-well rounded-xl px-3 py-2">
+                <div className="text-[10.5px] text-[#9B9A97]">Agent 365 / M365 Agents</div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-[#529CCA] tabular-nums">
+                  {ppAgent365List.length}
+                </div>
+              </div>
+              <div className="studio-well rounded-xl px-3 py-2">
+                <div className="text-[10.5px] text-[#9B9A97]">Power Automate Flows</div>
+                <div className="mt-1">
+                  <StatusPill state="unavailable" label="Unsupported (Admin-Only API)" />
+                </div>
+              </div>
+            </div>
+
+            {(!powerPlatform ||
+              powerPlatform.status === 'disabled_by_default' ||
+              powerPlatform.status === 'disabled_by_config' ||
+              powerPlatform.status === 'rbac_required') && (
+              <div className="rounded-xl border border-[#529CCA]/25 bg-[#1B252E] px-3.5 py-2.5 text-[11.5px] text-[#E6E6E5]">
+                <span className="font-semibold text-[#529CCA]">Opt-in discovery:</span>{' '}
+                Set{' '}
+                <code className="font-mono text-[#F0F0EF]">
+                  {powerPlatform?.env_var || 'CONNECTOR_ENABLE_POWER_PLATFORM'}=1
+                </code>{' '}
+                with Power Platform Reader, per-environment read-only Dataverse application user (metadata columns only; never{' '}
+                <code className="text-[#9B9A97]">data</code>/<code className="text-[#9B9A97]">content</code>), and Graph{' '}
+                <code className="text-[#9B9A97]">CopilotPackages.Read.All</code> /{' '}
+                <code className="text-[#9B9A97]">AgentIdentity.Read.All</code>.
+                {powerPlatform?.note ? ` ${powerPlatform.note}` : ''}
+              </div>
+            )}
+
+            {ppEnvironments.length > 0 && (
+              <div className="studio-well rounded-xl p-3.5">
+                <div className="mb-2 text-xs font-semibold text-[#F0F0EF]">
+                  Power Platform Environments ({ppEnvironments.length})
+                </div>
+                <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
+                  {ppEnvironments.map((env, idx) => {
+                    const envStat = powerPlatform?.environment_status?.[env.id]
+                    return (
+                      <div
+                        key={env.id || idx}
+                        className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-semibold text-[#F0F0EF]">
+                            {env.displayName || env.id}
+                          </span>
+                          <StatusPill
+                            state={mapAzureStatusPill(envStat?.status || env.state || 'active')}
+                            label={formatEnumLabel(envStat?.status || env.state || 'active')}
+                          />
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-[#9B9A97]">
+                          <span>{env.type || 'Environment'}</span>
+                          {env.geo && <span>· {env.geo}</span>}
+                          {envStat?.bots_count != null && <span>· {envStat.bots_count} bots</span>}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
+            {ppCopilotAgents.length > 0 && (
+              <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#191919]">
+                <div className="flex items-center justify-between border-b border-white/[0.08] bg-[#151515] px-3.5 py-2 text-xs font-semibold text-[#F0F0EF]">
+                  <span>Copilot Studio Agents ({ppCopilotAgents.length})</span>
+                  <span className="font-mono text-[10px] text-[#9B9A97]">
+                    Auth mode, access control, knowledge sources &amp; ownership
+                  </span>
+                </div>
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/[0.08] bg-[#151515] text-[10px] uppercase text-[#9B9A97]">
+                    <tr>
+                      <th className="px-3.5 py-2">Agent</th>
+                      <th className="px-3.5 py-2">Environment</th>
+                      <th className="px-3.5 py-2">Auth Mode</th>
+                      <th className="px-3.5 py-2">Access Policy</th>
+                      <th className="px-3.5 py-2">Knowledge / Triggers</th>
+                      <th className="px-3.5 py-2">Lifecycle</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06] text-[#E6E6E5]">
+                    {ppCopilotAgents.map((bot, idx) => {
+                      const authLabel = bot.authentication_mode_label || formatEnumLabel(bot.authenticationmode ?? 'unknown')
+                      const noAuth = String(authLabel).toLowerCase() === 'none' || bot.authenticationmode === 1
+                      const wideAccess = bot.accesscontrolpolicy === 0 || bot.accesscontrolpolicy === 3
+                      const wid =
+                        azureWorkloadIdByKey.get(String(bot.botid || '').toLowerCase()) ||
+                        azureWorkloadIdByKey.get(String(bot.name || '').toLowerCase())
+                      return (
+                        <tr
+                          key={bot.botid || bot.name || idx}
+                          onClick={wid && onOpenXray ? () => onOpenXray(wid) : undefined}
+                          className={wid && onOpenXray ? 'cursor-pointer hover:bg-[#252525]/70' : ''}
+                        >
+                          <td className="px-3.5 py-2">
+                            <div className="font-semibold text-[#F0F0EF]">{bot.name || bot.schemaname || bot.botid}</div>
+                            {bot.schemaname && (
+                              <div className="font-mono text-[10px] text-[#9B9A97]">{bot.schemaname}</div>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2 font-mono text-[10.5px] text-[#9B9A97]">
+                            {bot.environment_name || bot.environment_id || '—'}
+                          </td>
+                          <td className="px-3.5 py-2">
+                            <StatusPill state={noAuth ? 'critical' : 'on'} label={authLabel} />
+                          </td>
+                          <td className="px-3.5 py-2">
+                            <StatusPill
+                              state={wideAccess ? 'high' : 'on'}
+                              label={bot.access_control_policy_label || formatEnumLabel(bot.accesscontrolpolicy ?? 'unknown')}
+                            />
+                          </td>
+                          <td className="px-3.5 py-2 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
+                            {bot.knowledge_sources_count ?? (bot.knowledge_sources || []).length} knowledge ·{' '}
+                            {bot.external_triggers_count ?? 0} triggers
+                          </td>
+                          <td className="px-3.5 py-2">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <StatusPill
+                                state={bot.is_published ? 'built' : 'pending'}
+                                label={bot.is_published ? 'Published' : 'Draft'}
+                              />
+                              {bot.is_unowned && <StatusPill state="high" label="Unowned" />}
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {ppAgent365List.length > 0 && (
+              <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#191919]">
+                <div className="flex items-center justify-between border-b border-white/[0.08] bg-[#151515] px-3.5 py-2 text-xs font-semibold text-[#F0F0EF]">
+                  <span>Agent 365 &amp; M365 Copilot Agents ({ppAgent365List.length})</span>
+                  {ppAgent365?.status && (
+                    <StatusPill
+                      state={mapAzureStatusPill(ppAgent365.status)}
+                      label={formatEnumLabel(ppAgent365.status)}
+                    />
+                  )}
+                </div>
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/[0.08] bg-[#151515] text-[10px] uppercase text-[#9B9A97]">
+                    <tr>
+                      <th className="px-3.5 py-2">Agent</th>
+                      <th className="px-3.5 py-2">Publisher / Source</th>
+                      <th className="px-3.5 py-2">Entra Agent ID</th>
+                      <th className="px-3.5 py-2">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06] text-[#E6E6E5]">
+                    {ppAgent365List.slice(0, 15).map((ag, idx) => (
+                      <tr key={ag.id || ag.displayName || idx}>
+                        <td className="px-3.5 py-2">
+                          <div className="font-semibold text-[#F0F0EF]">{ag.displayName || ag.id}</div>
+                          <div className="font-mono text-[10px] text-[#9B9A97]">
+                            {formatEnumLabel(ag.type || ag.platform || 'agent')}
+                          </div>
+                        </td>
+                        <td className="px-3.5 py-2 text-[11px] text-[#9B9A97]">
+                          {ag.publisher || formatEnumLabel(ag.source || 'agent365_catalog')}
+                        </td>
+                        <td className="px-3.5 py-2">
+                          <StatusPill
+                            state={ag.identity_matched ? 'on' : 'unknown'}
+                            label={ag.identity_matched ? 'Linked' : 'Unlinked'}
+                          />
+                        </td>
+                        <td className="px-3.5 py-2">
+                          <StatusPill
+                            state={ag.isBlocked ? 'disabled' : 'on'}
+                            label={ag.isBlocked ? 'Blocked' : 'Active'}
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {ppUnsupported.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-[#9B9A97]">
+                <span>Explicitly unsupported surfaces:</span>
+                {ppUnsupported.map((u, idx) => (
+                  <span
+                    key={u.surface || idx}
+                    title={u.reason}
+                    className="rounded border border-white/[0.08] bg-[#252525] px-2 py-0.5 text-[#9B9A97]"
+                  >
+                    {formatEnumLabel(u.surface || 'unsupported')}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </SectionCard>
+      )}
+
+      {/* 4ab. Azure Advisory Controls & Gated Quarantine (PR #3) */}
+      {(show('controls') || section === 'policy') && (
+        <SectionCard
+          id="surface-controls"
+          title="Azure Advisory Controls & Gated Quarantine"
+          subtitle="Read-only control plan synthesized from /api/azure/controls/plan (Azure Policy, APIM AI Gateway, NSG egress isolation, least-privilege RBAC, and dry-run quarantine gate)."
+          icon={ShieldCheck}
+          iconColor="text-[#4DAB9A]"
+          badge={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StatusPill state="built" label="Advisory Plan" />
+              <StatusPill
+                state={controlsPlan?.execution_enabled ? 'on' : 'disabled'}
+                label={
+                  controlsPlan?.execution_enabled
+                    ? 'AZURE_CONTROL_ENABLED=1 (Opt-In)'
+                    : 'AZURE_CONTROL_ENABLED=0 (Dry-Run Only)'
+                }
+              />
+            </div>
+          }
+        >
+          {controlsLoading && !controlsPlan ? (
+            <EmptyNotice message="Loading Azure advisory control plan…" />
+          ) : controlsError ? (
+            <div className="rounded-xl border border-[#FFA344]/30 bg-[#2B211B] px-3.5 py-2.5 text-xs text-[#FFA344]">
+              Unable to load Azure control plan: {controlsError}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+                <div className="studio-well rounded-xl px-3 py-2">
+                  <div className="text-[10.5px] text-[#9B9A97]">Workload Items</div>
+                  <div className="mt-0.5 font-mono text-base font-semibold text-[#F0F0EF] tabular-nums">
+                    {controlPlanItems.length}
+                  </div>
+                </div>
+                <div className="studio-well rounded-xl px-3 py-2">
+                  <div className="text-[10.5px] text-[#FF7369]">Critical</div>
+                  <div className="mt-0.5 font-mono text-base font-semibold text-[#FF7369] tabular-nums">
+                    {controlPriorityCounts.CRITICAL}
+                  </div>
+                </div>
+                <div className="studio-well rounded-xl px-3 py-2">
+                  <div className="text-[10.5px] text-[#FFA344]">High</div>
+                  <div className="mt-0.5 font-mono text-base font-semibold text-[#FFA344] tabular-nums">
+                    {controlPriorityCounts.HIGH}
+                  </div>
+                </div>
+                <div className="studio-well rounded-xl px-3 py-2">
+                  <div className="text-[10.5px] text-[#F2C94C]">Medium / Guarded</div>
+                  <div className="mt-0.5 font-mono text-base font-semibold text-[#F2C94C] tabular-nums">
+                    {controlPriorityCounts.MEDIUM + controlPriorityCounts.OTHER}
+                  </div>
+                </div>
+                <div className="studio-well rounded-xl px-3 py-2">
+                  <div className="text-[10.5px] text-[#4DAB9A]">Org Templates</div>
+                  <div className="mt-0.5 font-mono text-base font-semibold text-[#4DAB9A] tabular-nums">
+                    {Object.keys(controlsPlan?.organization || {}).length}
+                  </div>
+                </div>
+              </div>
+
+              {controlPlanItems.length === 0 ? (
+                <EmptyNotice message="No failing Azure findings require advisory controls in this snapshot." />
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-white/[0.08] bg-[#191919]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#151515] px-3.5 py-2 text-xs font-semibold text-[#F0F0EF]">
+                    <span>Top Advisory Control Actions ({Math.min(controlPlanItems.length, 8)} of {controlPlanItems.length})</span>
+                    <span className="font-mono text-[10px] text-[#9B9A97]">Zero cloud mutations performed</span>
+                  </div>
+                  <div className="divide-y divide-white/[0.06]">
+                    {controlPlanItems.slice(0, 8).map((item, idx) => {
+                      const sev = findingSeverityMap.get(`${item.workload_id}::${item.rule_id}`) || 'MEDIUM'
+                      return (
+                        <div
+                          key={`${item.workload_id}-${item.rule_id}-${idx}`}
+                          className="flex flex-wrap items-start justify-between gap-3 px-3.5 py-2.5 text-xs"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <StatusPill state={mapAzureStatusPill(sev)} label={formatEnumLabel(sev)} />
+                              <span className="font-semibold text-[#F0F0EF]">{item.workload || item.workload_id}</span>
+                              <span className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[10px] text-[#FFA344]">
+                                {item.rule_id}
+                              </span>
+                              <span className="text-[11px] font-medium text-[#529CCA]">
+                                {formatEnumLabel(item.control)}
+                              </span>
+                              {item.generated && <StatusPill state="on" label="Template Ready" />}
+                            </div>
+                            {item.advice && <p className="text-[11px] leading-snug text-[#9B9A97]">{item.advice}</p>}
+                            {item.needs && (
+                              <p className="text-[10.5px] text-[#F2C94C]">Needs: {item.needs}</p>
+                            )}
+                          </div>
+                          {onOpenXray && item.workload_id && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenXray(item.workload_id)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#529CCA]/30 bg-[#1E3244] px-2 py-1 text-[10.5px] font-semibold text-[#529CCA] transition hover:bg-[#253D52]"
+                            >
+                              <span>Inspect</span>
+                              <ArrowUpRight className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#191919] px-3.5 py-2.5 text-[11px] text-[#9B9A97]">
+                <span>
+                  {controlsPlan?.quarantine?.note ||
+                    'Quarantine plans are generated per resource via POST /api/azure/controls/quarantine (dry run by default).'}
+                </span>
+                {Array.isArray(controlsPlan?.needs_configuration) && controlsPlan.needs_configuration.length > 0 && (
+                  <span className="font-mono text-[10px] text-[#F2C94C]">
+                    Optional env vars: {controlsPlan.needs_configuration.join(', ')}
+                  </span>
+                )}
+              </div>
             </div>
           )}
         </SectionCard>
@@ -1461,16 +2051,22 @@ export default function AzureSurfaceView({
                   <CreditCard className="h-3.5 w-3.5 text-[#4DAB9A]" />
                   <span>Per-Asset 30d Actual Spend ({costByAsset.length})</span>
                 </span>
-                <span className="font-mono text-[10px] text-[#9B9A97]">
-                  Status: {costMgmt?.status || 'not_queried'}
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[#9B9A97]">
+                  <StatusPill
+                    state={mapAzureStatusPill(costMgmt?.status || 'not_queried')}
+                    label={formatEnumLabel(costMgmt?.status || 'not_queried')}
+                  />
                   {costMgmt?.total_subscription_spend_30d !== undefined &&
-                  costMgmt?.total_subscription_spend_30d !== null
-                    ? ` · Sub 30d: ${Number(costMgmt.total_subscription_spend_30d).toFixed(2)} ${costMgmt.currency || 'USD'}`
-                    : ''}
-                  {costMgmt?.fallback_estimated_ai_spend
-                    ? ` · Fallback Est: ${costMgmt.fallback_estimated_ai_spend}`
-                    : ''}
-                </span>
+                    costMgmt?.total_subscription_spend_30d !== null && (
+                      <span>
+                        Sub 30d: {Number(costMgmt.total_subscription_spend_30d).toFixed(2)}{' '}
+                        {costMgmt.currency || 'USD'}
+                      </span>
+                    )}
+                  {costMgmt?.fallback_estimated_ai_spend && (
+                    <span>Fallback Est: {costMgmt.fallback_estimated_ai_spend}</span>
+                  )}
+                </div>
               </div>
               {costByAsset.length === 0 ? (
                 <p className="px-3.5 py-3 text-[11px] text-[#9B9A97]">
@@ -1500,8 +2096,8 @@ export default function AzureSurfaceView({
                         <td className="px-3.5 py-2 font-mono text-[10.5px] text-[#9B9A97]">
                           {row.resource_group || '—'}
                         </td>
-                        <td className="px-3.5 py-2 font-mono text-[10.5px] text-[#9B9A97]">
-                          {row.source || 'cost_management'}
+                        <td className="px-3.5 py-2 text-[10.5px] text-[#9B9A97]">
+                          {formatEnumLabel(row.source || 'cost_management')}
                         </td>
                         <td className="px-3.5 py-2 text-right font-mono tabular-nums text-[#4DAB9A]">
                           {Number(row.actual_cost_30d ?? 0).toFixed(2)} {row.currency || 'USD'}
@@ -1520,9 +2116,10 @@ export default function AzureSurfaceView({
                   <GitBranch className="h-3.5 w-3.5 text-[#529CCA]" />
                   <span>Repo &amp; IaC Scanner Coverage</span>
                 </span>
-                <span className="font-mono text-[10px] text-[#9B9A97]">
-                  Status: {repoScan?.status || 'not_run'}
-                </span>
+                <StatusPill
+                  state={mapAzureStatusPill(repoScan?.status || 'not_run')}
+                  label={formatEnumLabel(repoScan?.status || 'not_run')}
+                />
               </div>
               {!repoScan ? (
                 <p className="text-[11px] text-[#9B9A97]">
@@ -1727,7 +2324,9 @@ export default function AzureSurfaceView({
                       >
                         <td className="px-3.5 py-2">
                           <div className="font-semibold text-[#F0F0EF]">{row.name}</div>
-                          <div className="font-mono text-[10px] text-[#6E6D6A]">{row.resource_type}</div>
+                          <div className="text-[10.5px] text-[#6E6D6A]" title={row.resource_type}>
+                            {formatResourceKind(row.resource_type)}
+                          </div>
                         </td>
                         {[row.has_owner_tag, row.has_agent_tag, row.has_repo_tag].map((ok, i) => (
                           <td key={i} className="px-3.5 py-2">
@@ -1767,17 +2366,23 @@ export default function AzureSurfaceView({
       {show('network') && (
         <SectionCard
           id="surface-network"
-          title="Runtime Network, Function Apps & NSG Rule Posture"
-          subtitle="Explicit deployment vs. telemetry coverage across Firewall, App Gateway, Private DNS, VNet Flow Logs, NSG security rules, Function Apps, APIM, and ACR."
+          title="Runtime Network, DNS Query Logs, Function Apps & NSG Posture"
+          subtitle="Explicit deployment vs. telemetry coverage across Firewall, App Gateway, Private DNS, DNS Query Logs, VNet Flow Logs, NSG security rules, Function Apps, APIM, and ACR."
           icon={Network}
           iconColor="text-[#9A6DD7]"
           badge={
             <span className="rounded-full border border-white/[0.10] bg-[#252525] px-2.5 py-0.5 font-mono text-[10.5px] text-[#E6E6E5] tabular-nums">
-              {nsgs.length || net?.nsgs_count || 0} NSGs · {functionApps.length || apimAcr?.function_apps_count || 0} Functions · {(apimAcr?.apim_gateways || []).length} APIM · {(apimAcr?.container_registries || []).length} ACR
+              {nsgs.length || net?.nsgs_count || 0} NSGs · {dnsResolverPolicies.length} DNS Policies · {functionApps.length || apimAcr?.function_apps_count || 0} Functions · {(apimAcr?.apim_gateways || []).length} APIM · {(apimAcr?.container_registries || []).length} ACR
             </span>
           }
         >
-          {networkComponents.length === 0 && nsgs.length === 0 && computeApps.length === 0 ? (
+          {networkComponents.length === 0 &&
+          nsgs.length === 0 &&
+          computeApps.length === 0 &&
+          dnsSignals.length === 0 &&
+          dnsResolverPolicies.length === 0 &&
+          dnsPostureGaps.length === 0 &&
+          dnsShadowEgress.length === 0 ? (
             <EmptyNotice message="Runtime network posture breakdown was not included in this scan snapshot." />
           ) : (
             <div className="space-y-4">
@@ -1807,6 +2412,180 @@ export default function AzureSurfaceView({
                       </div>
                     )
                   })}
+                </div>
+              )}
+
+              {/* Azure DNS Query Logging, Resolver Policies, Gaps & Shadow Egress (PR #6) */}
+              {(dnsResolverPolicies.length > 0 ||
+                dnsPostureGaps.length > 0 ||
+                dnsShadowEgress.length > 0 ||
+                dnsSignals.length > 0) && (
+                <div className="studio-well space-y-3.5 rounded-xl p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#F0F0EF]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Globe className="h-3.5 w-3.5 text-[#529CCA]" />
+                      <span>Azure DNS Query Logs &amp; Resolver Policies</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-[#9B9A97] tabular-nums">
+                      {dnsResolverPolicies.length} policies · {dnsSignals.length} AI signals · {dnsPostureGaps.length} gaps · {dnsShadowEgress.length} shadow egress
+                    </span>
+                  </div>
+
+                  {dnsResolverPolicies.length > 0 && (
+                    <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                      {dnsResolverPolicies.map((pol, idx) => {
+                        const linksCount =
+                          (Array.isArray(pol.linked_vnet_ids) ? pol.linked_vnet_ids.length : 0) ||
+                          (Array.isArray(pol.virtual_network_links) ? pol.virtual_network_links.length : 0)
+                        const rulesCount =
+                          (Array.isArray(pol.dns_security_rules) ? pol.dns_security_rules.length : 0) ||
+                          (Array.isArray(pol.security_rules) ? pol.security_rules.length : 0)
+                        return (
+                          <div
+                            key={pol.id || pol.name || idx}
+                            className="rounded-lg border border-white/[0.06] bg-[#191919] p-2.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-[#F0F0EF]">{pol.name || 'DNS Resolver Policy'}</span>
+                              <StatusPill
+                                state={pol.dns_response_logging_enabled ? 'on' : 'high'}
+                                label={pol.dns_response_logging_enabled ? 'DnsResponse Logging ON' : 'DnsResponse Logging OFF'}
+                              />
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-3 font-mono text-[10px] text-[#9B9A97] tabular-nums">
+                              <span>{pol.location || 'azure'}</span>
+                              <span>{linksCount} linked VNet{linksCount === 1 ? '' : 's'}</span>
+                              <span>{rulesCount} security rule{rulesCount === 1 ? '' : 's'}</span>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {dnsPostureGaps.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold text-[#FFA344]">
+                        DNS Posture Gaps ({dnsPostureGaps.length})
+                      </div>
+                      {dnsPostureGaps.map((gap, idx) => (
+                        <div
+                          key={gap.gap_id || gap.resource_id || idx}
+                          className="rounded-lg border border-[#FFA344]/25 bg-[#2B211B]/70 p-2.5 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-[#F0F0EF]">
+                              {gap.title || formatEnumLabel(gap.gap_id)}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <StatusPill
+                                state={mapAzureStatusPill(gap.severity || 'medium')}
+                                label={formatEnumLabel(gap.severity || 'medium')}
+                              />
+                              {gap.resource_name && (
+                                <span className="font-mono text-[10px] text-[#9B9A97]">{gap.resource_name}</span>
+                              )}
+                            </div>
+                          </div>
+                          {gap.detail && <p className="mt-1 text-[#E6E6E5]">{gap.detail}</p>}
+                          {gap.recommendation && (
+                            <p className="mt-1 text-[10.5px] text-[#9B9A97]">{gap.recommendation}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {dnsShadowEgress.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold text-[#FF7369]">
+                        Unattributed DNS Shadow Egress ({dnsShadowEgress.length})
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                        {dnsShadowEgress.map((sh, idx) => (
+                          <div
+                            key={`${sh.source_ip}-${idx}`}
+                            className="rounded-lg border border-[#FF7369]/25 bg-[#2A1B1B]/70 p-2.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-mono font-semibold text-[#F0F0EF]">
+                                {sh.source_ip || 'Unknown IP'}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <StatusPill
+                                  state={sh.is_external_ai ? 'critical' : 'partial'}
+                                  label={sh.is_external_ai ? 'External AI' : 'Managed AI'}
+                                />
+                                <span className="font-mono text-[10px] text-[#9B9A97] tabular-nums">
+                                  {sh.query_count ?? 0} queries
+                                </span>
+                              </div>
+                            </div>
+                            {Array.isArray(sh.query_names) && sh.query_names.length > 0 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1">
+                                {sh.query_names.slice(0, 5).map((dom) => (
+                                  <span
+                                    key={dom}
+                                    className="rounded border border-white/[0.08] bg-[#191919] px-1.5 py-0.5 font-mono text-[10px] text-[#529CCA]"
+                                  >
+                                    {dom}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-[#9B9A97]">
+                              {sh.source_table && <span>Table: {sh.source_table}</span>}
+                              {sh.src_subnet && <span>· Subnet: {sh.src_subnet}</span>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {dnsSignals.length > 0 && (
+                    <div className="overflow-x-auto rounded-lg border border-white/[0.08] bg-[#191919]">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-white/[0.08] bg-[#151515] text-[10px] uppercase text-[#9B9A97]">
+                          <tr>
+                            <th className="px-3 py-2">Queried Domain</th>
+                            <th className="px-3 py-2">Source IP</th>
+                            <th className="px-3 py-2">Table</th>
+                            <th className="px-3 py-2">Classification</th>
+                            <th className="px-3 py-2 text-right">Queries</th>
+                            <th className="px-3 py-2 text-right">Last Seen</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.06] text-[#E6E6E5]">
+                          {dnsSignals.slice(0, 15).map((sig, idx) => (
+                            <tr key={`${sig.query_name}-${sig.source_ip || sig.client_ip}-${idx}`}>
+                              <td className="px-3 py-1.5 font-mono text-[11px] text-[#529CCA]">
+                                {sig.query_name || '—'}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono text-[10.5px] text-[#E6E6E5]">
+                                {sig.source_ip || sig.client_ip || '—'}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono text-[10.5px] text-[#9B9A97]">
+                                {sig.source_table || 'DNSQueryLogs'}
+                              </td>
+                              <td className="px-3 py-1.5">
+                                <StatusPill
+                                  state={sig.is_external_ai ? 'high' : 'on'}
+                                  label={sig.is_external_ai ? 'External AI' : 'Managed Azure AI'}
+                                />
+                              </td>
+                              <td className="px-3 py-1.5 text-right font-mono tabular-nums">
+                                {sig.query_count ?? 1}
+                              </td>
+                              <td className="px-3 py-1.5 text-right font-mono text-[10.5px] text-[#9B9A97]">
+                                {formatDate(sig.last_seen || sig.first_seen)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2066,19 +2845,25 @@ export default function AzureSurfaceView({
                       <Box className="h-3.5 w-3.5 text-[#4DAB9A]" />
                       <span>Container Registries ({(apimAcr?.container_registries || []).length})</span>
                     </div>
-                    <div className="space-y-1.5">
-                      {(apimAcr?.container_registries || []).map((acr, idx) => (
-                        <div
-                          key={acr.id || acr.name || idx}
-                          className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5 text-[11px]"
-                        >
-                          <span className="font-semibold text-[#E6E6E5]">{acr.name}</span>
-                          <span className="font-mono text-[#9B9A97]">
-                            {acr.sku || 'Basic'} {acr.admin_user_enabled ? '· Admin User ON' : ''}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
+                    {(apimAcr?.container_registries || []).length === 0 ? (
+                      <p className="text-[11px] text-[#9B9A97]">
+                        No Azure Container Registries discovered in this subscription.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {(apimAcr?.container_registries || []).map((acr, idx) => (
+                          <div
+                            key={acr.id || acr.name || idx}
+                            className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-[#191919] px-2.5 py-1.5 text-[11px]"
+                          >
+                            <span className="font-semibold text-[#E6E6E5]">{acr.name}</span>
+                            <span className="font-mono text-[#9B9A97]">
+                              {acr.sku || 'Basic'} {acr.admin_user_enabled ? '· Admin User ON' : ''}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               ))}
@@ -2217,13 +3002,13 @@ export default function AzureSurfaceView({
             <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.08] bg-[#191919] p-0.5 text-[11px]">
               {[
                 { key: 'ALL', label: `All (${collectorTelemetry.length})` },
-                { key: 'ok', label: `ok (${telemetrySummary.counts.ok})` },
-                { key: 'empty', label: `empty (${telemetrySummary.counts.empty})` },
+                { key: 'ok', label: `OK (${telemetrySummary.counts.ok})` },
+                { key: 'empty', label: `Empty (${telemetrySummary.counts.empty})` },
                 {
                   key: 'table_not_present',
-                  label: `table_not_present (${telemetrySummary.counts.table_not_present})`,
+                  label: `Table Not Present (${telemetrySummary.counts.table_not_present})`,
                 },
-                { key: 'error', label: `error (${telemetrySummary.counts.error})` },
+                { key: 'error', label: `Error (${telemetrySummary.counts.error})` },
               ].map((pill) => (
                 <button
                   key={pill.key}
@@ -2268,14 +3053,17 @@ export default function AzureSurfaceView({
                 <tbody className="divide-y divide-white/[0.06] text-[#E6E6E5]">
                   {filteredTelemetry.map((row, idx) => {
                     const stMeta =
-                      TELEMETRY_STATUS_META[row.status] || TELEMETRY_STATUS_META.empty
+                      TELEMETRY_STATUS_META[row.status] || {
+                        label: formatEnumLabel(row.status || 'empty'),
+                        pill: mapAzureStatusPill(row.status || 'empty'),
+                      }
                     return (
                       <tr key={`${row.stage}-${row.collector}-${row.api_or_table}-${idx}`}>
-                        <td className="whitespace-nowrap px-3.5 py-2 font-mono text-[10.5px] text-[#9B9A97]">
-                          {row.stage || '—'}
+                        <td className="whitespace-nowrap px-3.5 py-2 text-[11px] text-[#9B9A97]">
+                          {formatEnumLabel(row.stage)}
                         </td>
                         <td className="px-3.5 py-2 font-semibold text-[#F0F0EF]">
-                          {row.collector || '—'}
+                          {formatEnumLabel(row.collector)}
                         </td>
                         <td className="px-3.5 py-2">
                           <div className="font-mono text-[11px] text-[#529CCA]">
@@ -2295,11 +3083,7 @@ export default function AzureSurfaceView({
                           {row.row_count ?? 0}
                         </td>
                         <td className="whitespace-nowrap px-3.5 py-2">
-                          <span
-                            className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${stMeta.cls}`}
-                          >
-                            {stMeta.label}
-                          </span>
+                          <StatusPill state={stMeta.pill} label={stMeta.label} />
                         </td>
                       </tr>
                     )
@@ -2358,7 +3142,7 @@ export default function AzureSurfaceView({
           badge={
             <div className="flex flex-wrap items-center gap-2">
               <span className="rounded-full border border-white/[0.10] bg-[#252525] px-2.5 py-0.5 font-mono text-[10.5px] text-[#9B9A97]">
-                Source: {activitySource}
+                Source: {formatEnumLabel(activitySource)}
               </span>
               <input
                 type="text"
