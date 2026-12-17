@@ -9,18 +9,25 @@ import {
   Cpu,
   EyeOff,
   FileText,
+  Fingerprint,
   Lock,
   Network,
+  Search,
   ShieldAlert,
+  X,
 } from 'lucide-react'
 import { useMotion } from '../../motion/MotionProvider'
 import {
+  cloudLabels,
   describeWorkloadPlainly,
+  formatCloudIdentityLabel,
+  formatEnumLabel,
   formatKindLabel,
   formatResourceKind,
   getWorkloadCloud,
   splitRiskyAndSafe,
 } from '../../utils/postureAdapter'
+import { CloudBadge, ConfidenceBar, EvidenceList, StatusPill } from '../shared/ui'
 import AgentExecutionChain from './AgentExecutionChain'
 import AssistedRemediationPanel, { FindingTypeBadge } from './AssistedRemediationPanel'
 
@@ -49,6 +56,109 @@ const VERDICT_CALLOUT = {
   mint: 'border-[#4DAB9A]/22 bg-[#1B2825]',
 }
 
+function getBlindspotBadgeText(cloudKey) {
+  if (cloudKey === 'aws') return 'CloudWatch / Traces OFF → VPC Flow Caught'
+  if (cloudKey === 'gcp') return 'Cloud Trace OFF → VPC Egress Caught'
+  return 'App Insights OFF → Caught via VNet Flow'
+}
+
+function getNetworkFlowsTitle(cloudKey) {
+  if (cloudKey === 'aws') return 'Application log & VPC port-443 TLS SNI / DNS flows'
+  if (cloudKey === 'gcp') return 'Application log & VPC port-443 TLS SNI egress flows'
+  return 'Application log & VNet port-443 TLS SNI flows'
+}
+
+function getRawEvidenceSubtitle(cloudKey) {
+  if (cloudKey === 'aws') return 'Unmodified AWS API, CloudTrail & VPC Flow payload'
+  if (cloudKey === 'gcp') return 'Unmodified Cloud Asset Inventory, Audit & VPC payload'
+  return 'Unmodified ARM & Log Analytics payload'
+}
+
+function extractClassificationEvidence(workload) {
+  if (!workload) return null
+  const ce =
+    workload.classification_evidence && typeof workload.classification_evidence === 'object'
+      ? workload.classification_evidence
+      : null
+  const rawCls =
+    workload.raw_evidence?.classification &&
+    typeof workload.raw_evidence.classification === 'object'
+      ? workload.raw_evidence.classification
+      : null
+  const rawEvList = Array.isArray(workload.raw_evidence?.evidence)
+    ? workload.raw_evidence.evidence
+    : []
+  const ceSignals = Array.isArray(ce?.signals) ? ce.signals : []
+  const sourceSignals = ceSignals.length > 0 ? ceSignals : rawEvList
+
+  const signals = sourceSignals
+    .map((item) => {
+      if (item == null) return null
+      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+        return String(item)
+      }
+      if (typeof item === 'object') {
+        return {
+          signal: item.signal || item.signal_type || '',
+          strength: item.strength || '',
+          source: item.source || '',
+          summary: item.summary || item.detail || item.message || '',
+        }
+      }
+      return null
+    })
+    .filter(Boolean)
+
+  const classification = String(
+    ce?.classification || rawCls?.classification || rawCls?.label || ''
+  ).trim()
+  const rawConf = ce?.confidence ?? rawCls?.confidence
+  const confidence =
+    rawConf != null && rawConf !== '' && Number.isFinite(Number(rawConf))
+      ? Number(rawConf)
+      : null
+  const strength = String(ce?.strength || rawCls?.strength || '').trim()
+  const telemetryIncomplete = Boolean(
+    ce?.telemetry_incomplete ||
+      rawCls?.telemetry_incomplete ||
+      rawCls?.telemetry_complete === false
+  )
+  const behaviours = Array.isArray(rawCls?.behaviours) ? rawCls.behaviours.filter(Boolean) : []
+  const rationale = Array.isArray(rawCls?.rationale) ? rawCls.rationale.filter(Boolean) : []
+  const evidenceSources = Array.isArray(rawCls?.evidence_sources)
+    ? rawCls.evidence_sources.filter(Boolean)
+    : []
+
+  if (
+    !classification &&
+    confidence === null &&
+    signals.length === 0 &&
+    behaviours.length === 0 &&
+    rationale.length === 0
+  ) {
+    return null
+  }
+
+  return {
+    classification,
+    confidence,
+    strength,
+    telemetryIncomplete,
+    behaviours,
+    rationale,
+    evidenceSources,
+    signals,
+  }
+}
+
+function getClassificationState(label) {
+  const key = String(label || '').toLowerCase()
+  if (key.includes('confirmed')) return 'on'
+  if (key.includes('suspected')) return 'partial'
+  if (key.includes('non_ai') || key.includes('not_applicable')) return 'not_applicable'
+  return 'unknown'
+}
+
 export default function BehaviorXrayView({
   posture,
   selectedId,
@@ -60,6 +170,7 @@ export default function BehaviorXrayView({
 }) {
   const { prefersReducedMotion } = useMotion()
   const [filter, setFilter] = useState('ALL')
+  const [searchQuery, setSearchQuery] = useState('')
   const [detailTab, setDetailTab] = useState(initialSubTab || 'proof')
   const [activeAgentFilter, setActiveAgentFilter] = useState(null)
 
@@ -73,16 +184,32 @@ export default function BehaviorXrayView({
   const workloads = posture?.workloads || []
 
   const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
     return workloads.filter((w) => {
-      if (filter === 'AGENTS') return w.is_agent
-      if (filter === 'NON_AGENTS') {
-        return !w.is_agent && w.workload_kind !== 'NATIVE_MODEL_SERVICE'
+      if (filter === 'AGENTS' && !w.is_agent) return false
+      if (filter === 'NON_AGENTS' && (w.is_agent || w.workload_kind === 'NATIVE_MODEL_SERVICE')) {
+        return false
       }
-      if (filter === 'SHADOW') return w.is_shadow_ai
-      if (filter === 'SAFE') return w.risk_level === 'SAFE'
+      if (filter === 'SHADOW' && !w.is_shadow_ai) return false
+      if (filter === 'SAFE' && w.risk_level !== 'SAFE') return false
+      if (q) {
+        const haystack = [
+          w.name,
+          w.id,
+          w.resource_type,
+          getWorkloadCloud(w),
+          formatKindLabel(w),
+          ...(Array.isArray(w.models) ? w.models : []),
+          ...(Array.isArray(w.network_egress_hosts) ? w.network_egress_hosts : []),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(q)) return false
+      }
       return true
     })
-  }, [workloads, filter])
+  }, [workloads, filter, searchQuery])
 
   const { risky: riskyGroup, safeAndNative: safeGroup } = useMemo(
     () => splitRiskyAndSafe(filtered),
@@ -123,12 +250,17 @@ export default function BehaviorXrayView({
   useEffect(() => {
     setActiveAgentFilter(null)
   }, [selected?.id])
+  const selectedCloud = selected ? getWorkloadCloud(selected) : 'azure'
+  const L = selected ? cloudLabels(selected) : cloudLabels('azure')
+  const identityLabel = selected ? formatCloudIdentityLabel(selected) : 'Managed Identity RBAC'
+  const classificationEv = useMemo(() => extractClassificationEvidence(selected), [selected])
   const plain = selected ? describeWorkloadPlainly(selected) : null
   const blindspotCaught =
     selected && !selected.app_insights_enabled && selected.workload_kind !== 'NATIVE_MODEL_SERVICE'
 
   const renderQueueButton = (w) => {
     const active = selected?.id === w.id
+    const wCloud = getWorkloadCloud(w)
     return (
       <button
         key={w.id}
@@ -153,13 +285,16 @@ export default function BehaviorXrayView({
             {w.risk_level} {w.risk_score}
           </span>
         </div>
-        <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[#9B9A97]">
-          {w.is_agent ? (
-            <Bot className="h-3 w-3 text-[#FFA344]" />
-          ) : (
-            <Cpu className="h-3 w-3 text-[#529CCA]" />
-          )}
-          <span>{formatKindLabel(w)}</span>
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[#9B9A97]">
+          <span className="flex min-w-0 items-center gap-1.5">
+            {w.is_agent ? (
+              <Bot className="h-3 w-3 shrink-0 text-[#FFA344]" />
+            ) : (
+              <Cpu className="h-3 w-3 shrink-0 text-[#529CCA]" />
+            )}
+            <span className="truncate">{formatKindLabel(w)}</span>
+          </span>
+          <CloudBadge cloud={wCloud} />
         </div>
       </button>
     )
@@ -192,7 +327,29 @@ export default function BehaviorXrayView({
           </span>
         </div>
 
-        <div className="studio-well mt-2.5 flex flex-wrap gap-1 rounded-xl p-1">
+        <div className="relative mt-2.5">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#6E6D6A]" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter by name, cloud, model, or host…"
+            aria-label="Filter workloads in X-Ray sidebar"
+            className="w-full rounded-xl border border-white/[0.08] bg-[#191919] py-1.5 pr-7 pl-8 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-white/20 focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear workload search"
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-[#9B9A97] hover:text-[#E6E6E5]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+
+        <div className="studio-well mt-2 flex flex-wrap gap-1 rounded-xl p-1">
           {QUEUE_FILTERS.map((f) => {
             const active = filter === f.key
             return (
@@ -213,24 +370,49 @@ export default function BehaviorXrayView({
         </div>
 
         <div ref={queueRef} className="mt-3.5 max-h-[760px] space-y-4 overflow-y-auto pr-0.5">
-          {riskyGroup.length > 0 && (
-            <div>
-              <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-[#FF7369]">
-                <span>Risky workloads</span>
-                <span className="tabular-nums">{riskyGroup.length}</span>
-              </div>
-              <div className="space-y-2">{riskyGroup.map(renderQueueButton)}</div>
+          {filtered.length === 0 ? (
+            <div className="rounded-xl border border-white/[0.08] bg-[#1C1C1B] px-4 py-8 text-center">
+              <p className="text-xs font-semibold text-[#E6E6E5]">No matching workloads</p>
+              <p className="mt-1 text-[11px] leading-relaxed text-[#9B9A97]">
+                {workloads.length === 0
+                  ? 'No workloads were discovered for the active cloud filter.'
+                  : 'Try clearing the sidebar search or switching the category filter above.'}
+              </p>
+              {(filter !== 'ALL' || searchQuery.trim() !== '') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('')
+                    setFilter('ALL')
+                  }}
+                  className="mt-3 inline-flex items-center gap-1 rounded-lg border border-white/[0.10] bg-[#2F2F2F] px-2.5 py-1 text-[11px] font-semibold text-[#E6E6E5] transition hover:bg-[#3A3A39]"
+                >
+                  Reset sidebar filters
+                </button>
+              )}
             </div>
-          )}
+          ) : (
+            <>
+              {riskyGroup.length > 0 && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-[#FF7369]">
+                    <span>Risky workloads</span>
+                    <span className="tabular-nums">{riskyGroup.length}</span>
+                  </div>
+                  <div className="space-y-2">{riskyGroup.map(renderQueueButton)}</div>
+                </div>
+              )}
 
-          {safeGroup.length > 0 && (
-            <div>
-              <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-[#4DAB9A]">
-                <span>Safe & native baseline</span>
-                <span className="tabular-nums">{safeGroup.length}</span>
-              </div>
-              <div className="space-y-2">{safeGroup.map(renderQueueButton)}</div>
-            </div>
+              {safeGroup.length > 0 && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold uppercase tracking-wide text-[#4DAB9A]">
+                    <span>Safe & native baseline</span>
+                    <span className="tabular-nums">{safeGroup.length}</span>
+                  </div>
+                  <div className="space-y-2">{safeGroup.map(renderQueueButton)}</div>
+                </div>
+              )}
+            </>
           )}
         </div>
       </aside>
@@ -248,6 +430,7 @@ export default function BehaviorXrayView({
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
+                    <CloudBadge cloud={selectedCloud} />
                     <h2 className="font-sans text-base font-semibold tracking-[-0.015em] text-[#F0F0EF]">
                       {selected.name}
                     </h2>
@@ -298,10 +481,7 @@ export default function BehaviorXrayView({
                   <p className="text-sm font-semibold text-[#F0F0EF]">{plain.headline}</p>
                   {blindspotCaught && (
                     <span className="inline-flex items-center gap-1 rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2.5 py-0.5 text-[11px] font-semibold text-[#FF7369]">
-                      <EyeOff className="h-3 w-3" />{' '}
-                      {getWorkloadCloud(selected) === 'gcp'
-                        ? 'Cloud Trace OFF → Caught via Egress'
-                        : 'App Insights OFF → Caught via VNet Flow'}
+                      <EyeOff className="h-3 w-3" /> {getBlindspotBadgeText(selectedCloud)}
                     </span>
                   )}
                 </div>
@@ -339,13 +519,21 @@ export default function BehaviorXrayView({
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9B9A97]">
-                  <Lock className="h-3 w-3 text-[#4DAB9A]" /> Managed Identity RBAC:
+                  <Lock className="h-3 w-3 text-[#4DAB9A]" /> {identityLabel}:
                 </span>
                 {(selected.managed_identity_roles || []).length === 0 ? (
                   <span className="text-xs text-[#6E6D6A]">
                     {selected.local_auth_enabled
-                      ? 'Local API key enabled (disableLocalAuth: false)'
-                      : 'None assigned (uses external/static API key)'}
+                      ? selectedCloud === 'aws'
+                        ? 'Broad or unscoped credential / resource policy detected'
+                        : selectedCloud === 'gcp'
+                          ? 'Unrestricted API key enabled'
+                          : 'Local API key enabled (disableLocalAuth: false)'
+                      : selectedCloud === 'aws'
+                        ? 'No scoped IAM execution role recorded'
+                        : selectedCloud === 'gcp'
+                          ? 'No scoped GCP service account recorded'
+                          : 'None assigned (uses external/static API key)'}
                   </span>
                 ) : (
                   selected.managed_identity_roles.map((r, idx) => (
@@ -413,7 +601,7 @@ export default function BehaviorXrayView({
                   }`}
                 >
                   <Code2 className="h-3.5 w-3.5 text-[#529CCA]" />
-                  <span>Raw Azure Evidence JSON</span>
+                  <span>Raw {L.name} Evidence JSON</span>
                 </button>
               </div>
             </div>
@@ -431,6 +619,86 @@ export default function BehaviorXrayView({
                     onOpenTopology={onOpenTopology}
                   />
                 </div>
+
+                {/* 1b. Classification Evidence (multi-cloud confidence & provenance signals) */}
+                {classificationEv && (
+                  <div
+                    data-tour="xray-classification"
+                    className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5"
+                  >
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Fingerprint className="h-4 w-4 text-[#529CCA]" />
+                        <span className="text-xs font-semibold text-[#F0F0EF]">
+                          Classification Evidence
+                        </span>
+                        {classificationEv.classification && (
+                          <StatusPill
+                            state={getClassificationState(classificationEv.classification)}
+                            label={formatEnumLabel(classificationEv.classification)}
+                          />
+                        )}
+                        {classificationEv.strength && (
+                          <StatusPill
+                            state={classificationEv.strength}
+                            label={`${classificationEv.strength} evidence`}
+                          />
+                        )}
+                        {classificationEv.telemetryIncomplete && (
+                          <StatusPill state="unknown" label="Telemetry incomplete" />
+                        )}
+                      </div>
+                      {classificationEv.confidence !== null && (
+                        <ConfidenceBar
+                          value={classificationEv.confidence}
+                          uncertain={
+                            classificationEv.telemetryIncomplete ||
+                            classificationEv.confidence < 0.5
+                          }
+                        />
+                      )}
+                    </div>
+
+                    {classificationEv.behaviours.length > 0 && (
+                      <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10.5px] font-medium text-[#9B9A97]">
+                          Observed behaviours:
+                        </span>
+                        {classificationEv.behaviours.map((b) => (
+                          <span
+                            key={b}
+                            className="rounded-md border border-[#529CCA]/25 bg-[#1E3244] px-1.5 py-0.5 font-mono text-[10px] text-[#529CCA]"
+                          >
+                            {formatEnumLabel(b)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {classificationEv.rationale.length > 0 && (
+                      <div className="mb-2.5 space-y-1 rounded-lg border border-white/[0.06] bg-[#1B1B1A] px-3 py-2 text-[11.5px] leading-relaxed text-[#E6E6E5]">
+                        {classificationEv.rationale.map((line, i) => (
+                          <p key={i}>{line}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    {classificationEv.signals.length > 0 && (
+                      <div className="rounded-lg border border-white/[0.06] bg-[#1C1C1B] p-2.5">
+                        <div className="mb-1.5 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wide text-[#9B9A97]">
+                          <span>Supporting Signals</span>
+                          <span className="font-mono tabular-nums">
+                            {classificationEv.signals.length}
+                          </span>
+                        </div>
+                        <EvidenceList
+                          items={classificationEv.signals}
+                          emptyText="No individual classification signals recorded."
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* 2. OpenTelemetry GenAI Span Timeline */}
                 {(selected.traces || []).length > 0 && (
@@ -456,26 +724,27 @@ export default function BehaviorXrayView({
                     </div>
 
                     <div className="max-h-[340px] space-y-2.5 overflow-y-auto pr-1">
-                      {selected.traces.slice(0, 3).map((tr) => {
+                      {selected.traces.slice(0, 3).map((tr, trIdx) => {
                         const visibleSpans = activeAgentFilter
-                          ? (tr.spans || []).filter(
+                          ? (tr?.spans || []).filter(
                               (sp) =>
                                 sp.agent_name === activeAgentFilter ||
                                 sp.handoff_to === activeAgentFilter
                             )
-                          : tr.spans || []
+                          : tr?.spans || []
                         const maxDur = Math.max(
                           1,
                           ...visibleSpans.map((s) => Number(s.duration_ms) || 0)
                         )
+                        const opIdShort = String(tr?.operation_id || 'trace').slice(0, 14)
                         return (
                           <div
-                            key={tr.operation_id}
+                            key={tr?.operation_id || `trace-${trIdx}`}
                             className="rounded-xl border border-white/[0.08] bg-[#202020] p-3"
                           >
                             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-1.5 text-[11px]">
                               <span className="font-mono text-[#529CCA]">
-                                {tr.conversation_id} · {tr.operation_id.slice(0, 14)}…
+                                {tr?.conversation_id || 'run'} · {opIdShort}…
                               </span>
                               <div className="flex items-center gap-2">
                                 <span className="font-sans text-[#9B9A97] tabular-nums">
@@ -534,7 +803,14 @@ export default function BehaviorXrayView({
 
                                     {sp.tool_name && (
                                       <div className="rounded-lg border border-white/[0.06] bg-[#161616] px-2 py-1 font-mono text-[10.5px] text-[#FF7369]">
-                                        {sp.tool_name}({(sp.tool_args || '').slice(0, 110)})
+                                        {sp.tool_name}(
+                                        {(typeof sp.tool_args === 'string'
+                                          ? sp.tool_args
+                                          : sp.tool_args
+                                            ? JSON.stringify(sp.tool_args)
+                                            : ''
+                                        ).slice(0, 110)}
+                                        )
                                       </div>
                                     )}
 
@@ -633,7 +909,10 @@ export default function BehaviorXrayView({
                       {azureDiagnostics.length > 0 && (
                         <div className="space-y-1.5">
                           <div className="text-[11px] font-semibold text-[#529CCA]">
-                            AzureDiagnostics Model Requests ({azureDiagnostics.length})
+                            {selectedCloud === 'azure'
+                              ? 'AzureDiagnostics'
+                              : `${L.name} Diagnostic`}{' '}
+                            Model Requests ({azureDiagnostics.length})
                           </div>
                           {azureDiagnostics.slice(0, 5).map((diag, idx) => (
                             <div
@@ -668,16 +947,12 @@ export default function BehaviorXrayView({
                       <div className="flex items-center gap-2">
                         <Network className="h-4 w-4 text-[#9A6DD7]" />
                         <span className="text-xs font-semibold text-[#F0F0EF]">
-                          {getWorkloadCloud(selected) === 'gcp'
-                            ? 'Application log & port-443 TLS SNI egress flows'
-                            : 'Application log & VNet port-443 TLS SNI flows'}
+                          {getNetworkFlowsTitle(selectedCloud)}
                         </span>
                       </div>
                       {blindspotCaught && (
                         <span className="rounded-full border border-[#FF7369]/25 bg-[#3D2222] px-2 py-0.5 text-[10.5px] font-semibold text-[#FF7369]">
-                          {getWorkloadCloud(selected) === 'gcp'
-                            ? 'Cloud Trace OFF → Caught via Egress'
-                            : 'App Insights OFF → Caught via VNet Flow'}
+                          {getBlindspotBadgeText(selectedCloud)}
                         </span>
                       )}
                     </div>
@@ -722,6 +997,7 @@ export default function BehaviorXrayView({
 
                 {!isAgentWorkload &&
                   !hasDirectLlmPath &&
+                  !classificationEv &&
                   (selected.traces || []).length === 0 &&
                   !hasAppLogHits &&
                   (selected.network_flows || []).length === 0 && (
@@ -810,9 +1086,18 @@ export default function BehaviorXrayView({
                         <div className="mt-2.5">
                           <AssistedRemediationPanel
                             workloadId={selected.id}
+                            workload={selected}
+                            cloud={selectedCloud}
                             ruleId={f.rule_id}
                             remediationCli={f.remediation_cli}
-                            remediationKind={f.remediation_kind || 'AZURE_CLI'}
+                            remediationKind={
+                              f.remediation_kind ||
+                              (selectedCloud === 'aws'
+                                ? 'AWS_CLI'
+                                : selectedCloud === 'gcp'
+                                  ? 'GCLOUD_CLI'
+                                  : 'AZURE_CLI')
+                            }
                             passed={Boolean(f.passed)}
                             compact
                           />
@@ -826,16 +1111,19 @@ export default function BehaviorXrayView({
 
             {detailTab === 'raw' && (
               <div data-tour="xray-raw-json" className="studio-card rounded-2xl p-5">
-                <div className="mb-3 flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-[#F0F0EF]">
-                    Raw Azure Evidence JSON — {selected.name}
-                  </h3>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CloudBadge cloud={selectedCloud} />
+                    <h3 className="text-sm font-semibold text-[#F0F0EF]">
+                      Raw {L.name} Evidence JSON — {selected.name}
+                    </h3>
+                  </div>
                   <span className="text-xs text-[#9B9A97]">
-                    Unmodified ARM & Log Analytics payload
+                    {getRawEvidenceSubtitle(selectedCloud)}
                   </span>
                 </div>
                 <pre className="max-h-[520px] overflow-auto rounded-xl border border-white/[0.08] bg-[#161616] p-4 font-mono text-[11px] leading-relaxed text-[#9B9A97]">
-                  {JSON.stringify(selected.raw_evidence, null, 2)}
+                  {JSON.stringify(selected.raw_evidence ?? {}, null, 2)}
                 </pre>
               </div>
             )}

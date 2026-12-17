@@ -49,7 +49,7 @@ const MASCOTS = {
 }
 
 const DEFAULT_CARD_WIDTH = 364
-const DEFAULT_CARD_MAX_HEIGHT = 432
+const DEFAULT_CARD_MAX_HEIGHT = 560
 const WELCOME_CARD_WIDTH = 368
 
 function findMultiAgentWorkload(workloads = []) {
@@ -285,7 +285,7 @@ function buildAllStops() {
         return [
           {
             id: 'subtab-raw',
-            label: 'Raw Azure Evidence JSON',
+            label: 'Raw Cloud Evidence JSON',
             tone: 'sky',
             active: ctx.xraySubTab === 'raw',
             onClick: () => ctx.openXray(stealth.id, 'raw'),
@@ -680,11 +680,20 @@ export default function GuidedWalkthrough({
   const lastRenderedPosRef = useRef(null)
   const dragSessionRef = useRef(null)
   const resizeSessionRef = useRef(null)
+  const spotlightRafRef = useRef(null)
+  const spotlightLastTsRef = useRef(0)
 
   const isOpen = stage === 'active'
   const isWelcome = stage === 'welcome'
 
+  const isOpenRef = useRef(isOpen)
+  const prefersReducedMotionRef = useRef(prefersReducedMotion)
+  isOpenRef.current = isOpen
+  prefersReducedMotionRef.current = prefersReducedMotion
+
   const allStops = useMemo(() => buildAllStops(), [])
+  const quickStopsCount = useMemo(() => allStops.filter((s) => s.quick).length, [allStops])
+  const fullStopsCount = allStops.length
   const stops = useMemo(
     () => (tourMode === 'quick' ? allStops.filter((s) => s.quick) : allStops),
     [allStops, tourMode]
@@ -785,10 +794,98 @@ export default function GuidedWalkthrough({
     [resolveSelectors]
   )
 
+  const applySpotlightRect = useCallback((r) => {
+    if (maskRectRef.current) {
+      if (r) {
+        maskRectRef.current.setAttribute('x', r.x.toFixed(1))
+        maskRectRef.current.setAttribute('y', r.y.toFixed(1))
+        maskRectRef.current.setAttribute('width', Math.max(0, r.width).toFixed(1))
+        maskRectRef.current.setAttribute('height', Math.max(0, r.height).toFixed(1))
+      } else {
+        maskRectRef.current.setAttribute('width', '0')
+        maskRectRef.current.setAttribute('height', '0')
+      }
+    }
+    if (ringRef.current) {
+      if (r) {
+        ringRef.current.style.opacity = '1'
+        ringRef.current.style.transform = `translate3d(${r.x.toFixed(1)}px, ${r.y.toFixed(1)}px, 0)`
+        ringRef.current.style.width = `${Math.max(0, r.width).toFixed(1)}px`
+        ringRef.current.style.height = `${Math.max(0, r.height).toFixed(1)}px`
+      } else {
+        ringRef.current.style.opacity = '0'
+      }
+    }
+  }, [])
+
+  const stopSpotlightLoop = useCallback(() => {
+    if (spotlightRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(spotlightRafRef.current)
+      spotlightRafRef.current = null
+    }
+  }, [])
+
+  // Converging rAF exponential damper: halts cleanly once target rect delta < 0.5px (zero idle drain)
+  const wakeSpotlightLoop = useCallback(() => {
+    if (!isOpenRef.current || typeof window === 'undefined') return
+    if (spotlightRafRef.current !== null) return
+    spotlightLastTsRef.current = performance.now()
+
+    const tick = (now) => {
+      spotlightRafRef.current = null
+      if (!isOpenRef.current) return
+
+      const dt = Math.min(0.05, Math.max(0.001, (now - spotlightLastTsRef.current) / 1000))
+      spotlightLastTsRef.current = now
+
+      const target = targetRectRef.current
+      if (!target) {
+        currentRectRef.current = null
+        applySpotlightRect(null)
+        return
+      }
+
+      if (prefersReducedMotionRef.current || !currentRectRef.current) {
+        currentRectRef.current = { ...target }
+        applySpotlightRect(currentRectRef.current)
+        return
+      }
+
+      const cur = currentRectRef.current
+      const lambda = isStepGlidingRef.current ? 13 : 32
+      const alpha = 1 - Math.exp(-lambda * dt)
+      const next = {
+        x: cur.x + (target.x - cur.x) * alpha,
+        y: cur.y + (target.y - cur.y) * alpha,
+        width: cur.width + (target.width - cur.width) * alpha,
+        height: cur.height + (target.height - cur.height) * alpha,
+      }
+
+      const converged =
+        Math.abs(target.x - next.x) < 0.5 &&
+        Math.abs(target.y - next.y) < 0.5 &&
+        Math.abs(target.width - next.width) < 0.5 &&
+        Math.abs(target.height - next.height) < 0.5
+
+      if (converged) {
+        currentRectRef.current = { ...target }
+        applySpotlightRect(currentRectRef.current)
+        return
+      }
+
+      currentRectRef.current = next
+      applySpotlightRect(next)
+      spotlightRafRef.current = window.requestAnimationFrame(tick)
+    }
+
+    spotlightRafRef.current = window.requestAnimationFrame(tick)
+  }, [applySpotlightRect])
+
   const measureTargetBox = useCallback(() => {
     if (!isOpen || !currentStop || typeof window === 'undefined') {
       targetRectRef.current = null
       setSolvedCutout(null)
+      wakeSpotlightLoop()
       return
     }
     const vw = window.innerWidth
@@ -801,6 +898,7 @@ export default function GuidedWalkthrough({
     if (els.length === 0) {
       targetRectRef.current = null
       setSolvedCutout(null)
+      wakeSpotlightLoop()
       return
     }
 
@@ -821,6 +919,7 @@ export default function GuidedWalkthrough({
     if (!Number.isFinite(minLeft)) {
       targetRectRef.current = null
       setSolvedCutout(null)
+      wakeSpotlightLoop()
       return
     }
 
@@ -833,6 +932,7 @@ export default function GuidedWalkthrough({
     if (right <= left || bottom <= top) {
       targetRectRef.current = null
       setSolvedCutout(null)
+      wakeSpotlightLoop()
       return
     }
 
@@ -844,6 +944,7 @@ export default function GuidedWalkthrough({
     }
 
     targetRectRef.current = nextRect
+    wakeSpotlightLoop()
     setSolvedCutout((prev) => {
       if (
         prev &&
@@ -856,7 +957,7 @@ export default function GuidedWalkthrough({
       }
       return nextRect
     })
-  }, [isOpen, currentStop, findMatchedElements])
+  }, [isOpen, currentStop, findMatchedElements, wakeSpotlightLoop])
 
   // Enter stop logic when tour opens or stop changes
   useEffect(() => {
@@ -970,79 +1071,15 @@ export default function GuidedWalkthrough({
     findMatchedElements,
   ])
 
-  // Sub-pixel synchronized 60/120fps rAF exponential damper for SVG mask + moving gradient ring
+  // Ensure spotlight loop wakes cleanly on open/reduced-motion change and stops on close/unmount
   useEffect(() => {
-    if (!isOpen || typeof window === 'undefined') return undefined
-
-    let rafId = null
-    let lastTs = performance.now()
-
-    const applyRectToDom = (r) => {
-      if (maskRectRef.current) {
-        if (r) {
-          maskRectRef.current.setAttribute('x', r.x.toFixed(1))
-          maskRectRef.current.setAttribute('y', r.y.toFixed(1))
-          maskRectRef.current.setAttribute('width', Math.max(0, r.width).toFixed(1))
-          maskRectRef.current.setAttribute('height', Math.max(0, r.height).toFixed(1))
-        } else {
-          maskRectRef.current.setAttribute('width', '0')
-          maskRectRef.current.setAttribute('height', '0')
-        }
-      }
-      if (ringRef.current) {
-        if (r) {
-          ringRef.current.style.opacity = '1'
-          ringRef.current.style.transform = `translate3d(${r.x.toFixed(1)}px, ${r.y.toFixed(1)}px, 0)`
-          ringRef.current.style.width = `${Math.max(0, r.width).toFixed(1)}px`
-          ringRef.current.style.height = `${Math.max(0, r.height).toFixed(1)}px`
-        } else {
-          ringRef.current.style.opacity = '0'
-        }
-      }
+    if (!isOpen) {
+      stopSpotlightLoop()
+      return undefined
     }
-
-    const tick = (now) => {
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000))
-      lastTs = now
-
-      const target = targetRectRef.current
-      if (!target) {
-        currentRectRef.current = null
-        applyRectToDom(null)
-      } else if (prefersReducedMotion || !currentRectRef.current) {
-        currentRectRef.current = { ...target }
-        applyRectToDom(currentRectRef.current)
-      } else {
-        const cur = currentRectRef.current
-        const lambda = isStepGlidingRef.current ? 13 : 32
-        const alpha = 1 - Math.exp(-lambda * dt)
-        const next = {
-          x: cur.x + (target.x - cur.x) * alpha,
-          y: cur.y + (target.y - cur.y) * alpha,
-          width: cur.width + (target.width - cur.width) * alpha,
-          height: cur.height + (target.height - cur.height) * alpha,
-        }
-        if (
-          Math.abs(target.x - next.x) < 0.35 &&
-          Math.abs(target.y - next.y) < 0.35 &&
-          Math.abs(target.width - next.width) < 0.35 &&
-          Math.abs(target.height - next.height) < 0.35
-        ) {
-          currentRectRef.current = { ...target }
-        } else {
-          currentRectRef.current = next
-        }
-        applyRectToDom(currentRectRef.current)
-      }
-
-      rafId = window.requestAnimationFrame(tick)
-    }
-
-    rafId = window.requestAnimationFrame(tick)
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId)
-    }
-  }, [isOpen, prefersReducedMotion])
+    wakeSpotlightLoop()
+    return () => stopSpotlightLoop()
+  }, [isOpen, prefersReducedMotion, wakeSpotlightLoop, stopSpotlightLoop])
 
   // Track viewport size cleanly even in welcome stage
   useEffect(() => {
@@ -1372,7 +1409,7 @@ export default function GuidedWalkthrough({
                   Hi! May I guide you through this studio?
                 </h2>
                 <p className="mt-1 text-[11.5px] leading-relaxed text-[#9B9A97]">
-                  Take a smooth 1-minute highlight reel or an 8-stop deep-dive showing how we catch autonomous agents and stealth Shadow AI with Reader-only access.
+                  Take a smooth 1-minute highlight reel ({quickStopsCount} stops) or a {fullStopsCount}-stop deep-dive showing how we catch autonomous agents and stealth Shadow AI across clouds with read-only access.
                 </p>
               </div>
             </div>
@@ -1402,7 +1439,7 @@ export default function GuidedWalkthrough({
               >
                 <span className="inline-flex items-center gap-1.5">
                   <Clock className="h-3.5 w-3.5" />
-                  <span>Quick 1-Min Tour (4 key stops)</span>
+                  <span>Quick 1-Min Tour ({quickStopsCount} key stops)</span>
                 </span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
@@ -1414,7 +1451,7 @@ export default function GuidedWalkthrough({
               >
                 <span className="inline-flex items-center gap-1.5">
                   <Layers className="h-3.5 w-3.5 text-[#529CCA]" />
-                  <span>Full Walkthrough (8 stops)</span>
+                  <span>Full Walkthrough ({fullStopsCount} stops)</span>
                 </span>
                 <ArrowRight className="h-3.5 w-3.5 text-[#9B9A97]" />
               </button>
@@ -1547,7 +1584,7 @@ export default function GuidedWalkthrough({
               onPointerUp={handleDragPointerUp}
               onPointerCancel={handleDragPointerUp}
               title="Drag to move guide card"
-              className="flex cursor-grab items-center justify-between gap-2 border-b border-white/[0.08] bg-[#252525]/92 px-3.5 py-2 select-none active:cursor-grabbing"
+              className="flex shrink-0 cursor-grab items-center justify-between gap-2 border-b border-white/[0.08] bg-[#252525]/92 px-3.5 py-2 select-none active:cursor-grabbing"
             >
               <div className="flex min-w-0 items-center gap-1.5">
                 <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-[#6E6D6A]" />
@@ -1571,7 +1608,7 @@ export default function GuidedWalkthrough({
                         : 'text-[#9B9A97] hover:text-[#E6E6E5]'
                     }`}
                   >
-                    1-Min
+                    1-Min ({quickStopsCount})
                   </button>
                   <button
                     type="button"
@@ -1585,7 +1622,7 @@ export default function GuidedWalkthrough({
                         : 'text-[#9B9A97] hover:text-[#E6E6E5]'
                     }`}
                   >
-                    Full (8)
+                    Full ({fullStopsCount})
                   </button>
                 </div>
               </div>
@@ -1625,9 +1662,10 @@ export default function GuidedWalkthrough({
 
             {/* Clickable Stop Jump Bar */}
             <div
-              className={`grid gap-1 border-b border-white/[0.07] bg-[#191919]/85 px-3.5 py-1.5 ${
-                stops.length <= 4 ? 'grid-cols-4' : 'grid-cols-8'
-              }`}
+              style={{
+                gridTemplateColumns: `repeat(${Math.min(Math.max(stops.length, 1), 6)}, minmax(0, 1fr))`,
+              }}
+              className="grid shrink-0 gap-1 border-b border-white/[0.07] bg-[#191919]/85 px-3.5 py-1.5"
             >
               {stops.map((s, idx) => {
                 const isCurrent = idx === safeIndex
@@ -1662,7 +1700,8 @@ export default function GuidedWalkthrough({
             </div>
 
             {/* Scrollable Body with Miniature Mascot Narrator */}
-            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3.5 py-2.5">
+            <div className="min-h-0 flex-1 max-h-[52vh] overflow-y-auto py-2.5 pl-3.5 pr-1">
+              <div className="space-y-2 pr-2.5 pb-1">
               <div className="flex items-start gap-2.5">
                 <div
                   className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border p-1 ${mascot.badgeTone}`}
@@ -1736,10 +1775,11 @@ export default function GuidedWalkthrough({
                   ))}
                 </div>
               )}
+              </div>
             </div>
 
             {/* Footer Controls */}
-            <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-[#191919]/92 px-3.5 py-2">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.08] bg-[#191919]/92 px-3.5 py-2">
               <button
                 type="button"
                 disabled={safeIndex === 0}

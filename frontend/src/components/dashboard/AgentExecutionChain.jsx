@@ -11,12 +11,35 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
-import { formatResourceKind } from '../../utils/postureAdapter'
+import {
+  cloudLabels,
+  formatCloudIdentityLabel,
+  formatResourceKind,
+  getWorkloadCloud,
+  isManagedCloudHost,
+} from '../../utils/postureAdapter'
 
 function isExternalAiDomain(host) {
-  const h = String(host || '').toLowerCase()
+  const h = String(host || '').trim().toLowerCase()
   if (!h || !h.includes('.')) return false
-  return !h.endsWith('.openai.azure.com') && !h.endsWith('.cognitiveservices.azure.com')
+  return !isManagedCloudHost(h)
+}
+
+function formatManagedHostLabel(host, workload) {
+  const h = String(host || '').trim().toLowerCase()
+  if (h.endsWith('.amazonaws.com')) {
+    if (h.includes('bedrock')) return 'Amazon Bedrock (managed)'
+    if (h.includes('sagemaker')) return 'Amazon SageMaker (managed)'
+    return 'AWS Managed AI (internal)'
+  }
+  if (h.endsWith('.googleapis.com') || h.endsWith('.run.app') || h.endsWith('.cloudfunctions.net')) {
+    if (h.includes('aiplatform') || h.includes('vertex')) return 'Vertex AI (managed)'
+    return 'GCP Managed AI (internal)'
+  }
+  if (h.endsWith('.azure.com') || h.endsWith('.azureml.ms') || h.endsWith('.windows.net')) {
+    return 'Azure OpenAI / AI (internal)'
+  }
+  return `${cloudLabels(workload).managedAI} (internal)`
 }
 
 function isValidHostTarget(target) {
@@ -52,33 +75,46 @@ function formatToolArgsPreview(rawArgs) {
 }
 
 function getIdentitySummary(workload) {
+  const cloud = getWorkloadCloud(workload)
+  const identityLabel = formatCloudIdentityLabel(workload)
+  const shortIdentity =
+    cloud === 'aws' ? 'IAM Role' : cloud === 'gcp' ? 'Service Account' : 'MI'
   const roles = Array.isArray(workload?.managed_identity_roles)
     ? workload.managed_identity_roles
     : []
   const privileged = roles.filter((r) => r?.is_privileged).map((r) => r.role_name)
   if (privileged.length > 0) {
     return {
-      label: `Over-privileged MI: ${privileged.slice(0, 2).join(', ')}`,
+      label: `Over-privileged ${shortIdentity}: ${privileged.slice(0, 2).join(', ')}`,
+      title: `${identityLabel} — Over-privileged roles: ${privileged.join(', ')}`,
       tone: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
       isPriv: true,
     }
   }
   if (roles.length > 0) {
     return {
-      label: `Scoped MI: ${roles[0].role_name}`,
+      label: `Scoped ${shortIdentity}: ${roles[0].role_name}`,
+      title: `${identityLabel} — ${roles.map((r) => r.role_name).join(', ')}`,
       tone: 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]',
       isPriv: false,
     }
   }
   if (workload?.local_auth_enabled) {
     return {
-      label: 'Local API key enabled',
+      label:
+        cloud === 'aws'
+          ? 'Unscoped IAM / credential access'
+          : cloud === 'gcp'
+            ? 'Unrestricted API key enabled'
+            : 'Local API key enabled',
+      title: identityLabel,
       tone: 'border-[#F2C94C]/25 bg-[#3B2E1D] text-[#F2C94C]',
       isPriv: false,
     }
   }
   return {
     label: 'Static / external API key',
+    title: `${identityLabel} not bound`,
     tone: 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]',
     isPriv: false,
   }
@@ -335,14 +371,14 @@ export default function AgentExecutionChain({
         <div className="mt-3 flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#202020] px-3 py-2">
           <div className="flex min-w-0 max-w-full items-center gap-2">
             <span className="shrink-0 rounded-md border border-white/[0.08] bg-[#2A2A29] px-1.5 py-0.5 text-[10px] font-medium text-[#9B9A97]">
-              {formatResourceKind(workload.resource_type)}
+              {formatResourceKind(workload.resource_type, workload.service_kind)}
             </span>
             <span className="min-w-0 truncate font-sans text-xs font-semibold tracking-[-0.015em] text-[#F0F0EF]">
               {workload.name}
             </span>
           </div>
           <span
-            title={idSummary.label}
+            title={idSummary.title || idSummary.label}
             className={`inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${idSummary.tone}`}
           >
             {idSummary.isPriv ? (
@@ -488,7 +524,7 @@ export default function AgentExecutionChain({
                           >
                             {eg.isExternalShadow
                               ? 'External Shadow TLS'
-                              : 'Azure OpenAI (internal)'}
+                              : formatManagedHostLabel(eg.host, workload)}
                           </div>
                         </div>
                       ))
@@ -523,6 +559,7 @@ export default function AgentExecutionChain({
 
   // Layout B: Non-Agent Direct LLM Workloads — 3-Stage Horizontal Pipeline
   if (hasDirectLlmPath) {
+    const L = cloudLabels(workload)
     const telemetryOff =
       workload.app_insights_enabled === false && workload.workload_kind !== 'NATIVE_MODEL_SERVICE'
     const hosts = Array.isArray(workload.network_egress_hosts)
@@ -585,7 +622,7 @@ export default function AgentExecutionChain({
             <div className="mt-1.5">
               {telemetryOff ? (
                 <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#FF7369]">
-                  <EyeOff className="h-3 w-3 shrink-0" /> App Insights OFF · Blindspot
+                  <EyeOff className="h-3 w-3 shrink-0" /> {L.traceShort} OFF · Blindspot
                 </span>
               ) : (
                 <span className="text-[10.5px] font-medium text-[#529CCA]">
@@ -623,7 +660,7 @@ export default function AgentExecutionChain({
                           ext ? 'text-[#FF7369]' : 'text-[#4DAB9A]'
                         }`}
                       >
-                        {ext ? 'External Shadow TLS :443' : 'Azure OpenAI (internal)'}
+                        {ext ? 'External Shadow TLS :443' : formatManagedHostLabel(host, workload)}
                       </div>
                     </div>
                   )
@@ -631,7 +668,7 @@ export default function AgentExecutionChain({
               </div>
             ) : (
               <div className="mt-1 text-[11px] text-[#4DAB9A]">
-                Managed Azure endpoint
+                Managed {L.name} endpoint ({L.managedAI})
               </div>
             )}
           </div>

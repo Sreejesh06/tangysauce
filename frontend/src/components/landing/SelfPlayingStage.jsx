@@ -25,7 +25,7 @@ const PHASES = [
     mascotSrc: '/media/mascot-discover.png',
     mascotAlt: 'TangySauce mascot discovering cloud AI workloads',
     lesson:
-      'First, I connect with a read-only Reader role—mapping every AI container, model endpoint, and over-privileged identity without touching production.',
+      'First, I connect with read-only cloud roles across Azure, AWS, and GCP—mapping every AI runtime, model endpoint, and over-privileged identity without touching production.',
     accentColor: '#FFA344',
     accentDot: 'bg-[#FFA344]',
     auraStyle:
@@ -55,7 +55,7 @@ const PHASES = [
     mascotSrc: '/media/mascot-shadow.png',
     mascotAlt: 'TangySauce mascot catching unlogged port-443 shadow traffic',
     lesson:
-      'App logging turned off? I still catch shadow LLM calls at the VNet layer by correlating port-443 TLS SNI handshakes.',
+      'App logging turned off? I still catch shadow LLM calls at the VNet/VPC layer by correlating port-443 TLS SNI and DNS telemetry.',
     accentColor: '#FF7369',
     accentDot: 'bg-[#FF7369]',
     auraStyle:
@@ -70,7 +70,7 @@ const PHASES = [
     mascotSrc: '/media/mascot-guard.png',
     mascotAlt: 'TangySauce mascot verifying OWASP and MITRE guardrails',
     lesson:
-      'Finally, I map every exposure to OWASP & MITRE ATLAS and hand you a scoped CLI fix ready to run.',
+      'Finally, I map every exposure to OWASP & MITRE ATLAS, track lifecycle remediation, and hand you cloud-native CLI and policy fixes.',
     accentColor: '#4DAB9A',
     accentDot: 'bg-[#4DAB9A]',
     auraStyle:
@@ -80,8 +80,11 @@ const PHASES = [
 ];
 
 const REMEDIATION_SNIPPET =
+  '# Azure: remove excess RBAC & enforce Entra-only auth\n' +
   'az role assignment delete --role "Storage Blob Data Contributor"\n' +
-  'az cognitiveservices account update --disable-local-auth true';
+  'az cognitiveservices account update --disable-local-auth true\n' +
+  '# AWS: scope Bedrock execution role & enable invocation logs\n' +
+  'aws bedrock put-model-invocation-logging-configuration --logging-config file://log.json';
 
 export default function SelfPlayingStage({
   posture,
@@ -105,6 +108,17 @@ export default function SelfPlayingStage({
 
   const [activePhase, setActivePhase] = useState(initialPhase);
   const [copiedCli, setCopiedCli] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Scroll-linked phase progression using CSS sticky (no GSAP pin: true DOM wrapping)
   useLayoutEffect(() => {
@@ -218,13 +232,36 @@ export default function SelfPlayingStage({
   };
 
   const handleCopyCli = async () => {
+    if (copyTimerRef.current) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+
+    if (!navigator.clipboard?.writeText) {
+      setCopiedCli(false);
+      setCopyFailed(true);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyFailed(false);
+        copyTimerRef.current = null;
+      }, 2200);
+      return;
+    }
+
     try {
       await navigator.clipboard.writeText(REMEDIATION_SNIPPET);
+      setCopyFailed(false);
       setCopiedCli(true);
-      window.setTimeout(() => setCopiedCli(false), 1800);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedCli(false);
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
-      setCopiedCli(true);
-      window.setTimeout(() => setCopiedCli(false), 1800);
+      setCopiedCli(false);
+      setCopyFailed(true);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyFailed(false);
+        copyTimerRef.current = null;
+      }, 2200);
     }
   };
 
@@ -423,31 +460,31 @@ export default function SelfPlayingStage({
                         {[
                           {
                             id: 'azure-openai',
-                            title: 'Azure OpenAI',
-                            status: 'Local API key audit',
-                            detail: 'Checks disableLocalAuth & RAI policy',
-                            tone: 'text-[#FFA344]',
-                          },
-                          {
-                            id: 'container-apps',
-                            title: 'Container Apps',
-                            status: 'ARM Resource Graph',
-                            detail: 'Enumerates AI containers & env vars',
+                            title: 'Azure OpenAI & Foundry',
+                            status: 'Local API key & RBAC audit',
+                            detail: 'Checks disableLocalAuth, Purview & RAI policy',
                             tone: 'text-[#529CCA]',
                           },
                           {
-                            id: 'app-service',
-                            title: 'App Service',
-                            status: 'Web & LLM endpoints',
-                            detail: 'Detects unapproved external SDK config',
-                            tone: 'text-[#9A6DD7]',
+                            id: 'aws-bedrock',
+                            title: 'Amazon Bedrock & Lambda',
+                            status: 'AWS IAM & CloudTrail',
+                            detail: 'Enumerates Bedrock agents, SageMaker & VPC egress',
+                            tone: 'text-[#FFA344]',
+                          },
+                          {
+                            id: 'gcp-vertex',
+                            title: 'GCP Vertex AI & Cloud Run',
+                            status: 'Cloud Asset Inventory',
+                            detail: 'Inspects Vertex models, Model Armor & SA bindings',
+                            tone: 'text-[#4DAB9A]',
                           },
                           {
                             id: 'entra-id',
-                            title: 'Entra Managed ID',
-                            status: 'RBAC blast-radius audit',
-                            detail: 'Flags Contributor scopes on workloads',
-                            tone: 'text-[#4DAB9A]',
+                            title: 'Cross-Cloud Identity',
+                            status: 'Least-privilege blast radius',
+                            detail: 'Flags broad Entra RBAC, AWS IAM & GCP SA scopes',
+                            tone: 'text-[#9A6DD7]',
                           },
                         ].map((card) => (
                           <div
@@ -481,7 +518,7 @@ export default function SelfPlayingStage({
                           Least-privilege onboarding scope
                         </span>
                         <span className="font-mono text-[11px] text-[#4DAB9A]">
-                          Actions: [&quot;*/read&quot;] · DataActions: []
+                          Azure */read · AWS ReadOnly · GCP Viewer
                         </span>
                       </div>
                     </div>
@@ -572,7 +609,7 @@ export default function SelfPlayingStage({
                             <span>App Logging: Disabled</span>
                           </div>
                           <p className="mt-1.5 font-sans text-xs leading-relaxed text-[#9B9A97]">
-                            Zero OTel model spans emitted when Application Insights is omitted.
+                            Zero OTel model spans emitted when App Insights, CloudWatch, or Cloud Trace is omitted.
                           </p>
                         </div>
 
@@ -582,10 +619,10 @@ export default function SelfPlayingStage({
                         >
                           <div className="flex items-center gap-1.5 font-sans text-xs font-semibold text-[#4DAB9A]">
                             <ShieldCheck className="h-3.5 w-3.5" />
-                            <span>VNet Port-443 SNI: Captured</span>
+                            <span>VNet / VPC Port-443 SNI: Captured</span>
                           </div>
                           <p className="mt-1.5 font-sans text-xs leading-relaxed text-[#9B9A97]">
-                            Network flow logs isolate outbound TLS/443 handshakes with zero sidecars.
+                            Network flow &amp; DNS logs isolate outbound TLS/443 handshakes with zero sidecars.
                           </p>
                         </div>
                       </div>
@@ -639,7 +676,7 @@ export default function SelfPlayingStage({
                         <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
                           <span className="inline-flex items-center gap-1.5 font-sans text-xs font-semibold text-[#E6E6E5]">
                             <Terminal className="h-3.5 w-3.5 text-[#4DAB9A]" />
-                            Scoped Azure CLI remediation
+                            Scoped Multi-Cloud CLI remediation
                           </span>
                           <button
                             type="button"
@@ -650,6 +687,11 @@ export default function SelfPlayingStage({
                               <>
                                 <Check className="h-3 w-3 text-[#4DAB9A]" />
                                 <span>Copied</span>
+                              </>
+                            ) : copyFailed ? (
+                              <>
+                                <Copy className="h-3 w-3 text-[#FF7369]" />
+                                <span className="text-[#FF7369]">Copy failed</span>
                               </>
                             ) : (
                               <>
@@ -668,7 +710,7 @@ export default function SelfPlayingStage({
                         data-stage-reveal
                         className="rounded-xl border border-[#4DAB9A]/25 bg-[#1B2522] px-3.5 py-2.5 font-sans text-xs text-[#E6E6E5]"
                       >
-                        Control breaches map directly to copyable least-privilege Azure CLI fixes.
+                        Control breaches map directly to copyable Azure CLI, AWS CLI, and gcloud fixes—with governance workflow tracking.
                       </div>
                     </div>
                   )}

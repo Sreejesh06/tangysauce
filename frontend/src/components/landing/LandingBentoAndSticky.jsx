@@ -18,7 +18,7 @@ const ARCHETYPES = [
     id: 'crew',
     tab: 'Multi-Agent Crew',
     title: 'Orchestrated Multi-Agent Crew',
-    subtitle: 'Container Apps · Autonomous Handoffs & Host Tools',
+    subtitle: 'Container Apps / ECS / Cloud Run · Autonomous Handoffs',
     iconId: 'langgraph',
     badge: 'CRITICAL · Loop & RBAC Guard',
     badgeClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
@@ -46,14 +46,14 @@ const ARCHETYPES = [
     id: 'shadow',
     tab: 'Shadow API App',
     title: 'Unmonitored Shadow LLM App',
-    subtitle: 'App Service / Containers · External Inference',
+    subtitle: 'Lambda / App Service / Containers · External Inference',
     iconId: 'groq',
     badge: 'CRITICAL · App Logging Off',
     badgeClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
-    flow: ['Container Workload', 'TLS Handshake', 'Port 443 SNI', 'External LLM API'],
+    flow: ['Cloud Workload', 'TLS Handshake', 'Port 443 SNI', 'External LLM API'],
     indicators: [
-      { label: 'APM status', value: 'App Insights disabled', tone: 'text-[#F2C94C]' },
-      { label: 'Detection path', value: 'VNet port-443 SNI match', tone: 'text-[#9A6DD7]' },
+      { label: 'APM status', value: 'Tracing / logging disabled', tone: 'text-[#F2C94C]' },
+      { label: 'Detection path', value: 'VNet / VPC port-443 SNI', tone: 'text-[#9A6DD7]' },
     ],
   },
 ]
@@ -63,7 +63,7 @@ const PORT_443_PROVIDERS = [
     id: 'groq',
     host: 'api.groq.com:443',
     label: 'Fast External Inference',
-    detail: 'Caught via VNet Flow TLS SNI even with APM disabled',
+    detail: 'Caught via VNet / VPC Flow TLS SNI even with APM disabled',
     status: 'Shadow Egress',
     statusClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
   },
@@ -71,7 +71,7 @@ const PORT_443_PROVIDERS = [
     id: 'openai',
     host: 'api.openai.com:443',
     label: 'External OpenAI Endpoint',
-    detail: 'Bypassing managed Azure OpenAI content filters',
+    detail: 'Bypassing managed Azure OpenAI, Bedrock & Vertex guardrails',
     status: 'Unapproved API',
     statusClass: 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]',
   },
@@ -84,10 +84,10 @@ const PORT_443_PROVIDERS = [
     statusClass: 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]',
   },
   {
-    id: 'azure-openai',
-    host: '*.openai.azure.com:443',
-    label: 'Governed Azure OpenAI',
-    detail: 'Private Entra Managed Identity authenticated endpoint',
+    id: 'aws-bedrock',
+    host: 'bedrock-runtime.*.amazonaws.com',
+    label: 'Governed Cloud AI Endpoints',
+    detail: 'Private Entra, AWS IAM & Vertex Service Account auth',
     status: 'Governed',
     statusClass: 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]',
   },
@@ -130,23 +130,23 @@ const OTEL_SPAN_TYPES = [
 
 const COVERAGE_COLUMNS = [
   {
-    title: 'Cloud Runtimes',
+    title: 'Multi-Cloud Managed AI',
     items: [
-      { id: 'container-apps', name: 'Container Apps', role: 'Agent & API Compute' },
-      { id: 'app-service', name: 'Azure App Service', role: 'Web & Copilot Apps' },
-      { id: 'aks', name: 'AKS Clusters', role: 'Kubernetes Inference' },
+      { id: 'azure-openai', name: 'Azure OpenAI & Foundry', role: 'Entra Auth, Purview & RAI' },
+      { id: 'aws-bedrock', name: 'Amazon Bedrock', role: 'Agents, Guardrails & IAM' },
+      { id: 'gcp-vertex', name: 'GCP Vertex AI', role: 'Models, Agents & Armor' },
     ],
   },
   {
-    title: 'Managed AI',
+    title: 'Cloud Runtimes & Identity',
     items: [
-      { id: 'azure-openai', name: 'Azure OpenAI', role: 'Entra Auth & Filters' },
-      { id: 'ai-foundry', name: 'Azure AI Foundry', role: 'Model Catalog & Hubs' },
-      { id: 'entra-id', name: 'Entra Managed ID', role: 'RBAC Blast Radius' },
+      { id: 'container-apps', name: 'Container Apps & AKS', role: 'Azure Compute & Flows' },
+      { id: 'aws-sagemaker', name: 'SageMaker, Lambda & ECS', role: 'AWS Compute & VPC Logs' },
+      { id: 'gcp-cloud-run', name: 'Cloud Run & Cloud IAM', role: 'GCP Serverless & SA RBAC' },
     ],
   },
   {
-    title: 'Agent Frameworks',
+    title: 'Agent Frameworks & Traces',
     items: [
       { id: 'langgraph', name: 'LangGraph & CrewAI', role: 'Multi-Agent Graphs' },
       { id: 'autogen', name: 'AutoGen & SK', role: 'Planner & Tool Loops' },
@@ -208,7 +208,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
       eyebrow: 'Control Plane · Identity',
       title: 'Control-Plane & Identity Blast Radius',
       description:
-        'Enumerate cloud AI workloads, Azure OpenAI accounts, and App Services via Resource Graph while mapping Entra Managed Identity privilege boundaries and local API key exposure.',
+        'Enumerate AI workloads across Azure Resource Graph, AWS APIs, and GCP Cloud Asset Inventory while mapping Entra, IAM role, and Service Account privilege boundaries.',
       targetTab: 'overview',
       ctaLabel: 'Open Risky vs Safe Table',
     },
@@ -226,7 +226,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
       eyebrow: 'Network · Encrypted Egress',
       title: 'Encrypted Port-443 Shadow AI Detection',
       description:
-        'Correlate VNet flow logs and TLS SNI headers back to source compute workloads to uncover unmonitored external LLM API traffic even when Application Insights is disabled.',
+        'Correlate VNet/VPC flow logs, DNS queries, and TLS SNI headers back to source compute workloads to uncover unmonitored external LLM API traffic even when tracing is disabled.',
       targetTab: 'topology',
       ctaLabel: 'View Topology Graph',
     },
@@ -389,7 +389,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                         : 'text-[#9B9A97] hover:text-[#E6E6E5]'
                     }`}
                   >
-                    VNet Port-443 TLS Catch
+                    VNet / VPC Port-443 Catch
                   </button>
                   <button
                     type="button"
@@ -473,15 +473,24 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
               </div>
             </div>
 
-            <div className="relative z-10 mt-4 flex items-center justify-between text-xs text-[#9B9A97]">
-              <span>Correlates app logging gaps with network SNI headers</span>
-              <button
-                type="button"
-                onClick={() => onEnterStudio('xray')}
-                className="font-semibold text-[#E6E6E5] transition hover:text-[#FFA344]"
-              >
-                Inspect X-Ray →
-              </button>
+            <div className="relative z-10 mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[#9B9A97]">
+              <span>Scores signal coverage (on, silent, off, unknown) per cloud</span>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => onEnterStudio('observability')}
+                  className="font-semibold text-[#529CCA] transition hover:text-[#7EC1E8]"
+                >
+                  Observability →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEnterStudio('xray')}
+                  className="font-semibold text-[#E6E6E5] transition hover:text-[#FFA344]"
+                >
+                  Inspect X-Ray →
+                </button>
+              </div>
             </div>
           </div>
 
@@ -498,17 +507,17 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
               </div>
 
               <h3 className="mt-3 text-base font-semibold text-[#F0F0EF]">
-                Five read-only hops from Entra Reader to posture graph
+                Five read-only hops from Cloud IAM Reader to posture graph
               </h3>
 
               <div className="studio-well mt-4 rounded-xl p-4">
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
                   {[
-                    { id: 'entra-id', label: 'Entra Reader', sub: 'RBAC Scope' },
-                    { id: 'container-apps', label: 'Resource Graph', sub: 'Compute & AI' },
+                    { id: 'entra-id', label: 'Cloud Reader', sub: 'Entra / IAM / SA' },
+                    { id: 'container-apps', label: 'Asset Graph', sub: 'Az / AWS / GCP' },
                     { id: 'otel', label: 'OTel & Logs', sub: 'Agent Spans' },
-                    { id: 'vnet-tls', label: 'VNet :443', sub: 'TLS SNI Flow' },
-                    { id: 'owasp-mitre', label: 'Posture Graph', sub: 'Risk & CLI' },
+                    { id: 'vnet-tls', label: 'VNet / VPC', sub: 'TLS SNI & DNS' },
+                    { id: 'owasp-mitre', label: 'Posture & SLA', sub: 'Risk & Workflow' },
                   ].map((hop, idx) => (
                     <div
                       key={hop.id}
@@ -541,7 +550,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
             </div>
 
             <div className="mt-4 flex items-center justify-between text-xs text-[#9B9A97]">
-              <span>Connects with a single read-only service principal</span>
+              <span>Connects via Azure Reader, AWS STS ReadOnly, or GCP Viewer</span>
               <button
                 type="button"
                 onClick={() => onEnterStudio('topology')}
@@ -561,7 +570,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                 </span>
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#4DAB9A]">
                   <Terminal className="h-3 w-3" />
-                  Scoped Azure CLI Fix Ready
+                  Multi-Cloud CLI Fixes Ready
                 </span>
               </div>
 
@@ -618,16 +627,26 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
               </div>
             </div>
 
-            <div className="mt-4 flex items-center justify-between text-xs text-[#9B9A97]">
-              <span>Cross-tab matrix with cell-level Azure proof</span>
-              <button
-                type="button"
-                onClick={() => onEnterStudio('benchmarks')}
-                className="inline-flex items-center gap-1 font-semibold text-[#E6E6E5] transition hover:text-[#FFA344]"
-              >
-                <span>Open Matrix</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[#9B9A97]">
+              <span>Cross-cloud matrix, ownership SLAs &amp; remediation workflow</span>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => onEnterStudio('workflow')}
+                  className="inline-flex items-center gap-1 font-semibold text-[#4DAB9A] transition hover:brightness-110"
+                >
+                  <span>Workflow</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEnterStudio('benchmarks')}
+                  className="inline-flex items-center gap-1 font-semibold text-[#E6E6E5] transition hover:text-[#FFA344]"
+                >
+                  <span>Open Matrix</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -653,11 +672,27 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                 </button>
                 <button
                   type="button"
+                  onClick={() => onEnterStudio('observability')}
+                  className="landing-cta-secondary inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold"
+                >
+                  <Activity className="h-3.5 w-3.5 text-[#4DAB9A]" />
+                  <span>Observability</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEnterStudio('workflow')}
+                  className="landing-cta-secondary inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#FFA344]" />
+                  <span>Governance Workflow</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => onEnterStudio('topology')}
-                  className="landing-cta-secondary inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold"
+                  className="landing-cta-secondary inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold"
                 >
                   <GitBranch className="h-3.5 w-3.5 text-[#529CCA]" />
-                  <span>View Topology Graph</span>
+                  <span>Causal Graph</span>
                 </button>
               </div>
             </div>
@@ -802,16 +837,16 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                             <ServiceTile id="container-apps" size={34} iconSize={18} />
                             <div>
                               <div className="text-xs font-semibold text-[#F0F0EF]">
-                                Resource Graph Inventory
+                                Cross-Cloud Asset Inventory
                               </div>
                               <div className="text-[11px] text-[#4DAB9A]">
-                                Agentless ARM Query (*/read)
+                                Azure ARM · AWS API · GCP CAI
                               </div>
                             </div>
                           </div>
                           <p className="mt-2.5 text-xs text-[#9B9A97]">
-                            Discovers Container Apps, App Services, AKS nodes, and Cognitive
-                            Services across subscriptions.
+                            Discovers Container Apps, Bedrock, SageMaker, Lambda, Vertex AI, and
+                            Cloud Run into one normalized model.
                           </p>
                         </div>
 
@@ -820,16 +855,16 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                             <ServiceTile id="entra-id" size={34} iconSize={18} />
                             <div>
                               <div className="text-xs font-semibold text-[#F0F0EF]">
-                                Entra Privilege Boundaries
+                                Cloud Identity Boundaries
                               </div>
                               <div className="text-[11px] text-[#FFA344]">
-                                Managed Identity RBAC Audit
+                                Entra RBAC · AWS IAM · GCP SA
                               </div>
                             </div>
                           </div>
                           <p className="mt-2.5 text-xs text-[#9B9A97]">
-                            Flags over-privileged Contributor bindings and static subscription API
-                            keys (disableLocalAuth=false).
+                            Flags over-privileged execution roles, Contributor bindings, and static
+                            subscription or API keys.
                           </p>
                         </div>
                       </div>
@@ -842,7 +877,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                               Managed AI Endpoint Baseline
                             </div>
                             <div className="text-[11px] text-[#9B9A97]">
-                              Verifies Entra-only auth and content filter policy bindings
+                              Verifies Entra, AWS IAM &amp; Vertex auth plus guardrail bindings
                             </div>
                           </div>
                         </div>
@@ -919,7 +954,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                                 Unmonitored Port-443 TLS SNI Correlation
                               </div>
                               <div className="text-[11px] text-[#FF7369]">
-                                Catches external LLM APIs when App Insights is disabled
+                                Catches external LLM APIs when App Insights, CloudWatch, or Cloud Trace is off
                               </div>
                             </div>
                           </div>
@@ -956,7 +991,7 @@ export default function LandingBentoAndSticky({ onEnterStudio }) {
                       <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#161616]/90 px-4 py-3 text-xs">
                         <span className="inline-flex items-center gap-2 text-[#9B9A97]">
                           <Network className="h-4 w-4 text-[#FF7369]" />
-                          Correlates VNet flow bytes &amp; SNI hosts to source workloads
+                          Correlates VNet / VPC flow bytes, DNS &amp; SNI hosts to source workloads
                         </span>
                         <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[#4DAB9A]">
                           <Lock className="h-3 w-3" />

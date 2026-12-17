@@ -35,7 +35,7 @@ const WORKLOAD_ARCHETYPES = [
   {
     id: 'multi-agent',
     name: 'Multi-Agent Triage Orchestrator',
-    detail: 'Container Apps · 4 cooperating agents · 2 tools',
+    detail: 'Azure Container Apps · 4 cooperating agents · 2 tools',
     iconId: 'langgraph',
     status: 'CRITICAL · Privileged RBAC & External Egress',
     statusClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
@@ -45,20 +45,20 @@ const WORKLOAD_ARCHETYPES = [
   },
   {
     id: 'shadow-inference',
-    name: 'Unmonitored Shadow Inference Service',
-    detail: 'Container Apps · App Logging Disabled',
-    iconId: 'groq',
-    status: 'CRITICAL · Caught via VNet Port-443 SNI',
+    name: 'Unmonitored Shadow Inference Lambda',
+    detail: 'AWS Lambda · CloudWatch Traces Disabled · VPC Flow Caught',
+    iconId: 'aws-bedrock',
+    status: 'CRITICAL · Caught via VPC Port-443 SNI',
     statusClass: 'border-[#FF7369]/25 bg-[#3D2222] text-[#FF7369]',
-    controlTag: 'OWASP ASI10',
+    controlTag: 'OBSERVABILITY',
     controlClass: 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]',
-    targetTab: 'xray',
+    targetTab: 'observability',
   },
   {
     id: 'ops-copilot',
     name: 'Autonomous Customer Operations Copilot',
-    detail: 'Container Apps · 3 unapproved PII & refund tools',
-    iconId: 'azure-openai',
+    detail: 'GCP Vertex AI / Cloud Run · 3 unapproved PII & refund tools',
+    iconId: 'gcp-vertex',
     status: 'HIGH · Missing Human-in-the-Loop Gate',
     statusClass: 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]',
     controlTag: 'OWASP ASI01',
@@ -68,13 +68,13 @@ const WORKLOAD_ARCHETYPES = [
   {
     id: 'policy-assistant',
     name: 'Enterprise Policy Assistant',
-    detail: 'Managed Identity · Private Azure OpenAI Endpoint',
+    detail: 'Scoped Cloud Identity · Governed Managed AI Endpoint',
     iconId: 'entra-id',
-    status: 'SAFE · 32/32 Controls Verified',
+    status: 'SAFE · Verified in Governance Workflow',
     statusClass: 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]',
-    controlTag: 'VERIFIED',
+    controlTag: 'WORKFLOW',
     controlClass: 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]',
-    targetTab: 'overview',
+    targetTab: 'workflow',
   },
 ]
 
@@ -198,11 +198,33 @@ function LandingNavbar({
                     type="button"
                     onClick={() => {
                       setMoreOpen(false)
+                      onEnterStudio('observability')
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+                  >
+                    <span>Observability Coverage</span>
+                    <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      onEnterStudio('workflow')
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+                  >
+                    <span>Governance Workflow</span>
+                    <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
                       onEnterStudio('topology')
                     }}
                     className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
                   >
-                    <span>Topology Graph</span>
+                    <span>Causal Topology Graph</span>
                     <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
                   </button>
                   <button
@@ -225,6 +247,17 @@ function LandingNavbar({
                     className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
                   >
                     <span>Azure Posture &amp; Surface</span>
+                    <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      onEnterStudio('aws')
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+                  >
+                    <span>AWS Posture &amp; Surface</span>
                     <ArrowRight className="h-3 w-3 text-[#9B9A97]" />
                   </button>
                   <button
@@ -332,11 +365,31 @@ function LandingNavbar({
               type="button"
               onClick={() => {
                 setMobileOpen(false)
+                onEnterStudio('observability')
+              }}
+              className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              Observability Coverage
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false)
+                onEnterStudio('workflow')
+              }}
+              className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              Governance Workflow
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false)
                 onEnterStudio('topology')
               }}
               className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
             >
-              Topology Graph
+              Causal Topology Graph
             </button>
             <button
               type="button"
@@ -357,6 +410,16 @@ function LandingNavbar({
               className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
             >
               Azure Posture &amp; Surface
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileOpen(false)
+                onEnterStudio('aws')
+              }}
+              className="rounded-lg px-3 py-2 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+            >
+              AWS Posture &amp; Surface
             </button>
             <button
               type="button"
@@ -412,12 +475,17 @@ function LandingNavbar({
 }
 
 export default function LandingPage({
+  posture = null,
   onEnterStudio,
   onOpenConnectAzure,
   onTriggerScan,
   scanning,
 }) {
   const [activeSection, setActiveSection] = useState('hero')
+  const discoveredCount = Number(posture?.total_workloads || 0)
+  const scannedClouds = Array.isArray(posture?.clouds_scanned)
+    ? posture.clouds_scanned.map((c) => String(c || '').toUpperCase()).filter(Boolean)
+    : []
 
   useEffect(() => {
     const ids = ['hero', 'capabilities', 'architecture', 'correlation']
@@ -471,7 +539,7 @@ export default function LandingPage({
           <div className="relative z-10 mx-auto max-w-[1000px] text-center">
             <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-full border border-white/[0.09] bg-[#202020]/90 px-3.5 py-1.5 text-xs font-medium text-[#E6E6E5] backdrop-blur-md">
               <LottieSignal src="/lottie/radar-pulse.json" size={18} loop />
-              <span>Agentless Cloud AI &amp; Autonomous Agent Security · Read-Only Onboarding</span>
+              <span>Agentless Multi-Cloud AI &amp; Autonomous Agent Security · Azure · AWS · GCP</span>
             </div>
 
             <KineticText
@@ -482,9 +550,9 @@ export default function LandingPage({
             />
 
             <p className="mx-auto mt-5 max-w-2xl text-base leading-relaxed text-[#9B9A97] sm:text-lg">
-              Correlate cloud resource inventory, OpenTelemetry GenAI traces, and VNet port-443
-              traffic to secure autonomous agents, model endpoints, and external LLM APIs—with
-              zero write permissions.
+              Correlate Azure, AWS, and GCP resource inventory, OpenTelemetry GenAI traces, and
+              VNet/VPC port-443 traffic to secure autonomous agents, model endpoints, and external
+              LLM APIs—with zero write permissions.
             </p>
 
             <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
@@ -519,7 +587,7 @@ export default function LandingPage({
             </div>
 
             <p className="mt-3.5 font-mono text-[11.5px] text-[#6E6D6A]">
-              Read-only Service Principal (*/read) · Zero write scopes
+              Azure Reader (*/read) · AWS STS ReadOnly · GCP Viewer · Zero write scopes
             </p>
           </div>
 
@@ -594,8 +662,10 @@ export default function LandingPage({
                 </span>
               </div>
 
-              <span className="rounded-full border border-white/[0.08] bg-[#191919] px-2.5 py-0.5 text-[11px] font-medium text-[#9B9A97]">
-                Risky vs Safe Automated Triage
+              <span className="rounded-full border border-white/[0.08] bg-[#191919] px-2.5 py-0.5 text-[11px] font-medium text-[#9B9A97] tabular-nums">
+                {discoveredCount > 0
+                  ? `${discoveredCount} workloads live${scannedClouds.length > 0 ? ` · ${scannedClouds.join(' + ')}` : ''}`
+                  : 'Risky vs Safe Automated Triage'}
               </span>
             </div>
 
@@ -640,7 +710,7 @@ export default function LandingPage({
         <LandingBentoAndSticky onEnterStudio={onEnterStudio} />
 
         {/* Section 5: Scroll-Driven Mascot Correlation Stage */}
-        <SelfPlayingStage onEnterStudio={onEnterStudio} id="correlation" />
+        <SelfPlayingStage posture={posture} onEnterStudio={onEnterStudio} id="correlation" />
 
         {/* Section 6: Closing CTA Banner */}
         <section className="mx-auto max-w-[1200px] px-5 pt-6 pb-16 sm:px-8 lg:pb-24">
@@ -667,8 +737,9 @@ export default function LandingPage({
               </h2>
 
               <p className="mt-3 text-sm leading-relaxed text-[#9B9A97] sm:text-base">
-                Open the live studio to inspect prioritized risks, OWASP and MITRE ATLAS coverage,
-                agent execution spans, and interactive blast-radius topology.
+                Open the live studio to inspect cross-cloud risks across Azure, AWS, and GCP,
+                observability coverage, governance workflows, OWASP &amp; MITRE ATLAS controls, and
+                causal blast-radius topology.
               </p>
 
               <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
@@ -704,8 +775,8 @@ export default function LandingPage({
             <div>
               <TangyWordmark size="md" showTag />
               <p className="mt-3.5 max-w-sm text-xs leading-relaxed text-[#9B9A97]">
-                Agentless Cloud AI and autonomous agent posture platform correlating resource
-                inventory, OpenTelemetry GenAI spans, and VNet port-443 egress.
+                Agentless multi-cloud AI and autonomous agent posture platform correlating Azure,
+                AWS, and GCP inventory, OpenTelemetry GenAI spans, and VNet/VPC port-443 egress.
               </p>
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 <div className="inline-flex items-center gap-2 rounded-full border border-[#4DAB9A]/25 bg-[#1F352E] px-3 py-1 text-[11px] font-medium text-[#4DAB9A]">
@@ -758,10 +829,28 @@ export default function LandingPage({
                 <li>
                   <button
                     type="button"
+                    onClick={() => onEnterStudio('observability')}
+                    className="transition hover:text-[#E6E6E5]"
+                  >
+                    Observability Coverage
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => onEnterStudio('workflow')}
+                    className="transition hover:text-[#E6E6E5]"
+                  >
+                    Governance Workflow
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
                     onClick={() => onEnterStudio('topology')}
                     className="transition hover:text-[#E6E6E5]"
                   >
-                    Blast-Radius Topology
+                    Causal Topology Graph
                   </button>
                 </li>
                 <li>
@@ -780,6 +869,15 @@ export default function LandingPage({
                     className="transition hover:text-[#E6E6E5]"
                   >
                     Azure Posture &amp; Surface
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => onEnterStudio('aws')}
+                    className="transition hover:text-[#E6E6E5]"
+                  >
+                    AWS Posture &amp; Surface
                   </button>
                 </li>
                 <li>
