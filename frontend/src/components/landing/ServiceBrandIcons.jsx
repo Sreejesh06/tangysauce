@@ -1,19 +1,23 @@
 import React from 'react';
 
 export const MONITORED_SERVICES = [
-  { id: 'azure-openai', name: 'Azure OpenAI', category: 'Managed Models', accent: '#529CCA' },
+  { id: 'azure-openai', name: 'Azure OpenAI', category: 'Azure Managed AI', accent: '#529CCA' },
   { id: 'ai-foundry', name: 'Azure AI Foundry', category: 'AI Studio', accent: '#9A6DD7' },
+  { id: 'aws-bedrock', name: 'Amazon Bedrock', category: 'AWS Managed AI', accent: '#FFA344' },
+  { id: 'aws-sagemaker', name: 'AWS SageMaker', category: 'AWS ML & Compute', accent: '#FFA344' },
+  { id: 'gcp-vertex', name: 'GCP Vertex AI', category: 'GCP Managed AI', accent: '#4DAB9A' },
+  { id: 'gcp-cloud-run', name: 'GCP Cloud Run', category: 'Serverless AI', accent: '#4DAB9A' },
   { id: 'container-apps', name: 'Container Apps', category: 'Agent Compute', accent: '#38BDF8' },
   { id: 'app-service', name: 'Azure App Service', category: 'Web & API Apps', accent: '#529CCA' },
-  { id: 'aks', name: 'AKS Clusters', category: 'Kubernetes', accent: '#60A5FA' },
+  { id: 'aks', name: 'AKS / EKS / GKE', category: 'Kubernetes', accent: '#60A5FA' },
   { id: 'openai', name: 'OpenAI API', category: 'External LLM', accent: '#4DAB9A' },
   { id: 'anthropic', name: 'Anthropic Claude', category: 'External LLM', accent: '#FFA344' },
   { id: 'groq', name: 'Groq Cloud', category: 'Fast Inference', accent: '#FF7369' },
   { id: 'langgraph', name: 'LangGraph & CrewAI', category: 'Multi-Agent', accent: '#FFA344' },
   { id: 'autogen', name: 'AutoGen & SK', category: 'Agent Frameworks', accent: '#4DAB9A' },
   { id: 'otel', name: 'OpenTelemetry', category: 'GenAI Spans', accent: '#FFA344' },
-  { id: 'vnet-tls', name: 'VNet Flow Logs', category: 'Port-443 TLS SNI', accent: '#9A6DD7' },
-  { id: 'entra-id', name: 'Entra Managed ID', category: 'RBAC & Identity', accent: '#4DAB9A' },
+  { id: 'vnet-tls', name: 'VNet / VPC Flows', category: 'Port-443 TLS & DNS', accent: '#9A6DD7' },
+  { id: 'entra-id', name: 'Entra / IAM / SA', category: 'Cloud Identity', accent: '#4DAB9A' },
   { id: 'owasp-mitre', name: 'OWASP & MITRE', category: 'AI Benchmarks', accent: '#F2C94C' },
 ];
 
@@ -291,6 +295,81 @@ export function ServiceIcon({ id, size = 20, className = '' }) {
           />
           <circle cx="12" cy="10.4" r="2" stroke="#F0F0EF" strokeWidth="1.4" />
           <path d="M12 12.4V16.6M12 14.7H14.2" stroke="#529CCA" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      );
+
+    case 'aws-bedrock':
+      return (
+        <svg {...common}>
+          <path
+            d="M4.2 15.6L12 19.8L19.8 15.6M4.2 12L12 16.2L19.8 12M12 4.2L19.8 8.4L12 12.6L4.2 8.4L12 4.2Z"
+            fill="#FFA344"
+            fillOpacity="0.16"
+            stroke="#FFA344"
+            strokeWidth="1.55"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <circle cx="12" cy="8.4" r="1.5" fill="#F0F0EF" />
+        </svg>
+      );
+
+    case 'aws-sagemaker':
+      return (
+        <svg {...common}>
+          <circle
+            cx="12"
+            cy="12"
+            r="8.2"
+            fill="#FFA344"
+            fillOpacity="0.14"
+            stroke="#FFA344"
+            strokeWidth="1.5"
+          />
+          <path
+            d="M8.5 9.2L12 7.2L15.5 9.2V14.8L12 16.8L8.5 14.8V9.2Z"
+            stroke="#F0F0EF"
+            strokeWidth="1.4"
+            strokeLinejoin="round"
+          />
+          <circle cx="12" cy="12" r="1.8" fill="#FFA344" />
+        </svg>
+      );
+
+    case 'gcp-vertex':
+      return (
+        <svg {...common}>
+          <path
+            d="M12 3.4L19.4 7.7V16.3L12 20.6L4.6 16.3V7.7L12 3.4Z"
+            fill="#4DAB9A"
+            fillOpacity="0.16"
+            stroke="#4DAB9A"
+            strokeWidth="1.55"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M8.4 9.5L12 15.6L15.6 9.5"
+            stroke="#F0F0EF"
+            strokeWidth="1.65"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <circle cx="12" cy="8.5" r="1.35" fill="#529CCA" />
+        </svg>
+      );
+
+    case 'gcp-cloud-run':
+      return (
+        <svg {...common}>
+          <path
+            d="M5 6.2L19.2 12L5 17.8L8.2 12L5 6.2Z"
+            fill="#4DAB9A"
+            fillOpacity="0.2"
+            stroke="#4DAB9A"
+            strokeWidth="1.55"
+            strokeLinejoin="round"
+          />
+          <path d="M8.2 12H19.2" stroke="#529CCA" strokeWidth="1.4" strokeLinecap="round" />
         </svg>
       );
 

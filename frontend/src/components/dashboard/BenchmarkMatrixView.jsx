@@ -1,5 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowLeftRight,
+  ChevronLeft,
+  ChevronRight,
   EyeOff,
   Info,
   ShieldAlert,
@@ -9,9 +12,11 @@ import {
 import {
   evaluateWorkloadControlCell,
   formatKindLabel,
+  getWorkloadCloud,
   isRiskyWorkload,
   splitRiskyAndSafe,
 } from '../../utils/postureAdapter'
+import { CloudBadge } from '../shared/ui'
 import AssistedRemediationPanel, { FindingTypeBadge } from './AssistedRemediationPanel'
 
 const FRAMEWORK_CARDS = [
@@ -113,6 +118,12 @@ export default function BenchmarkMatrixView({
   const [frameworkFilter, setFrameworkFilter] = useState(initialFramework || 'ALL')
   const [focusedCell, setFocusedCell] = useState(null)
   const [hoveredCell, setHoveredCell] = useState(null)
+  const [scrollHints, setScrollHints] = useState({
+    hasOverflow: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+  })
+  const tableScrollRef = useRef(null)
 
   useEffect(() => {
     setFrameworkFilter(initialFramework || 'ALL')
@@ -295,6 +306,65 @@ export default function BenchmarkMatrixView({
       ? evaluateWorkloadControlCell(focusedWorkload, focusedControl)
       : { status: 'PASS', shortWhy: '', reason: '', finding: null }
 
+  const updateScrollHints = useCallback(() => {
+    const el = tableScrollRef.current
+    if (!el) {
+      setScrollHints((prev) =>
+        prev.hasOverflow || prev.canScrollLeft || prev.canScrollRight
+          ? { hasOverflow: false, canScrollLeft: false, canScrollRight: false }
+          : prev
+      )
+      return
+    }
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
+    const hasOverflow = maxScroll > 4
+    const canScrollLeft = el.scrollLeft > 4
+    const canScrollRight = el.scrollLeft < maxScroll - 4
+    setScrollHints((prev) =>
+      prev.hasOverflow === hasOverflow &&
+      prev.canScrollLeft === canScrollLeft &&
+      prev.canScrollRight === canScrollRight
+        ? prev
+        : { hasOverflow, canScrollLeft, canScrollRight }
+    )
+  }, [])
+
+  useEffect(() => {
+    updateScrollHints()
+    const el = tableScrollRef.current
+    if (!el || typeof window === 'undefined') return undefined
+    const onResize = () => updateScrollHints()
+    window.addEventListener('resize', onResize, { passive: true })
+    let ro = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateScrollHints)
+      ro.observe(el)
+    }
+    return () => {
+      window.removeEventListener('resize', onResize)
+      if (ro) ro.disconnect()
+    }
+  }, [orderedWorkloads.length, visibleMatrix.length, updateScrollHints])
+
+  // Clear floating getBoundingClientRect() hover tooltip on any scroll or resize so it never detaches
+  useEffect(() => {
+    if (!hoveredCell || typeof window === 'undefined') return undefined
+    const clearHover = () => setHoveredCell(null)
+    window.addEventListener('scroll', clearHover, { capture: true, passive: true })
+    window.addEventListener('resize', clearHover, { passive: true })
+    return () => {
+      window.removeEventListener('scroll', clearHover, { capture: true })
+      window.removeEventListener('resize', clearHover)
+    }
+  }, [hoveredCell])
+
+  const nudgeMatrixScroll = (delta) => {
+    const el = tableScrollRef.current
+    if (!el) return
+    setHoveredCell(null)
+    el.scrollBy({ left: delta, behavior: 'smooth' })
+  }
+
   const handleCellHover = (event, ctrl, workload, cell) => {
     const rect = event.currentTarget.getBoundingClientRect()
     setHoveredCell({
@@ -386,9 +456,41 @@ export default function BenchmarkMatrixView({
                   </button>
                 )}
               </div>
-              <span className="text-[11px] text-[#9B9A97]">
-                Hover or click any cell for plain-English proof
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {scrollHints.hasOverflow && (
+                  <div className="inline-flex items-center gap-1 rounded-full border border-[#529CCA]/30 bg-[#1E3244]/85 px-2 py-0.5 text-[10.5px] font-medium text-[#529CCA]">
+                    <button
+                      type="button"
+                      onClick={() => nudgeMatrixScroll(-240)}
+                      disabled={!scrollHints.canScrollLeft}
+                      aria-label="Scroll matrix left"
+                      className="rounded p-0.5 transition hover:bg-white/10 disabled:opacity-30"
+                    >
+                      <ChevronLeft className="h-3 w-3" />
+                    </button>
+                    <ArrowLeftRight className="h-3 w-3 shrink-0" />
+                    <span>
+                      {scrollHints.canScrollRight && scrollHints.canScrollLeft
+                        ? 'Scroll workloads'
+                        : scrollHints.canScrollRight
+                          ? 'More workloads →'
+                          : '← Earlier workloads'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => nudgeMatrixScroll(240)}
+                      disabled={!scrollHints.canScrollRight}
+                      aria-label="Scroll matrix right"
+                      className="rounded p-0.5 transition hover:bg-white/10 disabled:opacity-30"
+                    >
+                      <ChevronRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+                <span className="text-[11px] text-[#9B9A97]">
+                  Hover or click any cell for plain-English proof
+                </span>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-[10.5px] text-[#9B9A97]">
@@ -410,207 +512,234 @@ export default function BenchmarkMatrixView({
             </p>
           </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead>
-                {/* Group Header Row */}
-                <tr className="border-b border-white/[0.08] bg-[#151515]">
-                  <th className="w-[188px] min-w-[180px] border-r border-white/[0.08] bg-[#151515] px-2.5 py-2 text-[10.5px] font-semibold uppercase tracking-wide text-[#9B9A97]">
-                    Framework Control
-                  </th>
-                  {risky.length > 0 && (
-                    <th
-                      colSpan={risky.length}
-                      className="border-r border-white/[0.08] bg-[#251C1D] px-1 py-2 text-center text-[10.5px] font-semibold uppercase tracking-wide text-[#FF7369]"
-                    >
-                      RISKY ({risky.length})
+          {orderedWorkloads.length === 0 ? (
+            <div className="px-6 py-12 text-center">
+              <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl border border-white/[0.08] bg-[#252525] text-[#9B9A97]">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <h3 className="mt-3 text-sm font-semibold text-[#F0F0EF]">
+                No workloads match the current cloud filter
+              </h3>
+              <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-[#9B9A97]">
+                Switch the cloud scope filter in the top strip to <span className="font-semibold text-[#E6E6E5]">All</span> or connect another cloud provider to compare workloads across OWASP Agentic, OWASP LLM, and MITRE ATLAS controls.
+              </p>
+            </div>
+          ) : (
+            <div
+              ref={tableScrollRef}
+              onScroll={() => {
+                setHoveredCell(null)
+                updateScrollHints()
+              }}
+              className="overflow-x-auto scroll-smooth"
+            >
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  {/* Group Header Row */}
+                  <tr className="border-b border-white/[0.08] bg-[#151515]">
+                    <th className="sticky left-0 z-20 w-[192px] min-w-[184px] border-r border-white/[0.08] bg-zinc-950/95 px-2.5 py-2 text-[10.5px] font-semibold uppercase tracking-wide text-[#9B9A97] backdrop-blur-sm">
+                      Framework Control
                     </th>
-                  )}
-                  {orderedSafeAndNative.length > 0 && (
-                    <th
-                      colSpan={orderedSafeAndNative.length}
-                      className="bg-[#1B2522] px-1 py-2 text-center text-[10.5px] font-semibold uppercase tracking-wide text-[#4DAB9A]"
-                    >
-                      SAFE & INFRA ({orderedSafeAndNative.length})
-                    </th>
-                  )}
-                </tr>
-
-                {/* Workload Column Headers */}
-                <tr className="border-b border-white/[0.08] bg-[#151515]">
-                  <th className="w-[188px] min-w-[180px] border-r border-white/[0.08] bg-[#151515] px-2.5 py-2 text-[10.5px] font-medium text-[#6E6D6A]">
-                    Control ID & Requirement
-                  </th>
-                  {orderedWorkloads.map((w, idx) => {
-                    const isLastRisky =
-                      idx === risky.length - 1 && orderedSafeAndNative.length > 0
-                    return (
+                    {risky.length > 0 && (
                       <th
-                        key={w.id}
-                        className={`px-1 py-2 text-center align-top ${
-                          isLastRisky ? 'border-r border-white/[0.08]' : ''
-                        }`}
+                        colSpan={risky.length}
+                        className="border-r border-white/[0.08] bg-[#251C1D] px-1 py-2 text-center text-[10.5px] font-semibold uppercase tracking-wide text-[#FF7369]"
                       >
-                        <button
-                          type="button"
-                          onClick={() => onSelectWorkload?.(w.id)}
-                          title={w.name}
-                          className="mx-auto flex max-w-[82px] flex-col items-center gap-1 rounded-lg px-0.5 py-0.5 hover:bg-[#252525]"
-                        >
-                          <span className="w-full truncate font-sans text-[11px] font-semibold tracking-[-0.015em] text-[#F0F0EF]">
-                            {getCompactSlug(w.name)}
-                          </span>
-                          <div className="flex items-center gap-1">
-                            <span className="text-[9.5px] font-medium text-[#9B9A97]">
-                              {getShortArchLabel(w)}
-                            </span>
-                            <span
-                              className={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold tabular-nums ${getRiskBadgeTone(
-                                w.risk_level
-                              )}`}
-                            >
-                              {w.risk_score}
-                            </span>
-                          </div>
-                        </button>
+                        RISKY ({risky.length})
                       </th>
-                    )
-                  })}
-                </tr>
-              </thead>
-
-              <tbody className="divide-y divide-white/[0.06]">
-                {visibleMatrix.map((ctrl, rowIdx) => {
-                  const fwMeta = FRAMEWORK_CARDS.find((c) => c.key === ctrl.framework)
-                  const prevCtrl = rowIdx > 0 ? visibleMatrix[rowIdx - 1] : null
-                  const showFrameworkHeader =
-                    frameworkFilter === 'ALL' && (!prevCtrl || prevCtrl.framework !== ctrl.framework)
-
-                  return (
-                    <React.Fragment key={`${ctrl.framework}-${ctrl.control_id}`}>
-                      {showFrameworkHeader && (
-                        <tr className="border-y border-white/[0.08] bg-[#151515]">
-                          <td
-                            colSpan={1 + orderedWorkloads.length}
-                            className="px-2.5 py-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#9B9A97]"
-                          >
-                            {FRAMEWORK_GROUP_LABELS[ctrl.framework] || ctrl.framework}
-                          </td>
-                        </tr>
-                      )}
-                      <tr className="transition hover:bg-[#252525]/60">
-                        <td className="w-[188px] min-w-[180px] border-r border-white/[0.08] bg-[#202020] px-2.5 py-2">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
-                                fwMeta?.pillTone ||
-                                'border-white/[0.08] bg-[#252525] text-[#9B9A97]'
-                              }`}
-                            >
-                              {fwMeta?.shortLabel || ctrl.framework}
-                            </span>
-                            <span className="font-mono text-[11px] font-bold text-[#F0F0EF]">
-                              {ctrl.control_id}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-[11px] font-medium leading-snug text-[#E6E6E5]">
-                            {ctrl.name}
-                          </div>
-                        </td>
-
-                        {orderedWorkloads.map((w, idx) => {
-                          const cell = evaluateWorkloadControlCell(w, ctrl)
-                          const isFocused =
-                            focusedControl?.control_id === ctrl.control_id &&
-                            focusedControl?.framework === ctrl.framework &&
-                            focusedWorkload?.id === w.id
-                          const isLastRisky =
-                            idx === risky.length - 1 && orderedSafeAndNative.length > 0
-
-                          return (
-                            <td
-                              key={`${ctrl.control_id}-${w.id}`}
-                              className={`px-1 py-2 text-center ${
-                                isLastRisky ? 'border-r border-white/[0.08]' : ''
-                              }`}
-                            >
-                              <button
-                                type="button"
-                                onMouseEnter={(e) => handleCellHover(e, ctrl, w, cell)}
-                                onFocus={(e) => handleCellHover(e, ctrl, w, cell)}
-                                onMouseLeave={() => setHoveredCell(null)}
-                                onBlur={() => setHoveredCell(null)}
-                                onClick={() => {
-                                  setFocusedCell({
-                                    framework: ctrl.framework,
-                                    controlId: ctrl.control_id,
-                                    workloadId: w.id,
-                                  })
-                                  onSelectWorkload?.(w.id)
-                                }}
-                                className={`inline-flex min-w-[50px] items-center justify-center rounded-lg border px-1 py-1 font-mono text-[10px] font-semibold whitespace-nowrap transition ${
-                                  CELL_STYLES[cell.status] || CELL_STYLES.PASS
-                                } ${
-                                  isFocused
-                                    ? 'ring-2 ring-[#E6E6E5]/80 ring-offset-1 ring-offset-[#202020]'
-                                    : ''
-                                }`}
-                              >
-                                {cell.status}
-                              </button>
-                            </td>
-                          )
-                        })}
-                      </tr>
-                    </React.Fragment>
-                  )
-                })}
-              </tbody>
-
-              <tfoot className="border-t border-white/[0.08] bg-[#151515]">
-                <tr>
-                  <td className="border-r border-white/[0.08] bg-[#151515] px-2.5 py-2.5 text-[11px] font-semibold text-[#F0F0EF]">
-                    Summary ({visibleMatrix.length})
-                  </td>
-                  {orderedWorkloads.map((w, idx) => {
-                    const failed = workloadFailTotals[w.id] ?? 0
-                    const isLastRisky =
-                      idx === risky.length - 1 && orderedSafeAndNative.length > 0
-                    return (
-                      <td
-                        key={`sum-${w.id}`}
-                        className={`px-1 py-2.5 text-center ${
-                          isLastRisky ? 'border-r border-white/[0.08]' : ''
-                        }`}
+                    )}
+                    {orderedSafeAndNative.length > 0 && (
+                      <th
+                        colSpan={orderedSafeAndNative.length}
+                        className="bg-[#1B2522] px-1 py-2 text-center text-[10.5px] font-semibold uppercase tracking-wide text-[#4DAB9A]"
                       >
-                        <div className="flex flex-col items-center gap-1">
-                          <span
-                            className={`font-sans text-[10.5px] font-semibold tabular-nums ${
-                              failed > 0 ? 'text-[#FF7369]' : 'text-[#4DAB9A]'
-                            }`}
-                          >
-                            {failed > 0 ? `${failed} failed` : '0 failed'}
-                          </span>
+                        SAFE & INFRA ({orderedSafeAndNative.length})
+                      </th>
+                    )}
+                  </tr>
+
+                  {/* Workload Column Headers */}
+                  <tr className="border-b border-white/[0.08] bg-[#151515]">
+                    <th className="sticky left-0 z-20 w-[192px] min-w-[184px] border-r border-white/[0.08] bg-zinc-950/95 px-2.5 py-2 text-[10.5px] font-medium text-[#6E6D6A] backdrop-blur-sm">
+                      Control ID & Requirement
+                    </th>
+                    {orderedWorkloads.map((w, idx) => {
+                      const isLastRisky =
+                        idx === risky.length - 1 && orderedSafeAndNative.length > 0
+                      return (
+                        <th
+                          key={w.id}
+                          className={`min-w-[86px] px-1 py-2 text-center align-top ${
+                            isLastRisky ? 'border-r border-white/[0.08]' : ''
+                          }`}
+                        >
                           <button
                             type="button"
-                            onClick={() => onOpenXray?.(w.id)}
-                            className="rounded-md border border-white/[0.10] bg-[#2F2F2F] px-2 py-0.5 text-[10px] font-semibold text-[#E6E6E5] hover:bg-[#3A3A39]"
+                            onClick={() => onSelectWorkload?.(w.id)}
+                            title={w.name}
+                            className="mx-auto flex max-w-[88px] flex-col items-center gap-1 rounded-lg px-0.5 py-0.5 hover:bg-[#252525]"
                           >
-                            X-Ray →
+                            <CloudBadge
+                              cloud={getWorkloadCloud(w)}
+                              className="!px-1 !py-0 !text-[8.5px]"
+                            />
+                            <span className="w-full truncate font-sans text-[11px] font-semibold tracking-[-0.015em] text-[#F0F0EF]">
+                              {getCompactSlug(w.name)}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <span className="text-[9.5px] font-medium text-[#9B9A97]">
+                                {getShortArchLabel(w)}
+                              </span>
+                              <span
+                                className={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold tabular-nums ${getRiskBadgeTone(
+                                  w.risk_level
+                                )}`}
+                              >
+                                {w.risk_score}
+                              </span>
+                            </div>
                           </button>
-                        </div>
-                      </td>
+                        </th>
+                      )
+                    })}
+                  </tr>
+                </thead>
+
+                <tbody className="divide-y divide-white/[0.06]">
+                  {visibleMatrix.map((ctrl, rowIdx) => {
+                    const fwMeta = FRAMEWORK_CARDS.find((c) => c.key === ctrl.framework)
+                    const prevCtrl = rowIdx > 0 ? visibleMatrix[rowIdx - 1] : null
+                    const showFrameworkHeader =
+                      frameworkFilter === 'ALL' && (!prevCtrl || prevCtrl.framework !== ctrl.framework)
+
+                    return (
+                      <React.Fragment key={`${ctrl.framework}-${ctrl.control_id}`}>
+                        {showFrameworkHeader && (
+                          <tr className="border-y border-white/[0.08] bg-[#151515]">
+                            <td
+                              colSpan={1 + orderedWorkloads.length}
+                              className="px-2.5 py-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#9B9A97]"
+                            >
+                              <span className="sticky left-2.5 inline-block">
+                                {FRAMEWORK_GROUP_LABELS[ctrl.framework] || ctrl.framework}
+                              </span>
+                            </td>
+                          </tr>
+                        )}
+                        <tr className="transition hover:bg-[#252525]/60">
+                          <td className="sticky left-0 z-10 w-[192px] min-w-[184px] border-r border-white/[0.08] bg-zinc-950/95 px-2.5 py-2 backdrop-blur-sm">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                                  fwMeta?.pillTone ||
+                                  'border-white/[0.08] bg-[#252525] text-[#9B9A97]'
+                                }`}
+                              >
+                                {fwMeta?.shortLabel || ctrl.framework}
+                              </span>
+                              <span className="font-mono text-[11px] font-bold text-[#F0F0EF]">
+                                {ctrl.control_id}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[11px] font-medium leading-snug text-[#E6E6E5]">
+                              {ctrl.name}
+                            </div>
+                          </td>
+
+                          {orderedWorkloads.map((w, idx) => {
+                            const cell = evaluateWorkloadControlCell(w, ctrl)
+                            const isFocused =
+                              focusedControl?.control_id === ctrl.control_id &&
+                              focusedControl?.framework === ctrl.framework &&
+                              focusedWorkload?.id === w.id
+                            const isLastRisky =
+                              idx === risky.length - 1 && orderedSafeAndNative.length > 0
+
+                            return (
+                              <td
+                                key={`${ctrl.control_id}-${w.id}`}
+                                className={`px-1 py-2 text-center ${
+                                  isLastRisky ? 'border-r border-white/[0.08]' : ''
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onMouseEnter={(e) => handleCellHover(e, ctrl, w, cell)}
+                                  onFocus={(e) => handleCellHover(e, ctrl, w, cell)}
+                                  onMouseLeave={() => setHoveredCell(null)}
+                                  onBlur={() => setHoveredCell(null)}
+                                  onClick={() => {
+                                    setFocusedCell({
+                                      framework: ctrl.framework,
+                                      controlId: ctrl.control_id,
+                                      workloadId: w.id,
+                                    })
+                                    onSelectWorkload?.(w.id)
+                                  }}
+                                  className={`inline-flex min-w-[50px] items-center justify-center rounded-lg border px-1 py-1 font-mono text-[10px] font-semibold whitespace-nowrap transition ${
+                                    CELL_STYLES[cell.status] || CELL_STYLES.PASS
+                                  } ${
+                                    isFocused
+                                      ? 'ring-2 ring-[#E6E6E5]/80 ring-offset-1 ring-offset-[#202020]'
+                                      : ''
+                                  }`}
+                                >
+                                  {cell.status}
+                                </button>
+                              </td>
+                            )
+                          })}
+                        </tr>
+                      </React.Fragment>
                     )
                   })}
-                </tr>
-              </tfoot>
-            </table>
-          </div>
+                </tbody>
+
+                <tfoot className="border-t border-white/[0.08] bg-[#151515]">
+                  <tr>
+                    <td className="sticky left-0 z-10 border-r border-white/[0.08] bg-zinc-950/95 px-2.5 py-2.5 text-[11px] font-semibold text-[#F0F0EF] backdrop-blur-sm">
+                      Summary ({visibleMatrix.length})
+                    </td>
+                    {orderedWorkloads.map((w, idx) => {
+                      const failed = workloadFailTotals[w.id] ?? 0
+                      const isLastRisky =
+                        idx === risky.length - 1 && orderedSafeAndNative.length > 0
+                      return (
+                        <td
+                          key={`sum-${w.id}`}
+                          className={`px-1 py-2.5 text-center ${
+                            isLastRisky ? 'border-r border-white/[0.08]' : ''
+                          }`}
+                        >
+                          <div className="flex flex-col items-center gap-1">
+                            <span
+                              className={`font-sans text-[10.5px] font-semibold tabular-nums ${
+                                failed > 0 ? 'text-[#FF7369]' : 'text-[#4DAB9A]'
+                              }`}
+                            >
+                              {failed > 0 ? `${failed} failed` : '0 failed'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onOpenXray?.(w.id)}
+                              className="rounded-md border border-white/[0.10] bg-[#2F2F2F] px-2 py-0.5 text-[10px] font-semibold text-[#E6E6E5] hover:bg-[#3A3A39]"
+                            >
+                              X-Ray →
+                            </button>
+                          </div>
+                        </td>
+                      )
+                    })}
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          )}
         </div>
 
         {/* Right: Always-Visible Sticky Selected Cell Proof Inspector */}
         {focusedControl && focusedWorkload && (
-          <aside data-tour="benchmark-proof-card" className="studio-card w-full shrink-0 rounded-2xl p-4 lg:sticky lg:top-[90px] lg:w-[316px] xl:w-[324px]">
+          <aside data-tour="benchmark-proof-card" className="studio-card w-full shrink-0 rounded-2xl p-4 lg:sticky lg:top-[104px] lg:w-[316px] xl:w-[324px]">
             <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] pb-3">
               <span className="text-[11px] font-semibold uppercase tracking-wide text-[#9B9A97]">
                 Selected Cell Proof
@@ -639,6 +768,7 @@ export default function BenchmarkMatrixView({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                <CloudBadge cloud={getWorkloadCloud(focusedWorkload)} />
                 <span className="font-sans text-xs font-semibold tracking-[-0.015em] text-[#F0F0EF]">
                   {focusedWorkload.name}
                 </span>
@@ -733,6 +863,8 @@ export default function BenchmarkMatrixView({
 
                   <AssistedRemediationPanel
                     workloadId={focusedWorkload.id}
+                    workload={focusedWorkload}
+                    cloud={getWorkloadCloud(focusedWorkload)}
                     ruleId={focusedEvaluation.finding?.rule_id || ''}
                     controlId={focusedControl.control_id || ''}
                     remediationCli={focusedEvaluation.remediationCli}
