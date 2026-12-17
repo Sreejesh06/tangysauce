@@ -107,6 +107,7 @@ def workload_observability(
     summary: Any,
     *,
     components: dict[str, tuple[State, str]] | None = None,
+    suppress_fix_hints: frozenset[str] = frozenset(),
 ) -> ObservabilityCoverage:
     """Coverage for one normalized `CommonAssetRecord` (duck-typed across dict and `_RecordPart` models)."""
     cloud = str(getattr(asset, "cloud", "azure") or "azure").lower()
@@ -150,7 +151,11 @@ def workload_observability(
     signals = []
     for sig in SIGNALS:
         st, src, note = states.get(sig, ("unknown", sig, ""))
-        hint = fix_hints.get(sig, "") if st not in ("on", "not_applicable") else ""
+        hint = (
+            fix_hints.get(sig, "")
+            if (st not in ("on", "not_applicable") and sig not in suppress_fix_hints)
+            else ""
+        )
         signals.append(
             SignalState(
                 signal=sig,

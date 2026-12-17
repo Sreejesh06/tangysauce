@@ -93,9 +93,13 @@ def build_cyclonedx_aibom(
         wanted = cloud.lower()
         assets = [a for a in assets if _asset_cloud(a) == wanted]
     platform = (
-        assets[0].platform
-        if assets
-        else ("gcp" if any("googleapis.com" in w.resource_type.lower() or "gcp_resource" in (w.raw_evidence or {}) for w in summary.workloads) else "azure")
+        cloud.lower()
+        if cloud
+        else (
+            assets[0].platform
+            if assets
+            else ("gcp" if any("googleapis.com" in w.resource_type.lower() or "gcp_resource" in (w.raw_evidence or {}) for w in summary.workloads) else "azure")
+        )
     )
     is_gcp = platform == "gcp"
     serial_prefix = "gcp-aispm" if is_gcp else "azure-aispm"
@@ -320,10 +324,20 @@ def build_cyclonedx_aibom(
     # Vulnerabilities from failing BenchmarkFindings
     vulnerabilities: list[dict[str, Any]] = []
     seen_vuln_refs: set[str] = set()
+    wanted_cloud = cloud.lower() if cloud else None
     for w in summary.workloads:
         matched_asset = asset_by_wid.get(w.id)
+        if wanted_cloud is not None:
+            if matched_asset is None or matched_asset.asset_id not in seen_component_refs:
+                continue
         default_ref = f"{platform}:{summary.subscription_id}:{w.id}"
         asset_ref = matched_asset.asset_id if matched_asset is not None else default_ref
+        w_cloud = str(getattr(w, "cloud", None) or platform).lower()
+        source_name = (
+            "GCP AI-SPM Benchmark Engine"
+            if w_cloud == "gcp"
+            else ("AWS AI-SPM Benchmark Engine" if w_cloud == "aws" else "Azure AI-SPM Benchmark Engine")
+        )
         for f in w.findings:
             if f.passed:
                 continue
@@ -342,7 +356,7 @@ def build_cyclonedx_aibom(
                     "bom-ref": vuln_ref,
                     "id": f.rule_id,
                     "source": {
-                        "name": "GCP AI-SPM Benchmark Engine" if is_gcp else "Azure AI-SPM Benchmark Engine"
+                        "name": source_name
                     },
                     "ratings": [
                         {
@@ -382,7 +396,7 @@ def build_cyclonedx_aibom(
             },
             "properties": [
                 {"name": "aispm:org_risk_score", "value": str(summary.org_risk_score)},
-                {"name": "aispm:total_workloads", "value": str(summary.total_workloads)},
+                {"name": "aispm:total_workloads", "value": str(len(assets) if wanted_cloud is not None else summary.total_workloads)},
             ],
         },
         "components": components,

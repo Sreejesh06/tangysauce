@@ -22,11 +22,17 @@ def _is_repo_checkout() -> bool:
     return (ROOT_DIR / "connector").is_dir() and (ROOT_DIR / "frontend").is_dir()
 
 
-DEFAULT_DATA_DIR = (
-    Path(__file__).resolve().parent / "cache"
-    if _is_repo_checkout()
-    else Path(os.getenv("AISPM_DATA_DIR", Path.home() / ".azure-aispm"))
-)
+def resolve_data_dir() -> Path:
+    """Resolve persistent cache/history directory, always honoring explicit `AISPM_DATA_DIR`."""
+    explicit = os.getenv("AISPM_DATA_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    if _is_repo_checkout():
+        return Path(__file__).resolve().parent / "cache"
+    return Path.home() / ".azure-aispm"
+
+
+DEFAULT_DATA_DIR = resolve_data_dir()
 CACHE_FILE = DEFAULT_DATA_DIR / "latest_scan.json"
 HISTORY_DB_FILE = DEFAULT_DATA_DIR / "scan_history.sqlite3"
 

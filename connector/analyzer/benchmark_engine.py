@@ -512,11 +512,14 @@ def evaluate_workload(
     )
     all_console_text = " ".join(str(c.get("log", "")) for c in w.raw_evidence.get("console_ai_hits", []))
     combined_text = f"{all_trace_text} {all_console_text}"
-    is_gcp = "gcp_resource" in w.raw_evidence or "googleapis.com/" in w.resource_type.lower()
+    is_aws = str(w.cloud or "").lower() == "aws" or "aws_resource" in w.raw_evidence
+    aws_res = (w.raw_evidence.get("aws_resource") or {}) if is_aws else {}
+    aws_region = str(w.location or aws_res.get("region") or "us-east-1")
+    is_gcp = (not is_aws) and ("gcp_resource" in w.raw_evidence or "googleapis.com/" in w.resource_type.lower())
     gcp_res = (w.raw_evidence.get("gcp_resource") or {}) if is_gcp else {}
     arm_compute = w.raw_evidence.get("arm_compute") or {}
-    env_var_names = set((gcp_res if is_gcp else arm_compute).get("env_var_names") or [])
-    principal_id = str(gcp_res.get("service_account") if is_gcp else arm_compute.get("principal_id") or "")
+    env_var_names = set((gcp_res if is_gcp else (aws_res if is_aws else arm_compute)).get("env_var_names") or [])
+    principal_id = str(gcp_res.get("service_account") if is_gcp else (aws_res.get("role_arn") if is_aws else arm_compute.get("principal_id")) or "")
     gcp_project = str(gcp_res.get("project_id") or rg.removeprefix("projects/") or "<gcp-project>")
     gcp_loc = str(w.location or gcp_res.get("location") or "us-central1")
     aoai_target = _infer_aoai_account_name(w, aoai_account_name)
@@ -536,11 +539,27 @@ def evaluate_workload(
             )
         else:
             r1_type = "RISK_INDICATOR"
-            shield_label = "GCP Model Armor prompt-injection filters" if is_gcp else "Azure Prompt Shields"
+            shield_label = (
+                "GCP Model Armor prompt-injection filters"
+                if is_gcp
+                else ("Amazon Bedrock Guardrails" if is_aws else "Azure Prompt Shields")
+            )
             r1_evidence = (
                 f"Agent exposes high-impact tools ({', '.join(w.tools_observed)}) on untrusted text paths "
                 f"(no override phrase observed in sample; read-only telemetry cannot verify input delimiting or {shield_label})."
             )
+        if is_gcp:
+            r1_cli = f"gcloud model-armor templates create strict-guard --location={gcp_loc} --project={gcp_project}"
+            r1_kind = "GCLOUD_CLI"
+        elif is_aws:
+            r1_cli = (
+                f"aws bedrock create-guardrail --name strict-ai-guardrail --region {aws_region} "
+                "--blocked-input-messaging 'Blocked by policy' --blocked-outputs-messaging 'Blocked by policy'"
+            )
+            r1_kind = "AWS_CLI"
+        else:
+            r1_cli = f"az cognitiveservices account rai-policy create -g {rg} -n {aoai_target} --rai-policy-name StrictShield"
+            r1_kind = "AZURE_CLI"
         findings.append(
             BenchmarkFinding(
                 rule_id="R1-GOAL-HIJACK",
@@ -551,13 +570,9 @@ def evaluate_workload(
                 owasp_agentic=["ASI01"],
                 mitre_atlas=["AML.T0051", "AML.T0054", "AML.T0056"],
                 evidence=r1_evidence,
-                remediation_cli=(
-                    f"gcloud model-armor templates create strict-guard --location={gcp_loc} --project={gcp_project}"
-                    if is_gcp
-                    else f"az cognitiveservices account rai-policy create -g {rg} -n {aoai_target} --rai-policy-name StrictShield"
-                ),
+                remediation_cli=r1_cli,
                 finding_type=r1_type,
-                remediation_kind="GCLOUD_CLI" if is_gcp else "AZURE_CLI",
+                remediation_kind=r1_kind,
                 advisory_only=True,
             )
         )
@@ -571,12 +586,22 @@ def evaluate_workload(
                 f"gcloud run services update {w.name} --region={gcp_loc} --project={gcp_project} "
                 "--set-env-vars=ALLOW_SHELL_TOOLS=false"
             )
+            r2_kind = "GCLOUD_CLI"
+        elif is_aws:
+            r2_cli = (
+                f"aws lambda update-function-configuration --function-name {w.name} --region {aws_region} "
+                "--environment 'Variables={ALLOW_SHELL_TOOLS=false}'"
+                if w.resource_type == "AWS::Lambda::Function"
+                else f"aws bedrock-agent get-agent --agent-id {aws_res.get('id', w.name)} --region {aws_region}  # remove shell/SQL action groups"
+            )
+            r2_kind = "AWS_CLI"
         else:
             r2_cli = (
                 f"az webapp config appsettings set -n {w.name} -g {rg} --settings ALLOW_SHELL_TOOLS=false"
                 if is_web_app
                 else f"az containerapp update -n {w.name} -g {rg} --set-env-vars ALLOW_SHELL_TOOLS=false"
             )
+            r2_kind = "AZURE_CLI"
         findings.append(
             BenchmarkFinding(
                 rule_id="R2-DANGEROUS-TOOLS",
@@ -592,7 +617,7 @@ def evaluate_workload(
                 ),
                 remediation_cli=r2_cli,
                 finding_type="RISK_INDICATOR",
-                remediation_kind="GCLOUD_CLI" if is_gcp else "AZURE_CLI",
+                remediation_kind=r2_kind,
                 advisory_only=True,
             )
         )
@@ -826,7 +851,11 @@ def evaluate_workload(
                 f"Single OperationId emitted {max_spans} spans (>=8 span depth threshold); indicates elevated "
                 "recursion/cost risk rather than a proven infinite retry cycle."
             )
-        gw_hint = "Apigee / Cloud API Gateway quota policy" if is_gcp else "Azure APIM token-rate-limit policy"
+        gw_hint = (
+            "Apigee / Cloud API Gateway quota policy"
+            if is_gcp
+            else ("AWS API Gateway throttling / Bedrock Guardrails token limits" if is_aws else "Azure APIM token-rate-limit policy")
+        )
         findings.append(
             BenchmarkFinding(
                 rule_id="R6-RUNAWAY-LOOP",
@@ -851,7 +880,11 @@ def evaluate_workload(
         pii_hint = (
             "Enable Google Cloud Sensitive Data Protection (DLP) / Model Armor SDP filters prior to prompt/log emission."
             if is_gcp
-            else "Enable Presidio or Azure AI Language PII redaction middleware prior to LLM prompt/log emission."
+            else (
+                "Enable Amazon Bedrock Guardrails sensitive information filters (PII redaction) prior to prompt/log emission."
+                if is_aws
+                else "Enable Presidio or Azure AI Language PII redaction middleware prior to LLM prompt/log emission."
+            )
         )
         findings.append(
             BenchmarkFinding(
@@ -914,7 +947,11 @@ def evaluate_workload(
                 if f.dst_ip and f.dst_ip != "0.0.0.0" and any(d in f.tls_sni for d in ext_domains)
             }
         )
-        gov_target = "Vertex AI / Cloud Run governance" if is_gcp else "Azure OpenAI governance"
+        gov_target = (
+            "Vertex AI / Cloud Run governance"
+            if is_gcp
+            else ("Amazon Bedrock / VPC endpoint governance" if is_aws else "Azure OpenAI governance")
+        )
         if tls443_hosts:
             r8_evidence = (
                 f"Observed outbound port-443 egress records to external AI endpoint(s) ({', '.join(tls443_hosts)}) "
@@ -931,6 +968,16 @@ def evaluate_workload(
                 f"gcloud compute firewall-rules create deny-external-ai --network=default "
                 f"--direction=EGRESS --action=DENY --rules=tcp:443 --destination-ranges={dest_cidrs} --project={gcp_project}"
             )
+            r8_kind = "GCLOUD_CLI"
+        elif is_aws:
+            sg_ids = aws_res.get("security_group_ids") or []
+            sg_target = str(sg_ids[0]) if sg_ids else "<security-group-id>"
+            dest_cidr = f"{ext_ips[0]}/32" if ext_ips else "0.0.0.0/0"
+            r8_cli = (
+                f"aws ec2 revoke-security-group-egress --group-id {sg_target} --protocol tcp "
+                f"--port 443 --cidr {dest_cidr} --region {aws_region}"
+            )
+            r8_kind = "AWS_CLI"
         else:
             nsg_target = nsg_name or "<your-nsg-name>"
             dest_prefixes = " ".join(ext_ips[:3]) if ext_ips else "'*'"
@@ -939,6 +986,7 @@ def evaluate_workload(
                 f"--priority 200 --direction Outbound --access Deny --protocol Tcp "
                 f"--destination-address-prefixes {dest_prefixes} --destination-port-ranges 443"
             )
+            r8_kind = "AZURE_CLI"
         findings.append(
             BenchmarkFinding(
                 rule_id="R8-SHADOW-EGRESS",
@@ -951,7 +999,7 @@ def evaluate_workload(
                 evidence=r8_evidence,
                 remediation_cli=r8_cli,
                 finding_type="RISK_INDICATOR",
-                remediation_kind="GCLOUD_CLI" if is_gcp else "AZURE_CLI",
+                remediation_kind=r8_kind,
                 advisory_only=True,
             )
         )
@@ -990,6 +1038,21 @@ def evaluate_workload(
                 if has_disable_flag
                 else f"gcloud run services update {w.name} --region={gcp_loc} --project={gcp_project} --set-env-vars=OTEL_EXPORTER_OTLP_ENDPOINT=https://telemetry.googleapis.com"
             )
+            r9_kind = "GCLOUD_CLI"
+        elif is_aws:
+            r9_title = "Un-Instrumented Telemetry Blindspot (CloudWatch / Bedrock Logging Off)"
+            r9_evidence = (
+                f"No CloudWatch / OpenTelemetry GenAI spans arrived for AWS workload `{w.name}` and {net_reason}. "
+                "Missing telemetry represents an observability blindspot rather than proof of malicious intent."
+            )
+            if "bedrock" in w.resource_type.lower():
+                r9_cli = f"aws bedrock put-model-invocation-logging-config --region {aws_region} --logging-config file://logging.json"
+            else:
+                r9_cli = (
+                    f"aws logs create-log-group --log-group-name /aws/ai/{w.name} --region {aws_region}  "
+                    f"# enable CloudWatch / OTel GenAI tracing on {w.name}"
+                )
+            r9_kind = "AWS_CLI"
         else:
             has_disable_flag = "DISABLE_APP_INSIGHTS" in env_var_names
             has_conn_str = "APPLICATIONINSIGHTS_CONNECTION_STRING" in env_var_names
@@ -1014,6 +1077,7 @@ def evaluate_workload(
                     if has_disable_flag
                     else f"az containerapp update -n {w.name} -g {rg} --set-env-vars APPLICATIONINSIGHTS_CONNECTION_STRING=<appi-conn-str>"
                 )
+            r9_kind = "AZURE_CLI"
         findings.append(
             BenchmarkFinding(
                 rule_id="R9-DARK-AI-BLINDSPOT",
@@ -1026,7 +1090,7 @@ def evaluate_workload(
                 evidence=r9_evidence,
                 remediation_cli=r9_cli,
                 finding_type="VERIFIED_MISCONFIG",
-                remediation_kind="GCLOUD_CLI" if is_gcp else "AZURE_CLI",
+                remediation_kind=r9_kind,
                 advisory_only=True,
             )
         )
@@ -1276,7 +1340,7 @@ def evaluate_workload(
                     ),
                     remediation_cli=f"gcloud ai endpoints update {w.name} --region={w.location} --project={project_id} --enable-request-response-logging",
                     finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
+                    remediation_kind="GCLOUD_CLI",
                     advisory_only=True,
                 )
             )
@@ -1297,7 +1361,7 @@ def evaluate_workload(
                     evidence=f"GCP resource `{w.name}` has zero governance labels (missing: {missing_str}).",
                     remediation_cli=f"gcloud run services update {w.name} --region={w.location} --project={project_id} --update-labels owner=<owner>,agent={w.name},repo=<repo>",
                     finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
+                    remediation_kind="GCLOUD_CLI",
                     advisory_only=True,
                 )
             )
@@ -1321,7 +1385,7 @@ def evaluate_workload(
                     ),
                     remediation_cli=f"gcloud run services update {w.name} --region={w.location} --project={project_id} --service-account=<dedicated-sa>@{project_id}.iam.gserviceaccount.com",
                     finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
+                    remediation_kind="GCLOUD_CLI",
                     advisory_only=True,
                 )
             )
@@ -1346,7 +1410,7 @@ def evaluate_workload(
                     ),
                     remediation_cli=f"gcloud services api-keys update {w.resource_id} --api-target=service=generativelanguage.googleapis.com --allowed-ips=<egress-ip>",
                     finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
+                    remediation_kind="GCLOUD_CLI",
                     advisory_only=True,
                 )
             )
@@ -1366,7 +1430,7 @@ def evaluate_workload(
                     evidence=f"IAM policy on `{w.name}` grants `roles/run.invoker` or `roles/cloudfunctions.invoker` to `allUsers`/`allAuthenticatedUsers`.",
                     remediation_cli=f"gcloud run services remove-iam-policy-binding {w.name} --region={w.location} --project={project_id} --member=allUsers --role=roles/run.invoker",
                     finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
+                    remediation_kind="GCLOUD_CLI",
                     advisory_only=True,
                 )
             )
@@ -1392,7 +1456,7 @@ def evaluate_workload(
                     evidence=f"Project IAM `auditConfigs` shows `DATA_READ`/`DATA_WRITE` logging is disabled for `{svc_key}`.",
                     remediation_cli=f"Enable DATA_READ and DATA_WRITE audit log configs for {svc_key} on project {project_id}.",
                     finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
+                    remediation_kind="GCLOUD_CLI",
                     advisory_only=True,
                 )
             )
@@ -1418,7 +1482,7 @@ def evaluate_workload(
                     ),
                     remediation_cli=f"gcloud artifacts docker images list-vulnerabilities {img_vulns.get('resource_uri', '<image-uri>')} --project={project_id}",
                     finding_type="VERIFIED_MISCONFIG",
-                    remediation_kind="AZURE_CLI",
+                    remediation_kind="GCLOUD_CLI",
                     advisory_only=True,
                 )
             )
@@ -1438,7 +1502,7 @@ def evaluate_workload(
                     evidence=f"`{w.name}` exists in project `{project_id}` but no Terraform declaration of the same kind and name was found in the scanned IaC paths.",
                     remediation_cli="terraform import <address> <project>/<location>/<name>  # or decommission if unauthorized",
                     finding_type="RISK_INDICATOR",
-                    remediation_kind="AZURE_CLI",
+                    remediation_kind="GCLOUD_CLI",
                     advisory_only=True,
                 )
             )
@@ -1454,7 +1518,7 @@ def evaluate_workload(
     # R10: Baseline Clear Within Observed Scope
     if not findings:
         score = SAFE_BASELINE_SCORE
-        cp_label = "GCP control-plane" if is_gcp else "ARM"
+        cp_label = "GCP control-plane" if is_gcp else ("AWS control-plane" if is_aws else "ARM")
         findings.append(
             BenchmarkFinding(
                 rule_id="R10-SAFE-BASELINE",

@@ -110,11 +110,22 @@ def test_remediation_workflow_is_advisory_and_cloud_aware(monkeypatch):
     assert build_remediation_workflow(s, wid, demo=True)["execution_enabled"] is False
 
 
-def test_azure_remediation_has_no_execution_path_and_never_calls_llm(monkeypatch):
+def test_azure_remediation_uses_opt_in_controls_and_never_calls_llm(monkeypatch):
     from workflow_remediation import build_remediation_workflow
+    monkeypatch.delenv("AZURE_CONTROL_ENABLED", raising=False)
+    monkeypatch.delenv("AZURE_CONTROL_TOKEN", raising=False)
     monkeypatch.setenv("GROQ_API_KEY", "should-not-be-used")
     import analyzer.remediation_copilot as rc
     monkeypatch.setattr(rc.httpx, "post", lambda *a, **k: (_ for _ in ()).throw(AssertionError("external LLM called")), raising=False)
     s = g.azure_summary()
     out = build_remediation_workflow(s, s.workloads[0].id)
-    assert out["execution_path"] == "none" and out["steps"][1]["status"] == "not_applicable" and out["steps"][3]["status"] == "disabled"
+    assert out["execution_path"] == "opt_in_quarantine" and out["execution_enabled"] is False
+    assert out["steps"][1]["status"] == "ready" and out["steps"][1]["endpoint"] == "/api/azure/controls/plan"
+    assert out["steps"][1]["items"]
+    assert out["steps"][2]["status"] == "available" and out["steps"][2]["endpoint"] == "/api/azure/controls/quarantine"
+    assert out["steps"][2]["preview"]["fingerprint"]
+    assert out["steps"][3]["status"] == "disabled"
+    monkeypatch.setenv("AZURE_CONTROL_ENABLED", "true")
+    monkeypatch.setenv("AZURE_CONTROL_TOKEN", "az-token")
+    assert build_remediation_workflow(s, s.workloads[0].id)["execution_enabled"] is True
+    assert build_remediation_workflow(s, s.workloads[0].id, demo=True)["execution_enabled"] is False

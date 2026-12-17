@@ -118,12 +118,14 @@ def _build_gcp_structured_fallback(
     project_id = str(gcp_res.get("project_id") or summary.subscription_id)
     loc = workload.location or str(gcp_res.get("location") or "us-central1")
     rid = finding.rule_id if finding else ""
-    tier1_cli = (finding.remediation_cli if finding else "") or (
-        f"gcloud asset search-all-resources --scope=projects/{project_id} --query='name:{workload.name}'"
-    )
+    tier1_cli = (finding.remediation_cli if finding else "") or ""
+    if tier1_cli.lstrip().startswith(("az ", "aws ")):
+        tier1_cli = ""
+    if not tier1_cli:
+        tier1_cli = f"gcloud asset search-all-resources --scope=projects/{project_id} --query='name:{workload.name}'"
     gcloud_cli = (
         tier1_cli
-        if (finding and finding.remediation_kind in ("GCLOUD_CLI", "AZURE_CLI"))
+        if (finding and finding.remediation_kind in ("GCLOUD_CLI", "AZURE_CLI") and not tier1_cli.lstrip().startswith(("az ", "aws ")))
         else (
             f"# App/code guardrail primary; inspect Cloud Run / Vertex config:\n"
             f"gcloud run services describe {workload.name} --region={loc} --project={project_id}"
@@ -242,6 +244,8 @@ def _build_gcp_structured_fallback(
         azure_cli=gcloud_cli,
         bicep_patch=hcl_patch,
         code_guardrail=code_guardrail,
+        gcp_cli=gcloud_cli,
+        gcp_policy=hcl_patch,
         verification_step=(
             f"After applying and reviewing changes, run `aispm --platform gcp scan` to confirm {workload.name} risk drops."
         ),
@@ -397,15 +401,33 @@ def _aws_advisory(summary: PostureSummary, workload: DiscoveredWorkload, finding
     from controls.aws import build_control_plan
 
     rid = finding.rule_id if finding else ""
+    region = str(workload.location or "us-east-1")
+    aws_res = (workload.raw_evidence or {}).get("aws_resource") or {}
     plan = build_control_plan(summary)
     items = [i for i in plan["workload_items"] if i["workload_id"] == workload.id and (not rid or i["rule_id"] == rid)]
     doc = {"workload_items": items, "organization_controls": {k: v for k, v in plan["organization"].items() if k in ("scp_bedrock_models", "scp_unapproved_regions", "vpc_endpoint_policy", "guardrail")},
            "needs_configuration": plan["needs_configuration"]}
+    raw_cli = (finding.remediation_cli if finding else "") or ""
+    if raw_cli.lstrip().startswith(("az ", "gcloud ")):
+        raw_cli = ""
+    if not raw_cli:
+        if rid == "R8-SHADOW-EGRESS":
+            sg_ids = aws_res.get("security_group_ids") or []
+            sg_target = str(sg_ids[0]) if sg_ids else "<security-group-id>"
+            raw_cli = f"aws ec2 revoke-security-group-egress --group-id {sg_target} --protocol tcp --port 443 --cidr 0.0.0.0/0 --region {region}"
+        elif rid == "R9-DARK-AI-BLINDSPOT":
+            raw_cli = (
+                f"aws bedrock put-model-invocation-logging-config --region {region} --logging-config file://logging.json"
+                if "bedrock" in str(workload.resource_type or "").lower()
+                else f"aws logs create-log-group --log-group-name /aws/ai/{workload.name} --region {region}"
+            )
+        else:
+            raw_cli = f"aws sts get-caller-identity  # inspect {workload.name}"
     return AssistedRemediationResponse(
         workload_id=workload.id, workload_name=workload.name, rule_id=rid, control_id=control_id,
         tier="TIER_1_STRUCTURED_FALLBACK", model="deterministic-aws-controls", advisory_only=True, requires_human_review=True,
         rationale=f"Advisory AWS controls for {workload.name}" + (f" ({rid})" if rid else "") + ". Nothing is executed by this endpoint; execution is a separate opt-in, gated action.",
-        aws_cli=(finding.remediation_cli if finding else "") or f"aws sts get-caller-identity  # inspect {workload.name}",
+        aws_cli=raw_cli,
         aws_policy=json.dumps(doc, indent=2),
         verification_step=f"After a human applies and reviews the change, rescan AWS to confirm {workload.name} risk drops.",
         context_keys_used=["workload", "finding", "aws_controls"],
@@ -422,11 +444,14 @@ def _gcp_advisory(summary: PostureSummary, workload: DiscoveredWorkload, finding
     doc = {"workload_items": items, "organization_controls": {k: v for k, v in plan["organization"].items() if k in ("org_policy_service_usage", "org_policy_locations", "vpc_sc_perimeter", "model_armor_template", "egress")},
            "needs_configuration": plan["needs_configuration"], "unverified": plan["unverified"]}
     pid = str((workload.raw_evidence or {}).get("project_id") or "<project>")
+    raw_cli = (finding.remediation_cli if finding else "") or ""
+    if raw_cli.lstrip().startswith(("az ", "aws ")):
+        raw_cli = ""
     return AssistedRemediationResponse(
         workload_id=workload.id, workload_name=workload.name, rule_id=rid, control_id=control_id,
         tier="TIER_1_STRUCTURED_FALLBACK", model="deterministic-gcp-controls", advisory_only=True, requires_human_review=True,
         rationale=f"Advisory GCP controls for {workload.name}" + (f" ({rid})" if rid else "") + ". Nothing is executed by this endpoint; execution is a separate opt-in, gated action.",
-        gcp_cli=(finding.remediation_cli if finding else "") or f"gcloud projects describe {pid}  # inspect {workload.name}",
+        gcp_cli=raw_cli or f"gcloud projects describe {pid}  # inspect {workload.name}",
         gcp_policy=json.dumps(doc, indent=2),
         verification_step=f"After a human applies and reviews the change, rescan GCP to confirm {workload.name} risk drops.",
         context_keys_used=["workload", "finding", "gcp_controls"],

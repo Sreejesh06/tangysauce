@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from history_store import ScanHistoryStore
-from models import IdentityVerification, PostureSummary
+from models import AWSPosture, GCPPosture, IdentityVerification, PostureSummary
 
 DEMO_DATA_DIR = Path(__file__).resolve().parent / "demo_data"
 DEMO_SOURCE_LABEL = "Captured Azure uaenorth telemetry (rg-aispm-demo)"
@@ -165,8 +165,62 @@ def get_demo_identity() -> IdentityVerification:
     return get_demo_active_posture().identity
 
 
+def _want_aws_in_demo() -> bool:
+    return is_aws_demo_included() and aws_demo_available()
+
+
+def demo_posture_matches_config(summary: PostureSummary | None) -> bool:
+    """Return True if a cached demo snapshot matches the current `AISPM_DEMO_INCLUDE_AWS` setting."""
+    if summary is None:
+        return False
+    has_aws = "aws" in (summary.clouds_scanned or []) or any(
+        str(w.cloud or "").lower() == "aws" for w in (summary.workloads or [])
+    )
+    return has_aws == _want_aws_in_demo()
+
+
+def get_demo_azure_only_posture(*, refresh_timestamp: bool = False) -> PostureSummary:
+    """Return the captured Azure-only PostureSummary snapshot regardless of `AISPM_DEMO_INCLUDE_AWS`."""
+    summary = PostureSummary.model_validate(_load_captured_scans()["active_posture"])
+    if refresh_timestamp:
+        summary = summary.model_copy(update={"scanned_at": datetime.now(timezone.utc).isoformat()})
+    return summary
+
+
+def get_demo_gcp_empty_posture(base: PostureSummary | None = None) -> PostureSummary:
+    """Return an honest empty GCP PostureSummary in demo mode (zero leaked Azure/AWS workloads)."""
+    ref = base or get_demo_azure_only_posture()
+    return ref.model_copy(
+        update={
+            "scanned_at": datetime.now(timezone.utc).isoformat(),
+            "subscription_id": "",
+            "resource_group": "",
+            "location": "",
+            "org_risk_score": 0,
+            "total_workloads": 0,
+            "native_count": 0,
+            "shadow_count": 0,
+            "agent_count": 0,
+            "multi_agent_count": 0,
+            "safe_count": 0,
+            "risky_count": 0,
+            "total_tokens_24h": 0,
+            "external_egress_bytes_24h": 0,
+            "workloads": [],
+            "framework_matrix": [],
+            "graph_nodes": [],
+            "graph_edges": [],
+            "clouds_scanned": [],
+            "aws_identity": None,
+            "aws_posture": AWSPosture(enabled=False),
+            "gcp_identity": {"cloud": "gcp", "auth_mode": "demo", "is_least_privilege_reader": True, "note": "No GCP demo fixture bundled."},
+            "gcp_posture": GCPPosture(enabled=False),
+        }
+    )
+
+
 def ensure_demo_history_seeded(store: ScanHistoryStore) -> PostureSummary:
-    """Seed baseline + active snapshots on first demo run so drift works out of the box."""
+    """Seed baseline + active snapshots on first demo run (or refresh when `AISPM_DEMO_INCLUDE_AWS` changes)."""
     count = store.count_scans()
     if count == 0:
         store.record_scan(get_demo_baseline_posture())
@@ -178,7 +232,12 @@ def ensure_demo_history_seeded(store: ScanHistoryStore) -> PostureSummary:
         store.record_scan(active)
         return active
     latest = store.get_latest_two()
-    return latest[0][1] if latest else get_demo_active_posture()
+    if latest and demo_posture_matches_config(latest[0][1]):
+        return latest[0][1]
+    store.record_scan(get_demo_baseline_posture())
+    active = get_demo_active_posture(refresh_timestamp=True)
+    store.record_scan(active)
+    return active
 
 
 def execute_demo_scan(store: ScanHistoryStore) -> PostureSummary:
