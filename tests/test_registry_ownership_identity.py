@@ -16,6 +16,7 @@ from models import DiscoveredWorkload, IdentityVerification, PostureSummary  # n
 from registry_store import (  # noqa: E402
     AIRegistryStore,
     RegistryTriageRequest,
+    _extract_tags_ownership,
 )
 
 
@@ -336,4 +337,31 @@ def test_non_colliding_lookup_and_legacy_sqlite_migration(tmp_path: Path) -> Non
     )
     assert triaged.workload_id == "unique-app"
     assert triaged.validation_status == "APPROVED_AI"
+
+
+@pytest.mark.parametrize(
+    ("owner_key", "team_key"),
+    [
+        ("Owner", "Team"),
+        ("OWNER", "TEAM"),
+        ("owner", "team"),
+    ],
+)
+def test_extract_tags_ownership_case_insensitive(
+    tmp_path: Path, owner_key: str, team_key: str
+) -> None:
+    """Owner and team tag keys must match case-insensitively ('Owner', 'OWNER', 'owner')."""
+    w = _make_azure_workload(
+        f"ca-tagged-{owner_key.lower()}",
+        tags={owner_key: "alice@example.com", team_key: "ai-security"},
+    )
+    owner, team = _extract_tags_ownership(w)
+    assert owner == "alice@example.com"
+    assert team == "ai-security"
+
+    store = AIRegistryStore(db_path=tmp_path / f"reg-{owner_key}.sqlite3")
+    records = store.reconcile_posture(_make_summary([w]), root_dir=tmp_path)
+    assert records[0].owner == "alice@example.com"
+    assert records[0].team == "ai-security"
+
 

@@ -601,12 +601,19 @@ def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | No
     if not isinstance(tags, dict):
         tags = {}
 
+    lower_tags: dict[str, str] = {}
+    for tk, tv in tags.items():
+        if isinstance(tv, str) and tv.strip():
+            lower_tags.setdefault(str(tk).strip().lower(), tv.strip())
+
     owner_keys = getattr(registry, "OWNER_TAG_KEYS", _FALLBACK_OWNER_TAG_KEYS)
     team_keys = getattr(registry, "TEAM_TAG_KEYS", _FALLBACK_TEAM_TAG_KEYS)
 
     owner: str | None = None
     for k in owner_keys:
-        val = tags.get(k) or tags.get(str(k).lower())
+        val = tags.get(k)
+        if not (isinstance(val, str) and val.strip()):
+            val = lower_tags.get(str(k).strip().lower())
         if isinstance(val, str) and val.strip():
             owner = val.strip()
             break
@@ -617,9 +624,12 @@ def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | No
 
     team: str | None = None
     for k in team_keys:
-        if str(k).lower() == "workload":
+        k_low = str(k).strip().lower()
+        if k_low == "workload":
             continue
-        val = tags.get(k) or tags.get(str(k).lower())
+        val = tags.get(k)
+        if not (isinstance(val, str) and val.strip()):
+            val = lower_tags.get(k_low)
         if isinstance(val, str) and val.strip():
             team = val.strip()
             break
