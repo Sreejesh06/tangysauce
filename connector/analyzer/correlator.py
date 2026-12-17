@@ -957,6 +957,16 @@ def apply_governance_context(workloads: list[DiscoveredWorkload], arm_data: dict
             )
 
 
+def _normalize_defender_alert_id(raw: Any) -> str:
+    """Canonicalize Defender alert IDs across ARM resource IDs and Log Analytics SystemAlertId."""
+    text = str(raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    segment = text.rsplit("/", 1)[-1].strip()
+    segment = re.sub(r"^\d+_(?=.+)", "", segment)
+    return segment.lower()
+
+
 def _attach_azure_secops_and_cost(
     workloads: list[DiscoveredWorkload],
     arm_data: dict[str, Any],
@@ -965,14 +975,25 @@ def _attach_azure_secops_and_cost(
     """Attach Defender alerts, Sentinel incidents, and non-duplicated 30d actual spend per workload."""
     arm_alerts = list(arm_data.get("defender_alerts") or [])
     kql_alerts = list((app_logs or {}).get("security_alerts_kql") or [])
-    seen_alert_keys: set[tuple[str, str, str]] = set()
+    seen_alert_keys: set[tuple[str, ...]] = set()
     all_alerts: list[dict[str, Any]] = []
     for a in [*arm_alerts, *kql_alerts]:
-        key = (
-            str(a.get("system_alert_id") or a.get("id") or ""),
-            str(a.get("alert_display_name") or ""),
-            str(a.get("time_generated_utc") or ""),
+        canon_id = next(
+            (
+                cid
+                for raw in (a.get("system_alert_id"), a.get("vendor_original_id"), a.get("id"), a.get("name"))
+                if (cid := _normalize_defender_alert_id(raw))
+            ),
+            "",
         )
+        if canon_id:
+            key: tuple[str, ...] = ("id", canon_id)
+        else:
+            key = (
+                "fallback",
+                str(a.get("alert_display_name") or "").strip().lower(),
+                str(a.get("time_generated_utc") or "").strip(),
+            )
         if key not in seen_alert_keys:
             seen_alert_keys.add(key)
             all_alerts.append(a)
@@ -1004,14 +1025,23 @@ def _attach_azure_secops_and_cost(
                 is_match = True
             if is_match:
                 matched_alerts.append(a)
-                for id_key in (a.get("system_alert_id"), a.get("id"), a.get("name")):
+                for id_key in (a.get("system_alert_id"), a.get("vendor_original_id"), a.get("id"), a.get("name")):
                     if id_key:
                         matched_alert_ids.add(str(id_key).lower())
+                        norm = _normalize_defender_alert_id(id_key)
+                        if norm:
+                            matched_alert_ids.add(norm)
         w.security_alerts = matched_alerts
 
         matched_incidents: list[dict[str, Any]] = []
         for inc in sentinel_incidents:
-            inc_alert_ids = {str(x).lower() for x in (inc.get("alert_ids") or []) if x}
+            inc_alert_ids: set[str] = set()
+            for x in inc.get("alert_ids") or []:
+                if x:
+                    inc_alert_ids.add(str(x).lower())
+                    norm = _normalize_defender_alert_id(x)
+                    if norm:
+                        inc_alert_ids.add(norm)
             inc_title_low = str(inc.get("title") or "").lower()
             if (inc_alert_ids & matched_alert_ids) or (w_name_low and w_name_low in inc_title_low):
                 matched_incidents.append(inc)
