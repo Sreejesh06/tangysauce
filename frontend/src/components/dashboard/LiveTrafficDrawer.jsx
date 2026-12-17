@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
@@ -64,6 +64,23 @@ function safeText(val) {
   return JSON.stringify(val)
 }
 
+async function parseResponseBody(res) {
+  const ct = String(res.headers.get('content-type') || '').toLowerCase()
+  if (ct.includes('application/json')) {
+    try {
+      return await res.json()
+    } catch {
+      return {}
+    }
+  }
+  try {
+    const text = (await res.text()).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+    return text ? { detail: text.slice(0, 160) } : {}
+  } catch {
+    return {}
+  }
+}
+
 export default function LiveTrafficDrawer({
   open,
   onClose,
@@ -80,25 +97,47 @@ export default function LiveTrafficDrawer({
   const [runningAll, setRunningAll] = useState(false)
   const [resultsById, setResultsById] = useState({})
   const [batchSummary, setBatchSummary] = useState(null)
+  const listAbortRef = useRef(null)
+
+  // Reset cached run results whenever Demo <-> Live mode changes
+  useEffect(() => {
+    setResultsById({})
+    setBatchSummary(null)
+    setRunningIds({})
+    setRunningAll(false)
+  }, [isDemo])
 
   const fetchScenarios = useCallback(async () => {
+    if (listAbortRef.current) listAbortRef.current.abort()
+    const controller = new AbortController()
+    listAbortRef.current = controller
+
     setLoadingList(true)
     setListError('')
     try {
-      const res = await fetch('/api/testcases')
+      const res = await fetch('/api/testcases', { signal: controller.signal })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
-      setScenarios(Array.isArray(data) ? data : [])
+      if (!controller.signal.aborted) {
+        setScenarios(Array.isArray(data) ? data : [])
+      }
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return
       setListError(`Unable to load test scenarios (${err.message}).`)
     } finally {
-      setLoadingList(false)
+      if (!controller.signal.aborted) setLoadingList(false)
     }
   }, [])
 
   useEffect(() => {
     if (open) {
       fetchScenarios()
+    }
+    return () => {
+      if (listAbortRef.current) {
+        listAbortRef.current.abort()
+        listAbortRef.current = null
+      }
     }
   }, [open, isDemo, fetchScenarios])
 
@@ -137,6 +176,7 @@ export default function LiveTrafficDrawer({
       if (!groups.has(key)) {
         groups.set(key, {
           key,
+          workloadId: sc.workload_id || '',
           workloadHint: sc.workload_hint || key,
           kindHint: sc.kind_hint || '',
           configured: Boolean(sc.endpoint_configured),
@@ -156,7 +196,7 @@ export default function LiveTrafficDrawer({
       const res = await fetch(`/api/run-testcase/${encodeURIComponent(tcId)}`, {
         method: 'POST',
       })
-      const data = await res.json()
+      const data = await parseResponseBody(res)
       if (!res.ok) {
         setResultsById((prev) => ({
           ...prev,
@@ -188,7 +228,7 @@ export default function LiveTrafficDrawer({
     setBatchSummary(null)
     try {
       const res = await fetch('/api/run-testcases', { method: 'POST' })
-      const data = await res.json()
+      const data = await parseResponseBody(res)
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       setBatchSummary(data)
       if (Array.isArray(data.results)) {
@@ -213,7 +253,7 @@ export default function LiveTrafficDrawer({
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Simulate live Azure AI apps"
+      aria-label="Run AI workload test cases"
     >
       <div
         className="flex h-full w-full max-w-2xl flex-col border-l border-white/[0.09] bg-[#202020] shadow-2xl"
@@ -230,7 +270,7 @@ export default function LiveTrafficDrawer({
                     : 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]'
                 }`}
               >
-                <Zap className="h-3 w-3" /> {isDemo ? 'Captured Azure replay' : 'Live Azure workloads'}
+                <Zap className="h-3 w-3" /> {isDemo ? 'Captured replay' : 'Live workloads'}
               </span>
               <span className="font-sans text-[11px] font-medium text-[#9B9A97] tabular-nums">
                 {scenarios.length} scenarios
@@ -241,8 +281,8 @@ export default function LiveTrafficDrawer({
             </h2>
             <p className="mt-0.5 text-xs text-[#9B9A97]">
               {isDemo
-                ? 'Replay real captured prompts, OTel traces, and VNet egress responses offline at $0.00 cloud cost.'
-                : 'Fire real prompts against the deployed Azure Container Apps and App Service, then re-crawl live telemetry.'}
+                ? 'Replay captured prompts, OTel traces, and network egress responses offline at $0.00 cloud cost.'
+                : 'Fire real prompts against deployed AI workloads, then re-crawl live telemetry.'}
             </p>
           </div>
 
@@ -287,10 +327,10 @@ export default function LiveTrafficDrawer({
               {scanning
                 ? isDemo
                   ? 'Replaying…'
-                  : 'Crawling Azure…'
+                  : 'Scanning…'
                 : isDemo
                   ? 'Replay crawl now →'
-                  : 'Re-crawl Azure now →'}
+                  : 'Rescan now →'}
             </span>
           </button>
         </div>
@@ -343,13 +383,13 @@ export default function LiveTrafficDrawer({
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#4DAB9A]/25 bg-[#1B2825] px-3 py-2 text-xs text-[#4DAB9A]">
                 <span className="font-medium tabular-nums">
                   {isDemo
-                    ? `Replayed ${batchSummary.passed}/${batchSummary.total} captured Azure workload calls.`
-                    : `Completed ${batchSummary.passed}/${batchSummary.total} live Azure workload calls.`}
+                    ? `Replayed ${batchSummary.passed}/${batchSummary.total} captured workload calls.`
+                    : `Completed ${batchSummary.passed}/${batchSummary.total} live workload calls.`}
                 </span>
                 <span className="text-[11px] text-[#9B9A97]">
                   {isDemo
-                    ? 'Demo Replay mode active · telemetry replayed offline from captured Azure scans.'
-                    : 'Wait ~30–60s for Log Analytics ingestion, then click Re-crawl Azure now.'}
+                    ? 'Demo Replay mode active · telemetry replayed offline from captured scans.'
+                    : 'Wait ~30–60s for log ingestion, then click Rescan now.'}
                 </span>
               </div>
             )}
@@ -361,7 +401,7 @@ export default function LiveTrafficDrawer({
           {loadingList ? (
             <div className="flex items-center justify-center gap-2 py-12 text-xs text-[#9B9A97]">
               <Loader2 className="h-4 w-4 animate-spin text-[#FFA344]" />
-              <span>Loading live test scenarios from connector…</span>
+              <span>Loading test scenarios from connector…</span>
             </div>
           ) : listError ? (
             <div className="rounded-xl border border-[#FF7369]/25 bg-[#2A1D1E] p-4 text-xs text-[#FF7369]">
@@ -374,16 +414,16 @@ export default function LiveTrafficDrawer({
                 Retry
               </button>
             </div>
+          ) : grouped.length === 0 ? (
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-6 text-center text-xs text-[#9B9A97]">
+              {scenarios.length === 0
+                ? 'No workload test runner is configured in this environment. Switch to Demo Replay to run captured scenarios, or deploy the lab workloads and set UC1_*–UC6_* URLs.'
+                : 'No scenarios match this category filter.'}
+            </div>
           ) : (
-            grouped.length === 0 ? (
-              <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-6 text-center text-xs text-[#9B9A97]">
-                {scenarios.length === 0
-                  ? 'No workload test runner is configured in this environment. Switch to Demo Replay to run captured scenarios, or deploy the lab workloads and set UC1_*–UC6_* URLs.'
-                  : 'No scenarios match this category filter.'}
-              </div>
-            ) : (
-              grouped.map((group) => {
+            grouped.map((group) => {
               const meta = GROUP_META[group.key] || {}
+              const inspectTarget = group.workloadId || group.workloadHint
               return (
                 <section
                   key={group.key}
@@ -417,7 +457,7 @@ export default function LiveTrafficDrawer({
                       {onInspectWorkload && (
                         <button
                           type="button"
-                          onClick={() => onInspectWorkload(group.workloadHint)}
+                          onClick={() => onInspectWorkload(inspectTarget)}
                           className="rounded-lg border border-white/[0.10] bg-[#2F2F2F] px-2 py-0.5 text-[11px] font-semibold text-[#E6E6E5] transition hover:bg-[#3A3A39]"
                         >
                           Inspect X-Ray →
@@ -521,7 +561,7 @@ export default function LiveTrafficDrawer({
                                   )}
                                   {typeof res.app_insights_instrumented === 'boolean' && (
                                     <span>
-                                      App Insights: {res.app_insights_instrumented ? 'ON' : 'OFF'}
+                                      Telemetry: {res.app_insights_instrumented ? 'ON' : 'OFF'}
                                     </span>
                                   )}
                                 </div>
@@ -557,7 +597,6 @@ export default function LiveTrafficDrawer({
                 </section>
               )
             })
-            )
           )}
         </div>
       </div>

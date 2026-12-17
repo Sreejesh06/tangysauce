@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Copy, Loader2, ShieldAlert, Sparkles, Terminal } from 'lucide-react'
+import { getWorkloadCloud } from '../../utils/postureAdapter'
 
 const FINDING_TYPE_META = {
   VERIFIED_MISCONFIG: {
@@ -16,11 +17,80 @@ const FINDING_TYPE_META = {
   },
 }
 
-const SNIPPET_TABS = [
-  { key: 'azure_cli', label: 'Azure CLI' },
-  { key: 'bicep_patch', label: 'Bicep IaC' },
-  { key: 'code_guardrail', label: 'Python Guardrail' },
-]
+function inferCloud({ cloud, workload, workloadId, ruleId, remediationKind, copilotData }) {
+  if (copilotData) {
+    if ((copilotData.aws_cli || copilotData.aws_policy) && !copilotData.azure_cli && !copilotData.bicep_patch) {
+      return 'aws'
+    }
+    if ((copilotData.gcp_cli || copilotData.gcp_policy) && !copilotData.azure_cli && !copilotData.bicep_patch) {
+      return 'gcp'
+    }
+  }
+  const explicit = String(cloud || '').trim().toLowerCase()
+  if (explicit === 'aws' || explicit === 'gcp' || explicit === 'azure') return explicit
+  if (workload) return getWorkloadCloud(workload)
+
+  const kind = String(remediationKind || '').toUpperCase()
+  if (kind.includes('AWS')) return 'aws'
+  if (kind.includes('GCLOUD') || kind.includes('GCP')) return 'gcp'
+
+  const rid = String(ruleId || '').trim().toUpperCase()
+  if (/^A\d/.test(rid)) return 'aws'
+  if (/^G\d/.test(rid) || rid === 'R11-SCC-ACTIVE-FINDING') return 'gcp'
+
+  const wid = String(workloadId || '').trim().toLowerCase()
+  if (wid.startsWith('aws-') || wid.startsWith('aws:') || wid.startsWith('arn:aws:')) return 'aws'
+  if (wid.startsWith('gcp-') || wid.startsWith('gcp:') || wid.includes('.googleapis.com')) return 'gcp'
+  return 'azure'
+}
+
+function getSnippetTabs(effectiveCloud, copilotData) {
+  let base
+  if (effectiveCloud === 'aws') {
+    base = [
+      { key: 'aws_cli', label: 'AWS CLI' },
+      { key: 'aws_policy', label: 'AWS Policy' },
+    ]
+    if (copilotData?.code_guardrail) {
+      base.push({ key: 'code_guardrail', label: 'Python Guardrail' })
+    }
+  } else if (effectiveCloud === 'gcp') {
+    base = [
+      { key: 'gcp_cli', label: 'gcloud CLI' },
+      { key: 'gcp_policy', label: 'GCP Policy' },
+    ]
+    if (copilotData?.code_guardrail) {
+      base.push({ key: 'code_guardrail', label: 'Python Guardrail' })
+    }
+  } else {
+    base = [
+      { key: 'azure_cli', label: 'Azure CLI' },
+      { key: 'bicep_patch', label: 'Bicep IaC' },
+      { key: 'code_guardrail', label: 'Python Guardrail' },
+    ]
+  }
+
+  // Defensive check: if response carries non-empty snippets under other cloud keys, expose them too
+  if (copilotData) {
+    const extraCandidates = [
+      { key: 'aws_cli', label: 'AWS CLI' },
+      { key: 'aws_policy', label: 'AWS Policy' },
+      { key: 'gcp_cli', label: 'gcloud CLI' },
+      { key: 'gcp_policy', label: 'GCP Policy' },
+      { key: 'azure_cli', label: 'Azure CLI' },
+      { key: 'bicep_patch', label: 'Bicep IaC' },
+      { key: 'code_guardrail', label: 'Python Guardrail' },
+    ]
+    const keys = new Set(base.map((t) => t.key))
+    for (const cand of extraCandidates) {
+      if (!keys.has(cand.key) && copilotData[cand.key]) {
+        base.push(cand)
+        keys.add(cand.key)
+      }
+    }
+  }
+  return base
+}
 
 /**
  * Renders the evidence classification pill (`Verified Config` | `Observed Event` | `Risk Indicator`).
@@ -41,6 +111,8 @@ export function FindingTypeBadge({ findingType }) {
  */
 export default function AssistedRemediationPanel({
   workloadId,
+  workload = null,
+  cloud = '',
   ruleId = '',
   controlId = '',
   remediationCli = '',
@@ -51,62 +123,140 @@ export default function AssistedRemediationPanel({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [copilotData, setCopilotData] = useState(null)
-  const [activeTab, setActiveTab] = useState('azure_cli')
+  const [activeTab, setActiveTab] = useState('')
   const [copiedKey, setCopiedKey] = useState('')
+  const copyTimerRef = useRef(null)
+  const abortRef = useRef(null)
+
+  const effectiveCloud = useMemo(
+    () => inferCloud({ cloud, workload, workloadId, ruleId, remediationKind, copilotData }),
+    [cloud, workload, workloadId, ruleId, remediationKind, copilotData]
+  )
+
+  const snippetTabs = useMemo(
+    () => getSnippetTabs(effectiveCloud, copilotData),
+    [effectiveCloud, copilotData]
+  )
 
   useEffect(() => {
+    if (abortRef.current) {
+      abortRef.current.abort()
+      abortRef.current = null
+    }
     setCopilotData(null)
     setError('')
     setLoading(false)
-    setActiveTab('azure_cli')
-  }, [workloadId, ruleId, controlId])
+    setActiveTab('')
+  }, [workloadId, ruleId, controlId, cloud])
 
-  const handleCopy = (key, value) => {
-    if (!value) return
-    navigator.clipboard?.writeText(value)
-    setCopiedKey(key)
-    setTimeout(() => setCopiedKey(''), 1500)
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+      if (abortRef.current) {
+        abortRef.current.abort()
+        abortRef.current = null
+      }
+    }
+  }, [])
+
+  const handleCopy = async (key, value) => {
+    if (!value || !navigator.clipboard?.writeText) return
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopiedKey(key)
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey('')
+        copyTimerRef.current = null
+      }, 1500)
+    } catch {
+      // Clipboard API blocked or unavailable; avoid falsely showing "Copied"
+    }
   }
 
   const handleSynthesize = async () => {
     if (!workloadId || loading) return
+    if (abortRef.current) abortRef.current.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+
     setLoading(true)
     setError('')
     try {
       const res = await fetch('/api/remediate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           workload_id: workloadId,
           rule_id: ruleId || '',
           control_id: controlId || '',
         }),
       })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const data = await res.json()
-      setCopilotData(data)
-      if (!data.azure_cli && data.code_guardrail) {
-        setActiveTab('code_guardrail')
-      } else {
-        setActiveTab('azure_cli')
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`
+        try {
+          const ct = String(res.headers.get('content-type') || '').toLowerCase()
+          if (ct.includes('application/json')) {
+            const errBody = await res.json()
+            if (errBody?.detail) detail = String(errBody.detail)
+          }
+        } catch {
+          // Keep HTTP status fallback
+        }
+        throw new Error(detail)
       }
+      const data = await res.json()
+      if (controller.signal.aborted) return
+
+      setCopilotData(data)
+      const nextCloud = inferCloud({
+        cloud,
+        workload,
+        workloadId,
+        ruleId,
+        remediationKind,
+        copilotData: data,
+      })
+      const nextTabs = getSnippetTabs(nextCloud, data)
+      const firstPopulated = nextTabs.find((t) => Boolean(data?.[t.key]))
+      setActiveTab(firstPopulated?.key || nextTabs[0]?.key || '')
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return
       setError(`Unable to synthesize assisted patch (${err.message}).`)
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
   }
 
   const tier1Header =
     remediationKind === 'CODE_GUARDRAIL'
       ? 'Tier 1 · Suggested Code / Policy Fix'
-      : 'Tier 1 · Suggested Azure CLI'
+      : effectiveCloud === 'aws'
+        ? 'Tier 1 · Suggested AWS CLI'
+        : effectiveCloud === 'gcp'
+          ? 'Tier 1 · Suggested gcloud CLI'
+          : 'Tier 1 · Suggested Azure CLI'
+
+  const synthActionLabel =
+    effectiveCloud === 'aws'
+      ? 'Tier 2 Fix (AWS CLI + Policy)'
+      : effectiveCloud === 'gcp'
+        ? 'Tier 2 Fix (gcloud CLI + Policy)'
+        : 'Tier 2 Fix (CLI + Bicep + Code)'
 
   if (!remediationCli && passed) {
     return null
   }
 
-  const activeSnippet = copilotData ? copilotData[activeTab] || '' : ''
+  const resolvedTabKey =
+    snippetTabs.some((t) => t.key === activeTab)
+      ? activeTab
+      : snippetTabs.find((t) => Boolean(copilotData?.[t.key]))?.key || snippetTabs[0]?.key || ''
+  const activeSnippet = copilotData && resolvedTabKey ? copilotData[resolvedTabKey] || '' : ''
 
   return (
     <div className="space-y-2">
@@ -163,8 +313,8 @@ export default function AssistedRemediationPanel({
               {loading
                 ? 'Synthesizing from Security Graph…'
                 : copilotData
-                  ? 'Regenerate Tier 2 Fix (CLI + Bicep + Code)'
-                  : 'Synthesize Tier 2 Fix (CLI + Bicep + Code)'}
+                  ? `Regenerate ${synthActionLabel}`
+                  : `Synthesize ${synthActionLabel}`}
             </span>
           </button>
 
@@ -196,20 +346,23 @@ export default function AssistedRemediationPanel({
               )}
 
               <div className="flex flex-wrap gap-1 rounded-lg bg-[#141218] p-1">
-                {SNIPPET_TABS.map((t) => {
-                  const active = activeTab === t.key
+                {snippetTabs.map((t) => {
+                  const active = resolvedTabKey === t.key
+                  const hasContent = Boolean(copilotData?.[t.key])
                   return (
                     <button
                       key={t.key}
                       type="button"
                       onClick={() => setActiveTab(t.key)}
-                      className={`rounded-md px-2 py-1 text-[10.5px] font-semibold transition ${
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-semibold transition ${
                         active
                           ? 'bg-[#343433] text-[#F0F0EF]'
-                          : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                          : hasContent
+                            ? 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                            : 'text-[#6E6D6A] hover:text-[#9B9A97]'
                       }`}
                     >
-                      {t.label}
+                      <span>{t.label}</span>
                     </button>
                   )
                 })}
@@ -218,10 +371,11 @@ export default function AssistedRemediationPanel({
               <div className="relative rounded-lg border border-white/[0.08] bg-[#141414] p-2.5">
                 <button
                   type="button"
-                  onClick={() => handleCopy(`tier2-${activeTab}`, activeSnippet)}
-                  className="mb-1.5 inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 text-[10px] font-medium text-[#E6E6E5] hover:bg-[#343433]"
+                  onClick={() => handleCopy(`tier2-${resolvedTabKey}`, activeSnippet)}
+                  disabled={!activeSnippet}
+                  className="mb-1.5 inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 text-[10px] font-medium text-[#E6E6E5] hover:bg-[#343433] disabled:opacity-40"
                 >
-                  {copiedKey === `tier2-${activeTab}` ? (
+                  {copiedKey === `tier2-${resolvedTabKey}` ? (
                     <>
                       <Check className="h-2.5 w-2.5 text-[#4DAB9A]" /> Copied
                     </>

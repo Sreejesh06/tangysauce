@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -12,6 +12,8 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
+import { CloudBadge, StatusPill } from '../shared/ui'
+import { formatEnumLabel } from '../../utils/postureAdapter'
 
 const AZURE_STEP_1_CMD =
   'az ad sp create-for-rbac --name sp-aispm-readonly --role Reader --scopes /subscriptions/<SUBSCRIPTION_ID>'
@@ -46,22 +48,29 @@ aispm scan --cloud all --fail-on CRITICAL`
 
 const FALLBACK_ABOVE_READER_BOUNDARIES = [
   {
-    surface: 'Copilot Studio / Power Platform / Agent 365',
+    surface: 'Microsoft Copilot Studio, Power Platform & Agent 365 (Opt-In)',
     cloud: 'azure',
-    required_permission: 'Power Platform / M365 Admin API',
-    reader_boundary: 'Outside ARM Reader scope; not queried by Reader SP.',
+    opt_in_env_var: 'CONNECTOR_ENABLE_POWER_PLATFORM',
+    required_permission:
+      'Power Platform reader, per-environment Dataverse read-only app user, and Graph CopilotPackages.Read.All / AgentIdentity.Read.All',
+    reader_boundary:
+      'Above ARM Reader (DataActions: []); disabled by default and enabled via CONNECTOR_ENABLE_POWER_PLATFORM=1. Power Automate admin flows remain unsupported.',
   },
   {
-    surface: 'Microsoft Purview DSPM for AI (data-plane)',
+    surface: 'Microsoft Purview DSPM for AI & AI Interaction Audit (Opt-In)',
     cloud: 'azure',
-    required_permission: 'Purview Data Reader',
-    reader_boundary: 'ARM Microsoft.Purview/accounts posture is read; data-plane DSPM classification is not.',
+    opt_in_env_var: 'CONNECTOR_ENABLE_PURVIEW_AI',
+    required_permission:
+      'Graph AuditLogsQuery.Read.All, InformationProtectionPolicy.Read.All, SecurityAlert.Read.All; optional Purview Data Reader',
+    reader_boundary:
+      'ARM Reader discovers Microsoft.Purview/accounts posture only. AI interaction audit, sensitivity labels, and DLP alerts require CONNECTOR_ENABLE_PURVIEW_AI=1.',
   },
   {
-    surface: 'GKE Pod & Container Runtime Inspection',
+    surface: 'GKE Pod & In-Cluster Workload Inspection',
     cloud: 'gcp',
-    required_permission: 'In-cluster Kubernetes RBAC',
-    reader_boundary: 'Control-plane GKE clusters are inventoried via Cloud Asset Inventory; pods require k8s RBAC.',
+    required_permission: 'In-cluster Kubernetes RBAC (pods/deployments viewer)',
+    reader_boundary:
+      'Cloud Asset Inventory Viewer discovers GKE control-plane clusters only; pod specs require in-cluster k8s RBAC.',
   },
   {
     surface: 'Gemini for Google Workspace',
@@ -83,7 +92,7 @@ Resources:
       RoleName: AISPMReader
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
-        Version: '2012-10-17'
+        Version: '2010-10-17'
         Statement:
           - Effect: Allow
             Principal: { AWS: !Ref AispmPrincipalArn }
@@ -92,7 +101,7 @@ Resources:
       Policies:
         - PolicyName: AispmReadOnlyDiscovery
           PolicyDocument:
-            Version: '2012-10-17'
+            Version: '2010-10-17'
             Statement:
               - Effect: Allow
                 Resource: '*'
@@ -147,8 +156,8 @@ Resources:
                   - iam:SimulatePrincipalPolicy
                   - sts:GetCallerIdentity`
 
-const AWS_STEP_2_CMD = `aws cloudformation deploy --stack-name aispm-reader --template-file aispm-reader-role.yaml \
-  --capabilities CAPABILITY_NAMED_IAM \
+const AWS_STEP_2_CMD = `aws cloudformation deploy --stack-name aispm-reader --template-file aispm-reader-role.yaml \\
+  --capabilities CAPABILITY_NAMED_IAM \\
   --parameter-overrides AispmPrincipalArn=<CONNECTOR_PRINCIPAL_ARN> ExternalId=<RANDOM_16+_CHAR_SECRET>`
 
 const AWS_STEP_3_ENV = `# .env (STS AssumeRole: no access keys are stored)
@@ -159,6 +168,40 @@ AWS_EXTERNAL_ID=<RANDOM_16+_CHAR_SECRET>
 
 aispm verify-identity --cloud aws
 aispm scan --cloud aws --fail-on CRITICAL`
+
+const CREDENTIAL_LABELS = {
+  assume_role_external_id: 'AssumeRole External ID',
+  assume_role: 'STS AssumeRole',
+  client_secret: 'Client Secret SP',
+  managed_identity: 'Managed Identity',
+  wif_entra: 'Keyless Entra WIF',
+  default_chain: 'Default Credential Chain',
+  'default chain': 'Default Credential Chain',
+}
+
+function formatCredentialLabel(raw) {
+  if (!raw) return 'Read-Only Identity'
+  const key = String(raw).trim().toLowerCase()
+  return CREDENTIAL_LABELS[key] || formatEnumLabel(raw)
+}
+
+function formatCompactIdentifier(value, maxLen = 28) {
+  const s = String(value || '').trim()
+  if (!s) return '—'
+  if (s.length <= maxLen) return s
+  // For AWS ARNs, prefer showing account + role/resource tail cleanly
+  if (s.startsWith('arn:aws:')) {
+    const parts = s.split(':')
+    const acct = parts[4] || ''
+    const resource = parts.slice(5).join(':')
+    const tail = resource.split('/').slice(-2).join('/')
+    const compact = acct ? `${acct} · ${tail}` : tail
+    if (compact.length <= maxLen + 6) return compact
+  }
+  const head = Math.max(6, Math.floor((maxLen - 1) * 0.55))
+  const tail = Math.max(4, maxLen - 1 - head)
+  return `${s.slice(0, head)}…${s.slice(-tail)}`
+}
 
 function CopyButton({ id, text, copiedId, onCopy }) {
   const copied = copiedId === id
@@ -196,6 +239,7 @@ export default function ConnectAzureModal({
   const [copiedId, setCopiedId] = useState('')
   const [cloudTab, setCloudTab] = useState('azure')
   const [capabilities, setCapabilities] = useState(null)
+  const copyTimerRef = useRef(null)
 
   useEffect(() => {
     if (!open) return
@@ -208,17 +252,26 @@ export default function ConnectAzureModal({
 
   useEffect(() => {
     if (!open) return
-    let cancelled = false
-    fetch('/api/capabilities')
+    const controller = new AbortController()
+    fetch('/api/capabilities', { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (!cancelled && data) setCapabilities(data)
+        if (!controller.signal.aborted && data) setCapabilities(data)
       })
       .catch(() => {})
     return () => {
-      cancelled = true
+      controller.abort()
     }
-  }, [open])
+  }, [open, runtimeMode, posture?.scanned_at])
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
 
   if (!open) return null
 
@@ -228,15 +281,69 @@ export default function ConnectAzureModal({
       ? capabilities.out_of_scope_above_reader
       : FALLBACK_ABOVE_READER_BOUNDARIES
 
-  const handleCopy = (id, text) => {
-    navigator.clipboard?.writeText(text)
-    setCopiedId(id)
-    window.setTimeout(() => setCopiedId(''), 1800)
+  const handleCopy = async (id, text) => {
+    if (!text || !navigator.clipboard?.writeText) return
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedId(id)
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId('')
+        copyTimerRef.current = null
+      }, 1800)
+    } catch {
+      // Clipboard API unavailable; do not show false confirmation
+    }
   }
 
   const azId = posture?.identity || null
   const azReaderOk = Boolean(azId?.is_least_privilege_reader)
-  const dataplaneEnabled = Boolean(posture?.foundry_posture?.dataplane_opt_in_enabled)
+  const foundryEnabled = Boolean(posture?.foundry_posture?.dataplane_opt_in_enabled)
+  const purviewSummary = posture?.purview_ai || posture?.security_ops_posture?.purview_ai || {}
+  const purviewEnabled = Boolean(
+    purviewSummary?.status &&
+      !['disabled_by_default', 'disabled'].includes(String(purviewSummary.status).toLowerCase())
+  )
+  const ppSummary = posture?.security_ops_posture?.power_platform || {}
+  const ppEnabled = Boolean(
+    ppSummary?.status &&
+      !['disabled_by_default', 'disabled'].includes(String(ppSummary.status).toLowerCase())
+  )
+
+  const optionalDataplanes =
+    Array.isArray(capabilities?.optional_dataplanes) && capabilities.optional_dataplanes.length > 0
+      ? capabilities.optional_dataplanes
+      : [
+          {
+            name: 'Microsoft Foundry Agent Service Data Plane',
+            env_var: 'CONNECTOR_ENABLE_FOUNDRY_DATAPLANE',
+            enabled: foundryEnabled,
+            scope: 'https://ai.azure.com/.default',
+            rbac_tradeoff_note:
+              'Inventories Foundry accounts/projects under Reader by default; listing agents requires CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1.',
+          },
+          {
+            name: 'Microsoft Purview DSPM for AI & AI Interaction Audit',
+            env_var: 'CONNECTOR_ENABLE_PURVIEW_AI',
+            enabled: purviewEnabled,
+            scope: 'Microsoft Graph AuditLogsQuery.Read.All, InformationProtectionPolicy.Read.All, SecurityAlert.Read.All',
+            rbac_tradeoff_note:
+              'Opt-in read-only Graph audit log search, sensitivity label lookup, Purview DLP/Insider Risk alerts, and Data Map datasources.',
+          },
+          {
+            name: 'Microsoft Power Platform, Copilot Studio & Agent 365',
+            env_var: 'CONNECTOR_ENABLE_POWER_PLATFORM',
+            enabled: ppEnabled,
+            scopes: [
+              'https://api.powerplatform.com/.default',
+              '{dataverse_url}/.default',
+              'https://graph.microsoft.com/.default',
+            ],
+            rbac_tradeoff_note:
+              'Opt-in Power Platform reader, per-environment Dataverse read-only app user, and Graph Copilot/Agent identity read scopes.',
+          },
+        ]
+
   const secretExpiresAt = azId?.secret_expires_at || null
   const secretDays = typeof azId?.secret_days_remaining === 'number' ? azId.secret_days_remaining : null
 
@@ -259,7 +366,7 @@ export default function ConnectAzureModal({
       aria-label="Connect cloud"
     >
       <div
-        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-white/[0.10] bg-[#202020] p-5 shadow-2xl sm:p-6"
+        className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-white/[0.10] bg-[#202020] p-5 shadow-2xl sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -274,14 +381,14 @@ export default function ConnectAzureModal({
                   <Lock className="h-3 w-3" /> Read-Only Multi-Cloud Onboarding
                 </span>
                 <span className="font-mono text-[10.5px] text-[#9B9A97]">
-                  Azure Reader · GCP Keyless WIF · AWS AssumeRole
+                  Azure Reader · AWS AssumeRole · GCP Keyless WIF
                 </span>
               </div>
               <h2 className="mt-1.5 text-base font-semibold text-[#F0F0EF]">
                 Connect cloud
               </h2>
               <p className="mt-0.5 text-xs text-[#9B9A97]">
-                Audit Azure (Foundry, AML models/jobs, Cognitive, Purview/Bot/Logic/Databricks/Synapse/ACI, APIM AI policies, Defender/Sentinel, Cost, Policy, VNet/NSGs), GCP (Vertex, Discovery Engine, Cloud Run/Functions, Container Analysis CVEs, Billing, GKE control plane, Audit Logs), and AWS (Bedrock, SageMaker, Lambda, CloudTrail, VPC Flow Logs) with zero write permissions.
+                Audit Azure (Foundry, AML, Cognitive, Purview AI, Power Platform, DNS, Defender), AWS (Bedrock, SageMaker, Lambda, ECS/EKS/EC2, CloudTrail, VPC Flow), and GCP (Vertex, Discovery Engine, Cloud Run, SCC, Audit Logs) with zero write permissions.
               </p>
             </div>
           </div>
@@ -296,8 +403,8 @@ export default function ConnectAzureModal({
           </button>
         </div>
 
-        {/* Live Multi-Cloud Auth Status */}
-        <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#161616] p-3.5 space-y-3">
+        {/* Live Multi-Cloud Auth Status — Clean 3-column grid */}
+        <div className="mt-4 space-y-3 rounded-xl border border-white/[0.08] bg-[#161616] p-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs">
               <span
@@ -341,70 +448,69 @@ export default function ConnectAzureModal({
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             {/* Azure Auth Card */}
-            <div className="rounded-lg border border-white/[0.08] bg-[#202020] p-2.5 text-[11px]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-[#F0F0EF]">Azure Identity</span>
+            <div
+              onClick={() => setCloudTab('azure')}
+              className={`cursor-pointer rounded-lg border p-2.5 text-[11px] transition ${
+                cloudTab === 'azure'
+                  ? 'border-[#529CCA]/45 bg-[#22272D]'
+                  : 'border-white/[0.08] bg-[#202020] hover:border-white/[0.16]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <CloudBadge cloud="azure" />
+                  <span className="font-semibold text-[#F0F0EF]">Identity</span>
+                </div>
                 <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9.5px] font-semibold ${
                     azReaderOk
                       ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
                       : 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
                   }`}
                 >
-                  <CheckCircle2 className="h-3 w-3" />
-                  {azReaderOk ? 'Reader Verified' : 'Pending'}
+                  <CheckCircle2 className="h-2.5 w-2.5" />
+                  {azReaderOk ? 'Verified' : 'Pending'}
                 </span>
               </div>
-              <div className="mt-1 font-mono text-[10px] text-[#9B9A97]">
-                Sub: {posture?.subscription_id?.slice(0, 13) || '—'}… · {azId?.credential_type || 'client_secret'}
+              <div
+                title={posture?.subscription_id || 'Subscription not set'}
+                className="mt-1.5 truncate font-mono text-[10px] text-[#E6E6E5]"
+              >
+                Sub {formatCompactIdentifier(posture?.subscription_id, 18)}
+              </div>
+              <div className="mt-0.5 truncate text-[10px] text-[#9B9A97]">
+                {formatCredentialLabel(azId?.credential_type || 'client_secret')}
               </div>
               <div className="mt-1 font-mono text-[10px]">
                 {secretExpiresAt ? (
                   <span className={secretDays !== null && secretDays <= 30 ? 'text-[#FFA344]' : 'text-[#4DAB9A]'}>
-                    Secret expires: {secretExpiresAt.slice(0, 10)}
-                    {secretDays !== null ? ` (${secretDays}d left)` : ''}
+                    Expires {secretExpiresAt.slice(0, 10)}
+                    {secretDays !== null ? ` (${secretDays}d)` : ''}
                   </span>
                 ) : (
-                  <span className="text-[#9B9A97]">Secret expiry: not set</span>
+                  <span className="text-[#9B9A97]">Secret expiry not set</span>
                 )}
               </div>
             </div>
 
-            {/* GCP Auth Card */}
-            <div className="rounded-lg border border-white/[0.08] bg-[#202020] p-2.5 text-[11px]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-[#F0F0EF]">GCP WIF Identity</span>
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                    gcpEnabled && gcpReaderOk
-                      ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
-                      : gcpEnabled
-                        ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
-                        : 'border-white/[0.12] bg-[#252525] text-[#9B9A97]'
-                  }`}
-                >
-                  <CheckCircle2 className="h-3 w-3" />
-                  {gcpEnabled ? (gcpReaderOk ? 'WIF Verified' : 'Check Pending') : 'Not Configured'}
-                </span>
-              </div>
-              <div className="mt-1 truncate font-mono text-[10px] text-[#9B9A97]">
-                {gcpAuth?.reader_sa || 'Set GCP_PROJECT_IDS + GCP_READER_SA'}
-              </div>
-              <div className="mt-1 font-mono text-[10px] text-[#4DAB9A]">
-                {gcpEnabled
-                  ? `${gcpAuth?.auth_mode || 'wif_entra'} · ${gcpZeroKeys ? '0 SA keys (keyless)' : `${gcpAuth?.user_managed_sa_keys_count} SA keys!`}`
-                  : 'Zero SA JSON keys required'}
-              </div>
-            </div>
-
             {/* AWS Auth Card */}
-            <div className="rounded-lg border border-white/[0.08] bg-[#202020] p-2.5 text-[11px]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-[#F0F0EF]">AWS STS Identity</span>
+            <div
+              onClick={() => setCloudTab('aws')}
+              className={`cursor-pointer rounded-lg border p-2.5 text-[11px] transition ${
+                cloudTab === 'aws'
+                  ? 'border-[#FFA344]/45 bg-[#2A221C]'
+                  : 'border-white/[0.08] bg-[#202020] hover:border-white/[0.16]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <CloudBadge cloud="aws" />
+                  <span className="font-semibold text-[#F0F0EF]">STS</span>
+                </div>
                 <span
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9.5px] font-semibold ${
                     awsEnabled && awsReaderOk
                       ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
                       : awsEnabled
@@ -412,17 +518,76 @@ export default function ConnectAzureModal({
                         : 'border-white/[0.12] bg-[#252525] text-[#9B9A97]'
                   }`}
                 >
-                  <CheckCircle2 className="h-3 w-3" />
-                  {awsEnabled ? (awsReaderOk ? 'Read-Only Verified' : 'Check Pending') : 'Not Configured'}
+                  <CheckCircle2 className="h-2.5 w-2.5" />
+                  {awsEnabled ? (awsReaderOk ? 'Read-Only' : 'Pending') : 'Unconfigured'}
                 </span>
               </div>
-              <div className="mt-1 truncate font-mono text-[10px] text-[#9B9A97]">
-                {awsAuth?.caller_arn || 'Set AWS_REGIONS (+ AWS_ROLE_ARN and AWS_EXTERNAL_ID)'}
+              <div
+                title={awsAuth?.caller_arn || 'Set AWS_REGIONS, AWS_ROLE_ARN, AWS_EXTERNAL_ID'}
+                className="mt-1.5 truncate font-mono text-[10px] text-[#E6E6E5]"
+              >
+                {awsAuth?.caller_arn
+                  ? formatCompactIdentifier(awsAuth.caller_arn, 24)
+                  : 'Set AWS_ROLE_ARN'}
+              </div>
+              <div className="mt-0.5 truncate text-[10px] text-[#9B9A97]">
+                {awsEnabled
+                  ? formatCredentialLabel(awsAuth?.credential_type || awsAuth?.auth_mode || 'assume_role_external_id')
+                  : 'AssumeRole External ID'}
               </div>
               <div className={`mt-1 font-mono text-[10px] ${awsStaticKeys ? 'text-[#FFA344]' : 'text-[#4DAB9A]'}`}>
                 {awsEnabled
-                  ? `${awsAuth?.credential_type || 'default chain'} · ${awsStaticKeys ? 'static keys detected, prefer SSO/AssumeRole' : 'no static keys'}`
-                  : 'STS AssumeRole + ExternalId, no stored keys'}
+                  ? awsStaticKeys
+                    ? 'Static keys detected'
+                    : 'No static access keys'
+                  : 'No stored access keys'}
+              </div>
+            </div>
+
+            {/* GCP Auth Card */}
+            <div
+              onClick={() => setCloudTab('gcp')}
+              className={`cursor-pointer rounded-lg border p-2.5 text-[11px] transition ${
+                cloudTab === 'gcp'
+                  ? 'border-[#4DAB9A]/45 bg-[#1D2824]'
+                  : 'border-white/[0.08] bg-[#202020] hover:border-white/[0.16]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <CloudBadge cloud="gcp" />
+                  <span className="font-semibold text-[#F0F0EF]">WIF</span>
+                </div>
+                <span
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                    gcpEnabled && gcpReaderOk
+                      ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
+                      : gcpEnabled
+                        ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
+                        : 'border-white/[0.12] bg-[#252525] text-[#9B9A97]'
+                  }`}
+                >
+                  <CheckCircle2 className="h-2.5 w-2.5" />
+                  {gcpEnabled ? (gcpReaderOk ? 'Verified' : 'Pending') : 'Unconfigured'}
+                </span>
+              </div>
+              <div
+                title={gcpAuth?.reader_sa || 'Set GCP_PROJECT_IDS + GCP_READER_SA'}
+                className="mt-1.5 truncate font-mono text-[10px] text-[#E6E6E5]"
+              >
+                {gcpAuth?.reader_sa
+                  ? formatCompactIdentifier(gcpAuth.reader_sa, 24)
+                  : 'Set GCP_READER_SA'}
+              </div>
+              <div className="mt-0.5 truncate text-[10px] text-[#9B9A97]">
+                {formatCredentialLabel(gcpAuth?.auth_mode || 'wif_entra')}
+              </div>
+              <div className="mt-1 font-mono text-[10px] text-[#4DAB9A]">
+                {gcpEnabled
+                  ? gcpZeroKeys
+                    ? '0 SA keys (keyless)'
+                    : `${gcpAuth?.user_managed_sa_keys_count} SA keys!`
+                  : 'Zero SA JSON keys'}
               </div>
             </div>
           </div>
@@ -448,21 +613,21 @@ export default function ConnectAzureModal({
           </button>
           <button
             type="button"
-            onClick={() => setCloudTab('gcp')}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-              cloudTab === 'gcp' ? 'bg-[#343433] text-[#F0F0EF]' : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-            }`}
-          >
-            GCP (Keyless Entra WIF)
-          </button>
-          <button
-            type="button"
             onClick={() => setCloudTab('aws')}
             className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
               cloudTab === 'aws' ? 'bg-[#343433] text-[#F0F0EF]' : 'text-[#9B9A97] hover:text-[#E6E6E5]'
             }`}
           >
             AWS (AssumeRole)
+          </button>
+          <button
+            type="button"
+            onClick={() => setCloudTab('gcp')}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              cloudTab === 'gcp' ? 'bg-[#343433] text-[#F0F0EF]' : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+            }`}
+          >
+            GCP (Keyless Entra WIF)
           </button>
         </div>
 
@@ -512,20 +677,111 @@ export default function ConnectAzureModal({
               </pre>
             </div>
 
-            <div className="rounded-xl border border-[#529CCA]/25 bg-[#1B252E] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
-              <span className="font-semibold text-[#529CCA]">Optional Foundry Agent Data-Plane:</span>{' '}
-              Default <code className="text-[#F0F0EF]">Reader</code> mode inventories Foundry accounts and projects with{' '}
-              <code className="text-[#F0F0EF]">DataActions: []</code>. Listing Foundry agents requires explicit opt-in via{' '}
-              <code className="text-[#F0F0EF]">CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1</code> (currently{' '}
-              <span className="font-mono font-semibold text-[#F0F0EF]">
-                {dataplaneEnabled ? 'enabled' : 'disabled by default'}
-              </span>
-              ).
+            {/* Opt-In Data-Plane Connectors (Foundry + Purview + Power Platform) */}
+            <div className="rounded-xl border border-[#529CCA]/25 bg-[#1B252E] p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#529CCA]">
+                  Optional Azure Data-Plane Connectors (Disabled by Default)
+                </span>
+                <span className="font-mono text-[10px] text-[#9B9A97]">
+                  Preserves DataActions: [] until opted in
+                </span>
+              </div>
+              <div className="space-y-2">
+                {optionalDataplanes.map((dp, idx) => {
+                  const scopeText = Array.isArray(dp.scopes)
+                    ? dp.scopes.join(', ')
+                    : dp.scope || ''
+                  return (
+                    <div
+                      key={dp.env_var || dp.name || idx}
+                      className="rounded-lg border border-white/[0.08] bg-[#151D24] p-2.5 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-[#F0F0EF]">{dp.name}</span>
+                        <div className="flex items-center gap-1.5">
+                          {dp.env_var && (
+                            <code className="rounded border border-white/[0.08] bg-[#202020] px-1.5 py-0.5 font-mono text-[9.5px] text-[#E6E6E5]">
+                              {dp.env_var}=1
+                            </code>
+                          )}
+                          <StatusPill
+                            state={dp.enabled ? 'on' : 'not_applicable'}
+                            label={dp.enabled ? 'enabled' : 'opt-in off'}
+                          />
+                        </div>
+                      </div>
+                      {scopeText && (
+                        <div className="mt-1 break-all font-mono text-[10px] text-[#529CCA]">
+                          Scope: {scopeText}
+                        </div>
+                      )}
+                      {dp.rbac_tradeoff_note && (
+                        <p className="mt-1 text-[10.5px] leading-snug text-[#9B9A97]">
+                          {dp.rbac_tradeoff_note}
+                        </p>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
             </div>
           </div>
         )}
 
-        {/* Tab 2: GCP Keyless WIF Setup */}
+        {/* Tab 2: AWS STS AssumeRole Setup */}
+        {cloudTab === 'aws' && (
+          <div className="mt-3 space-y-3">
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
+                  <KeyRound className="h-3.5 w-3.5 text-[#FFA344]" />
+                  <span>1. Create the read-only role (CloudFormation)</span>
+                </div>
+                <CopyButton id="aws1" text={AWS_STEP_1_CFN} copiedId={copiedId} onCopy={handleCopy} />
+              </div>
+              <pre className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
+                {AWS_STEP_1_CFN}
+              </pre>
+            </div>
+
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#529CCA]" />
+                  <span>2. Deploy it in the target account with a secret External ID</span>
+                </div>
+                <CopyButton id="aws2" text={AWS_STEP_2_CMD} copiedId={copiedId} onCopy={handleCopy} />
+              </div>
+              <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
+                {AWS_STEP_2_CMD}
+              </pre>
+            </div>
+
+            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
+                  <Terminal className="h-3.5 w-3.5 text-[#FFA344]" />
+                  <span>3. Point the connector at the role and verify</span>
+                </div>
+                <CopyButton id="aws3" text={AWS_STEP_3_ENV} copiedId={copiedId} onCopy={handleCopy} />
+              </div>
+              <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
+                {AWS_STEP_3_ENV}
+              </pre>
+            </div>
+
+            <div className="rounded-xl border border-[#4DAB9A]/25 bg-[#1B2825] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
+              <span className="font-semibold text-[#4DAB9A]">Read-only guarantee:</span>{' '}
+              The connector assumes this role via STS with a required External ID, never creates or stores access keys, reads S3 metadata only
+              (never objects), records environment variable <em>names</em> but never values, and proves zero write permissions with{' '}
+              <code className="text-[#F0F0EF]">iam:SimulatePrincipalPolicy</code>. If a permission is missing, that surface is reported as
+              partial coverage, never as clean.
+            </div>
+          </div>
+        )}
+
+        {/* Tab 3: GCP Keyless WIF Setup */}
         {cloudTab === 'gcp' && (
           <div className="mt-3 space-y-3">
             <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
@@ -574,64 +830,12 @@ export default function ConnectAzureModal({
           </div>
         )}
 
-        {/* Tab 3: AWS STS AssumeRole Setup */}
-        {cloudTab === 'aws' && (
-          <div className="mt-3 space-y-3">
-            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
-                  <KeyRound className="h-3.5 w-3.5 text-[#FFA344]" />
-                  <span>1. Create the read-only role (CloudFormation)</span>
-                </div>
-                <CopyButton id="aws1" text={AWS_STEP_1_CFN} copiedId={copiedId} onCopy={handleCopy} />
-              </div>
-              <pre className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
-                {AWS_STEP_1_CFN}
-              </pre>
-            </div>
-
-            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
-                  <ShieldCheck className="h-3.5 w-3.5 text-[#529CCA]" />
-                  <span>2. Deploy it in the target account with a secret ExternalId</span>
-                </div>
-                <CopyButton id="aws2" text={AWS_STEP_2_CMD} copiedId={copiedId} onCopy={handleCopy} />
-              </div>
-              <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
-                {AWS_STEP_2_CMD}
-              </pre>
-            </div>
-
-            <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#F0F0EF]">
-                  <Terminal className="h-3.5 w-3.5 text-[#FFA344]" />
-                  <span>3. Point the connector at the role and verify</span>
-                </div>
-                <CopyButton id="aws3" text={AWS_STEP_3_ENV} copiedId={copiedId} onCopy={handleCopy} />
-              </div>
-              <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-white/[0.06] bg-[#141414] p-2.5 font-mono text-[11px] leading-relaxed text-[#E6E6E5]">
-                {AWS_STEP_3_ENV}
-              </pre>
-            </div>
-
-            <div className="rounded-xl border border-[#4DAB9A]/25 bg-[#1B2825] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
-              <span className="font-semibold text-[#4DAB9A]">Read-only guarantee:</span>{' '}
-              The connector assumes this role via STS with a required ExternalId, never creates or stores access keys, reads S3 metadata only
-              (never objects), records environment variable <em>names</em> but never values, and proves zero write permissions with{' '}
-              <code className="text-[#F0F0EF]">iam:SimulatePrincipalPolicy</code>. If a permission is missing, that surface is reported as
-              partial coverage, never as clean.
-            </div>
-          </div>
-        )}
-
         {/* Explicit Above-Reader Boundaries */}
         <div className="mt-4 rounded-xl border border-[#FFA344]/25 bg-[#241E19] p-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[#FFA344]">
               <Lock className="h-3.5 w-3.5" />
-              <span>Explicit Above-Reader Boundaries (Not Queried Without Elevated Roles)</span>
+              <span>Explicit Above-Reader Boundaries (Opt-In or Out-of-Scope)</span>
             </div>
             <span className="font-mono text-[10px] text-[#9B9A97]">
               {capabilities?.out_of_scope_above_reader ? 'Live /api/capabilities' : 'Reader boundary spec'}
@@ -645,9 +849,7 @@ export default function ConnectAzureModal({
               >
                 <div className="flex items-center justify-between gap-1.5">
                   <span className="font-semibold text-[#F0F0EF]">{item.surface}</span>
-                  <span className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-[#9B9A97]">
-                    {item.cloud || 'multi'}
-                  </span>
+                  <CloudBadge cloud={item.cloud || 'azure'} />
                 </div>
                 <div className="mt-1 font-mono text-[10px] text-[#FFA344]">
                   Requires: {item.required_permission}

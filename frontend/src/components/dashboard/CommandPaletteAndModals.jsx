@@ -1,7 +1,27 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, CheckCircle2, Compass, Lock, Search, X } from 'lucide-react'
 import { LottieSignal } from '../shared/CardArtworks'
-import { formatKindLabel } from '../../utils/postureAdapter'
+import { CloudBadge } from '../shared/ui'
+import {
+  formatEnumLabel,
+  formatKindLabel,
+  getWorkloadCloud,
+} from '../../utils/postureAdapter'
+
+const CREDENTIAL_TYPE_LABELS = {
+  assume_role_external_id: 'AssumeRole External ID',
+  assume_role: 'STS AssumeRole',
+  client_secret: 'Service Principal (Client Secret)',
+  managed_identity: 'Azure Managed Identity',
+  wif_entra: 'Keyless Entra WIF',
+  default_chain: 'Default Credential Chain',
+}
+
+function formatCredentialType(raw) {
+  if (!raw) return 'Read-Only Credential'
+  const key = String(raw).trim().toLowerCase()
+  return CREDENTIAL_TYPE_LABELS[key] || formatEnumLabel(raw)
+}
 
 export function CommandPalette({
   open,
@@ -35,57 +55,89 @@ export function CommandPalette({
       {
         id: 'view-overview',
         group: 'Views',
-        title: '1. Risky vs Safe Table',
-        subtitle: 'Categorized risky vs non-risky AI workloads across discovery scopes',
+        title: '1. Risky vs Safe',
+        subtitle: 'Cross-cloud comparison and categorized risky vs safe AI workloads',
+        keywords: 'overview triage risky safe azure aws gcp',
         run: () => onNavigateTab('overview'),
       },
       {
         id: 'view-benchmarks',
         group: 'Views',
-        title: '2. MITRE & OWASP Matrix',
-        subtitle: 'Cross-tab controls × risky vs safe workloads with CLI remediation',
+        title: '2. MITRE & OWASP',
+        subtitle: 'Cross-tab controls × risky vs safe workloads with multi-cloud remediation',
+        keywords: 'benchmarks matrix owasp mitre atlas asi llm',
         run: () => onNavigateTab('benchmarks'),
       },
       {
         id: 'view-xray',
         group: 'Views',
         title: '3. Agent & Log X-Ray',
-        subtitle: 'OpenTelemetry spans, app/console logs & VNet port-443 TLS SNI flows',
+        subtitle: 'OpenTelemetry spans, app/console logs, network flows & classification evidence',
+        keywords: 'xray traces logs telemetry otel spans agent',
         run: () => onNavigateTab('xray'),
       },
       {
         id: 'view-topology',
         group: 'Views',
-        title: '4. Discovery Topology',
-        subtitle: 'Draggable 4-column Azure AI blast-radius flowchart',
+        title: '4. Causal Graph',
+        subtitle: 'Multi-cloud causal dependency graph and blast-radius topology flowchart',
+        keywords: 'topology causal graph blast radius flowchart',
         run: () => onNavigateTab('topology'),
+      },
+      {
+        id: 'view-observability',
+        group: 'Views',
+        title: '5. Observability',
+        subtitle: 'Signal coverage matrix across telemetry, audit, DNS, flow logs & Purview AI Audit',
+        keywords: 'observability coverage signals logging purview audit dns',
+        run: () => onNavigateTab('observability'),
       },
       {
         id: 'view-registry',
         group: 'Views',
-        title: '5. Registry & Passports',
-        subtitle: '11-section AI Passports, Common Asset Records, Policy-as-Code & CycloneDX AI-BOM',
+        title: '6. Registry & Passports',
+        subtitle: 'AI Passports v2, Common Asset Records, Policy-as-Code & CycloneDX AI-BOM',
+        keywords: 'registry passports aibom cyclonedx policy assets',
         run: () => onNavigateTab('registry'),
+      },
+      {
+        id: 'view-workflow',
+        group: 'Views',
+        title: '7. Workflow',
+        subtitle: 'Lifecycle Kanban board, remediation control plans, scan pipeline & rescan schedule',
+        keywords: 'workflow lifecycle kanban remediation quarantine pipeline schedule',
+        run: () => onNavigateTab('workflow'),
       },
       {
         id: 'view-surface',
         group: 'Views',
-        title: '6. Azure Posture & Surface',
-        subtitle: 'Foundry projects, Azure ML, Cognitive kinds, Policy compliance, Tag Shadow AI & Activity feed',
+        title: '8. Azure Posture',
+        subtitle: 'Foundry, Azure ML, Cognitive Services, Purview AI, Power Platform, DNS & Defender',
+        keywords: 'azure surface foundry aml purview copilot power platform dns',
         run: () => onNavigateTab('surface'),
       },
       {
         id: 'view-gcp',
         group: 'Views',
-        title: '7. GCP Posture & Surface',
-        subtitle: 'Vertex AI, Discovery Engine, Cloud Run & Functions, API Keys, Label Shadow AI & Audit feed',
+        title: '9. GCP Posture',
+        subtitle: 'Vertex AI, Discovery Engine, Cloud Run & Functions, API Keys, SCC & Audit Logs',
+        keywords: 'gcp google vertex discovery cloud run audit scc',
         run: () => onNavigateTab('gcp'),
+      },
+      {
+        id: 'view-aws',
+        group: 'Views',
+        title: '10. AWS Posture',
+        subtitle: 'Bedrock, SageMaker, Lambda, ECS/EKS/EC2, VPC Flow Logs, Route 53 & CloudTrail',
+        keywords: 'aws amazon bedrock sagemaker lambda ecs eks ec2 cloudtrail vpc',
+        run: () => onNavigateTab('aws'),
       },
       {
         id: 'view-cover',
         group: 'Views',
         title: 'Overview cover',
-        subtitle: 'Open the executive summary & animated discovery stage',
+        subtitle: 'Open the executive summary & animated multi-cloud discovery stage',
+        keywords: 'landing home cover',
         run: () => onOpenOverviewCover(),
       },
     ]
@@ -98,7 +150,8 @@ export function CommandPalette({
               group: 'Actions',
               title: 'Start interactive guided tour',
               subtitle:
-                'Self-guided 8-stop walkthrough of RBAC scope, OTel spans, stealth VNet flows & OWASP/MITRE fixes',
+                'Self-guided walkthrough of Reader scope, cross-cloud views, OTel spans & OWASP/MITRE fixes',
+              keywords: 'tour walkthrough guide',
               run: () => onStartTour(),
             },
           ]
@@ -106,10 +159,11 @@ export function CommandPalette({
       ...(onOpenConnectAzure
         ? [
             {
-              id: 'act-connect-azure',
+              id: 'act-connect-cloud',
               group: 'Actions',
-              title: 'Connect cloud (Azure & GCP)',
-              subtitle: 'Azure Reader SP + GCP keyless Entra WIF setup and live identity status',
+              title: 'Connect cloud (Azure, AWS & GCP)',
+              subtitle: 'Azure Reader SP, AWS STS AssumeRole & GCP keyless WIF onboarding',
+              keywords: 'connect cloud onboard azure aws gcp credentials',
               run: () => onOpenConnectAzure(),
             },
           ]
@@ -117,63 +171,78 @@ export function CommandPalette({
       {
         id: 'act-simulate',
         group: 'Actions',
-        title: 'Simulate live apps',
-        subtitle: 'Run benign & adversarial live test cases against deployed Azure AI workloads',
+        title: 'Run test cases',
+        subtitle: 'Replay captured scenarios or send live prompts against AI workloads',
+        keywords: 'simulate test cases traffic drawer scenarios',
         run: () => onOpenSimulate(),
       },
       {
         id: 'act-rbac',
         group: 'Actions',
-        title: 'Inspect Reader RBAC proof',
-        subtitle: 'Verify ClientSecretCredential Actions: ["*/read"], DataActions: []',
+        title: 'Inspect Multi-Cloud Reader Proof',
+        subtitle: 'Verify read-only Azure SP, AWS STS AssumeRole & GCP WIF zero-write boundaries',
+        keywords: 'rbac proof identity reader permissions sts wif',
         run: () => onOpenRbacProof(),
       },
       {
         id: 'act-scan',
         group: 'Actions',
-        title: 'Crawl Azure live',
-        subtitle: 'Run live ARM Resource Graph, Log Analytics OTel & VNet Flow crawl',
+        title: 'Rescan cloud posture',
+        subtitle: 'Trigger multi-cloud inventory, telemetry, audit & network flow crawl',
+        keywords: 'scan rescan crawl replay refresh',
         run: () => onScan(),
       },
     ]
 
-    const workloads = (posture?.workloads || []).map((w) => ({
-      id: `wl-${w.id}`,
-      group: 'Workloads',
-      title: w.name,
-      subtitle: `${w.risk_level} (${w.risk_score}) · ${formatKindLabel(w)} · ${(w.models || []).join(', ') || 'No model'}`,
-      keywords: `${w.id} ${w.name} ${w.workload_kind} ${(w.network_egress_hosts || []).join(' ')} ${(w.tools_observed || []).join(' ')}`,
-      run: () => onSelectWorkload(w.id),
-    }))
+    const workloads = (posture?.workloads || []).map((w) => {
+      const cloud = getWorkloadCloud(w)
+      const signals = Array.isArray(w?.classification_evidence?.signals)
+        ? w.classification_evidence.signals
+            .map((s) => (typeof s === 'string' ? s : `${s?.signal || ''} ${s?.source || ''}`))
+            .join(' ')
+        : ''
+      return {
+        id: `wl-${w.id}`,
+        group: 'Workloads',
+        cloud,
+        title: w.name,
+        subtitle: `${w.risk_level || 'UNKNOWN'} (${w.risk_score ?? 0}) · ${formatKindLabel(w)} · ${(w.models || []).join(', ') || 'No model'}`,
+        keywords: `${cloud} ${w.id} ${w.name} ${w.resource_type || ''} ${w.workload_kind || ''} ${(w.models || []).join(' ')} ${(w.network_egress_hosts || []).join(' ')} ${(w.tools_observed || []).join(' ')} ${signals}`,
+        run: () => onSelectWorkload(w.id),
+      }
+    })
 
-    const controls = (posture?.framework_matrix || []).map((ctrl) => ({
-      id: `ctrl-${ctrl.framework}-${ctrl.control_id}`,
-      group: 'Controls',
-      title: `${ctrl.control_id} · ${ctrl.name}`,
-      subtitle:
-        ctrl.status === 'FAIL'
-          ? `${ctrl.failing_workloads.length} failing (${ctrl.failing_workloads.join(', ')})`
-          : 'Passing across active workloads',
-      keywords: `${ctrl.framework} ${ctrl.control_id} ${ctrl.name} ${(ctrl.failing_workloads || []).join(' ')}`,
-      run: () => {
-        if (onOpenBenchmarks) {
-          onOpenBenchmarks(ctrl.failing_workloads?.[0] || null, ctrl.framework)
-        } else if (ctrl.failing_workloads?.length) {
-          onSelectWorkload(ctrl.failing_workloads[0])
-        } else {
-          onNavigateTab('benchmarks')
-        }
-      },
-    }))
+    const controls = (posture?.framework_matrix || []).map((ctrl) => {
+      const failingList = Array.isArray(ctrl?.failing_workloads) ? ctrl.failing_workloads : []
+      return {
+        id: `ctrl-${ctrl.framework}-${ctrl.control_id}`,
+        group: 'Controls',
+        title: `${ctrl.control_id} · ${ctrl.name}`,
+        subtitle:
+          ctrl.status === 'FAIL' && failingList.length > 0
+            ? `${failingList.length} failing (${failingList.join(', ')})`
+            : 'Passing across active workloads',
+        keywords: `${ctrl.framework || ''} ${ctrl.control_id || ''} ${ctrl.name || ''} ${failingList.join(' ')}`,
+        run: () => {
+          if (onOpenBenchmarks) {
+            onOpenBenchmarks(failingList[0] || null, ctrl.framework)
+          } else if (failingList.length > 0) {
+            onSelectWorkload(failingList[0])
+          } else {
+            onNavigateTab('benchmarks')
+          }
+        },
+      }
+    })
 
     const all = [...views, ...workloads, ...controls, ...actions]
-    if (!q) return all.slice(0, 14)
+    if (!q) return all.slice(0, 18)
 
     for (const item of all) {
-      const hay = `${item.group} ${item.title} ${item.subtitle} ${item.keywords || ''}`.toLowerCase()
+      const hay = `${item.group} ${item.cloud || ''} ${item.title} ${item.subtitle} ${item.keywords || ''}`.toLowerCase()
       if (hay.includes(q)) list.push(item)
     }
-    return list.slice(0, 16)
+    return list.slice(0, 20)
   }, [
     query,
     posture,
@@ -234,7 +303,7 @@ export function CommandPalette({
               setQuery(e.target.value)
               setActiveIndex(0)
             }}
-            placeholder="Search views, Azure workloads, OWASP / MITRE controls, or actions..."
+            placeholder="Search workloads, clouds, or views..."
             className="w-full bg-transparent text-sm text-[#E6E6E5] placeholder-[#6E6D6A] focus:outline-none"
           />
           <button
@@ -249,7 +318,7 @@ export function CommandPalette({
         <div className="max-h-96 overflow-y-auto p-2">
           {items.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-[#6E6D6A]">
-              No matching views, workloads, or compliance controls.
+              No matching views, workloads, clouds, or compliance controls.
             </div>
           ) : (
             items.map((item, idx) => {
@@ -271,9 +340,10 @@ export function CommandPalette({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="rounded-md border border-white/[0.08] bg-[#161616] px-1.5 py-0.5 text-[10px] font-medium text-[#9B9A97]">
+                      <span className="shrink-0 rounded-md border border-white/[0.08] bg-[#161616] px-1.5 py-0.5 text-[10px] font-medium text-[#9B9A97]">
                         {item.group}
                       </span>
+                      {item.cloud && <CloudBadge cloud={item.cloud} />}
                       <span className="truncate text-xs font-semibold text-[#F0F0EF]">
                         {item.title}
                       </span>
@@ -307,8 +377,11 @@ export function RbacProofModal({
   open,
   onClose,
   identity,
+  awsIdentity = null,
   gcpIdentity = null,
   foundryPosture = null,
+  purviewAi = null,
+  powerPlatform = null,
   onOpenConnectAzure,
 }) {
   useEffect(() => {
@@ -323,9 +396,19 @@ export function RbacProofModal({
   if (!open) return null
 
   const idInfo = identity || {}
-  const actions = idInfo.actions || ['*/read']
-  const dataActions = idInfo.data_actions || []
-  const assignedRoles = idInfo.assigned_roles || []
+  const actions = Array.isArray(idInfo.actions) && idInfo.actions.length > 0 ? idInfo.actions : ['*/read']
+  const dataActions = Array.isArray(idInfo.data_actions) ? idInfo.data_actions : []
+  const assignedRoles = Array.isArray(idInfo.assigned_roles) ? idInfo.assigned_roles : []
+  const azureCredLabel = formatCredentialType(idInfo.credential_type || 'client_secret')
+
+  const purviewStatus = String(purviewAi?.status || '').toLowerCase()
+  const purviewEnabled = Boolean(
+    purviewStatus && purviewStatus !== 'disabled_by_default' && purviewStatus !== 'disabled'
+  )
+  const ppStatus = String(powerPlatform?.status || '').toLowerCase()
+  const ppEnabled = Boolean(
+    ppStatus && ppStatus !== 'disabled_by_default' && ppStatus !== 'disabled'
+  )
 
   return (
     <div
@@ -333,15 +416,15 @@ export function RbacProofModal({
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Reader Service Principal verification"
+      aria-label="Multi-cloud least-privilege reader verification"
     >
       <div
-        className="w-full max-w-xl rounded-2xl border border-white/[0.10] bg-[#202020] p-5 shadow-2xl"
+        className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-white/[0.10] bg-[#202020] p-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[#4DAB9A]/25 bg-[#1F352E]">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-[#4DAB9A]/25 bg-[#1F352E]">
               <LottieSignal src="/lottie/shield-verified.json" loop={false} size={34} />
             </div>
             <div>
@@ -349,8 +432,11 @@ export function RbacProofModal({
                 <Lock className="h-3 w-3" /> Least-privilege verified
               </span>
               <h2 className="mt-1 text-base font-semibold text-[#F0F0EF]">
-                Azure Reader Service Principal proof
+                Multi-Cloud Read-Only Identity Proof
               </h2>
+              <p className="text-[11px] text-[#9B9A97]">
+                Azure Reader SP · AWS STS ReadOnly · GCP Keyless WIF
+              </p>
             </div>
           </div>
 
@@ -365,10 +451,14 @@ export function RbacProofModal({
         </div>
 
         <div className="mt-4 space-y-3">
-          <div className="rounded-xl border border-white/[0.08] bg-[#252525] p-3.5">
-            <div className="text-[11px] font-medium text-[#9B9A97]">Credential type</div>
-            <div className="mt-0.5 font-mono text-xs font-semibold text-[#E6E6E5]">
-              ClientSecretCredential (no admin CLI fallback)
+          {/* Azure Service Principal Section */}
+          <div className="rounded-xl border border-[#529CCA]/22 bg-[#252525] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CloudBadge cloud="azure" />
+                <span className="text-xs font-semibold text-[#F0F0EF]">Azure Reader Service Principal</span>
+              </div>
+              <span className="font-mono text-[10.5px] text-[#9B9A97]">{azureCredLabel}</span>
             </div>
             <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="rounded-lg border border-white/[0.06] bg-[#161616] px-2.5 py-2">
@@ -451,31 +541,82 @@ export function RbacProofModal({
             </div>
           )}
 
+          {/* AWS STS ReadOnly Identity */}
+          {awsIdentity && (
+            <div className="rounded-xl border border-[#FFA344]/25 bg-[#261D17] p-3.5 text-[11px] leading-relaxed text-[#E6E6E5]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-[#FFA344]">
+                  <CloudBadge cloud="aws" />
+                  <span>AWS STS ReadOnly ({formatCredentialType(awsIdentity.credential_type || awsIdentity.auth_mode)})</span>
+                </div>
+                <span className="font-mono text-[10px] text-[#4DAB9A]">
+                  {awsIdentity.zero_write_permissions_verified ? 'Zero writes verified' : 'Check pending'} ·{' '}
+                  {awsIdentity.uses_static_keys ? 'Static keys!' : 'No static keys'}
+                </span>
+              </div>
+              <div className="mt-1.5 break-all font-mono text-[10.5px] text-[#F0F0EF]">
+                {awsIdentity.caller_arn || `Account ${awsIdentity.account_id || '—'}`}
+              </div>
+              {Array.isArray(awsIdentity.attached_policies) && awsIdentity.attached_policies.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {awsIdentity.attached_policies.map((pol) => (
+                    <span
+                      key={pol}
+                      className="rounded border border-[#FFA344]/25 bg-[#161616] px-1.5 py-0.5 font-mono text-[10px] text-[#E6E6E5]"
+                    >
+                      {pol}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {awsIdentity.note && <p className="mt-1 text-[#9B9A97]">{awsIdentity.note}</p>}
+            </div>
+          )}
+
+          {/* GCP Keyless WIF Identity */}
           {gcpIdentity && (
-            <div className="rounded-xl border border-[#4DAB9A]/22 bg-[#1B2825] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
-              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#4DAB9A]">
-                <span>GCP Keyless WIF Reader ({gcpIdentity.auth_mode || 'wif_entra'})</span>
+            <div className="rounded-xl border border-[#4DAB9A]/22 bg-[#1B2825] p-3.5 text-[11px] leading-relaxed text-[#E6E6E5]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-[#4DAB9A]">
+                  <CloudBadge cloud="gcp" />
+                  <span>GCP Keyless WIF ({formatCredentialType(gcpIdentity.auth_mode || 'wif_entra')})</span>
+                </div>
                 <span className="font-mono text-[10px]">
                   User SA keys: {gcpIdentity.user_managed_sa_keys_count ?? 0} · Write perms:{' '}
                   {(gcpIdentity.granted_write_permissions || []).length}
                 </span>
               </div>
-              <div className="mt-1 font-mono text-[10.5px] text-[#E6E6E5]">
-                {gcpIdentity.reader_sa}
+              <div className="mt-1.5 break-all font-mono text-[10.5px] text-[#E6E6E5]">
+                {gcpIdentity.reader_sa || '—'}
               </div>
-              {gcpIdentity.note && (
-                <p className="mt-1 text-[#9B9A97]">{gcpIdentity.note}</p>
-              )}
+              {gcpIdentity.note && <p className="mt-1 text-[#9B9A97]">{gcpIdentity.note}</p>}
             </div>
           )}
 
-          {foundryPosture && (
-            <div className="rounded-xl border border-[#529CCA]/22 bg-[#1B252E] p-3 text-[11px] leading-relaxed text-[#E6E6E5]">
-              <span className="font-semibold text-[#529CCA]">Foundry Data-Plane Opt-In:</span>{' '}
-              {foundryPosture.dataplane_opt_in_enabled
-                ? `Enabled via ${foundryPosture.dataplane_env_var || 'CONNECTOR_ENABLE_FOUNDRY_DATAPLANE'}=1.`
-                : foundryPosture.rbac_tradeoff_note ||
-                  'Disabled by default to preserve DataActions=[]. Set CONNECTOR_ENABLE_FOUNDRY_DATAPLANE=1 with Azure AI User role to list Foundry agents.'}
+          {/* Opt-in Data-Plane Boundaries */}
+          {(foundryPosture || purviewAi || powerPlatform) && (
+            <div className="rounded-xl border border-[#529CCA]/22 bg-[#1B252E] p-3 text-[11px] leading-relaxed text-[#E6E6E5] space-y-1.5">
+              <div className="font-semibold text-[#529CCA]">Opt-In Azure Data-Plane Connectors</div>
+              {foundryPosture && (
+                <div>
+                  <span className="font-medium text-[#F0F0EF]">Foundry Agents:</span>{' '}
+                  {foundryPosture.dataplane_opt_in_enabled
+                    ? `Enabled (${foundryPosture.dataplane_env_var || 'CONNECTOR_ENABLE_FOUNDRY_DATAPLANE'}=1).`
+                    : 'Disabled by default (preserves DataActions=[]).'}
+                </div>
+              )}
+              <div>
+                <span className="font-medium text-[#F0F0EF]">Purview AI Audit:</span>{' '}
+                {purviewEnabled
+                  ? `Active (${formatEnumLabel(purviewStatus)} via CONNECTOR_ENABLE_PURVIEW_AI=1).`
+                  : 'Disabled by default (set CONNECTOR_ENABLE_PURVIEW_AI=1 with Graph audit read scopes).'}
+              </div>
+              <div>
+                <span className="font-medium text-[#F0F0EF]">Power Platform &amp; Copilot Studio:</span>{' '}
+                {ppEnabled
+                  ? `Active (${formatEnumLabel(ppStatus)} via CONNECTOR_ENABLE_POWER_PLATFORM=1).`
+                  : 'Disabled by default (set CONNECTOR_ENABLE_POWER_PLATFORM=1 with Dataverse/Graph read scopes).'}
+              </div>
             </div>
           )}
         </div>
@@ -490,7 +631,7 @@ export function RbacProofModal({
               }}
               className="rounded-xl border border-white/[0.12] bg-[#252525] px-3.5 py-2 text-xs font-semibold text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
             >
-              Connect cloud (Azure &amp; GCP) →
+              Connect cloud (Azure, AWS &amp; GCP) →
             </button>
           ) : (
             <span />
