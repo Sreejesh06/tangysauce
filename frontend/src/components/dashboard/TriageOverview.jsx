@@ -8,10 +8,14 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
+import { CloudBadge } from '../shared/ui'
 import {
+  cloudLabels,
   describeWorkloadPlainly,
+  formatCloudIdentityLabel,
   formatResourceKind,
   getWorkloadCloud,
+  isManagedCloudHost,
   isRiskyWorkload,
   splitRiskyAndSafe,
   summarizeLogScopes,
@@ -29,29 +33,51 @@ const RISK_PILL = {
 function getScopeBadgeStyle(badge) {
   if (badge === 'OTel Spans') return 'border-[#529CCA]/25 bg-[#1E3244] text-[#529CCA]'
   if (badge === 'App / Console Logs') return 'border-[#FFA344]/25 bg-[#3F2A1D] text-[#FFA344]'
-  if (badge === 'VNet :443 Flow' || badge === 'VPC / Egress :443') {
-    return 'border-[#9A6DD7]/25 bg-[#312442] text-[#9A6DD7]'
+  if (
+    badge === 'VNet :443 Flow' ||
+    badge === 'VPC / Egress :443' ||
+    badge === 'VPC Flow / DNS' ||
+    badge === 'DNS Query Logs'
+  ) {
+    return 'border-[#9A6DD7]/25 bg-[#312442] text-[#C8A8F8]'
   }
-  if (badge === 'AzureDiagnostics' || badge === 'Cloud Audit') {
+  if (badge === 'AzureDiagnostics' || badge === 'Cloud Audit' || badge === 'CloudTrail') {
     return 'border-[#529CCA]/25 bg-[#1B252E] text-[#529CCA]'
+  }
+  if (badge === 'Purview AI Audit' || badge === 'Power Platform') {
+    return 'border-[#4DAB9A]/25 bg-[#1F352E] text-[#4DAB9A]'
   }
   return 'border-white/[0.08] bg-[#2A2A29] text-[#9B9A97]'
 }
 
 function getAuthPosture(w) {
-  const isGcp = getWorkloadCloud(w) === 'gcp'
-  const isAws = getWorkloadCloud(w) === 'aws'
+  const cloudKey = getWorkloadCloud(w)
+  const isGcp = cloudKey === 'gcp'
+  const isAws = cloudKey === 'aws'
+  const identityLabel = formatCloudIdentityLabel(w)
   const roles = Array.isArray(w?.managed_identity_roles) ? w.managed_identity_roles : []
   if (roles.some((r) => r?.is_privileged)) {
-    return { label: isAws ? 'Over-privileged IAM role' : isGcp ? 'Over-privileged SA' : 'Over-privileged MI', tone: 'text-[#FF7369]' }
+    return {
+      label: isAws ? 'Over-privileged IAM role' : isGcp ? 'Over-privileged SA' : 'Over-privileged MI',
+      title: `Privileged ${identityLabel}`,
+      tone: 'text-[#FF7369]',
+    }
   }
   if (roles.length > 0) {
-    return { label: isAws ? 'Scoped IAM role' : isGcp ? 'Scoped SA' : 'Scoped MI', tone: 'text-[#4DAB9A]' }
+    return {
+      label: isAws ? 'Scoped IAM role' : isGcp ? 'Scoped SA' : 'Scoped MI',
+      title: `Scoped ${identityLabel}`,
+      tone: 'text-[#4DAB9A]',
+    }
   }
   if (w?.local_auth_enabled === true) {
-    return { label: isGcp ? 'Unrestricted API key' : 'Local API key', tone: 'text-[#F2C94C]' }
+    return {
+      label: isAws ? 'Unscoped IAM / Key' : isGcp ? 'Unrestricted API key' : 'Local API key',
+      title: identityLabel,
+      tone: 'text-[#F2C94C]',
+    }
   }
-  return { label: 'Static / external key', tone: 'text-[#FFA344]' }
+  return { label: 'Static / external key', title: identityLabel, tone: 'text-[#FFA344]' }
 }
 
 function getArchitectureLabel(w) {
@@ -165,10 +191,10 @@ export default function TriageOverview({
     const isRisky = isRiskyWorkload(w)
     const isSafe = w.risk_level === 'SAFE'
     const totalTokens = (w.tokens_in_24h ?? 0) + (w.tokens_out_24h ?? 0)
-    const externalHosts = (w.network_egress_hosts || []).filter(
-      (h) => !String(h).endsWith('.openai.azure.com')
+    const externalHosts = (Array.isArray(w.network_egress_hosts) ? w.network_egress_hosts : []).filter(
+      (h) => !isManagedCloudHost(h)
     )
-    const toolsCount = (w.tools_observed || []).length
+    const toolsCount = (Array.isArray(w.tools_observed) ? w.tools_observed : []).length
     const authPosture = getAuthPosture(w)
     const tokenSummary =
       !w.app_insights_enabled && totalTokens === 0
@@ -179,8 +205,21 @@ export default function TriageOverview({
         ? matrix.filter((ctrl) => evaluateWorkloadControlCell(w, ctrl).status === 'NO LOGS').length
         : 0
 
-    const isGcp = getWorkloadCloud(w) === 'gcp'
     const cloudKey = getWorkloadCloud(w)
+    const labels = cloudLabels(w)
+    const hasNetOrAudit =
+      (Array.isArray(w.network_flows) && w.network_flows.length > 0) ||
+      externalHosts.length > 0 ||
+      badges.some((b) =>
+        ['VNet :443 Flow', 'VPC / Egress :443', 'VPC Flow / DNS', 'DNS Query Logs', 'CloudTrail'].includes(b)
+      )
+    const blindspotLabel = hasNetOrAudit
+      ? cloudKey === 'aws'
+        ? `${labels.traceShort} OFF → VPC / Audit Caught`
+        : cloudKey === 'gcp'
+          ? `${labels.traceShort} OFF → Egress Caught`
+          : `${labels.traceShort} OFF → VNet Caught`
+      : `${labels.traceShort} OFF → Telemetry Blindspot`
     return (
       <tr
         key={`${cloudKey}:${w.resource_type || ''}:${w.id}`}
@@ -206,17 +245,7 @@ export default function TriageOverview({
           </div>
 
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <span
-              className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${
-                cloudKey === 'gcp'
-                  ? 'border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]'
-                  : cloudKey === 'aws'
-                    ? 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]'
-                    : 'border-white/[0.10] bg-[#252525] text-[#9B9A97]'
-              }`}
-            >
-              {cloudKey === 'gcp' ? 'GCP' : cloudKey === 'aws' ? 'AWS' : 'Azure'}
-            </span>
+            <CloudBadge cloud={cloudKey} />
             <span className="font-sans text-[13px] font-semibold tracking-[-0.015em] text-[#F0F0EF]">
               {w.name}
             </span>
@@ -261,7 +290,7 @@ export default function TriageOverview({
           </div>
           {telemetryBlindspot && (
             <div className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-[#FF7369]/25 bg-[#3D2222] px-1.5 py-0.5 text-[10px] font-semibold text-[#FF7369]">
-              <EyeOff className="h-3 w-3" /> {isGcp ? 'Trace OFF → Egress Caught' : 'Telemetry OFF → VNet Caught'}
+              <EyeOff className="h-3 w-3 shrink-0" /> {blindspotLabel}
             </div>
           )}
         </td>
@@ -269,7 +298,7 @@ export default function TriageOverview({
         {/* 3. Runtime Behaviour */}
         <td className="px-4 py-4 align-top">
           <div className="truncate font-mono text-[11px] font-medium text-[#E6E6E5]">
-            {(w.models || []).join(', ') || '—'}
+            {(Array.isArray(w.models) ? w.models : []).join(', ') || '—'}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
             {externalHosts.length > 0 ? (
@@ -277,13 +306,21 @@ export default function TriageOverview({
                 {externalHosts[0]}:443
               </span>
             ) : (
-              <span className="text-[#4DAB9A]">{cloudKey === 'aws' ? 'Bedrock / SageMaker only' : isGcp ? 'Vertex / GCP only' : 'Azure OpenAI only'}</span>
+              <span className="text-[#4DAB9A]">
+                {cloudKey === 'aws'
+                  ? 'Bedrock / SageMaker only'
+                  : cloudKey === 'gcp'
+                    ? 'Vertex / GCP only'
+                    : `${labels.managedAI} only`}
+              </span>
             )}
           </div>
           <div className="mt-1 font-sans text-[11px] text-[#9B9A97] tabular-nums">
             {(w.call_count_24h ?? 0).toLocaleString()} calls · {tokenSummary} ·{' '}
             {toolsCount > 0 ? `${toolsCount} tools` : '0 tools'} ·{' '}
-            <span className={`font-medium ${authPosture.tone}`}>{authPosture.label}</span>
+            <span className={`font-medium ${authPosture.tone}`} title={authPosture.title}>
+              {authPosture.label}
+            </span>
           </div>
         </td>
 
@@ -472,11 +509,12 @@ export default function TriageOverview({
       </div>
 
       {/* Compact Azure 2.2 Surface Strip linking into Azure Posture view */}
-      {(posture?.foundry_posture ||
-        posture?.aml_posture ||
-        posture?.policy_compliance ||
-        posture?.tag_governance ||
-        posture?.runtime_network_posture) && (
+      {(cloudFilter === 'all' || cloudFilter === 'azure') &&
+        (posture?.foundry_posture ||
+          posture?.aml_posture ||
+          posture?.policy_compliance ||
+          posture?.tag_governance ||
+          posture?.runtime_network_posture) && (
         <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-[#E6E6E5]">Azure Control &amp; Surface:</span>
@@ -527,7 +565,7 @@ export default function TriageOverview({
       )}
 
       {/* Compact GCP Surface Strip when GCP discovery is active */}
-      {posture?.gcp_posture?.enabled && (
+      {(cloudFilter === 'all' || cloudFilter === 'gcp') && posture?.gcp_posture?.enabled && (
         <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-[#E6E6E5]">GCP Control &amp; Surface:</span>
@@ -578,7 +616,7 @@ export default function TriageOverview({
       )}
 
       {/* Compact AWS Surface Strip when AWS discovery is active */}
-      {posture?.aws_posture?.enabled && (
+      {(cloudFilter === 'all' || cloudFilter === 'aws') && posture?.aws_posture?.enabled && (
         <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-[#E6E6E5]">AWS Control &amp; Surface:</span>
@@ -614,7 +652,7 @@ export default function TriageOverview({
                 Categorized AI Use Cases — Risky vs. Non-Risky (Safe)
               </h2>
               <p className="mt-0.5 text-xs text-[#9B9A97]">
-                Correlated live across ARM Resource Graph, GCP Cloud Asset Inventory, OpenTelemetry GenAI traces, App/Console logs, and port-443 egress flows.
+                Correlated live across ARM Resource Graph, AWS API &amp; CloudTrail, GCP Cloud Asset Inventory, OpenTelemetry GenAI traces, App/Console logs, and port-443 egress flows.
               </p>
             </div>
 
@@ -698,8 +736,8 @@ export default function TriageOverview({
                 {[
                   { key: 'all', label: 'All Clouds' },
                   { key: 'azure', label: 'Azure' },
-                  { key: 'gcp', label: 'GCP' },
                   { key: 'aws', label: 'AWS' },
+                  { key: 'gcp', label: 'GCP' },
                 ].map((c) => {
                   const active = cloudFilter === c.key
                   return (

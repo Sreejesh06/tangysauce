@@ -13,10 +13,15 @@ import {
   Sparkles,
   Wrench,
 } from 'lucide-react'
+import { CloudBadge } from '../shared/ui'
 import {
+  cloudLabels,
   describeWorkloadPlainly,
+  formatCloudIdentityLabel,
   formatKindLabel,
   formatResourceKind,
+  getWorkloadCloud,
+  isManagedCloudHost,
 } from '../../utils/postureAdapter'
 
 const RISK_STYLES = {
@@ -51,13 +56,35 @@ const RISK_STYLES = {
 }
 
 const CATEGORY_META = {
-  subscription: { role: 'Azure subscription scope', Icon: Cloud },
-  native_ai: { role: 'Azure OpenAI deployment', Icon: Sparkles },
+  subscription: { role: 'Cloud scope', Icon: Cloud },
+  project: { role: 'GCP project scope', Icon: Cloud },
+  gcp_project: { role: 'GCP project scope', Icon: Cloud },
+  account: { role: 'AWS account scope', Icon: Cloud },
+  aws_account: { role: 'AWS account scope', Icon: Cloud },
+  native_ai: { role: 'Managed AI service', Icon: Sparkles },
+  vertex: { role: 'Vertex AI service', Icon: Sparkles },
+  bedrock: { role: 'Amazon Bedrock service', Icon: Sparkles },
+  sagemaker: { role: 'Amazon SageMaker service', Icon: Sparkles },
+  aws_bedrock: { role: 'Amazon Bedrock service', Icon: Sparkles },
+  aws_sagemaker: { role: 'Amazon SageMaker service', Icon: Sparkles },
   compute: { role: 'Hosted AI workload', Icon: Cpu },
+  cloud_run: { role: 'Cloud Run AI workload', Icon: Cpu },
+  cloud_function: { role: 'Cloud Function AI workload', Icon: Cpu },
+  lambda: { role: 'AWS Lambda AI workload', Icon: Cpu },
+  ecs: { role: 'Amazon ECS AI workload', Icon: Cpu },
+  eks: { role: 'Amazon EKS AI workload', Icon: Cpu },
+  ec2: { role: 'Amazon EC2 AI workload', Icon: Cpu },
+  aws_compute: { role: 'AWS compute AI workload', Icon: Cpu },
   agent: { role: 'Autonomous sub-agent', Icon: Bot },
+  bedrock_agent: { role: 'Bedrock autonomous agent', Icon: Bot },
+  aws_agent: { role: 'AWS autonomous agent', Icon: Bot },
   tool: { role: 'Executable agent tool', Icon: Wrench },
   external_ai: { role: 'External shadow AI host', Icon: Globe },
-  storage: { role: 'Privileged RBAC data target', Icon: ShieldAlert },
+  storage: { role: 'Privileged identity / data target', Icon: ShieldAlert },
+  iam_role: { role: 'IAM execution role', Icon: ShieldAlert },
+  aws_iam_role: { role: 'AWS IAM execution role', Icon: ShieldAlert },
+  s3: { role: 'S3 knowledge store', Icon: ShieldAlert },
+  knowledge_base: { role: 'AI knowledge base', Icon: ShieldAlert },
 }
 
 const SUBTITLE_OVERRIDES = {
@@ -67,7 +94,7 @@ const SUBTITLE_OVERRIDES = {
   'NON AGENT LLM APP': 'Non-agent LLM app',
   'NATIVE MODEL SERVICE': 'Native model service',
   'Shadow AI Egress': 'Shadow AI egress',
-  'Over-Privileged MI': 'Over-privileged MI',
+  'Over-Privileged MI': 'Over-privileged identity',
 }
 
 function formatSubtitle(raw) {
@@ -75,8 +102,34 @@ function formatSubtitle(raw) {
   return SUBTITLE_OVERRIDES[raw] || raw
 }
 
-function isAzureHost(host) {
-  return String(host || '').endsWith('.azure.com') || String(host || '').endsWith('.azure.net')
+function inferRootCloud(node, fallbackWorkloads = []) {
+  const id = String(node?.id || '').toLowerCase()
+  const cat = String(node?.category || '').toLowerCase()
+  const label = String(node?.label || '').toLowerCase()
+  if (id === 'aws-root' || cat.includes('aws') || cat === 'account' || label.includes('aws')) return 'aws'
+  if (id === 'gcp-root' || cat.includes('gcp') || cat === 'project' || label.includes('gcp')) return 'gcp'
+  if (id === 'sub-root' || label.includes('azure')) return 'azure'
+  if (fallbackWorkloads.length > 0) {
+    const clouds = new Set(fallbackWorkloads.map((w) => getWorkloadCloud(w)))
+    if (clouds.size === 1) return Array.from(clouds)[0]
+  }
+  return 'azure'
+}
+
+function inferNodeCloud(node, workload, workloads = []) {
+  if (workload) return getWorkloadCloud(workload)
+  const id = String(node?.id || '').toLowerCase()
+  const cat = String(node?.category || '').toLowerCase()
+  if (['aws_account', 'account', 'bedrock', 'sagemaker', 'lambda', 'ecs', 'eks', 'ec2', 'aws_bedrock', 'aws_sagemaker', 'aws_compute', 'bedrock_agent', 'aws_agent', 'iam_role', 'aws_iam_role', 's3'].includes(cat)) {
+    return 'aws'
+  }
+  if (['gcp_project', 'project', 'vertex', 'cloud_run', 'cloud_function'].includes(cat)) {
+    return 'gcp'
+  }
+  if (cat === 'subscription') return inferRootCloud(node, workloads)
+  if (id.startsWith('aws')) return 'aws'
+  if (id.startsWith('gcp')) return 'gcp'
+  return ''
 }
 
 function riskTierFromScore(score) {
@@ -145,7 +198,7 @@ export default function FlowNodeInspector({
   const nodeProfile = useMemo(() => {
     if (!node) return null
 
-    if (node.category === 'agent') {
+    if (node.category === 'agent' || node.category === 'bedrock_agent' || node.category === 'aws_agent') {
       const candidateWorkloads = workload ? [workload] : workloads
       const matchingTraces = []
       const agentSpans = []
@@ -175,7 +228,7 @@ export default function FlowNodeInspector({
             .map((sp) => sp.target_host)
         )
       )
-      const extHosts = chatHosts.filter((h) => !isAzureHost(h))
+      const extHosts = chatHosts.filter((h) => !isManagedCloudHost(h))
       const hasHandoffs = agentSpans.some((sp) => sp.handoff_from || sp.handoff_to)
       const maxToolsInOneTrace = matchingTraces.reduce(
         (maxCount, tr) =>
@@ -343,6 +396,7 @@ export default function FlowNodeInspector({
       const matchingFlows = []
       const matchingSpans = []
       const callingWorkloads = new Set()
+      const callingClouds = new Set()
       const callingAgents = new Set()
       const modelsSent = new Set()
       const dstIps = new Set()
@@ -371,6 +425,7 @@ export default function FlowNodeInspector({
         }
         if (workloadMatched) {
           callingWorkloads.add(w.name)
+          callingClouds.add(getWorkloadCloud(w))
           if (modelsSent.size === 0) {
             ;(w.models || []).forEach((m) => {
               if (!/^gpt-4\.1/i.test(m)) modelsSent.add(m)
@@ -387,21 +442,35 @@ export default function FlowNodeInspector({
       const trafficKb = `${(totalBytes / 1024).toFixed(1)} KB`
       const egressRisk = 92
       const unloggedCount = matchingFlows.filter((fl) => fl.is_uninstrumented_shadow).length
+      const singleCloud = callingClouds.size === 1 ? Array.from(callingClouds)[0] : ''
+      const L = singleCloud ? cloudLabels(singleCloud) : null
 
       return {
         kind: 'external_ai',
-        telemetryCaption: 'VNet :443 TLS SNI',
+        cloud: singleCloud,
+        telemetryCaption:
+          singleCloud === 'aws'
+            ? 'VPC Flow / DNS :443'
+            : singleCloud === 'gcp'
+              ? 'VPC Egress :443'
+              : singleCloud === 'azure'
+                ? 'VNet :443 TLS SNI'
+                : 'Cloud Egress :443 TLS SNI',
         kpis: [
           { label: 'Port-443 flows', value: flowCount.toLocaleString() },
           { label: 'Traffic', value: trafficKb },
           { label: 'Egress risk', value: egressRisk, suffix: '/100', toneRisk: 'CRITICAL' },
         ],
-        headline: 'Unapproved external AI egress endpoint outside Azure OpenAI',
-        narrative: `Received ${flowCount} outbound TLS/443 flow${flowCount === 1 ? '' : 's'} (${trafficKb}) from ${callingWorkloads.size} Azure workload${callingWorkloads.size === 1 ? '' : 's'}.`,
+        headline: L
+          ? `Unapproved external AI egress endpoint outside ${L.managedAI}`
+          : 'Unapproved external AI egress endpoint outside managed cloud AI',
+        narrative: `Received ${flowCount} outbound TLS/443 flow${flowCount === 1 ? '' : 's'} (${trafficKb}) from ${callingWorkloads.size} ${L ? L.name : 'cloud'} workload${callingWorkloads.size === 1 ? '' : 's'}.`,
         proof:
           unloggedCount > 0
-            ? `${unloggedCount} flow${unloggedCount === 1 ? '' : 's'} came from workloads with Application Insights disabled.`
-            : 'Correlated across VNet Flow Logs and Application Insights chat spans.',
+            ? `${unloggedCount} flow${unloggedCount === 1 ? '' : 's'} came from workloads with ${L ? L.trace : 'application telemetry'} disabled.`
+            : L
+              ? `Correlated across ${L.networkLog} and ${L.trace} spans.`
+              : 'Correlated across cloud network flow logs and OpenTelemetry chat spans.',
         callingWorkloads: Array.from(callingWorkloads),
         callingAgents: Array.from(callingAgents),
         modelsSent: Array.from(modelsSent),
@@ -409,7 +478,13 @@ export default function FlowNodeInspector({
       }
     }
 
-    if (node.category === 'storage') {
+    if (
+      node.category === 'storage' ||
+      node.category === 'iam_role' ||
+      node.category === 'aws_iam_role' ||
+      node.category === 's3' ||
+      node.category === 'knowledge_base'
+    ) {
       const assignedWorkloads = []
       const matchedRoles = []
 
@@ -424,14 +499,28 @@ export default function FlowNodeInspector({
         })
       })
 
+      const storageCloud =
+        assignedWorkloads.length > 0
+          ? getWorkloadCloud(assignedWorkloads[0])
+          : inferNodeCloud(node, workload, workloads) || 'azure'
+      const L = cloudLabels(storageCloud)
+      const identityLabel = formatCloudIdentityLabel(storageCloud)
       const primaryRole = matchedRoles[0] || null
-      const isWrite = /contributor|owner|admin|writer/i.test(node.label)
+      const isWrite = /contributor|owner|admin|writer|fullaccess|poweruser/i.test(node.label)
       const scopeTier = isWrite ? 'Write' : 'Read'
       const blastScore = primaryRole?.is_privileged || isWrite ? 88 : 42
 
       return {
         kind: 'storage',
-        telemetryCaption: 'ARM RBAC assignment',
+        cloud: storageCloud,
+        identityLabel,
+        cloudName: L.name,
+        telemetryCaption:
+          storageCloud === 'aws'
+            ? 'AWS IAM policy'
+            : storageCloud === 'gcp'
+              ? 'GCP IAM binding'
+              : 'ARM RBAC assignment',
         kpis: [
           { label: 'Assigned apps', value: assignedWorkloads.length.toLocaleString() },
           { label: 'Scope tier', value: scopeTier },
@@ -443,30 +532,46 @@ export default function FlowNodeInspector({
           },
         ],
         headline: isWrite
-          ? 'Over-privileged Managed Identity role widens agent blast radius'
-          : 'Managed Identity role assignment attached to AI workload',
-        narrative: `Grants ${scopeTier.toLowerCase()} permissions on the bound Azure resource scope, expanding impact if a prompt-injected agent or compromised container executes unintended actions (OWASP ASI03).`,
-        proof: `Verified via Azure Resource Graph role assignments using read-only Reader credentials.`,
+          ? `Over-privileged ${identityLabel} widens agent blast radius`
+          : `${identityLabel} assignment attached to AI workload`,
+        narrative: `Grants ${scopeTier.toLowerCase()} permissions on the bound ${L.name} resource scope, expanding impact if a prompt-injected agent or compromised workload executes unintended actions (OWASP ASI03).`,
+        proof: `Verified via ${L.inventory} using read-only discovery credentials.`,
         primaryRole,
         assignedWorkloads,
       }
     }
 
-    if (node.category === 'subscription') {
-      const totalCalls = workloads.reduce((sum, w) => sum + (w.call_count_24h || 0), 0)
-      const totalTokens = workloads.reduce(
+    if (
+      node.category === 'subscription' ||
+      node.category === 'project' ||
+      node.category === 'gcp_project' ||
+      node.category === 'account' ||
+      node.category === 'aws_account'
+    ) {
+      const rootCloud = inferRootCloud(node, workloads)
+      const L = cloudLabels(rootCloud)
+      const cloudWorkloads = workloads.filter((w) => getWorkloadCloud(w) === rootCloud)
+      const scopedList = cloudWorkloads.length > 0 ? cloudWorkloads : workloads
+      const totalCalls = scopedList.reduce((sum, w) => sum + (w.call_count_24h || 0), 0)
+      const totalTokens = scopedList.reduce(
         (sum, w) => sum + (w.tokens_in_24h || 0) + (w.tokens_out_24h || 0),
         0
       )
-      const shadowCount = workloads.filter((w) => w.is_shadow_ai).length
+      const shadowCount = scopedList.filter((w) => w.is_shadow_ai).length
       const orgScore =
-        workloads.length > 0
-          ? Math.round(workloads.reduce((sum, w) => sum + (w.risk_score || 0), 0) / workloads.length)
+        scopedList.length > 0
+          ? Math.round(scopedList.reduce((sum, w) => sum + (w.risk_score || 0), 0) / scopedList.length)
           : 0
 
       return {
         kind: 'subscription',
-        telemetryCaption: 'Reader SP verified',
+        cloud: rootCloud,
+        telemetryCaption:
+          rootCloud === 'aws'
+            ? 'STS ReadOnly verified'
+            : rootCloud === 'gcp'
+              ? 'GCP ReadOnly verified'
+              : 'Reader SP verified',
         kpis: [
           { label: 'Calls', value: totalCalls.toLocaleString() },
           { label: 'Tokens', value: totalTokens.toLocaleString() },
@@ -477,25 +582,35 @@ export default function FlowNodeInspector({
             toneRisk: riskTierFromScore(orgScore),
           },
         ],
-        headline: 'Subscription discovery root',
-        narrative: `Crawled ${workloads.length} AI workloads across this resource group using a verified read-only service principal. ${shadowCount} workload${shadowCount === 1 ? '' : 's'} show unapproved or unlogged AI traffic.`,
-        proof: 'ARM Resource Graph + Application Insights OTel + VNet Flow Logs.',
+        headline:
+          rootCloud === 'aws'
+            ? 'AWS account discovery root'
+            : rootCloud === 'gcp'
+              ? 'GCP project discovery root'
+              : 'Azure subscription discovery root',
+        narrative: `Crawled ${scopedList.length} ${L.name} AI workload${scopedList.length === 1 ? '' : 's'} using read-only discovery credentials. ${shadowCount} workload${shadowCount === 1 ? '' : 's'} show unapproved or unlogged AI traffic.`,
+        proof: `${L.inventory} + ${L.trace} + ${L.networkLog}.`,
       }
     }
 
-    // Default: 'compute' | 'native_ai'
+    // Default: 'compute' | 'native_ai' | AWS/GCP compute & model services
     const plain = workload ? describeWorkloadPlainly(workload) : null
+    const workloadCloud = workload
+      ? getWorkloadCloud(workload)
+      : inferNodeCloud(node, null, workloads)
     const calls24h = workload?.call_count_24h || 0
     const totalTokens24h = (workload?.tokens_in_24h || 0) + (workload?.tokens_out_24h || 0)
     const riskScore = workload?.risk_score ?? 0
 
     return {
       kind: 'workload',
+      cloud: workloadCloud,
+      identityLabel: formatCloudIdentityLabel(workload || workloadCloud),
       telemetryCaption: workload
         ? workload.app_insights_enabled
           ? 'OTel instrumented'
-          : 'Network-inferred'
-        : 'Azure resource',
+          : 'Network / audit inferred'
+        : 'Cloud AI resource',
       kpis: [
         { label: 'Calls', value: calls24h.toLocaleString() },
         { label: 'Tokens', value: totalTokens24h.toLocaleString() },
@@ -507,7 +622,7 @@ export default function FlowNodeInspector({
         },
       ],
       headline: plain?.headline || node.label,
-      narrative: plain?.whyFlagged || 'Discovered Azure AI resource.',
+      narrative: plain?.whyFlagged || 'Discovered cloud AI resource.',
       proof: plain?.howCaught || '',
       observedTools: workload?.tools_observed || [],
       egressHosts: workload?.network_egress_hosts || [],
@@ -533,14 +648,21 @@ export default function FlowNodeInspector({
   const riskStyle = RISK_STYLES[node.risk_level] || RISK_STYLES.SAFE
   const catMeta = CATEGORY_META[node.category] || CATEGORY_META.compute
   const CategoryIcon = catMeta.Icon
+  const resolvedCloud = nodeProfile.cloud || inferNodeCloud(node, workload, workloads)
 
   const plainRole =
-    (node.category === 'compute' || node.category === 'native_ai') && workload
+    workload && nodeProfile.kind === 'workload'
       ? formatKindLabel(workload)
-      : catMeta.role
+      : node.category === 'subscription'
+        ? resolvedCloud === 'aws'
+          ? 'AWS account scope'
+          : resolvedCloud === 'gcp'
+            ? 'GCP project scope'
+            : 'Azure subscription scope'
+        : catMeta.role
   const resourceKindLabel =
-    (node.category === 'compute' || node.category === 'native_ai') && workload?.resource_type
-      ? formatResourceKind(workload.resource_type)
+    workload?.resource_type && nodeProfile.kind === 'workload'
+      ? formatResourceKind(workload.resource_type, workload.service_kind)
       : ''
 
   const targetWorkloadId = drilldownWorkloadId || workload?.id || null
@@ -578,12 +700,15 @@ export default function FlowNodeInspector({
             </div>
           </div>
 
-          <span
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${riskStyle.badgeBg}`}
-          >
-            <span className={`h-1.5 w-1.5 rounded-full ${riskStyle.dot}`} />
-            {riskStyle.label}
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {resolvedCloud && <CloudBadge cloud={resolvedCloud} />}
+            <span
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${riskStyle.badgeBg}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${riskStyle.dot}`} />
+              {riskStyle.label}
+            </span>
+          </div>
         </div>
 
         {node.subtitle && (
@@ -786,7 +911,7 @@ export default function FlowNodeInspector({
               ) : (
                 <div className="flex flex-wrap gap-1.5">
                   {nodeProfile.chatHosts.map((host) => {
-                    const ext = !isAzureHost(host)
+                    const ext = !isManagedCloudHost(host)
                     return (
                       <span
                         key={host}
@@ -859,7 +984,7 @@ export default function FlowNodeInspector({
             {nodeProfile.callingWorkloads.length > 0 && (
               <div>
                 <div className="mb-1.5 text-[11px] font-semibold text-[#9B9A97]">
-                  Calling Azure workloads &amp; sub-agents
+                  Calling cloud workloads &amp; sub-agents
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {nodeProfile.callingWorkloads.map((wName) => (
@@ -920,14 +1045,30 @@ export default function FlowNodeInspector({
           <div className="space-y-3 border-t border-white/[0.08] pt-3">
             {nodeProfile.primaryRole && (
               <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#161616] p-2.5 font-mono text-[11px] text-[#9B9A97]">
-                <div>
-                  <span className="text-[#6E6D6A]">Role GUID: </span>
-                  <span className="text-[#E6E6E5]">{nodeProfile.primaryRole.role_guid}</span>
-                </div>
-                <div className="border-t border-white/[0.06] pt-1.5 break-all">
-                  <span className="text-[#6E6D6A]">ARM scope: </span>
-                  <span className="text-[#E6E6E5]">{nodeProfile.primaryRole.scope}</span>
-                </div>
+                {nodeProfile.primaryRole.role_guid && (
+                  <div>
+                    <span className="text-[#6E6D6A]">
+                      {nodeProfile.cloud === 'aws'
+                        ? 'Role / Policy ID: '
+                        : nodeProfile.cloud === 'gcp'
+                          ? 'IAM role ID: '
+                          : 'Role GUID: '}
+                    </span>
+                    <span className="break-all text-[#E6E6E5]">{nodeProfile.primaryRole.role_guid}</span>
+                  </div>
+                )}
+                {nodeProfile.primaryRole.scope && (
+                  <div className="border-t border-white/[0.06] pt-1.5 break-all">
+                    <span className="text-[#6E6D6A]">
+                      {nodeProfile.cloud === 'aws'
+                        ? 'AWS scope: '
+                        : nodeProfile.cloud === 'gcp'
+                          ? 'GCP scope: '
+                          : 'ARM scope: '}
+                    </span>
+                    <span className="text-[#E6E6E5]">{nodeProfile.primaryRole.scope}</span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -951,7 +1092,7 @@ export default function FlowNodeInspector({
 
             <div className="rounded-xl border border-[#FF7369]/22 bg-[#2A1D1E] p-2.5 text-[11px] leading-relaxed text-[#E6E6E5]">
               <span className="font-mono font-semibold text-[#FF7369]">OWASP ASI03: </span>
-              Broad write permissions on a workload Managed Identity let compromised prompts or tools modify downstream Azure data planes.
+              Broad write permissions on a workload {nodeProfile.identityLabel || 'identity'} let compromised prompts or tools modify downstream {nodeProfile.cloudName || 'cloud'} data planes.
             </div>
           </div>
         )}
@@ -988,7 +1129,7 @@ export default function FlowNodeInspector({
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {nodeProfile.egressHosts.map((host) => {
-                      const ext = !isAzureHost(host)
+                      const ext = !isManagedCloudHost(host)
                       return (
                         <span
                           key={host}
@@ -1010,7 +1151,7 @@ export default function FlowNodeInspector({
               {(nodeProfile.privilegedRoles.length > 0 || nodeProfile.standardRoles.length > 0) && (
                 <div>
                   <div className="mb-1.5 text-[11px] font-semibold text-[#9B9A97]">
-                    Managed identity RBAC
+                    {nodeProfile.identityLabel || formatCloudIdentityLabel(workload)}
                   </div>
                   <div className="space-y-1">
                     {nodeProfile.privilegedRoles.map((role) => (

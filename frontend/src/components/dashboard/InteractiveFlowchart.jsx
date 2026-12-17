@@ -28,22 +28,39 @@ const COLUMNS = [
   { index: 0, title: '01 · Cloud scope' },
   { index: 1, title: '02 · Compute & model services' },
   { index: 2, title: '03 · Autonomous agents' },
-  { index: 3, title: '04 · Tools, external egress & RBAC' },
+  { index: 3, title: '04 · Tools, egress & IAM / RBAC' },
 ]
 
 const CATEGORY_TO_COLUMN = {
   subscription: 0,
   project: 0,
   gcp_project: 0,
+  account: 0,
+  aws_account: 0,
   native_ai: 1,
   compute: 1,
   vertex: 1,
   cloud_run: 1,
   cloud_function: 1,
+  bedrock: 1,
+  sagemaker: 1,
+  lambda: 1,
+  ecs: 1,
+  eks: 1,
+  ec2: 1,
+  aws_bedrock: 1,
+  aws_sagemaker: 1,
+  aws_compute: 1,
   agent: 2,
+  bedrock_agent: 2,
+  aws_agent: 2,
   tool: 3,
   external_ai: 3,
   storage: 3,
+  iam_role: 3,
+  aws_iam_role: 3,
+  s3: 3,
+  knowledge_base: 3,
 }
 
 const NODE_TONES = {
@@ -94,12 +111,34 @@ const NODE_TONES = {
 
 const CATEGORY_ICONS = {
   subscription: Cloud,
+  project: Cloud,
+  gcp_project: Cloud,
+  account: Cloud,
+  aws_account: Cloud,
   native_ai: Sparkles,
+  vertex: Sparkles,
+  bedrock: Sparkles,
+  sagemaker: Sparkles,
+  aws_bedrock: Sparkles,
+  aws_sagemaker: Sparkles,
   compute: Cpu,
+  cloud_run: Cpu,
+  cloud_function: Cpu,
+  lambda: Cpu,
+  ecs: Cpu,
+  eks: Cpu,
+  ec2: Cpu,
+  aws_compute: Cpu,
   agent: Bot,
+  bedrock_agent: Bot,
+  aws_agent: Bot,
   tool: Wrench,
   external_ai: Globe,
   storage: ShieldAlert,
+  iam_role: ShieldAlert,
+  aws_iam_role: ShieldAlert,
+  s3: ShieldAlert,
+  knowledge_base: ShieldAlert,
 }
 
 const SUBTITLE_OVERRIDES = {
@@ -252,14 +291,17 @@ function getConnectedChain(focusNodeId, visibleEdges) {
 }
 
 export default function InteractiveFlowchart({
-  nodes = [],
-  edges = [],
-  workloads = [],
+  nodes: rawNodes = [],
+  edges: rawEdges = [],
+  workloads: rawWorkloads = [],
   selectedWorkloadId,
   onSelectWorkload,
   onOpenXray,
   onOpenBenchmarks,
 }) {
+  const nodes = useMemo(() => (Array.isArray(rawNodes) ? rawNodes : []), [rawNodes])
+  const edges = useMemo(() => (Array.isArray(rawEdges) ? rawEdges : []), [rawEdges])
+  const workloads = useMemo(() => (Array.isArray(rawWorkloads) ? rawWorkloads : []), [rawWorkloads])
   const [filterMode, setFilterMode] = useState('all')
   const [zoom, setZoom] = useState(0.9)
   const [pan, setPan] = useState({ x: 24, y: 44 })
@@ -364,7 +406,11 @@ export default function InteractiveFlowchart({
 
     // 'agents': agent + tool nodes, their parent compute workloads, and connected scope edges
     const agentAndToolIds = new Set(
-      nodes.filter((n) => n.category === 'agent' || n.category === 'tool').map((n) => n.id)
+      nodes
+        .filter((n) =>
+          ['agent', 'bedrock_agent', 'aws_agent', 'tool'].includes(n.category)
+        )
+        .map((n) => n.id)
     )
     const connectedIds = new Set(agentAndToolIds)
     // Walk upstream 2 hops (agent -> compute -> subscription) & downstream 1 hop
@@ -973,6 +1019,35 @@ export default function InteractiveFlowchart({
                 )
               })}
           </div>
+
+          {visibleNodes.length === 0 && (
+            <div
+              data-no-pan="true"
+              className="pointer-events-auto absolute inset-0 z-10 flex items-center justify-center p-6"
+            >
+              <div className="studio-well max-w-sm rounded-2xl border border-white/[0.10] bg-[#1F1F1F]/95 px-5 py-4 text-center shadow-lg backdrop-blur-md">
+                <p className="text-sm font-semibold text-[#F0F0EF]">
+                  {nodes.length === 0
+                    ? 'No topology nodes in current scope'
+                    : `No paths match "${FILTER_OPTIONS.find((o) => o.id === filterMode)?.label || filterMode}"`}
+                </p>
+                <p className="mt-1 text-xs text-[#9B9A97]">
+                  {nodes.length === 0
+                    ? 'Switch the cloud filter above or run a scan to populate blast-radius topology.'
+                    : 'No workloads or agents in this scope satisfy the selected path filter.'}
+                </p>
+                {nodes.length > 0 && filterMode !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setFilterMode('all')}
+                    className="mt-3 rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-xs font-semibold text-[#529CCA] transition hover:bg-[#253D52]"
+                  >
+                    Show all paths
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Floating Bottom Pill Toolbar */}
