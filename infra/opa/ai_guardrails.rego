@@ -18,6 +18,36 @@ created(rc) if "update" in rc.change.actions
 
 resources_of(t) := [rc | some rc in input.resource_changes; rc.type == t; created(rc)]
 
+is_missing(obj, _) if {
+	not is_object(obj)
+}
+
+is_missing(obj, key) if {
+	is_object(obj)
+	object.get(obj, key, null) == null
+}
+
+is_missing(obj, key) if {
+	is_object(obj)
+	val := object.get(obj, key, null)
+	is_array(val)
+	count(val) == 0
+}
+
+is_missing(obj, key) if {
+	is_object(obj)
+	val := object.get(obj, key, null)
+	is_object(val)
+	count(val) == 0
+}
+
+is_missing(obj, key) if {
+	is_object(obj)
+	val := object.get(obj, key, null)
+	is_string(val)
+	trim_space(val) == ""
+}
+
 deny contains msg if {
 	some rc in resources_of("aws_sagemaker_endpoint_configuration")
 	some pv in rc.change.after.production_variants
@@ -28,31 +58,31 @@ deny contains msg if {
 
 deny contains msg if {
 	some rc in resources_of("aws_sagemaker_notebook_instance")
-	rc.change.after.direct_internet_access != "Disabled"
+	object.get(rc.change.after, "direct_internet_access", "") != "Disabled"
 	msg := sprintf("%s: notebook has direct internet access", [rc.address])
 }
 
 deny contains msg if {
 	some rc in resources_of("aws_sagemaker_notebook_instance")
-	rc.change.after.root_access != "Disabled"
+	object.get(rc.change.after, "root_access", "") != "Disabled"
 	msg := sprintf("%s: notebook grants root access", [rc.address])
 }
 
 deny contains msg if {
 	some rc in resources_of("aws_sagemaker_model")
-	not rc.change.after.vpc_config
+	is_missing(rc.change.after, "vpc_config")
 	msg := sprintf("%s: SageMaker model has no vpc_config", [rc.address])
 }
 
 deny contains msg if {
 	some rc in resources_of("aws_sagemaker_model")
-	rc.change.after.enable_network_isolation != true
+	object.get(rc.change.after, "enable_network_isolation", false) != true
 	msg := sprintf("%s: SageMaker model must enable network isolation", [rc.address])
 }
 
 deny contains msg if {
 	some rc in resources_of("aws_bedrockagent_agent")
-	not rc.change.after.guardrail_configuration
+	is_missing(rc.change.after, "guardrail_configuration")
 	msg := sprintf("%s: Bedrock agent has no guardrail_configuration", [rc.address])
 }
 
@@ -64,7 +94,7 @@ deny contains msg if {
 
 deny contains msg if {
 	some rc in resources_of("aws_bedrock_model_invocation_logging_configuration")
-	count(rc.change.after.logging_config) == 0
+	is_missing(rc.change.after, "logging_config")
 	msg := sprintf("%s: Bedrock invocation logging has no destination", [rc.address])
 }
 
@@ -88,7 +118,7 @@ deny contains msg if {
 
 deny contains msg if {
 	some rc in resources_of("aws_bedrock_guardrail")
-	rc.change.after.blocked_input_messaging == ""
+	is_missing(rc.change.after, "blocked_input_messaging")
 	msg := sprintf("%s: guardrail has no blocked-input message", [rc.address])
 }
 

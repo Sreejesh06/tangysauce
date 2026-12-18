@@ -337,7 +337,7 @@ def test_eventgrid_webhook_handshake_and_persistence(tmp_path: Path, monkeypatch
 
     r_repo = client.get("/api/repo-scan")
     assert r_repo.status_code == 200
-    assert r_repo.json()["status"] == "scanned"
+    assert r_repo.json()["status"] == "not_configured"
 
     # Clean up app.state overrides
     del connector_main.app.state.eventgrid_store

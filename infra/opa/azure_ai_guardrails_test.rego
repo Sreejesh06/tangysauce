@@ -352,3 +352,75 @@ test_allows_deny_outbound_nsg_rule if {
 test_ignores_deleted_resources if {
 	count(azure.deny) == 0 with input as plan_delete_only
 }
+
+test_denies_cognitive_local_auth_null if {
+	plan := {"resource_changes": [{
+		"address": "azurerm_cognitive_account.aoai",
+		"type": "azurerm_cognitive_account",
+		"change": {
+			"actions": ["create"],
+			"after": {
+				"name": "aoai-null-auth",
+				"location": "swedencentral",
+				"local_auth_enabled": null,
+				"public_network_access_enabled": false,
+				"tags": valid_tags,
+			},
+		},
+	}]}
+	msgs := azure.deny with input as plan
+	count(msgs) == 1
+	some msg in msgs
+	contains(msg, "local_auth_enabled")
+}
+
+test_denies_public_network_access_null if {
+	plan := {"resource_changes": [{
+		"address": "azurerm_machine_learning_workspace.mlw",
+		"type": "azurerm_machine_learning_workspace",
+		"change": {
+			"actions": ["create"],
+			"after": {
+				"name": "mlw-null-pna",
+				"location": "swedencentral",
+				"public_network_access_enabled": null,
+				"tags": valid_tags,
+			},
+		},
+	}]}
+	msgs := azure.deny with input as plan
+	count(msgs) == 1
+	some msg in msgs
+	contains(msg, "public network access")
+}
+
+test_denies_undefined_and_empty_array_tags_on_ai_resource if {
+	plan_undef := {"resource_changes": [{
+		"address": "azurerm_machine_learning_workspace.mlw",
+		"type": "azurerm_machine_learning_workspace",
+		"change": {
+			"actions": ["create"],
+			"after": {
+				"name": "mlw-undef-tags",
+				"location": "swedencentral",
+				"public_network_access_enabled": false,
+			},
+		},
+	}]}
+	count(azure.deny) == 3 with input as plan_undef
+
+	plan_arr := {"resource_changes": [{
+		"address": "azurerm_machine_learning_workspace.mlw",
+		"type": "azurerm_machine_learning_workspace",
+		"change": {
+			"actions": ["create"],
+			"after": {
+				"name": "mlw-arr-tags",
+				"location": "swedencentral",
+				"public_network_access_enabled": false,
+				"tags": [],
+			},
+		},
+	}]}
+	count(azure.deny) == 3 with input as plan_arr
+}

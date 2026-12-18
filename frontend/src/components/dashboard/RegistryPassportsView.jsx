@@ -799,49 +799,50 @@ export default function RegistryPassportsView({
     fetchAll()
   }, [fetchAll, posture?.scanned_at, runtimeMode])
 
-  // Merge assets, passports, and registry records by workload_id
+  // Merge assets, passports, and registry records by asset_id (falling back to workload_id if absent)
   const unifiedItems = useMemo(() => {
-    const registryByWorkload = new Map()
+    const registryByKey = new Map()
     for (const r of registryData?.records || []) {
-      registryByWorkload.set(r.workload_id, r)
+      const key = r.asset_id || r.workload_id
+      if (key) registryByKey.set(key, r)
     }
 
-    const passportByWorkload = new Map()
+    const passportByKey = new Map()
     for (const p of passports) {
-      passportByWorkload.set(p.workload_id, p)
+      const key = p.asset_id || p.workload_id
+      if (key) passportByKey.set(key, p)
     }
 
-    const assetById = new Map()
+    const assetByKey = new Map()
     for (const a of assets) {
-      assetById.set(a.asset_id, a)
-      const parts = String(a.asset_id || '').split(':')
-      if (parts.length >= 3) {
-        assetById.set(parts.slice(2).join(':'), a)
-      }
+      const key = a.asset_id || a.name
+      if (key) assetByKey.set(key, a)
     }
 
-    const ids = new Set()
-    for (const p of passports) ids.add(p.workload_id)
-    for (const r of registryData?.records || []) ids.add(r.workload_id)
+    const keys = new Set()
+    for (const p of passports) {
+      const key = p.asset_id || p.workload_id
+      if (key) keys.add(key)
+    }
+    for (const r of registryData?.records || []) {
+      const key = r.asset_id || r.workload_id
+      if (key) keys.add(key)
+    }
     for (const a of assets) {
-      const p = passportByWorkload.get(
-        String(a.asset_id || '').split(':').slice(2).join(':')
-      )
-      if (p) ids.add(p.workload_id)
-      else {
-        const suffix = String(a.asset_id || '').split(':').slice(2).join(':')
-        if (suffix) ids.add(suffix)
-      }
+      const key = a.asset_id || a.name
+      if (key) keys.add(key)
     }
 
-    return Array.from(ids).map((workloadId) => {
-      const passport = passportByWorkload.get(workloadId) || null
-      const reg = registryByWorkload.get(workloadId) || null
-      const asset =
-        (passport?.asset_id && assetById.get(passport.asset_id)) ||
-        (reg?.asset_id && assetById.get(reg.asset_id)) ||
-        assetById.get(workloadId) ||
-        null
+    return Array.from(keys).map((itemKey) => {
+      const passport = passportByKey.get(itemKey) || null
+      const reg = registryByKey.get(itemKey) || null
+      const asset = assetByKey.get(itemKey) || null
+      const assetId = asset?.asset_id || passport?.asset_id || reg?.asset_id || itemKey
+      const idParts = String(assetId || '').split(':')
+      const bareWorkloadId =
+        passport?.workload_id ||
+        (idParts.length >= 3 ? idParts.slice(2).join(':') : reg?.workload_id || itemKey)
+      const workloadId = reg?.workload_id || bareWorkloadId
 
       const validationStatus =
         reg?.validation_status ||
@@ -863,12 +864,14 @@ export default function RegistryPassportsView({
       const cloud = String(
         asset?.cloud ||
           asset?.platform ||
-          (String(asset?.asset_id || '').startsWith('gcp:') ? 'gcp' : String(asset?.asset_id || '').startsWith('aws:') ? 'aws' : 'azure')
+          (String(assetId || '').startsWith('gcp:') ? 'gcp' : String(assetId || '').startsWith('aws:') ? 'aws' : 'azure')
       ).toLowerCase()
 
       return {
+        assetId,
         workloadId,
-        name: passport?.name || reg?.name || asset?.name || workloadId,
+        bareWorkloadId,
+        name: passport?.name || reg?.name || asset?.name || bareWorkloadId,
         cloud: cloud === 'gcp' ? 'gcp' : cloud === 'aws' ? 'aws' : 'azure',
         asset,
         passport,
@@ -913,6 +916,7 @@ export default function RegistryPassportsView({
       if (q) {
         const haystack = [
           item.name,
+          item.assetId,
           item.workloadId,
           item.cloud,
           item.assetType,
@@ -930,16 +934,37 @@ export default function RegistryPassportsView({
     })
   }, [cloudScopedItems, railFilter, searchQuery])
 
-  const activeWorkloadId = selectedId || localSelectedId
+  useEffect(() => {
+    if (!selectedId) return
+    setLocalSelectedId((prev) => {
+      const current = unifiedItems.find((item) => item.assetId === prev)
+      if (
+        current &&
+        (current.assetId === selectedId ||
+          current.workloadId === selectedId ||
+          current.bareWorkloadId === selectedId)
+      ) {
+        return prev
+      }
+      return selectedId
+    })
+  }, [selectedId, unifiedItems])
+
+  const activeSelection = localSelectedId || selectedId
   const selectedItem = useMemo(() => {
+    const matchById = (list) =>
+      list.find((item) => item.assetId === activeSelection) ||
+      list.find(
+        (item) => item.workloadId === activeSelection || item.bareWorkloadId === activeSelection
+      )
     return (
-      filteredItems.find((item) => item.workloadId === activeWorkloadId) ||
-      cloudScopedItems.find((item) => item.workloadId === activeWorkloadId) ||
+      matchById(filteredItems) ||
+      matchById(cloudScopedItems) ||
       filteredItems[0] ||
       cloudScopedItems[0] ||
       null
     )
-  }, [cloudScopedItems, filteredItems, activeWorkloadId])
+  }, [cloudScopedItems, filteredItems, activeSelection])
 
   useEffect(() => {
     if (selectedItem) {
@@ -947,11 +972,11 @@ export default function RegistryPassportsView({
       setTeamInput(selectedItem.registry?.team || selectedItem.asset?.team_or_project || '')
       setTriageFeedback('')
     }
-  }, [selectedItem?.workloadId, selectedItem?.registry?.owner, selectedItem?.registry?.team])
+  }, [selectedItem?.assetId, selectedItem?.registry?.owner, selectedItem?.registry?.team])
 
-  const handleSelectItem = (workloadId) => {
-    setLocalSelectedId(workloadId)
-    onSelectWorkload?.(workloadId)
+  const handleSelectItem = (item) => {
+    setLocalSelectedId(item.assetId)
+    onSelectWorkload?.(item.bareWorkloadId || item.workloadId)
   }
 
   const handleTriage = async (action) => {
@@ -963,7 +988,8 @@ export default function RegistryPassportsView({
     setTriageBusy(true)
     setTriageFeedback('')
     try {
-      const res = await fetch(`/api/registry/${encodeURIComponent(selectedItem.workloadId)}/triage`, {
+      const triageId = selectedItem.assetId || selectedItem.workloadId
+      const res = await fetch(`/api/registry/${encodeURIComponent(triageId)}/triage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1107,7 +1133,9 @@ export default function RegistryPassportsView({
     return (
       list.find(
         (w) =>
+          w.asset_id === selectedItem.assetId ||
           w.workload_id === selectedItem.workloadId ||
+          w.workload_id === selectedItem.bareWorkloadId ||
           w.name === selectedItem.name
       ) || null
     )
@@ -1118,7 +1146,9 @@ export default function RegistryPassportsView({
     const allAlerts = Array.isArray(policyReport.alerts) ? policyReport.alerts : []
     return allAlerts.filter(
       (a) =>
+        a.asset_id === selectedItem.assetId ||
         a.workload_id === selectedItem.workloadId ||
+        a.workload_id === selectedItem.bareWorkloadId ||
         a.workload_name === selectedItem.name
     )
   }, [selectedItem, policyReport])
@@ -1453,12 +1483,12 @@ export default function RegistryPassportsView({
               </div>
             ) : (
               filteredItems.map((item) => {
-                const isSelected = selectedItem?.workloadId === item.workloadId
+                const isSelected = selectedItem?.assetId === item.assetId
                 return (
                   <button
-                    key={item.workloadId}
+                    key={item.assetId}
                     type="button"
-                    onClick={() => handleSelectItem(item.workloadId)}
+                    onClick={() => handleSelectItem(item)}
                     className={`w-full rounded-xl border p-3 text-left transition ${
                       isSelected
                         ? 'border-[#529CCA]/45 bg-[#252524] shadow-sm'

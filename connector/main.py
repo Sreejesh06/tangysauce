@@ -41,8 +41,8 @@ from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import apply_cost_metric_fallback, discover_control_plane
 from collectors.network_flow_miner import mine_network_flows
-from collectors.repo_scanner import scan_repository_ai_inventory
-from config import AWSConfig, ConnectorConfig, DEFAULT_DATA_DIR, GCPConfig, ROOT_DIR, is_aws_configured, is_gcp_configured
+from collectors.repo_scanner import empty_repo_scan_result, scan_repository_ai_inventory
+from config import AWSConfig, ConnectorConfig, DEFAULT_DATA_DIR, GCPConfig, ROOT_DIR, get_local_repo_path, is_aws_configured, is_gcp_configured
 import demo_replay
 from eventgrid_handler import EventGridEventStore, verify_webhook_secret
 from history_store import ScanHistoryStore
@@ -113,6 +113,7 @@ _live_posture: PostureSummary | None = None
 _live_inputs: dict[str, Any] | None = None  # unscored inputs of the last live scan (EventBridge incremental updates)
 _demo_posture: PostureSummary | None = None
 _last_arm_data: dict[str, Any] | None = None
+_last_repo_scan: tuple[tuple[str, str, str], dict[str, Any]] | None = None
 
 
 _last_platform: Literal["azure", "gcp"] | None = None
@@ -373,9 +374,13 @@ def _resolve_cloud_target(cloud: CloudTarget | None) -> CloudTarget:
 
 
 def _expected_clouds(cloud: CloudTarget) -> set[str]:
-    """Clouds a scan of `cloud` produces (`all` = Azure + GCP, plus AWS only when AWS is configured)."""
+    """Clouds a scan of `cloud` produces (`all` = Azure, plus GCP/AWS only when configured)."""
     if cloud == "all":
-        return {"azure", "gcp"} | ({"aws"} if is_aws_configured() else set())
+        return (
+            {"azure"}
+            | ({"gcp"} if is_gcp_configured() else set())
+            | ({"aws"} if is_aws_configured() else set())
+        )
     return {cloud}
 
 
@@ -446,7 +451,7 @@ def _execute_live_scan_unlocked(cloud: CloudTarget | None = None) -> PostureSumm
 
 def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSummary:
     """Run full crawl across Azure and/or GCP using Reader-only credentials."""
-    global _live_posture, _demo_posture, _last_arm_data, _live_inputs
+    global _live_posture, _demo_posture, _last_arm_data, _live_inputs, _last_repo_scan
     if demo_replay.is_demo_mode():
         summary = demo_replay.execute_demo_scan(get_history_store(demo=True))
         _demo_posture = summary
@@ -455,7 +460,7 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
 
     target = _resolve_cloud_target(cloud)
     run_azure = target in ("azure", "all")
-    run_gcp = target in ("gcp", "all")
+    run_gcp = target == "gcp" or (target == "all" and is_gcp_configured())
     run_aws = target == "aws" or (target == "all" and is_aws_configured())
     _pipeline.begin([c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on])
 
@@ -537,13 +542,24 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
     assert cfg is not None and identity is not None
     repo_t0 = time.perf_counter()
     repo_scan_data = scan_repository_ai_inventory()
+    repo_status = repo_scan_data.get("status")
+    if repo_status == "scanned":
+        repo_telemetry_status = "ok"
+    elif repo_status == "not_configured":
+        repo_telemetry_status = "skipped"
+    else:
+        repo_telemetry_status = "empty"
     collector_telemetry.append(
         {
             "stage": "repo_scan",
             "collector": "repo_scanner",
-            "api_or_table": "local+github+ado",
+            "api_or_table": (
+                "local+github+ado"
+                if repo_scan_data.get("root_dir")
+                else ("none" if repo_status == "not_configured" else "github+ado")
+            ),
             "api_version": "v1",
-            "status": "ok" if repo_scan_data.get("status") == "scanned" else "empty",
+            "status": repo_telemetry_status,
             "duration_ms": round(max(0.0, (time.perf_counter() - repo_t0) * 1000.0), 2),
             "row_count": (
                 len(repo_scan_data.get("ai_sdks_detected") or [])
@@ -562,7 +578,7 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
     _live_inputs = {
         "cfg": cfg, "identity": identity, "base_workloads": copy.deepcopy([w for w in correlated if w.cloud not in ("aws", "gcp")]),
         "arm_data": arm_data, "app_logs": app_logs, "net_flows": net_flows, "gcp_data": copy.deepcopy(gcp_data), "gcp_identity": gcp_identity,
-        "aws_data": copy.deepcopy(aws_data), "aws_identity": aws_identity,
+        "aws_data": copy.deepcopy(aws_data), "aws_identity": aws_identity, "repo_scan": copy.deepcopy(repo_scan_data),
     } if (aws_data is not None or gcp_data is not None) else None
     _clouds_run = [c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on]
     with _pipeline.stage(_clouds_run[0], "benchmark"):
@@ -584,6 +600,7 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
     for _c in _clouds_run[1:]:
         _pipeline.skip(_c, "benchmark", f"scored together with {_clouds_run[0]} in one pass")
     _live_posture = summary
+    _last_repo_scan = None
     with _pipeline.stage(_clouds_run[0], "persist"):
         get_history_store(demo=False).record_scan(summary)
     for _c in _clouds_run[1:]:
@@ -1187,10 +1204,48 @@ def list_eventgrid_events(limit: int = 50) -> dict:
     }
 
 
+def _repo_scan_cache_key() -> tuple[str, str, str]:
+    local_path = get_local_repo_path()
+    return (
+        str(local_path) if local_path is not None else "",
+        os.getenv("CONNECTOR_GITHUB_REPOS", "").strip(),
+        os.getenv("CONNECTOR_ADO_REPOS", "").strip(),
+    )
+
+
 @app.get("/api/repo-scan")
 def get_repo_ai_scan() -> dict:
-    """Scan local repository (and optional GitHub repos) for Terraform/Bicep IaC and AI SDKs."""
-    return scan_repository_ai_inventory()
+    """Return cached repo AI/IaC scan (demo-safe in demo mode; scans live once when uncached)."""
+    global _last_repo_scan
+    if demo_replay.is_demo_mode():
+        demo_repo = (
+            _demo_posture.security_ops_posture.repo_scan
+            if _demo_posture is not None
+            else None
+        )
+        base = empty_repo_scan_result(status="demo", root_dir="")
+        if isinstance(demo_repo, dict) and demo_repo:
+            base.update(copy.deepcopy(demo_repo))
+        base["demo"] = True
+        base["mode"] = "demo"
+        return base
+
+    live_repo = (
+        _live_posture.security_ops_posture.repo_scan
+        if _live_posture is not None
+        else None
+    )
+    if isinstance(live_repo, dict) and live_repo:
+        return copy.deepcopy(live_repo)
+
+    cache_key = _repo_scan_cache_key()
+    cached = _last_repo_scan
+    if cached is not None and cached[0] == cache_key:
+        return copy.deepcopy(cached[1])
+
+    fresh = scan_repository_ai_inventory()
+    _last_repo_scan = (cache_key, copy.deepcopy(fresh))
+    return fresh
 
 
 @app.get("/api/gcp-surface")
@@ -1222,6 +1277,7 @@ def _rebuild_aws_posture_from_inputs() -> PostureSummary:
     summary = build_posture_summary(
         inp["cfg"], inp["identity"], workloads, arm_data=inp["arm_data"], app_logs=inp["app_logs"], net_flows=inp["net_flows"],
         gcp_data=gcp_data, gcp_identity=inp["gcp_identity"], aws_data=aws_data, aws_identity=inp["aws_identity"],
+        repo_scan=inp.get("repo_scan"),
     )
     _live_posture = summary
     return summary

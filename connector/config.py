@@ -322,8 +322,18 @@ class ConnectorConfig:
 
 RESCAN_INTERVAL_ENV = "AISPM_RESCAN_INTERVAL_MINUTES"
 RESCAN_CLOUD_ENV = "AISPM_RESCAN_CLOUD"
+LOCAL_REPO_PATH_ENV = "CONNECTOR_LOCAL_REPO_PATH"
 MIN_RESCAN_INTERVAL_MINUTES = 5
 RescanCloud = Literal["azure", "aws", "gcp", "all"]
+
+
+def get_local_repo_path() -> Path | None:
+    """Return the explicitly configured local repository path (`CONNECTOR_LOCAL_REPO_PATH`), or `None`."""
+    load_env()
+    raw = os.getenv(LOCAL_REPO_PATH_ENV, "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser()
 
 
 def get_rescan_interval_minutes() -> int:

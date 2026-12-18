@@ -16,6 +16,7 @@ if str(CONNECTOR_DIR) not in sys.path:
 from aibom import build_cyclonedx_aibom
 from analyzer.benchmark_engine import build_posture_summary
 from analyzer.correlator import correlate_ai_inventory
+from config import ROOT_DIR
 from normalizer import build_passports, normalize_posture
 from registry_store import (
     AIRegistryStore,
@@ -24,6 +25,11 @@ from registry_store import (
 )
 from datetime import datetime, timedelta, timezone
 import demo_replay
+
+
+@pytest.fixture(autouse=True)
+def _opt_in_lab_iac(monkeypatch):
+    monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", str(ROOT_DIR))
 
 
 def _synthetic_summary(sample_config, sample_identity, synthetic_three_stage_data):

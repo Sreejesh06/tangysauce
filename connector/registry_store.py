@@ -20,8 +20,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+import config
 import registry
-from config import DEFAULT_DATA_DIR, ROOT_DIR
+from config import DEFAULT_DATA_DIR
 from db import StorageBackend, adapt_sql, open_db_connection, resolve_backend
 from models import DiscoveredWorkload, PostureSummary
 
@@ -371,6 +372,8 @@ def _extract_sub_from_rid(resource_id: str, fallback: str) -> str:
 
 
 def _is_gcp_workload(w: DiscoveredWorkload) -> bool:
+    if str(getattr(w, "cloud", "") or "").strip().lower() == "gcp":
+        return True
     raw = w.raw_evidence or {}
     if "gcp_resource" in raw:
         return True
@@ -381,7 +384,50 @@ def _is_gcp_workload(w: DiscoveredWorkload) -> bool:
     return rid.startswith("projects/") and "/subscriptions/" not in rid.lower()
 
 
+def _workload_cloud(w: DiscoveredWorkload) -> str:
+    if _is_gcp_workload(w):
+        return "gcp"
+    w_cloud = str(getattr(w, "cloud", "") or "").strip().lower()
+    return w_cloud or "azure"
+
+
+def _dict_field(raw: dict[str, Any], key: str) -> dict[str, Any]:
+    val = raw.get(key)
+    return val if isinstance(val, dict) else {}
+
+
 def _extract_asset_id(w: DiscoveredWorkload, fallback_tenant: str) -> str:
+    """Return `<cloud>:<tenant>:<id>` using the same tenant order as `cloud_adapters.*.tenant_and_scope`.
+
+    Passports and assets are keyed by the normalizer through those adapters; if this differs, the UI
+    shows one workload as two cards and triage misses. Vertex resource names carry the project
+    number, so the explicit `project_id` must win over the resource-name segment.
+    """
+    w_cloud = str(getattr(w, "cloud", "") or "").strip().lower()
+    raw = w.raw_evidence or {}
+    if w_cloud and w_cloud not in ("azure", "gcp"):
+        tenant = str(
+            raw.get("project_id")
+            or raw.get("account_id")
+            or _dict_field(raw, "aws_resource").get("account_id")
+            or ""
+        ) or fallback_tenant
+        return f"{w_cloud}:{tenant}:{w.id}"
+    if _is_gcp_workload(w):
+        m = re.search(r"projects/([^/]+)", str(w.resource_id or ""))
+        pid = (
+            str(raw.get("project_id") or "").strip()
+            or str(_dict_field(raw, "gcp_resource").get("project_id") or "").strip()
+            or (m.group(1) if m else "")
+            or fallback_tenant
+        )
+        return f"gcp:{pid}:{w.id}"
+    sub_id = _extract_sub_from_rid(w.resource_id, fallback_tenant)
+    return f"azure:{sub_id}:{w.id}"
+
+
+def _legacy_asset_id(w: DiscoveredWorkload, fallback_tenant: str) -> str:
+    """The asset_id rule that earlier releases stored; used only to carry a renamed row forward."""
     w_cloud = str(getattr(w, "cloud", "") or "").lower()
     if w_cloud and w_cloud not in ("azure", "gcp"):
         raw = w.raw_evidence or {}
@@ -395,8 +441,41 @@ def _extract_asset_id(w: DiscoveredWorkload, fallback_tenant: str) -> str:
     return f"azure:{sub_id}:{w.id}"
 
 
-def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
-    """Parse `AISPM_IAC_MANIFEST` JSON or `infra/*.bicep` for declared AI/compute resources (cached by mtime)."""
+def _parse_asset_id(asset_id: str, fallback_wid: str = "") -> tuple[str, str]:
+    """Return `(cloud, bare_workload_id)` parsed from `<cloud>:<tenant>:<wid>`."""
+    parts = str(asset_id or "").split(":", 2)
+    if len(parts) == 3 and parts[0]:
+        return parts[0].lower(), parts[2]
+    return "", fallback_wid
+
+
+def _match_workload_in_summary(
+    summary: PostureSummary, lookup_id: str
+) -> tuple[DiscoveredWorkload | None, bool]:
+    """Resolve `lookup_id` against `summary.workloads` by asset_id, `<cloud>:<id>`, or bare `id`."""
+    for w in summary.workloads:
+        if _extract_asset_id(w, summary.subscription_id) == lookup_id:
+            return w, False
+    if ":" in lookup_id:
+        cloud_prefix, bare_candidate = lookup_id.split(":", 1)
+        cloud_low = cloud_prefix.lower()
+        cloud_matches = [
+            w for w in summary.workloads if _workload_cloud(w) == cloud_low and w.id == bare_candidate
+        ]
+        if len(cloud_matches) == 1:
+            return cloud_matches[0], False
+        if len(cloud_matches) > 1:
+            return None, True
+    bare_matches = [w for w in summary.workloads if w.id == lookup_id]
+    if len(bare_matches) == 1:
+        return bare_matches[0], False
+    if len(bare_matches) > 1:
+        return None, True
+    return None, False
+
+
+def discover_iac_declarations(root_dir: Path | None = None) -> dict[str, dict[str, str]]:
+    """Parse `AISPM_IAC_MANIFEST` JSON or an explicit/configured repo's IaC declarations (cached by mtime)."""
     manifest_env = os.getenv("AISPM_IAC_MANIFEST", "").strip()
     if manifest_env:
         manifest_path = Path(manifest_env)
@@ -460,7 +539,18 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
             except (OSError, ValueError):
                 pass
 
-    infra_dir = Path(root_dir) / "infra"
+    effective_root: Path | None = None
+    if root_dir is not None and str(root_dir).strip():
+        effective_root = Path(root_dir).expanduser()
+    else:
+        effective_root = config.get_local_repo_path()
+
+    if effective_root is None:
+        from collectors.repo_scanner import discover_remote_iac_declarations
+
+        return discover_remote_iac_declarations()
+
+    infra_dir = effective_root / "infra"
     if infra_dir.is_dir():
         bicep_files = sorted(infra_dir.glob("*.bicep"))
         tf_files = sorted([*infra_dir.rglob("*.tf"), *infra_dir.rglob("*.tf.json")])
@@ -469,11 +559,11 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
             for p in infra_dir.rglob("*.json")
             if not p.name.endswith(".tf.json") and p.name not in _NON_ARM_JSON_FILES
         )
-    elif Path(root_dir).is_dir():
+    elif effective_root.is_dir():
         # No infra/ folder: walk the repository (vendored/build dirs pruned) for IaC files.
         from collectors.repo_scanner import _iter_repo_files
 
-        repo_files = [fp for fp, _rel in _iter_repo_files(Path(root_dir))]
+        repo_files = [fp for fp, _rel in _iter_repo_files(effective_root)]
         bicep_files = sorted(fp for fp in repo_files if fp.name.endswith(".bicep"))
         tf_files = sorted(fp for fp in repo_files if fp.name.endswith((".tf", ".tf.json")))
         arm_files = sorted(
@@ -486,17 +576,17 @@ def discover_iac_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, 
 
         return discover_remote_iac_declarations()
     iac_sig = tuple((str(p), p.stat().st_mtime_ns) for p in [*bicep_files, *tf_files, *arm_files])
-    cache_key = ("iac", str(Path(root_dir).resolve()), iac_sig)
+    cache_key = ("iac", str(effective_root.resolve()), iac_sig)
     if cache_key in _IAC_DECL_CACHE:
         local = _IAC_DECL_CACHE[cache_key]
     else:
         local = {}
         for bicep_file in bicep_files:
-            local.update(_parse_bicep_file(bicep_file, Path(root_dir)))
+            local.update(_parse_bicep_file(bicep_file, effective_root))
         for tf_file in tf_files:
-            local.update(_parse_tf_file(tf_file, Path(root_dir)))
+            local.update(_parse_tf_file(tf_file, effective_root))
         for arm_file in arm_files:
-            local.update(_parse_arm_file(arm_file, Path(root_dir)))
+            local.update(_parse_arm_file(arm_file, effective_root))
         _IAC_DECL_CACHE[cache_key] = local
 
     # Remote GitHub / Azure DevOps IaC (opt-in via env, TTL-cached in repo_scanner).
@@ -559,12 +649,19 @@ def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | No
     if not isinstance(tags, dict):
         tags = {}
 
+    lower_tags: dict[str, str] = {}
+    for tk, tv in tags.items():
+        if isinstance(tv, str) and tv.strip():
+            lower_tags.setdefault(str(tk).strip().lower(), tv.strip())
+
     owner_keys = getattr(registry, "OWNER_TAG_KEYS", _FALLBACK_OWNER_TAG_KEYS)
     team_keys = getattr(registry, "TEAM_TAG_KEYS", _FALLBACK_TEAM_TAG_KEYS)
 
     owner: str | None = None
     for k in owner_keys:
-        val = tags.get(k) or tags.get(str(k).lower())
+        val = tags.get(k)
+        if not (isinstance(val, str) and val.strip()):
+            val = lower_tags.get(str(k).strip().lower())
         if isinstance(val, str) and val.strip():
             owner = val.strip()
             break
@@ -575,9 +672,12 @@ def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | No
 
     team: str | None = None
     for k in team_keys:
-        if str(k).lower() == "workload":
+        k_low = str(k).strip().lower()
+        if k_low == "workload":
             continue
-        val = tags.get(k) or tags.get(str(k).lower())
+        val = tags.get(k)
+        if not (isinstance(val, str) and val.strip()):
+            val = lower_tags.get(k_low)
         if isinstance(val, str) and val.strip():
             team = val.strip()
             break
@@ -644,7 +744,30 @@ class AIRegistryStore:
                 )
                 """
             )
+            self._migrate_legacy_keys(conn)
             conn.commit()
+
+    def _migrate_legacy_keys(self, conn: Any) -> None:
+        """Upgrade legacy bare `workload_id` primary keys to cloud-qualified `asset_id` keys."""
+        rows = conn.execute(
+            "SELECT workload_id, asset_id FROM ai_registry WHERE workload_id != asset_id"
+        ).fetchall()
+        if not rows:
+            return
+        existing_pks = {
+            str(r["workload_id"])
+            for r in conn.execute("SELECT workload_id FROM ai_registry").fetchall()
+        }
+        for r in rows:
+            old_pk = str(r["workload_id"])
+            new_pk = str(r["asset_id"] or "").strip()
+            if not new_pk or new_pk == old_pk or new_pk in existing_pks:
+                continue
+            conn.execute(
+                self._sql("UPDATE ai_registry SET workload_id = ? WHERE workload_id = ?"),
+                (new_pk, old_pk),
+            )
+            existing_pks.add(new_pk)
 
     @staticmethod
     def _compute_sla(
@@ -659,15 +782,26 @@ class AIRegistryStore:
         hours_unassigned = round(max(0.0, (ref_now - first_dt).total_seconds() / 3600.0), 2)
         return hours_unassigned, hours_unassigned >= sla_hours
 
-    def _row_to_record(self, row: Any, ref_now: datetime) -> RegistryRecord:
+    def _row_to_record(
+        self,
+        row: Any,
+        ref_now: datetime,
+        *,
+        public_workload_id: str | None = None,
+    ) -> RegistryRecord:
         owner = str(row["owner"]) if row["owner"] else None
         team = str(row["team"]) if row["team"] else None
         sla_hours = int(row["sla_hours"])
         first_seen_at = str(row["first_seen_at"])
         hours_unassigned, is_sla_overdue = self._compute_sla(first_seen_at, owner, sla_hours, ref_now)
+        asset_id = str(row["asset_id"])
+        db_pk = str(row["workload_id"])
+        if public_workload_id is None:
+            _, bare = _parse_asset_id(asset_id, db_pk)
+            public_workload_id = bare or db_pk
         return RegistryRecord(
-            workload_id=str(row["workload_id"]),
-            asset_id=str(row["asset_id"]),
+            workload_id=public_workload_id,
+            asset_id=asset_id,
             name=str(row["name"]),
             workload_kind=str(row["workload_kind"]),
             is_agent=bool(row["is_agent"]),
@@ -686,29 +820,96 @@ class AIRegistryStore:
             notes=str(row["notes"] or ""),
         )
 
+    def _has_bare_id_collision(self, conn: Any, bare_id: str) -> bool:
+        if not bare_id:
+            return False
+        siblings = conn.execute(
+            self._sql("SELECT workload_id, asset_id FROM ai_registry WHERE asset_id LIKE ?"),
+            (f"%:{bare_id}",),
+        ).fetchall()
+        distinct_assets = {
+            str(r["asset_id"])
+            for r in siblings
+            if _parse_asset_id(str(r["asset_id"]), str(r["workload_id"]))[1] == bare_id
+        }
+        return len(distinct_assets) > 1
+
+    def _find_row_locked(self, conn: Any, lookup_id: str) -> tuple[Any | None, bool, bool]:
+        """Find a row by PK, `asset_id`, `<cloud>:<id>`, or non-colliding bare `id`.
+
+        Returns `(row, is_ambiguous, is_colliding)`.
+        """
+        row = conn.execute(
+            self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
+            (lookup_id,),
+        ).fetchone()
+        if row is not None:
+            _, bare = _parse_asset_id(str(row["asset_id"]), str(row["workload_id"]))
+            return row, False, self._has_bare_id_collision(conn, bare)
+
+        row = conn.execute(
+            self._sql("SELECT * FROM ai_registry WHERE asset_id = ?"),
+            (lookup_id,),
+        ).fetchone()
+        if row is not None:
+            _, bare = _parse_asset_id(str(row["asset_id"]), str(row["workload_id"]))
+            return row, False, self._has_bare_id_collision(conn, bare)
+
+        if ":" in lookup_id:
+            cloud_prefix, bare_candidate = lookup_id.split(":", 1)
+            cloud_low = cloud_prefix.lower()
+            candidates = conn.execute(
+                self._sql("SELECT * FROM ai_registry WHERE asset_id LIKE ?"),
+                (f"{cloud_low}:%:{bare_candidate}",),
+            ).fetchall()
+            matches = [
+                r
+                for r in candidates
+                if _parse_asset_id(str(r["asset_id"]), str(r["workload_id"])) == (cloud_low, bare_candidate)
+            ]
+            if len(matches) == 1:
+                return matches[0], False, self._has_bare_id_collision(conn, bare_candidate)
+            if len(matches) > 1:
+                return None, True, True
+
+        candidates = conn.execute(
+            self._sql("SELECT * FROM ai_registry WHERE asset_id LIKE ?"),
+            (f"%:{lookup_id}",),
+        ).fetchall()
+        matches = [
+            r
+            for r in candidates
+            if _parse_asset_id(str(r["asset_id"]), str(r["workload_id"]))[1] == lookup_id
+        ]
+        if len(matches) == 1:
+            return matches[0], False, False
+        if len(matches) > 1:
+            return None, True, True
+        return None, False, False
+
     def get_record(
         self,
         workload_id: str,
         *,
         reference_now: datetime | None = None,
     ) -> RegistryRecord | None:
-        """Fetch a single registry record by `workload_id`."""
+        """Fetch a single registry record by `workload_id`, `<cloud>:<id>`, or `asset_id`."""
         ref_now = _normalize_ref_now(reference_now)
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
-                (workload_id,),
-            ).fetchone()
+            row, _ambiguous, colliding = self._find_row_locked(conn, workload_id)
         if row is None:
             return None
-        return self._row_to_record(row, ref_now)
+        db_pk = str(row["workload_id"])
+        _, bare = _parse_asset_id(str(row["asset_id"]), db_pk)
+        public_wid = db_pk if colliding else (bare or db_pk)
+        return self._row_to_record(row, ref_now, public_workload_id=public_wid)
 
     def reconcile_posture(
         self,
         summary: PostureSummary,
         *,
         reference_now: datetime | None = None,
-        root_dir: Path = ROOT_DIR,
+        root_dir: Path | None = None,
     ) -> list[RegistryRecord]:
         """Reconcile current discovered workloads against IaC declarations and persisted triage state."""
         ref_now = _normalize_ref_now(reference_now)
@@ -721,19 +922,75 @@ class AIRegistryStore:
         records: list[RegistryRecord] = []
         inserts: list[tuple[Any, ...]] = []
         updates: list[tuple[Any, ...]] = []
+        key_migrations: list[tuple[str, str]] = []
 
         with self._lock, self._connect() as conn:
             existing_rows = conn.execute("SELECT * FROM ai_registry").fetchall()
             existing_by_id = {str(r["workload_id"]): r for r in existing_rows}
+            existing_by_asset = {str(r["asset_id"]): r for r in existing_rows}
 
-            for w in summary.workloads:
-                asset_id = _extract_asset_id(w, summary.subscription_id)
+            workload_entries = [
+                (w, _extract_asset_id(w, summary.subscription_id), _workload_cloud(w))
+                for w in summary.workloads
+            ]
+            current_assets = {aid for _, aid, _ in workload_entries}
+            legacy_key_counts: dict[str, int] = {}
+            for w, _aid, _cloud in workload_entries:
+                lk = _legacy_asset_id(w, summary.subscription_id)
+                legacy_key_counts[lk] = legacy_key_counts.get(lk, 0) + 1
+
+            matched_existing: list[Any | None] = []
+            claimed_pks: set[str] = set()
+            retired_old_assets: set[str] = set()
+            for w, asset_id, w_cloud in workload_entries:
+                existing = existing_by_id.get(asset_id)
+                if existing is None:
+                    existing = existing_by_asset.get(asset_id)
+                if existing is None:
+                    cand = existing_by_id.get(w.id)
+                    if cand is not None:
+                        cand_cloud, _ = _parse_asset_id(str(cand["asset_id"]), str(cand["workload_id"]))
+                        if cand_cloud == w_cloud and str(cand["workload_id"]) not in claimed_pks:
+                            existing = cand
+                if existing is None:
+                    # Carry a row forward only when it is THIS workload under the earlier key rule.
+                    # Matching on cloud + bare id alone would hand one project's approval to a
+                    # same-named workload in another project whenever the first was not scanned.
+                    legacy = _legacy_asset_id(w, summary.subscription_id)
+                    cand = existing_by_asset.get(legacy) if legacy != asset_id else None
+                    if (
+                        cand is not None
+                        and legacy not in current_assets
+                        and legacy_key_counts.get(legacy, 0) == 1
+                        and str(cand["workload_id"]) not in claimed_pks
+                    ):
+                        existing = cand
+                if existing is not None:
+                    claimed_pks.add(str(existing["workload_id"]))
+                    old_asset = str(existing["asset_id"])
+                    if old_asset != asset_id:
+                        retired_old_assets.add(old_asset)
+                matched_existing.append(existing)
+
+            bare_to_assets: dict[str, set[str]] = {}
+            for r in existing_rows:
+                r_asset = str(r["asset_id"])
+                if r_asset in retired_old_assets:
+                    continue
+                _, r_bare = _parse_asset_id(r_asset, str(r["workload_id"]))
+                if r_bare:
+                    bare_to_assets.setdefault(r_bare, set()).add(r_asset)
+            for w, w_asset, _w_cloud in workload_entries:
+                bare_to_assets.setdefault(w.id, set()).add(w_asset)
+
+            for (w, asset_id, _w_cloud), existing in zip(workload_entries, matched_existing):
+                db_key = asset_id
+                public_wid = db_key if len(bare_to_assets.get(w.id, set())) > 1 else w.id
                 decl = match_iac_declaration(w.name, w.resource_type, declarations)
                 iac_matched = decl is not None
                 iac_source = decl["source"] if decl is not None else ""
                 active_traffic = _has_active_traffic(w)
 
-                existing = existing_by_id.get(w.id)
                 if existing is None:
                     val_status, triage_action = _default_validation(w, iac_matched)
                     tag_owner, tag_team = _extract_tags_ownership(w)
@@ -745,7 +1002,7 @@ class AIRegistryStore:
                     notes = ""
                     inserts.append(
                         (
-                            w.id,
+                            db_key,
                             asset_id,
                             w.name,
                             w.workload_kind,
@@ -765,6 +1022,12 @@ class AIRegistryStore:
                         )
                     )
                 else:
+                    existing_pk = str(existing["workload_id"])
+                    if existing_pk != db_key and db_key not in existing_by_id:
+                        key_migrations.append((db_key, existing_pk))
+                        existing_by_id[db_key] = existing
+                    target_pk = db_key if (existing_pk == db_key or db_key in existing_by_id) else existing_pk
+
                     existing_action = str(existing["triage_action"])
                     existing_status = str(existing["validation_status"])
                     existing_owner = str(existing["owner"]) if existing["owner"] else None
@@ -773,8 +1036,11 @@ class AIRegistryStore:
                     sla_hours = int(existing["sla_hours"])
                     notes = str(existing["notes"] or "")
 
-                    if existing_action in {"APPROVE", "RETIRE", "FLAG_SHADOW", "ASSIGN_OWNER"}:
+                    if existing_action in {"APPROVE", "RETIRE", "FLAG_SHADOW"}:
                         val_status = existing_status
+                        triage_action = existing_action
+                    elif existing_action == "ASSIGN_OWNER":
+                        val_status, _ = _default_validation(w, iac_matched)
                         triage_action = existing_action
                     else:
                         val_status, triage_action = _default_validation(w, iac_matched)
@@ -815,14 +1081,14 @@ class AIRegistryStore:
                                 team,
                                 now_iso,
                                 int(retired_traffic),
-                                w.id,
+                                target_pk,
                             )
                         )
 
                 hours_unassigned, is_sla_overdue = self._compute_sla(first_seen_at, owner, sla_hours, ref_now)
                 records.append(
                     RegistryRecord(
-                        workload_id=w.id,
+                        workload_id=public_wid,
                         asset_id=asset_id,
                         name=w.name,
                         workload_kind=w.workload_kind,
@@ -843,6 +1109,12 @@ class AIRegistryStore:
                     )
                 )
 
+            if key_migrations:
+                for new_pk, old_pk in key_migrations:
+                    conn.execute(
+                        self._sql("UPDATE ai_registry SET workload_id = ? WHERE workload_id = ?"),
+                        (new_pk, old_pk),
+                    )
             if inserts:
                 cols_sql = (
                     "INSERT INTO ai_registry ("
@@ -880,7 +1152,7 @@ class AIRegistryStore:
                     ),
                     updates,
                 )
-            if inserts or updates:
+            if key_migrations or inserts or updates:
                 conn.commit()
 
         return records
@@ -892,20 +1164,40 @@ class AIRegistryStore:
         summary: PostureSummary,
         *,
         reference_now: datetime | None = None,
-        root_dir: Path = ROOT_DIR,
+        root_dir: Path | None = None,
     ) -> RegistryRecord:
         """Apply stakeholder triage decision (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`)."""
         ref_now = _normalize_ref_now(reference_now)
-        workload = next((w for w in summary.workloads if w.id == workload_id), None)
+        workload, summary_ambiguous = _match_workload_in_summary(summary, workload_id)
+        if summary_ambiguous:
+            raise ValueError(
+                f"Ambiguous workload_id '{workload_id}' matches multiple workloads; qualify with cloud or asset_id"
+            )
 
-        existing = self.get_record(workload_id, reference_now=ref_now)
-        if existing is None:
+        lookup_id = _extract_asset_id(workload, summary.subscription_id) if workload is not None else workload_id
+
+        with self._lock, self._connect() as conn:
+            existing_row, db_ambiguous, colliding = self._find_row_locked(conn, lookup_id)
+        if db_ambiguous:
+            raise ValueError(
+                f"Ambiguous workload_id '{workload_id}' matches multiple workloads; qualify with cloud or asset_id"
+            )
+        if existing_row is None:
             if workload is None:
                 raise KeyError(f"Workload '{workload_id}' not found")
             self.reconcile_posture(summary, reference_now=ref_now, root_dir=root_dir)
-            existing = self.get_record(workload_id, reference_now=ref_now)
-            if existing is None:
+            with self._lock, self._connect() as conn:
+                existing_row, _db_amb, colliding = self._find_row_locked(conn, lookup_id)
+            if existing_row is None:
                 raise KeyError(f"Workload '{workload_id}' not found")
+
+        db_pk = str(existing_row["workload_id"])
+        _, bare = _parse_asset_id(str(existing_row["asset_id"]), db_pk)
+        summary_colliding = len(
+            {_extract_asset_id(w, summary.subscription_id) for w in summary.workloads if w.id == bare}
+        ) > 1
+        public_wid = db_pk if (colliding or summary_colliding) else (bare or db_pk)
+        existing = self._row_to_record(existing_row, ref_now, public_workload_id=public_wid)
 
         owner_in = req.owner.strip()
         team_in = req.team.strip()
@@ -950,14 +1242,14 @@ class AIRegistryStore:
                     int(retired_traffic),
                     notes,
                     req.actor.strip() or "security-reviewer",
-                    workload_id,
+                    db_pk,
                 ),
             )
             conn.commit()
             row = conn.execute(
                 self._sql("SELECT * FROM ai_registry WHERE workload_id = ?"),
-                (workload_id,),
+                (db_pk,),
             ).fetchone()
 
         assert row is not None
-        return self._row_to_record(row, ref_now)
+        return self._row_to_record(row, ref_now, public_workload_id=public_wid)

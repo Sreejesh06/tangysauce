@@ -13,28 +13,64 @@ resources_of(t) := [rc | some rc in input.resource_changes; rc.type == t; create
 
 required_labels := {"owner", "agent", "repo"}
 
-missing_labels(labels) := required_labels - {k | some k, _ in labels}
+is_missing(obj, _) if {
+	not is_object(obj)
+}
+
+is_missing(obj, key) if {
+	is_object(obj)
+	object.get(obj, key, null) == null
+}
+
+is_missing(obj, key) if {
+	is_object(obj)
+	val := object.get(obj, key, null)
+	is_array(val)
+	count(val) == 0
+}
+
+is_missing(obj, key) if {
+	is_object(obj)
+	val := object.get(obj, key, null)
+	is_object(val)
+	count(val) == 0
+}
+
+is_missing(obj, key) if {
+	is_object(obj)
+	val := object.get(obj, key, null)
+	is_string(val)
+	trim_space(val) == ""
+}
+
+missing_labels(labels) := required_labels if {
+	not is_object(labels)
+}
+
+missing_labels(labels) := required_labels - {k | some k, v in labels; is_string(v); trim_space(v) != ""} if {
+	is_object(labels)
+}
 
 # Open egress to the whole internet
 deny contains msg if {
 	some rc in resources_of("google_compute_firewall")
 	rc.change.after.direction == "EGRESS"
 	"0.0.0.0/0" in rc.change.after.destination_ranges
-	count(object.get(rc.change.after, "allow", [])) > 0
+	not is_missing(rc.change.after, "allow")
 	msg := sprintf("%s: allows egress to 0.0.0.0/0", [rc.address])
 }
 
 # Subnet without VPC flow logs
 deny contains msg if {
 	some rc in resources_of("google_compute_subnetwork")
-	count(object.get(rc.change.after, "log_config", [])) == 0
+	is_missing(rc.change.after, "log_config")
 	msg := sprintf("%s: subnetwork has no VPC flow logs (log_config)", [rc.address])
 }
 
 # Vertex endpoint without request-response logging
 deny contains msg if {
 	some rc in resources_of("google_vertex_ai_endpoint")
-	count(object.get(rc.change.after, "predict_request_response_logging_config", [])) == 0
+	is_missing(rc.change.after, "predict_request_response_logging_config")
 	msg := sprintf("%s: Vertex endpoint has no predict_request_response_logging_config", [rc.address])
 }
 
@@ -84,6 +120,6 @@ deny contains msg if {
 # Unrestricted API key
 deny contains msg if {
 	some rc in resources_of("google_apikeys_key")
-	count(object.get(rc.change.after, "restrictions", [])) == 0
+	is_missing(rc.change.after, "restrictions")
 	msg := sprintf("%s: API key has no restrictions", [rc.address])
 }

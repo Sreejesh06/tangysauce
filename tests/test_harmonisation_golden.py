@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from config import ROOT_DIR
 import golden_support as g
 
 GOLDEN = Path(__file__).parent / "golden"
@@ -14,6 +15,7 @@ GOLDEN = Path(__file__).parent / "golden"
 @pytest.mark.parametrize("name,fn", [("azure", g.azure_summary), ("aws", g.aws_summary)])
 def test_normalizer_output_matches_golden(name, fn, monkeypatch):
     monkeypatch.delenv("AISPM_DEMO_INCLUDE_AWS", raising=False)
+    monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", str(ROOT_DIR))
     expected = json.loads((GOLDEN / f"normalizer_{name}.json").read_text(encoding="utf-8"))
     actual = g.snapshot(fn())
     # Additive fields are allowed: every golden key/value must still be present and equal.

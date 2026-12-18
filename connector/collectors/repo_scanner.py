@@ -33,7 +33,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-from config import ROOT_DIR
+from config import get_local_repo_path
 from registry_store import parse_bicep_text, parse_terraform_hcl, parse_terraform_json
 
 MAX_FILE_BYTES = 1024 * 1024
@@ -396,15 +396,25 @@ def _iac_parse(fname: str, text: str, rel: str) -> tuple[str, dict[str, dict[str
     return "bicep", parse_bicep_text(text, rel)
 
 
-def discover_terraform_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
+def _resolve_local_repo_root(root_dir: Path | str | None) -> Path | None:
+    """Resolve an explicit root or `CONNECTOR_LOCAL_REPO_PATH`; return `None` if unconfigured."""
+    if root_dir is None:
+        return get_local_repo_path()
+    if isinstance(root_dir, str) and not root_dir.strip():
+        return None
+    return Path(root_dir)
+
+
+def discover_terraform_declarations(root_dir: Path | str | None = None) -> dict[str, dict[str, str]]:
     """Repo-wide Terraform (`.tf`, `.tf.json`) declarations, keyed by resource name.
 
     Same entry shape as `registry_store.discover_iac_declarations` (which only reads
-    `infra/` or `AISPM_IAC_MANIFEST`), plus `iac_format`.
+    `infra/` or `AISPM_IAC_MANIFEST`), plus `iac_format`. Only walks local disk when
+    `root_dir` is explicitly passed or `CONNECTOR_LOCAL_REPO_PATH` is set.
     """
-    base = Path(root_dir)
+    base = _resolve_local_repo_root(root_dir)
     out: dict[str, dict[str, str]] = {}
-    if not base.is_dir():
+    if base is None or not base.is_dir():
         return out
     stats = {"files_skipped_oversize": 0, "files_skipped_unreadable": 0}
     for fpath, rel in _iter_repo_files(base):
@@ -727,19 +737,11 @@ def discover_remote_iac_declarations(*, force_refresh: bool = False) -> dict[str
     return dict(decls)
 
 
-def scan_repository_ai_inventory(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
-    """Scan a local repository for AI SDK usage and IaC declarations.
-
-    Returns a JSON-safe dict with only relative paths, package names and counts.
-    GitHub / Azure DevOps repositories are scanned too when `CONNECTOR_GITHUB_REPOS` /
-    `CONNECTOR_ADO_REPOS` are set; otherwise `github_repos_scanned` and
-    `ado_repos_scanned` stay empty.
-    """
-    base = Path(root_dir)
-    stats = {"files_skipped_oversize": 0, "files_skipped_unreadable": 0}
-    result: dict[str, Any] = {
-        "status": "scanned",
-        "root_dir": base.name,
+def empty_repo_scan_result(*, status: str = "scanned", root_dir: str = "") -> dict[str, Any]:
+    """Return an empty JSON-safe repo-scan payload matching the frontend and telemetry schema."""
+    return {
+        "status": status,
+        "root_dir": root_dir,
         "ai_sdks_detected": [],
         "ai_packages_detected": [],
         "dependency_manifests_with_ai": [],
@@ -758,7 +760,32 @@ def scan_repository_ai_inventory(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
         "github_repos_scanned": [],
         "ado_repos_scanned": [],
         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_source_files": MAX_SOURCE_FILES},
+        "files_skipped_oversize": 0,
+        "files_skipped_unreadable": 0,
     }
+
+
+def scan_repository_ai_inventory(root_dir: Path | str | None = None) -> dict[str, Any]:
+    """Scan an explicitly configured local repository and/or remote repos for AI SDK usage and IaC.
+
+    Returns a JSON-safe dict with only relative paths, package names and counts.
+    Local filesystem scanning only runs when `root_dir` is explicitly passed or
+    `CONNECTOR_LOCAL_REPO_PATH` is set; otherwise only configured GitHub
+    (`CONNECTOR_GITHUB_REPOS`) and Azure DevOps (`CONNECTOR_ADO_REPOS`) repos
+    are scanned.
+    """
+    resolved_root = _resolve_local_repo_root(root_dir)
+
+    if resolved_root is None:
+        if not os.getenv("CONNECTOR_GITHUB_REPOS", "").strip() and not os.getenv("CONNECTOR_ADO_REPOS", "").strip():
+            return empty_repo_scan_result(status="not_configured", root_dir="")
+        result = empty_repo_scan_result(status="scanned", root_dir="")
+        result["ai_sdks_detected"] = sorted(_scan_remote_repos(result))
+        return result
+
+    base = resolved_root
+    stats = {"files_skipped_oversize": 0, "files_skipped_unreadable": 0}
+    result = empty_repo_scan_result(status="scanned", root_dir=base.name)
     if not base.is_dir():
         result["status"] = "not_found"
         result.update(stats)

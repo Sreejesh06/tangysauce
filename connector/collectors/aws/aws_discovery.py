@@ -25,6 +25,7 @@ from collectors.aws.auth import (
     as_dict,
     call_with_retry,
     classify_error,
+    extract_error_code,
     paginate_boto3,
     paginate_manual,
     record_collector_error,
@@ -95,7 +96,7 @@ def _collect_lambda(sm: AWSSessionManager, region: str, acct: str, E: list, P: l
     for fn in fns:
         arn = str(fn.get("FunctionArn") or "")
         vpc = as_dict(fn.get("VpcConfig"))
-        tags = _isolated("lambda:ListTags", lambda a=arn: call_with_retry(client.list_tags, service="lambda", region=region, Resource=a).get("Tags", {}), E, P, region=region, default={})
+        tags = _isolated("lambda:ListTags", lambda a=arn: call_with_retry(client.list_tags, service="lambda", region=region, Resource=a).get("Tags", {}), E, P, region=region, default=None)
         url_auth = None
         url_cfg = _isolated(
             "lambda:GetFunctionUrlConfig",
@@ -104,23 +105,23 @@ def _collect_lambda(sm: AWSSessionManager, region: str, acct: str, E: list, P: l
         )
         if url_cfg:
             url_auth = str(url_cfg.get("AuthType") or "")
-        out.append(
-            {
-                "name": fn.get("FunctionName", ""),
-                "arn": arn,
-                "region": region,
-                "runtime": fn.get("Runtime"),
-                "role_arn": fn.get("Role"),
-                # NAMES ONLY: values are discarded here and never leave this function.
-                "env_var_names": sorted(str(k) for k in (as_dict(fn.get("Environment")).get("Variables") or {})),
-                "vpc_id": vpc.get("VpcId") or "",
-                "subnet_ids": list(vpc.get("SubnetIds") or []),
-                "security_group_ids": list(vpc.get("SecurityGroupIds") or []),
-                "function_url_auth_type": url_auth,
-                "last_modified": iso(fn.get("LastModified")),
-                "tags": tags_to_dict(tags),
-            }
-        )
+        fn_rec: dict[str, Any] = {
+            "name": fn.get("FunctionName", ""),
+            "arn": arn,
+            "region": region,
+            "runtime": fn.get("Runtime"),
+            "role_arn": fn.get("Role"),
+            # NAMES ONLY: values are discarded here and never leave this function.
+            "env_var_names": sorted(str(k) for k in (as_dict(fn.get("Environment")).get("Variables") or {})),
+            "vpc_id": vpc.get("VpcId") or "",
+            "subnet_ids": list(vpc.get("SubnetIds") or []),
+            "security_group_ids": list(vpc.get("SecurityGroupIds") or []),
+            "function_url_auth_type": url_auth,
+            "last_modified": iso(fn.get("LastModified")),
+        }
+        if tags is not None:
+            fn_rec["tags"] = tags_to_dict(tags)
+        out.append(fn_rec)
     return out
 
 
@@ -161,25 +162,31 @@ def _collect_bedrock(sm: AWSSessionManager, region: str, acct: str, E: list, P: 
         groups = _isolated("bedrock:ListAgentActionGroups", lambda a=aid: paginate_manual(ag, "list_agent_action_groups", "actionGroupSummaries", service="bedrock-agent", region=region, agentId=a, agentVersion="DRAFT"), E, P, region=region, default=[])
         kbs = _isolated("bedrock:ListAgentKnowledgeBases", lambda a=aid: paginate_manual(ag, "list_agent_knowledge_bases", "agentKnowledgeBaseSummaries", service="bedrock-agent", region=region, agentId=a, agentVersion="DRAFT"), E, P, region=region, default=[])
         guard = as_dict(detail.get("guardrailConfiguration"))
-        res["agents"].append(
-            {
-                "id": aid,
-                "name": s.get("agentName") or aid,
-                "arn": detail.get("agentArn") or f"arn:aws:bedrock:{region}:{acct}:agent/{aid}",
-                "region": region,
-                "status": s.get("agentStatus"),
-                "foundation_model": detail.get("foundationModel"),
-                "role_arn": detail.get("agentResourceRoleArn"),
-                "guardrail_id": guard.get("guardrailIdentifier") or "",
-                "has_guardrail": bool(guard.get("guardrailIdentifier")),
-                "prompts_ref": sha256_ref(str(detail.get("instruction") or "")) if detail.get("instruction") else "",
-                "action_groups": [{"name": g.get("actionGroupName"), "state": g.get("actionGroupState")} for g in groups],
-                "knowledge_bases": [{"id": k.get("knowledgeBaseId"), "state": k.get("knowledgeBaseState")} for k in kbs],
-                "created_at": iso(detail.get("createdAt")),
-                "updated_at": iso(s.get("updatedAt") or detail.get("updatedAt")),
-                "tags": {},
-            }
+        arn = str(detail.get("agentArn") or f"arn:aws:bedrock:{region}:{acct}:agent/{aid}")
+        tag_resp = _isolated(
+            "bedrock:ListTagsForResource",
+            lambda a=arn: call_with_retry(ag.list_tags_for_resource, service="bedrock-agent", region=region, resourceArn=a),
+            E, P, region=region, default=None,
         )
+        agent_rec: dict[str, Any] = {
+            "id": aid,
+            "name": s.get("agentName") or aid,
+            "arn": arn,
+            "region": region,
+            "status": s.get("agentStatus"),
+            "foundation_model": detail.get("foundationModel"),
+            "role_arn": detail.get("agentResourceRoleArn"),
+            "guardrail_id": guard.get("guardrailIdentifier") or "",
+            "has_guardrail": bool(guard.get("guardrailIdentifier")),
+            "prompts_ref": sha256_ref(str(detail.get("instruction") or "")) if detail.get("instruction") else "",
+            "action_groups": [{"name": g.get("actionGroupName"), "state": g.get("actionGroupState")} for g in groups],
+            "knowledge_bases": [{"id": k.get("knowledgeBaseId"), "state": k.get("knowledgeBaseState")} for k in kbs],
+            "created_at": iso(detail.get("createdAt")),
+            "updated_at": iso(s.get("updatedAt") or detail.get("updatedAt")),
+        }
+        if isinstance(tag_resp, dict) and isinstance(tag_resp.get("tags"), dict):
+            agent_rec["tags"] = tags_to_dict(tag_resp["tags"])
+        res["agents"].append(agent_rec)
 
     def _logging() -> dict[str, Any]:
         cfg = as_dict(call_with_retry(br.get_model_invocation_logging_configuration, service="bedrock", region=region).get("loggingConfig"))
@@ -199,19 +206,19 @@ def _collect_sagemaker(sm: AWSSessionManager, region: str, acct: str, E: list, P
         cfg_name = str(d.get("EndpointConfigName") or "")
         cfg = as_dict(_isolated("sagemaker:DescribeEndpointConfig", lambda n=cfg_name: call_with_retry(c.describe_endpoint_config, service="sagemaker", region=region, EndpointConfigName=n), E, P, region=region, default={})) if cfg_name else {}
         arn = str(ep.get("EndpointArn") or "")
-        tags = _isolated("sagemaker:ListTags", lambda a=arn: call_with_retry(c.list_tags, service="sagemaker", region=region, ResourceArn=a).get("Tags", []), E, P, region=region, default=[])
-        out["endpoints"].append(
-            {
-                "name": name, "arn": arn, "region": region, "status": ep.get("EndpointStatus"),
-                "endpoint_config": cfg_name,
-                "kms_key_id": cfg.get("KmsKeyId") or "",
-                "encrypted": bool(cfg.get("KmsKeyId")) if cfg else None,
-                "data_capture_enabled": bool(as_dict(cfg.get("DataCaptureConfig")).get("EnableCapture")) if cfg else None,
-                "models": [v.get("ModelName") for v in cfg.get("ProductionVariants", []) or [] if v.get("ModelName")],
-                "created_at": iso(ep.get("CreationTime")), "updated_at": iso(ep.get("LastModifiedTime")),
-                "tags": tags_to_dict(tags),
-            }
-        )
+        tags = _isolated("sagemaker:ListTags", lambda a=arn: call_with_retry(c.list_tags, service="sagemaker", region=region, ResourceArn=a).get("Tags", []), E, P, region=region, default=None)
+        ep_rec: dict[str, Any] = {
+            "name": name, "arn": arn, "region": region, "status": ep.get("EndpointStatus"),
+            "endpoint_config": cfg_name,
+            "kms_key_id": cfg.get("KmsKeyId") or "",
+            "encrypted": bool(cfg.get("KmsKeyId")) if cfg else None,
+            "data_capture_enabled": bool(as_dict(cfg.get("DataCaptureConfig")).get("EnableCapture")) if cfg else None,
+            "models": [v.get("ModelName") for v in cfg.get("ProductionVariants", []) or [] if v.get("ModelName")],
+            "created_at": iso(ep.get("CreationTime")), "updated_at": iso(ep.get("LastModifiedTime")),
+        }
+        if tags is not None:
+            ep_rec["tags"] = tags_to_dict(tags)
+        out["endpoints"].append(ep_rec)
     for m in _isolated("sagemaker:ListModels", lambda: paginate_boto3(c, "list_models", "Models", service="sagemaker", region=region), E, P, region=region, default=[]):
         out["models"].append({"name": m.get("ModelName"), "arn": m.get("ModelArn"), "region": region, "created_at": iso(m.get("CreationTime"))})
     for nb in _isolated("sagemaker:ListNotebookInstances", lambda: paginate_boto3(c, "list_notebook_instances", "NotebookInstances", service="sagemaker", region=region), E, P, region=region, default=[]):
@@ -474,7 +481,8 @@ def _collect_serverless_ai(sm: AWSSessionManager, region: str, acct: str, E: lis
             "role_arn": as_dict(d.get("InstanceConfiguration")).get("InstanceRoleArn") or "",
             "egress_type": as_dict(as_dict(d.get("NetworkConfiguration")).get("EgressConfiguration")).get("EgressType") or "",
             "publicly_accessible": as_dict(as_dict(d.get("NetworkConfiguration")).get("IngressConfiguration")).get("IsPubliclyAccessible"),
-            "created_at": iso(s.get("CreatedAt")), "tags": {},
+            # Tags are not fetched for App Runner: omit the key (unknown) rather than claim it is untagged.
+            "created_at": iso(s.get("CreatedAt")),
         })
 
     ecr = sm.get_client("ecr", region)
@@ -692,10 +700,14 @@ def _collect_s3(sm: AWSSessionManager, region: str, acct: str, E: list, P: list)
                 if isinstance(cl, AccessDeniedError):
                     P.append({"service": "s3", "region": region, "operation": "s3:GetBucketEncryption", "error_code": cl.error_code, "message": cl.message[:160]})
         try:
-            tags = tags_to_dict(call_with_retry(c.get_bucket_tagging, service="s3", region=region, Bucket=n).get("TagSet"))
-        except Exception:  # noqa: BLE001 - NoSuchTagSet / denied: no tags
-            tags = {}
-        out.append({"name": n, "arn": f"arn:aws:s3:::{n}", "region": loc or "us-east-1", "created_at": iso(b.get("CreationDate")), "encryption": enc, "tags": tags})
+            tags: dict[str, str] | None = tags_to_dict(call_with_retry(c.get_bucket_tagging, service="s3", region=region, Bucket=n).get("TagSet"))
+        except Exception as exc:  # noqa: BLE001 - NoSuchTagSet: no tags; denied/other: unknown
+            code = getattr(exc, "error_code", "") or extract_error_code(exc)
+            tags = {} if code == "NoSuchTagSet" else None
+        b_rec: dict[str, Any] = {"name": n, "arn": f"arn:aws:s3:::{n}", "region": loc or "us-east-1", "created_at": iso(b.get("CreationDate")), "encryption": enc}
+        if tags is not None:
+            b_rec["tags"] = tags
+        out.append(b_rec)
     return out
 
 
@@ -883,14 +895,15 @@ def build_workload_candidates(inv: dict[str, Any], account_id: str) -> list[dict
 
     def add(service: str, rtype: str, res: dict[str, Any], rid: str, name: str, *, vpc_id: str = "", role: str = "") -> None:
         region = str(res.get("region") or "")
-        cands.append(
-            {
-                "workload_id": _wl_id(service, region, rid), "name": name, "service": service, "resource_type": rtype,
-                "resource_id": rid, "arn": res.get("arn") or "", "region": region, "account_id": account_id,
-                "role_arn": role or res.get("role_arn") or "", "vpc_id": vpc_id or res.get("vpc_id") or "",
-                "log_groups": _log_groups_for(inv, service, region, name), "tags": res.get("tags") or {}, "resource": res,
-            }
-        )
+        cand: dict[str, Any] = {
+            "workload_id": _wl_id(service, region, rid), "name": name, "service": service, "resource_type": rtype,
+            "resource_id": rid, "arn": res.get("arn") or "", "region": region, "account_id": account_id,
+            "role_arn": role or res.get("role_arn") or "", "vpc_id": vpc_id or res.get("vpc_id") or "",
+            "log_groups": _log_groups_for(inv, service, region, name), "resource": res,
+        }
+        if "tags" in res and isinstance(res.get("tags"), dict):
+            cand["tags"] = res["tags"]
+        cands.append(cand)
 
     for f in inv["lambda"]:
         add("lambda", "function", f, f["arn"] or f["name"], f["name"])
