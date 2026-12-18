@@ -728,7 +728,7 @@ def test_normalize_entry_infers_cloud_from_resource_id_and_account_ref() -> None
     assert e_gcp_proj["cloud"] == "gcp"
     assert warn == ["cloud inferred as gcp from resource_id"]
 
-    # 2. account_ref inference: GUID -> azure; exactly 12 digits -> aws
+    # 2. account_ref inference: GUID -> azure; bare 12-digit number -> NOT inferred
     e_guid, err, warn = normalize_entry(
         {"name": "guid-bot", "account_ref": "a1b2c3d4-0000-4000-8000-000000000001"}
     )
@@ -736,10 +736,10 @@ def test_normalize_entry_infers_cloud_from_resource_id_and_account_ref() -> None
     assert e_guid["cloud"] == "azure"
     assert warn == ["cloud inferred as azure from account_ref"]
 
-    e_aws12, err, warn = normalize_entry({"name": "aws12-bot", "account_ref": "012345678901"})
+    e_bare12, err, warn = normalize_entry({"name": "bare12-bot", "account_ref": "012345678901"})
     assert err == []
-    assert e_aws12["cloud"] == "aws"
-    assert warn == ["cloud inferred as aws from account_ref"]
+    assert e_bare12["cloud"] == ""
+    assert warn == []
 
     # 3. Ambiguous account_ref values must NOT be inferred (11 digits, GCP-like project id)
     e_aws11, err, warn = normalize_entry({"name": "aws11-bot", "account_ref": "12345678901"})
@@ -777,5 +777,65 @@ def test_normalize_entry_infers_cloud_from_resource_id_and_account_ref() -> None
     assert e_vendor["cloud"] == ""
     assert e_vendor["platform"] == "ChatGPT Enterprise"
     assert warn == []
+
+
+def test_cloud_inference_from_source_headers_and_never_bare_12_digits() -> None:
+    # GCP header family (including 12-digit GCP project numbers!)
+    e_pnum, err, warn = normalize_entry({"name": "vertex-bot", "project number": "123456789012"})
+    assert err == []
+    assert e_pnum["account_ref"] == "123456789012"
+    assert e_pnum["cloud"] == "gcp"
+    assert warn
+
+    e_gproj, err, warn = normalize_entry({"name": "vertex-bot", "gcp project": "123456789012"})
+    assert err == []
+    assert e_gproj["account_ref"] == "123456789012"
+    assert e_gproj["cloud"] == "gcp"
+    assert warn
+
+    # AWS header family
+    e_aws_hdr, err, warn = normalize_entry({"name": "bedrock-bot", "AWS Account": "012345678901"})
+    assert err == []
+    assert e_aws_hdr["account_ref"] == "012345678901"
+    assert e_aws_hdr["cloud"] == "aws"
+    assert warn
+
+    e_aws_id_hdr, err, warn = normalize_entry({"name": "bedrock-bot", "AWS Account ID": "123456789012"})
+    assert err == []
+    assert e_aws_id_hdr["cloud"] == "aws"
+    assert warn
+
+    # Azure header family (even with non-GUID subscription string)
+    e_sub_hdr, err, warn = normalize_entry({"name": "aoai-bot", "Subscription ID": "sub-prod-01"})
+    assert err == []
+    assert e_sub_hdr["account_ref"] == "sub-prod-01"
+    assert e_sub_hdr["cloud"] == "azure"
+    assert warn
+
+    # Generic header + bare 12-digit number -> NEVER inferred
+    for generic_hdr in ("account_ref", "Account", "Account ID", "Project", "Project ID"):
+        ent, err, warn = normalize_entry({"name": "bare-bot", generic_hdr: "123456789012"})
+        assert err == []
+        assert ent["account_ref"] == "123456789012"
+        assert ent["cloud"] == "", f"{generic_hdr} must not infer cloud from bare 12-digit number"
+        assert warn == []
+
+    # CSV import preserves source header for cloud inference and skips blank cells
+    csv_gcp = "Name,GCP Project\nvertex-1,123456789012\nChatGPT Enterprise,\n"
+    res_gcp = parse_registry_import("csv", csv_gcp, filename="gcp.csv")
+    assert res_gcp["rows"][0]["entry"]["cloud"] == "gcp"
+    assert res_gcp["rows"][0]["warnings"]
+    assert res_gcp["rows"][1]["entry"]["cloud"] == ""
+    assert res_gcp["rows"][1]["warnings"] == []
+
+    csv_aws = "Name,AWS Account\nbedrock-1,123456789012\n"
+    res_aws = parse_registry_import("csv", csv_aws, filename="aws.csv")
+    assert res_aws["rows"][0]["entry"]["cloud"] == "aws"
+
+    csv_bare = "Name,Account ID\nmystery-1,123456789012\n"
+    res_bare = parse_registry_import("csv", csv_bare, filename="bare.csv")
+    assert res_bare["rows"][0]["entry"]["cloud"] == ""
+    assert res_bare["rows"][0]["warnings"] == []
+
 
 

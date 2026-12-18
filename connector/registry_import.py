@@ -93,12 +93,20 @@ _HEADER_ALIASES_BY_FIELD: dict[str, tuple[str, ...]] = {
         "account_ref",
         "subscription",
         "subscription id",
+        "subscription name",
+        "azure subscription",
+        "azure subscription id",
         "account",
         "account id",
         "aws account",
+        "aws account id",
+        "aws account number",
         "project",
         "project id",
+        "project number",
         "gcp project",
+        "gcp project id",
+        "gcp project number",
     ),
     "resource_id": (
         "resource id",
@@ -331,10 +339,27 @@ def _clean_value(raw: Any, *, max_len: int = DEFAULT_FIELD_MAX_LEN) -> str:
 _GUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-_AWS_ACCOUNT_12_RE = re.compile(r"^[0-9]{12}$")
 
 
-def _infer_cloud(resource_id: str, account_ref: str) -> tuple[str, str]:
+def _infer_cloud_from_account_header(header: str) -> str:
+    cleaned = _normalize_header_key(header)
+    if cleaned.startswith("aispm:"):
+        cleaned = cleaned[len("aispm:") :]
+    if cleaned.startswith("gcpproject") or cleaned == "projectnumber":
+        return "gcp"
+    if cleaned.startswith("awsaccount"):
+        return "aws"
+    if cleaned.startswith("subscription") or cleaned.startswith("azuresubscription"):
+        return "azure"
+    return ""
+
+
+def _infer_cloud(
+    resource_id: str,
+    account_ref: str,
+    *,
+    account_ref_header: str = "",
+) -> tuple[str, str]:
     rid_low = resource_id.lower()
     if rid_low.startswith("/subscriptions/"):
         return "azure", "resource_id"
@@ -346,8 +371,9 @@ def _infer_cloud(resource_id: str, account_ref: str) -> tuple[str, str]:
     if account_ref:
         if _GUID_RE.match(account_ref):
             return "azure", "account_ref"
-        if _AWS_ACCOUNT_12_RE.match(account_ref):
-            return "aws", "account_ref"
+        hdr_cloud = _infer_cloud_from_account_header(account_ref_header)
+        if hdr_cloud:
+            return hdr_cloud, f"header '{account_ref_header}'"
     return "", ""
 
 
@@ -355,7 +381,11 @@ def _normalize_lookup_phrase(text: str) -> str:
     return _HEADER_SEP_RE.sub(" ", text.lower()).strip()
 
 
-def normalize_entry(fields: dict[str, Any]) -> tuple[dict[str, str], list[str], list[str]]:
+def normalize_entry(
+    fields: dict[str, Any],
+    *,
+    account_ref_header: str = "",
+) -> tuple[dict[str, str], list[str], list[str]]:
     """Validate and normalize a single declared AI register entry.
 
     Used by both bulk import and manual entry creation so both share identical
@@ -367,12 +397,15 @@ def normalize_entry(fields: dict[str, Any]) -> tuple[dict[str, str], list[str], 
         return empty, ["Entry must be a mapping of fields."], []
 
     mapped_raw: dict[str, Any] = {}
+    resolved_acct_header = str(account_ref_header or "").strip()
     # Canonical keys take precedence over header aliases when both exist.
     for key, val in fields.items():
         if not isinstance(key, str):
             continue
         if key in ENTRY_FIELDS and val is not None and str(val).strip() != "":
             mapped_raw[key] = val
+            if key == "account_ref" and not resolved_acct_header:
+                resolved_acct_header = key
 
     for key, val in fields.items():
         if not isinstance(key, str):
@@ -380,6 +413,8 @@ def normalize_entry(fields: dict[str, Any]) -> tuple[dict[str, str], list[str], 
         canonical = _HEADER_MAP.get(_normalize_header_key(key))
         if canonical and canonical not in mapped_raw:
             mapped_raw[canonical] = val
+            if canonical == "account_ref" and not resolved_acct_header and val is not None and str(val).strip() != "":
+                resolved_acct_header = key
 
     entry: dict[str, str] = {}
     for field in ENTRY_FIELDS:
@@ -402,7 +437,11 @@ def normalize_entry(fields: dict[str, Any]) -> tuple[dict[str, str], list[str], 
             if not entry["platform"]:
                 entry["platform"] = raw_cloud
     else:
-        inferred_cloud, inferred_from = _infer_cloud(entry["resource_id"], entry["account_ref"])
+        inferred_cloud, inferred_from = _infer_cloud(
+            entry["resource_id"],
+            entry["account_ref"],
+            account_ref_header=resolved_acct_header,
+        )
         if inferred_cloud:
             entry["cloud"] = inferred_cloud
             warnings.append(f"cloud inferred as {inferred_cloud} from {inferred_from}")
@@ -478,7 +517,7 @@ def _parse_csv_rows(
     column_mapping: dict[str, str] = {}
     unknown_columns: list[str] = []
     seen_unknown: set[str] = set()
-    index_to_field: list[str | None] = []
+    index_to_field: list[tuple[str, str] | None] = []
 
     for raw_header in raw_headers:
         label = _clean_header_label(raw_header)
@@ -488,7 +527,7 @@ def _parse_csv_rows(
         canonical = _HEADER_MAP.get(_normalize_header_key(label))
         if canonical is not None:
             column_mapping[label] = canonical
-            index_to_field.append(canonical)
+            index_to_field.append((canonical, label))
         else:
             index_to_field.append(None)
             if label not in seen_unknown:
@@ -505,12 +544,15 @@ def _parse_csv_rows(
             if data_rows > MAX_IMPORT_ROWS:
                 raise ImportTooLarge(f"Import exceeds maximum of {MAX_IMPORT_ROWS} rows.")
             fields: dict[str, Any] = {}
-            for idx, canonical in enumerate(index_to_field):
-                if canonical is None or idx >= len(raw_row):
+            for idx, mapped in enumerate(index_to_field):
+                if mapped is None or idx >= len(raw_row):
                     continue
+                canonical, src_label = mapped
                 val = raw_row[idx]
                 if canonical not in fields or not str(fields[canonical] or "").strip():
                     fields[canonical] = val
+                    if canonical == "account_ref" and str(val or "").strip():
+                        fields["__account_ref_header__"] = src_label
             extracted.append((row_num, fields))
     except csv.Error as exc:
         raise ImportFormatError(f"Unable to parse CSV: {exc}") from exc
@@ -563,6 +605,8 @@ def _parse_cyclonedx_components(
                         column_mapping[label] = canonical
                     if canonical not in fields or not str(fields[canonical] or "").strip():
                         fields[canonical] = comp.get(key)
+                        if canonical == "account_ref" and label and str(comp.get(key) or "").strip():
+                            fields["__account_ref_header__"] = label
                 else:
                     _record_unknown(str(key))
 
@@ -581,6 +625,8 @@ def _parse_cyclonedx_components(
                     pval = prop.get("value")
                     if pval is not None and str(pval).strip() != "":
                         fields[canonical] = pval
+                        if canonical == "account_ref":
+                            fields["__account_ref_header__"] = pname
                 else:
                     _record_unknown(pname)
 
@@ -635,6 +681,8 @@ def _parse_json_rows(
                 column_mapping[label] = canonical
                 if canonical not in fields or not str(fields[canonical] or "").strip():
                     fields[canonical] = val
+                    if canonical == "account_ref" and val is not None and str(val).strip():
+                        fields["__account_ref_header__"] = label
             else:
                 if label not in seen_unknown:
                     seen_unknown.add(label)
@@ -698,7 +746,8 @@ def parse_registry_import(
             rejected_count += 1
             continue
 
-        entry, raw_errors, warnings = normalize_entry(raw_fields)
+        acct_header = str(raw_fields.pop("__account_ref_header__", "") or "")
+        entry, raw_errors, warnings = normalize_entry(raw_fields, account_ref_header=acct_header)
         errors = [f"Row {row_num}: {err}" for err in raw_errors]
 
         if not errors:

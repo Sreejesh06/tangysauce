@@ -33,8 +33,30 @@ ENV_TOKENS: frozenset[str] = frozenset(
 )
 
 FUZZY_SIMILARITY_THRESHOLD = 0.85
+MAX_FUZZY_CANDIDATES = 5
 RETIREMENT_MIN_MISSED_SCANS = 2
 RETIREMENT_MIN_DAYS = 7
+
+_CHAR_INDEX: dict[str, int] = {
+    ch: idx for idx, ch in enumerate("abcdefghijklmnopqrstuvwxyz0123456789")
+}
+_CHAR_BIT: dict[str, int] = {
+    ch: 1 << idx for idx, ch in enumerate("abcdefghijklmnopqrstuvwxyz0123456789")
+}
+
+
+def _fuzzy_signature(text: str) -> tuple[int, tuple[int, ...], tuple[tuple[int, int], ...]]:
+    """Return (bitmask, 36-slot counts tuple, non-zero (index, count) pairs) for [a-z0-9] text."""
+    counts = [0] * 36
+    mask = 0
+    for ch in text:
+        idx = _CHAR_INDEX.get(ch)
+        if idx is not None:
+            counts[idx] += 1
+            mask |= 1 << idx
+    counts_tuple = tuple(counts)
+    items = tuple((i, c) for i, c in enumerate(counts) if c)
+    return mask, counts_tuple, items
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _AZURE_SUB_RE = re.compile(r"/subscriptions/([^/]+)", re.IGNORECASE)
@@ -702,37 +724,62 @@ def reconcile(
 
     gcp_num_to_id = _build_gcp_project_number_map(scope, records_list)
 
-    # Precompute normalized attributes on records for deterministic matching
+    # Precompute normalized attributes and O(1) lookup indexes on records
     rec_meta: dict[str, dict[str, str]] = {}
+    rkeys_by_rid: dict[str, list[str]] = {}
+    rkeys_by_gcp_rid: dict[str, list[str]] = {}
+    rkeys_by_cloud_acct_name: dict[tuple[str, str, str], list[str]] = {}
+    rkeys_by_cloud_name: dict[tuple[str, str], list[str]] = {}
+    rkeys_by_name: dict[str, list[str]] = {}
+
     for rkey, aid, rec in record_keys:
         r_cloud = str(rec.get("cloud") or "").strip().lower()
         r_rid = _norm_resource_id(rec.get("resource_id"))
         r_gcp_rid = _canonicalize_gcp_resource_id(r_rid, gcp_num_to_id) if r_cloud == "gcp" else r_rid
         r_acct = str(rec.get("account_ref") or "").strip().lower()
         r_canon_acct = _canonicalize_account_ref(r_cloud, r_acct, gcp_num_to_id)
+        r_norm_name = normalize_name(str(rec.get("name") or ""))
         rec_meta[rkey] = {
             "asset_id": aid,
             "cloud": r_cloud,
             "rid": r_rid,
             "gcp_rid": r_gcp_rid,
             "acct": r_canon_acct,
-            "norm_name": normalize_name(str(rec.get("name") or "")),
+            "norm_name": r_norm_name,
             "rtype": str(rec.get("resource_type") or "").strip(),
             "name": str(rec.get("name") or "").strip(),
         }
+        if r_rid:
+            rkeys_by_rid.setdefault(r_rid, []).append(rkey)
+            if r_cloud == "gcp" and r_gcp_rid:
+                rkeys_by_gcp_rid.setdefault(r_gcp_rid, []).append(rkey)
+        if r_norm_name:
+            rkeys_by_name.setdefault(r_norm_name, []).append(rkey)
+            if r_cloud:
+                rkeys_by_cloud_name.setdefault((r_cloud, r_norm_name), []).append(rkey)
+                if r_canon_acct:
+                    rkeys_by_cloud_acct_name.setdefault((r_cloud, r_canon_acct, r_norm_name), []).append(rkey)
 
-    # Phase 1: Tiers 1-3 per entry (track single matches and ambiguous 1-to-many candidates)
+    has_rejected = bool(rejected)
+    rejected_by_eid: dict[str, set[str]] = {}
+    if has_rejected:
+        for rej_eid, rej_aid in rejected:
+            rejected_by_eid.setdefault(rej_eid, set()).add(rej_aid)
+
+    # Phase 1: Tiers 1-3 per entry (track single matches and candidate lists)
     single_tier_matches: dict[str, tuple[str, int]] = {}
     ambiguous_candidates: dict[str, tuple[int, list[dict[str, Any]]]] = {}
 
     for ekey, eid, entry in entry_keys:
         e_cloud = str(entry.get("cloud") or "").strip().lower()
+        e_platform = str(entry.get("platform") or "").strip()
         e_acct_raw = str(entry.get("account_ref") or "").strip().lower()
         e_acct = _canonicalize_account_ref(e_cloud, e_acct_raw, gcp_num_to_id)
         e_rid = _norm_resource_id(entry.get("resource_id"))
         e_gcp_rid = _canonicalize_gcp_resource_id(e_rid, gcp_num_to_id) if e_cloud in {"gcp", ""} else e_rid
         e_norm_name = normalize_name(str(entry.get("name") or ""))
         e_rtype = str(entry.get("resource_type") or "").strip()
+        rej_aids = rejected_by_eid.get(eid) if has_rejected else None
 
         # Tier 1a: Confirmed link wins
         linked_aid = str(confirmed.get(eid) or "").strip() if eid else ""
@@ -742,17 +789,12 @@ def reconcile(
 
         # Tier 1b: Exact normalized resource_id (including GCP project_id <-> project_number)
         if e_rid:
-            t1_hits: list[str] = []
-            for rkey, aid, _rec in record_keys:
-                if (eid, aid) in rejected:
-                    continue
-                rm = rec_meta[rkey]
-                if not rm["rid"]:
-                    continue
-                if e_rid == rm["rid"]:
-                    t1_hits.append(rkey)
-                elif rm["cloud"] == "gcp" and e_cloud in {"gcp", ""} and e_gcp_rid == rm["gcp_rid"]:
-                    t1_hits.append(rkey)
+            raw_t1: list[str] = list(rkeys_by_rid.get(e_rid, ()))
+            if e_cloud in {"gcp", ""}:
+                for rk in rkeys_by_gcp_rid.get(e_gcp_rid, ()):
+                    if rk not in raw_t1:
+                        raw_t1.append(rk)
+            t1_hits = [rk for rk in raw_t1 if not (rej_aids and rec_meta[rk]["asset_id"] in rej_aids)]
             if len(t1_hits) == 1:
                 single_tier_matches[ekey] = (t1_hits[0], 1)
                 continue
@@ -762,24 +804,23 @@ def reconcile(
                     [
                         {"asset_id": rec_meta[rk]["asset_id"], "name": rec_meta[rk]["name"], "score": 1.0}
                         for rk in sorted(t1_hits, key=lambda rk: rec_meta[rk]["asset_id"])
-                    ],
+                    ][:MAX_FUZZY_CANDIDATES],
                 )
                 continue
 
+        # Platform-set blank-cloud entries (explicit non-cloud tools) are DECLARED_EXTERNAL
+        # and are never auto-matched or offered as exact-name candidates for cloud workloads.
+        if not e_cloud and e_platform:
+            continue
+
         # Tier 2: same cloud + same account_ref (case-insensitive) + same normalized name + compatible resource_type
         if e_cloud and e_acct and e_norm_name:
-            t2_hits: list[str] = []
-            for rkey, aid, _rec in record_keys:
-                if (eid, aid) in rejected:
-                    continue
-                rm = rec_meta[rkey]
-                if (
-                    rm["cloud"] == e_cloud
-                    and rm["acct"] == e_acct
-                    and rm["norm_name"] == e_norm_name
-                    and resource_types_compatible(e_rtype, rm["rtype"])
-                ):
-                    t2_hits.append(rkey)
+            t2_hits = [
+                rk
+                for rk in rkeys_by_cloud_acct_name.get((e_cloud, e_acct, e_norm_name), ())
+                if not (rej_aids and rec_meta[rk]["asset_id"] in rej_aids)
+                and resource_types_compatible(e_rtype, rec_meta[rk]["rtype"])
+            ]
             if len(t2_hits) == 1:
                 single_tier_matches[ekey] = (t2_hits[0], 2)
                 continue
@@ -789,24 +830,18 @@ def reconcile(
                     [
                         {"asset_id": rec_meta[rk]["asset_id"], "name": rec_meta[rk]["name"], "score": 0.9}
                         for rk in sorted(t2_hits, key=lambda rk: rec_meta[rk]["asset_id"])
-                    ],
+                    ][:MAX_FUZZY_CANDIDATES],
                 )
                 continue
 
-        # Tier 3 / 3b: account_ref empty on entry, exact normalized name (same cloud when cloud
-        # is given, or across all clouds when cloud is also empty), exactly one candidate record.
-        if not e_acct_raw and e_norm_name:
-            t3_hits: list[str] = []
-            for rkey, aid, _rec in record_keys:
-                if (eid, aid) in rejected:
-                    continue
-                rm = rec_meta[rkey]
-                if (
-                    (not e_cloud or rm["cloud"] == e_cloud)
-                    and rm["norm_name"] == e_norm_name
-                    and resource_types_compatible(e_rtype, rm["rtype"])
-                ):
-                    t3_hits.append(rkey)
+        # Tier 3: same cloud + same normalized name, account_ref empty on entry, exactly one candidate
+        if e_cloud and not e_acct_raw and e_norm_name:
+            t3_hits = [
+                rk
+                for rk in rkeys_by_cloud_name.get((e_cloud, e_norm_name), ())
+                if not (rej_aids and rec_meta[rk]["asset_id"] in rej_aids)
+                and resource_types_compatible(e_rtype, rec_meta[rk]["rtype"])
+            ]
             if len(t3_hits) == 1:
                 single_tier_matches[ekey] = (t3_hits[0], 3)
                 continue
@@ -816,7 +851,26 @@ def reconcile(
                     [
                         {"asset_id": rec_meta[rk]["asset_id"], "name": rec_meta[rk]["name"], "score": 0.8}
                         for rk in sorted(t3_hits, key=lambda rk: rec_meta[rk]["asset_id"])
-                    ],
+                    ][:MAX_FUZZY_CANDIDATES],
+                )
+                continue
+
+        # Blank-cloud, no-platform, no-account entry with exact normalized name across clouds:
+        # never auto-match; surface as MATCH_CANDIDATE even when unique.
+        if not e_cloud and not e_acct_raw and e_norm_name:
+            blank_hits = [
+                rk
+                for rk in rkeys_by_name.get(e_norm_name, ())
+                if not (rej_aids and rec_meta[rk]["asset_id"] in rej_aids)
+                and resource_types_compatible(e_rtype, rec_meta[rk]["rtype"])
+            ]
+            if blank_hits:
+                ambiguous_candidates[ekey] = (
+                    3,
+                    [
+                        {"asset_id": rec_meta[rk]["asset_id"], "name": rec_meta[rk]["name"], "score": 0.8}
+                        for rk in sorted(blank_hits, key=lambda rk: rec_meta[rk]["asset_id"])
+                    ][:MAX_FUZZY_CANDIDATES],
                 )
                 continue
 
@@ -851,12 +905,42 @@ def reconcile(
 
     taken_assets = set(matched_records.keys()) | duplicate_assets
 
-    # Phase 3: Build entry items (running Tier 4 fuzzy on remaining entries)
+    # Precompute Tier-4 fuzzy pool once for available unmatched records, sorted by asset_id
+    # so top-5 dynamic score cutoffs preserve exact (-score, asset_id) tie-breaking.
+    fuzzy_pool_all: list[tuple[str, str, str, int, int, tuple[int, ...], difflib.SequenceMatcher[str]]] = []
+    fuzzy_pool_by_cloud: dict[
+        str, list[tuple[str, str, str, int, int, tuple[int, ...], difflib.SequenceMatcher[str]]]
+    ] = {}
+    seen_fuzzy_aids: set[str] = set()
+    unique_fuzzy_aids = True
+    for rkey, aid, _rec in record_keys:
+        if rkey in taken_assets:
+            continue
+        rm = rec_meta[rkey]
+        r_base = _fuzzy_base_name(rm["name"])
+        if not r_base:
+            continue
+        if aid in seen_fuzzy_aids:
+            unique_fuzzy_aids = False
+        seen_fuzzy_aids.add(aid)
+        mask_b, counts_b, _ = _fuzzy_signature(r_base)
+        sm = difflib.SequenceMatcher(None, "", r_base)
+        entry_tuple = (rkey, aid, rm["name"], len(r_base), mask_b, counts_b, sm)
+        fuzzy_pool_all.append(entry_tuple)
+        if rm["cloud"]:
+            fuzzy_pool_by_cloud.setdefault(rm["cloud"], []).append(entry_tuple)
+
+    fuzzy_pool_all.sort(key=lambda t: t[1])
+    for cloud_pool in fuzzy_pool_by_cloud.values():
+        cloud_pool.sort(key=lambda t: t[1])
+
+    # Phase 3: Build entry items (running prefiltered Tier-4 fuzzy on remaining entries)
     entry_items: list[dict[str, Any]] = []
     candidate_record_tiers: dict[str, int] = {}
     for ekey, eid, entry in entry_keys:
         e_name = str(entry.get("name") or "").strip()
         e_cloud = str(entry.get("cloud") or "").strip().lower()
+        e_platform = str(entry.get("platform") or "").strip()
         e_acct = str(entry.get("account_ref") or "").strip()
         e_decl = str(entry.get("declared_status") or "").strip().lower()
 
@@ -922,24 +1006,57 @@ def reconcile(
             )
             continue
 
-        # Tier 4 fuzzy matching (never auto-matches) against available unmatched records
-        fuzzy_cands: list[dict[str, Any]] = []
-        fuzzy_rkeys: list[str] = []
-        if e_name:
-            for rkey, aid, _rec in record_keys:
-                if rkey in taken_assets or (eid, aid) in rejected:
-                    continue
-                rm = rec_meta[rkey]
-                if e_cloud and rm["cloud"] != e_cloud:
-                    continue
-                sim = fuzzy_name_similarity(e_name, rm["name"])
-                if sim >= FUZZY_SIMILARITY_THRESHOLD:
-                    fuzzy_cands.append({"asset_id": aid, "name": rm["name"], "score": round(sim, 3)})
-                    fuzzy_rkeys.append(rkey)
+        # Tier 4 fuzzy matching (never auto-matches) against available unmatched records.
+        # Platform-set blank-cloud entries (explicit off-cloud tools) stay DECLARED_EXTERNAL.
+        fuzzy_hits: list[tuple[float, str, str, str]] = []
+        if e_name and not (not e_cloud and e_platform):
+            e_base = _fuzzy_base_name(e_name)
+            if e_base:
+                la = len(e_base)
+                mask_a, _counts_a, items_a = _fuzzy_signature(e_base)
+                pool = fuzzy_pool_by_cloud.get(e_cloud, ()) if e_cloud else fuzzy_pool_all
+                rej_aids = rejected_by_eid.get(eid) if has_rejected else None
+                min_ratio_int = 85_000
+                have_full_top = False
+                for rkey, aid, r_name, lb, mask_b, counts_b, sm in pool:
+                    if rej_aids and aid in rej_aids:
+                        continue
+                    total = la + lb
+                    min_m = (total * min_ratio_int + 199_999) // 200_000
+                    if (la if la < lb else lb) < min_m:
+                        continue
+                    if la - (mask_a & ~mask_b).bit_count() < min_m:
+                        continue
+                    if lb - (mask_b & ~mask_a).bit_count() < min_m:
+                        continue
+                    m_max = 0
+                    for ci, ca in items_a:
+                        cb = counts_b[ci]
+                        if cb:
+                            m_max += ca if ca < cb else cb
+                    if m_max < min_m:
+                        continue
+                    sm.set_seq1(e_base)
+                    sim = sm.ratio()
+                    if sim >= FUZZY_SIMILARITY_THRESHOLD:
+                        rscore = round(sim, 3)
+                        if not have_full_top:
+                            fuzzy_hits.append((rscore, aid, r_name, rkey))
+                            if unique_fuzzy_aids and len(fuzzy_hits) == MAX_FUZZY_CANDIDATES:
+                                fuzzy_hits.sort(key=lambda h: (-h[0], h[1]))
+                                have_full_top = True
+                                min_ratio_int = max(85_000, int(round(fuzzy_hits[-1][0] * 100_000)) + 49)
+                        elif rscore > fuzzy_hits[-1][0]:
+                            fuzzy_hits.append((rscore, aid, r_name, rkey))
+                            fuzzy_hits.sort(key=lambda h: (-h[0], h[1]))
+                            del fuzzy_hits[MAX_FUZZY_CANDIDATES:]
+                            min_ratio_int = max(85_000, int(round(fuzzy_hits[-1][0] * 100_000)) + 49)
 
-        if fuzzy_cands:
-            fuzzy_cands.sort(key=lambda c: (-float(c["score"]), str(c["asset_id"])))
-            for rk in fuzzy_rkeys:
+        if fuzzy_hits:
+            fuzzy_hits.sort(key=lambda h: (-h[0], h[1]))
+            top_hits = fuzzy_hits[:MAX_FUZZY_CANDIDATES]
+            fuzzy_cands = [{"asset_id": aid, "name": r_name, "score": score} for score, aid, r_name, _rk in top_hits]
+            for _score, _aid, _r_name, rk in top_hits:
                 candidate_record_tiers[rk] = min(4, candidate_record_tiers.get(rk, 4))
             entry_items.append(
                 _make_item(
@@ -966,7 +1083,7 @@ def reconcile(
 
         if e_decl == "planned":
             status = "PLANNED"
-        elif not e_cloud and not e_acct and not e_rid:
+        elif not e_cloud and (e_platform or (not e_acct and not e_rid)):
             status = "DECLARED_EXTERNAL"
         elif not e_cloud:
             status = "COVERAGE_GAP"

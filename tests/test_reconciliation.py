@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import difflib
+import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -785,7 +788,8 @@ def test_confirmed_link_wins_over_conflicting_resource_id_and_rejected_pair() ->
 
 def test_offcloud_entry_fuzzy_candidate_becomes_declared_external_when_rejected() -> None:
     rec = _make_record("azure:sub-1:copilot-prod", name="copilot-prod")
-    entry = _make_entry("e-off", name="Copilot", cloud="", account_ref="", platform="Copilot")
+    # Blank cloud & blank platform (no explicit off-cloud platform): fuzzy Tier 4 suggests candidate
+    entry = _make_entry("e-off", name="Copilot", cloud="", account_ref="", platform="")
 
     res_cand = reconcile(
         [entry],
@@ -1054,7 +1058,32 @@ def test_end_to_end_sheet_without_cloud_column() -> None:
     assert _item_by_entry(res, "e-3")["reconciliation_status"] == "DECLARED_EXTERNAL"
 
 
-def test_tier3b_blank_cloud_name_only_unique_and_cross_cloud_ambiguous() -> None:
+def test_blank_cloud_entries_never_auto_match_and_platform_entries_are_declared_external() -> None:
+    from registry_import import normalize_entry
+
+    # 1. Platform-set blank-cloud entry ("GitHub Copilot" rejected) must NEVER auto-match Azure "copilot"
+    e_gh, err, _ = normalize_entry(
+        {"name": "Copilot", "cloud": "GitHub", "platform": "GitHub Copilot", "status": "rejected"}
+    )
+    assert err == []
+    e_gh["entry_id"] = "e-gh"
+    rec_az = _make_record("azure:sub-1:copilot", name="copilot", cloud="azure", account_ref="sub-1")
+    res_gh = reconcile(
+        [e_gh],
+        [rec_az],
+        scope=_make_scope(clouds=["azure"], azure_subs=["sub-1"]),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res_gh["matches"] == {}
+    gh_item = _item_by_entry(res_gh, "e-gh")
+    assert gh_item["reconciliation_status"] == "DECLARED_EXTERNAL"
+    assert gh_item["candidates"] == []
+    assert _item_by_record(res_gh, "azure:sub-1:copilot")["reconciliation_status"] == "OURS_ONLY"
+
+    # 2. Blank-cloud, NO-platform entry with unique exact name across clouds -> MATCH_CANDIDATE only (never auto-match)
     rec_unique = _make_record(
         "gcp:proj-1:vertex-summarizer",
         name="vertex-summarizer",
@@ -1064,49 +1093,61 @@ def test_tier3b_blank_cloud_name_only_unique_and_cross_cloud_ambiguous() -> None
         resource_type="aiplatform.googleapis.com/Endpoint",
         region="us-central1",
     )
-    rec_aws = _make_record(
-        "aws:111122223333:shared-assistant",
-        name="shared-assistant",
-        cloud="aws",
-        account_ref="111122223333",
-        resource_id="arn:aws:bedrock:us-east-1:111122223333:agent/shared",
-        resource_type="AWS::Bedrock::Agent",
-        region="us-east-1",
-    )
-    rec_azure = _make_record(
-        "azure:sub-1:shared-assistant",
-        name="shared-assistant",
-        cloud="azure",
-        account_ref="sub-1",
-    )
-
-    # Name-only row equal to exactly one record across all clouds -> MATCHED tier 3
-    e_unique = _make_entry("e-t3b-one", name="Vertex Summarizer", cloud="", account_ref="")
-    # Name-only row equal to two records in different clouds -> MATCH_CANDIDATE
-    e_ambig = _make_entry("e-t3b-two", name="Shared Assistant", cloud="", account_ref="")
-
-    res = reconcile(
-        [e_unique, e_ambig],
-        [rec_unique, rec_aws, rec_azure],
+    e_unique = _make_entry("e-blank-one", name="Vertex Summarizer", cloud="", account_ref="", platform="")
+    res_one = reconcile(
+        [e_unique],
+        [rec_unique],
         scope=_make_scope(),
         confirmed_links={},
         rejected_pairs=set(),
         absence={},
         now=T0,
     )
+    assert res_one["matches"] == {}
+    one_item = _item_by_entry(res_one, "e-blank-one")
+    assert one_item["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert [c["asset_id"] for c in one_item["candidates"]] == ["gcp:proj-1:vertex-summarizer"]
+    assert _item_by_record(res_one, "gcp:proj-1:vertex-summarizer")["reconciliation_status"] == "MATCH_CANDIDATE"
 
-    assert res["matches"] == {"e-t3b-one": {"asset_id": "gcp:proj-1:vertex-summarizer", "tier": 3}}
-    assert _item_by_entry(res, "e-t3b-one")["reconciliation_status"] == "MATCHED"
-    assert _item_by_entry(res, "e-t3b-one")["match_tier"] == 3
+    # 3. Cross-cloud stability: stays MATCH_CANDIDATE whether 1 cloud is present (collector outage) or both are present
+    rec_aws = _make_record(
+        "aws:111122223333:copilot",
+        name="copilot",
+        cloud="aws",
+        account_ref="111122223333",
+        resource_id="arn:aws:bedrock:us-east-1:111122223333:agent/copilot",
+        resource_type="AWS::Bedrock::Agent",
+        region="us-east-1",
+    )
+    e_blank = _make_entry("e-blank-both", name="Copilot", cloud="", account_ref="", platform="")
+    res_partial = reconcile(
+        [e_blank],
+        [rec_az],
+        scope=_make_scope(clouds=["azure"], azure_subs=["sub-1"]),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res_partial["matches"] == {}
+    assert _item_by_entry(res_partial, "e-blank-both")["reconciliation_status"] == "MATCH_CANDIDATE"
 
-    ambig_item = _item_by_entry(res, "e-t3b-two")
-    assert ambig_item["reconciliation_status"] == "MATCH_CANDIDATE"
-    assert {c["asset_id"] for c in ambig_item["candidates"]} == {
-        "aws:111122223333:shared-assistant",
-        "azure:sub-1:shared-assistant",
+    res_both = reconcile(
+        [e_blank],
+        [rec_az, rec_aws],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res_both["matches"] == {}
+    both_item = _item_by_entry(res_both, "e-blank-both")
+    assert both_item["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert {c["asset_id"] for c in both_item["candidates"]} == {
+        "azure:sub-1:copilot",
+        "aws:111122223333:copilot",
     }
-    assert _item_by_record(res, "aws:111122223333:shared-assistant")["reconciliation_status"] == "MATCH_CANDIDATE"
-    assert _item_by_record(res, "azure:sub-1:shared-assistant")["reconciliation_status"] == "MATCH_CANDIDATE"
 
 
 def test_blank_cloud_with_uninferable_account_or_resource_is_coverage_gap_cloud_unknown() -> None:
@@ -1152,6 +1193,134 @@ def test_blank_cloud_with_uninferable_account_or_resource_is_coverage_gap_cloud_
 
     ext_item = _item_by_entry(res, "e-true-ext")
     assert ext_item["reconciliation_status"] == "DECLARED_EXTERNAL"
+
+
+# ---------------------------------------------------------------------------
+# 7. Tier-4 fuzzy prefilter: candidate cap, equivalence to reference, 20k x 200 perf
+# ---------------------------------------------------------------------------
+
+
+def test_tier4_fuzzy_candidates_capped_at_5_and_match_unoptimized_reference() -> None:
+    from reconciliation import _fuzzy_base_name
+
+    # 1. Verify top-5 candidate cap
+    many_recs = [
+        _make_record(f"azure:sub-1:chat-assistant-{i}", name=f"chat-assistant-{i}")
+        for i in range(10)
+    ]
+    e_many = _make_entry("e-cap", name="chat-assistent-0", cloud="azure", account_ref="sub-1")
+    res_cap = reconcile(
+        [e_many],
+        many_recs,
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    cands = _item_by_entry(res_cap, "e-cap")["candidates"]
+    assert len(cands) == 5
+    # Best score ("chat-assistant-0") must be ranked first
+    assert cands[0]["asset_id"] == "azure:sub-1:chat-assistant-0"
+
+    # 2. Verify exact equivalence against unoptimized SequenceMatcher on a diverse sample
+    sample_recs = [
+        _make_record(f"azure:sub-1:chat-assistant-{i}", name=f"chat-assistant-{i}", cloud="azure")
+        for i in range(10)
+    ] + [
+        _make_record(f"aws:111122223333:invoice-agent-{i}", name=f"invoice-agent-{i}-prod", cloud="aws", account_ref="111122223333")
+        for i in range(10)
+    ] + [
+        _make_record(f"gcp:proj-1:search-rag-{i}", name=f"search_rag_{i}", cloud="gcp", account_ref="proj-1")
+        for i in range(10)
+    ]
+    sample_entries = [
+        _make_entry(f"ea-{i}", name=f"chat-assistent-{i}", cloud="azure", account_ref="sub-1")
+        for i in range(15)
+    ] + [
+        _make_entry(f"eb-{i}", name=f"invoice_agent_{i}_staging", cloud="aws", account_ref="111122223333")
+        for i in range(15)
+    ] + [
+        _make_entry(f"ec-{i}", name=f"search-rags-{i}", cloud="", account_ref="")
+        for i in range(10)
+    ] + [
+        _make_entry(f"ed-{i}", name=f"completely-unrelated-tool-{i}", cloud="azure", account_ref="sub-1")
+        for i in range(10)
+    ]
+
+    res = reconcile(
+        sample_entries,
+        sample_recs,
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    items_by_eid = {it["entry_id"]: it for it in res["items"] if it["kind"] == "entry"}
+
+    for ent in sample_entries:
+        eid = ent["entry_id"]
+        e_cloud = ent["cloud"]
+        e_base = _fuzzy_base_name(ent["name"])
+        expected: list[dict[str, Any]] = []
+        for rec in sample_recs:
+            if e_cloud and rec["cloud"] != e_cloud:
+                continue
+            r_base = _fuzzy_base_name(rec["name"])
+            sim = difflib.SequenceMatcher(None, e_base, r_base).ratio() if (e_base and r_base) else 0.0
+            if sim >= 0.85:
+                expected.append({"asset_id": rec["asset_id"], "name": rec["name"], "score": round(sim, 3)})
+        expected.sort(key=lambda c: (-float(c["score"]), str(c["asset_id"])))
+        expected = expected[:5]
+        assert items_by_eid[eid]["candidates"] == expected, eid
+
+
+@pytest.mark.skipif(bool(os.getenv("CI_SLOW")), reason="skipped when CI_SLOW is set")
+def test_tier4_fuzzy_20k_by_200_under_5_seconds() -> None:
+    recs = [
+        {
+            "asset_id": f"azure:s:wl-{i}",
+            "name": f"chat-assistant-{i}",
+            "cloud": "azure",
+            "account_ref": "s",
+            "resource_id": f"/subscriptions/s/x/wl-{i}",
+            "resource_type": "",
+            "region": "",
+            "owner": "",
+            "models": [],
+            "has_active_traffic": False,
+        }
+        for i in range(200)
+    ]
+    ents = [
+        {
+            "entry_id": f"e{i}",
+            "name": f"chat-assistent-{i}",
+            "cloud": "",
+            "account_ref": "",
+            "resource_id": "",
+            "declared_status": "",
+        }
+        for i in range(20_000)
+    ]
+    t0 = time.perf_counter()
+    res = reconcile(
+        ents,
+        recs,
+        scope={"clouds": ["azure"]},
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0, f"20,000 x 200 reconcile took {elapsed:.2f}s (expected < 5.0s)"
+    assert res["matches"] == {}
+    first_item = next(it for it in res["items"] if it["kind"] == "entry" and it["entry_id"] == "e0")
+    assert first_item["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert len(first_item["candidates"]) <= 5
+
 
 
 
