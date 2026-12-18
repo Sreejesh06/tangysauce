@@ -212,6 +212,7 @@ def test_aws_unknown_tags_not_marked_tag_shadow_or_shadow_ai():
     assert len(workloads) == 1
     wl = workloads[0]
     assert wl.tags == {}
+    assert wl.missing_governance_tags == []
     assert wl.is_tag_shadow is False
     assert wl.is_shadow_ai is False
 

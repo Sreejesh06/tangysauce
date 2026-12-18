@@ -1707,9 +1707,10 @@ def correlate_aws_inventory(aws_data: dict[str, Any]) -> list[DiscoveredWorkload
             e.get("source") in ("application_telemetry", "aws_audit") for e in evidence
         )
         shadow_net = any(f.is_uninstrumented_shadow for f in flows)
-        tags_dict, missing_tags, untagged = evaluate_tag_hygiene(
-            c.get("tags"), has_explicit_tags_field=("tags" in c)
-        )
+        if "tags" in c:
+            tags_dict, missing_tags, untagged = evaluate_tag_hygiene(c.get("tags"), has_explicit_tags_field=True)
+        else:
+            tags_dict, missing_tags, untagged = {}, [], False
         iac_status = iac_status_by_wl.get(c["workload_id"])
 
         if is_multi:
