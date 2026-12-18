@@ -170,12 +170,18 @@ def test_github_pagination_archived_headers_and_secret_names() -> None:
                 },
             )
 
-        if path == "/repos/acme/ai-service/git/trees/main":
+        if path == "/repos/acme/ai-service/commits/main":
+            return httpx.Response(
+                200,
+                json={"sha": "commitsha111", "commit": {"tree": {"sha": "treesha999"}}},
+            )
+
+        if path == "/repos/acme/ai-service/git/trees/treesha999":
             assert qs.get("recursive") == ["1"]
             return httpx.Response(
                 200,
                 json={
-                    "sha": "commitsha111",
+                    "sha": "treesha999",
                     "truncated": False,
                     "tree": [
                         {"type": "blob", "path": ".github/workflows/ci.yml", "sha": "b1", "size": 60},
@@ -189,16 +195,15 @@ def test_github_pagination_archived_headers_and_secret_names() -> None:
                 },
             )
 
-        if path == "/repos/acme/ai-service/contents/.github/workflows/ci.yml":
-            assert qs.get("ref") == ["commitsha111"]
-            return httpx.Response(200, json={"encoding": "base64", "content": _b64("name: ci\non: push\n")})
-
-        if path == "/repos/acme/ai-service/contents/infra/my%20stack.tf":
-            assert qs.get("ref") == ["commitsha111"]
-            return httpx.Response(200, json={"encoding": "base64", "content": _b64('resource "aws_bedrock_guardrail" "g" {}\n')})
-
-        if path == "/repos/acme/ai-service/contents/requirements.txt":
-            return httpx.Response(200, json={"encoding": "base64", "content": _b64("openai>=1.0\n")})
+        if path.startswith("/repos/acme/ai-service/contents/"):
+            if qs.get("ref") != ["commitsha111"]:
+                return httpx.Response(404, json={"message": "No commit found for the ref"})
+            if path == "/repos/acme/ai-service/contents/.github/workflows/ci.yml":
+                return httpx.Response(200, json={"encoding": "base64", "content": _b64("name: ci\non: push\n")})
+            if path == "/repos/acme/ai-service/contents/infra/my%20stack.tf":
+                return httpx.Response(200, json={"encoding": "base64", "content": _b64('resource "aws_bedrock_guardrail" "g" {}\n')})
+            if path == "/repos/acme/ai-service/contents/requirements.txt":
+                return httpx.Response(200, json={"encoding": "base64", "content": _b64("openai>=1.0\n")})
 
         if path == "/repos/acme/ai-service/actions/secrets":
             return httpx.Response(
@@ -236,6 +241,7 @@ def test_github_pagination_archived_headers_and_secret_names() -> None:
     assert active["url"] == "https://github.com/acme/ai-service"
     assert active["default_branch"] == "main"
     assert active["commit_sha"] == "commitsha111"
+    assert active["commit_sha"] != "treesha999"
     assert [f["path"] for f in active["files"]] == [
         ".github/workflows/ci.yml",
         "infra/my stack.tf",
@@ -263,6 +269,7 @@ def test_github_pagination_archived_headers_and_secret_names() -> None:
 def test_github_truncated_tree_flagged() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
         if path == "/orgs/bigorg/repos":
             return httpx.Response(
                 200,
@@ -277,16 +284,20 @@ def test_github_truncated_tree_flagged() -> None:
             )
         if path == "/repos/bigorg/monorepo":
             return httpx.Response(200, json={"default_branch": "main", "html_url": "https://github.com/bigorg/monorepo"})
-        if path == "/repos/bigorg/monorepo/git/trees/main":
+        if path == "/repos/bigorg/monorepo/commits/main":
+            return httpx.Response(200, json={"sha": "commit-trunc", "commit": {"tree": {"sha": "tree-trunc"}}})
+        if path == "/repos/bigorg/monorepo/git/trees/tree-trunc":
             return httpx.Response(
                 200,
                 json={
-                    "sha": "sha-trunc",
+                    "sha": "tree-trunc",
                     "truncated": True,
                     "tree": [{"type": "blob", "path": "pyproject.toml", "sha": "b1", "size": 30}],
                 },
             )
         if path == "/repos/bigorg/monorepo/contents/pyproject.toml":
+            if qs.get("ref") != ["commit-trunc"]:
+                return httpx.Response(404, json={"message": "No commit found for the ref"})
             return httpx.Response(200, json={"encoding": "base64", "content": _b64('[project]\nname = "demo"\n')})
         if path == "/repos/bigorg/monorepo/actions/secrets":
             return httpx.Response(200, json={"secrets": []})
@@ -297,6 +308,7 @@ def test_github_truncated_tree_flagged() -> None:
 
     assert result["truncated"] is True
     assert result["repos"][0]["truncated"] is True
+    assert result["repos"][0]["commit_sha"] == "commit-trunc"
     assert len(result["repos"][0]["files"]) == 1
     assert result["errors"] == []
 
@@ -315,6 +327,7 @@ def test_github_large_file_blob_fallback_and_size_and_file_caps() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
         if path == "/orgs/caporg/repos":
             return httpx.Response(
                 200,
@@ -322,16 +335,21 @@ def test_github_large_file_blob_fallback_and_size_and_file_caps() -> None:
             )
         if path == "/repos/caporg/huge":
             return httpx.Response(200, json={"default_branch": "main"})
-        if path == "/repos/caporg/huge/git/trees/main":
-            return httpx.Response(200, json={"sha": "sha-cap", "truncated": False, "tree": tree_entries})
-        if path == "/repos/caporg/huge/contents/infra/a_fallback.tf":
-            # Simulate GitHub omitting inline content (encoding: none) -> must fall back to /git/blobs/{sha}
-            return httpx.Response(200, json={"sha": "sha-fallback", "encoding": "none", "content": "", "size": 45})
+        if path == "/repos/caporg/huge/commits/main":
+            return httpx.Response(200, json={"sha": "commit-cap", "commit": {"tree": {"sha": "tree-cap"}}})
+        if path == "/repos/caporg/huge/git/trees/tree-cap":
+            return httpx.Response(200, json={"sha": "tree-cap", "truncated": False, "tree": tree_entries})
+        if path.startswith("/repos/caporg/huge/contents/"):
+            if qs.get("ref") != ["commit-cap"]:
+                return httpx.Response(404, json={"message": "No commit found for the ref"})
+            if path == "/repos/caporg/huge/contents/infra/a_fallback.tf":
+                # Simulate GitHub omitting inline content (encoding: none) -> must fall back to /git/blobs/{sha}
+                return httpx.Response(200, json={"sha": "sha-fallback", "encoding": "none", "content": "", "size": 45})
+            if path.startswith("/repos/caporg/huge/contents/infra/f_"):
+                return httpx.Response(200, json={"encoding": "base64", "content": _b64("# ok\n")})
         if path == "/repos/caporg/huge/git/blobs/sha-fallback":
             blob_requests.append(path)
             return httpx.Response(200, json={"encoding": "base64", "content": _b64('resource "aws_sagemaker_model" "m" {}\n')})
-        if path.startswith("/repos/caporg/huge/contents/infra/f_"):
-            return httpx.Response(200, json={"encoding": "base64", "content": _b64("# ok\n")})
         if path == "/repos/caporg/huge/actions/secrets":
             return httpx.Response(200, json={"secrets": []})
         return httpx.Response(404)
@@ -340,6 +358,7 @@ def test_github_large_file_blob_fallback_and_size_and_file_caps() -> None:
         result = fetch_github_org("caporg", "tok", client=client, sleep_fn=lambda _: None)
 
     repo = result["repos"][0]
+    assert repo["commit_sha"] == "commit-cap"
     assert blob_requests == ["/repos/caporg/huge/git/blobs/sha-fallback"]
     fetched_paths = {f["path"]: f["text"] for f in repo["files"]}
     assert "infra/a_fallback.tf" in fetched_paths
@@ -357,6 +376,7 @@ def test_github_403_too_large_falls_back_to_blob() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
         if path == "/orgs/tlorg/repos":
             return httpx.Response(
                 200,
@@ -364,12 +384,16 @@ def test_github_403_too_large_falls_back_to_blob() -> None:
             )
         if path == "/repos/tlorg/r":
             return httpx.Response(200, json={"default_branch": "main"})
-        if path == "/repos/tlorg/r/git/trees/main":
+        if path == "/repos/tlorg/r/commits/main":
+            return httpx.Response(200, json={"sha": "commit-tl", "commit": {"tree": {"sha": "tree-tl"}}})
+        if path == "/repos/tlorg/r/git/trees/tree-tl":
             return httpx.Response(
                 200,
-                json={"sha": "s1", "truncated": False, "tree": [{"type": "blob", "path": "infra/large.tf", "sha": "blob123"}]},
+                json={"sha": "tree-tl", "truncated": False, "tree": [{"type": "blob", "path": "infra/large.tf", "sha": "blob123"}]},
             )
         if path == "/repos/tlorg/r/contents/infra/large.tf":
+            if qs.get("ref") != ["commit-tl"]:
+                return httpx.Response(404, json={"message": "No commit found for the ref"})
             return httpx.Response(403, json={"message": "This API returns blobs up to 1 MB in size.", "errors": [{"code": "too_large"}]})
         if path == "/repos/tlorg/r/git/blobs/blob123":
             blob_calls.append(path)
@@ -383,8 +407,57 @@ def test_github_403_too_large_falls_back_to_blob() -> None:
 
     assert blob_calls == ["/repos/tlorg/r/git/blobs/blob123"]
     assert result["errors"] == []
+    assert result["repos"][0]["commit_sha"] == "commit-tl"
     assert result["repos"][0]["files"][0]["path"] == "infra/large.tf"
     assert "azurerm_ai_foundry" in result["repos"][0]["files"][0]["text"]
+
+
+def test_github_commits_failure_falls_back_to_default_branch() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raw_path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+        qs = parse_qs(request.url.query.decode("utf-8"))
+        if raw_path == "/orgs/fborg/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "full_name": "fborg/app",
+                        "html_url": "https://github.com/fborg/app",
+                        "default_branch": "release/v1",
+                        "archived": False,
+                    }
+                ],
+            )
+        if raw_path == "/repos/fborg/app":
+            return httpx.Response(200, json={"default_branch": "release/v1"})
+        if raw_path == "/repos/fborg/app/commits/release%2Fv1":
+            return httpx.Response(500, json={"message": "Internal Server Error"})
+        if raw_path == "/repos/fborg/app/git/trees/release%2Fv1":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "treesha-must-not-be-used-as-ref",
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "requirements.txt", "sha": "b1", "size": 20}],
+                },
+            )
+        if raw_path == "/repos/fborg/app/contents/requirements.txt":
+            if qs.get("ref") != ["release/v1"]:
+                return httpx.Response(404, json={"message": "No commit found for the ref"})
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64("openai>=1.0\n")})
+        if raw_path == "/repos/fborg/app/actions/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("fborg", "tok", client=client, sleep_fn=lambda _: None)
+
+    repo = result["repos"][0]
+    assert repo["default_branch"] == "release/v1"
+    assert repo["commit_sha"] == ""
+    assert [f["path"] for f in repo["files"]] == ["requirements.txt"]
+    assert any(e["status"] == 500 and "commit" in e["scope"] for e in repo["errors"])
+    assert any(e["status"] == 500 and "commit" in e["scope"] for e in result["errors"])
 
 
 def test_rate_limit_total_wait_budget_caps_sleep() -> None:
@@ -404,6 +477,7 @@ def test_rate_limit_total_wait_budget_caps_sleep() -> None:
 def test_github_size_cap_skips_oversize_files_within_cap() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
         if path == "/orgs/szorg/repos":
             return httpx.Response(
                 200,
@@ -411,11 +485,13 @@ def test_github_size_cap_skips_oversize_files_within_cap() -> None:
             )
         if path == "/repos/szorg/app":
             return httpx.Response(200, json={"default_branch": "main"})
-        if path == "/repos/szorg/app/git/trees/main":
+        if path == "/repos/szorg/app/commits/main":
+            return httpx.Response(200, json={"sha": "commit-sz", "commit": {"tree": {"sha": "tree-sz"}}})
+        if path == "/repos/szorg/app/git/trees/tree-sz":
             return httpx.Response(
                 200,
                 json={
-                    "sha": "s1",
+                    "sha": "tree-sz",
                     "truncated": False,
                     "tree": [
                         {"type": "blob", "path": "infra/ok.tf", "sha": "b1", "size": 100},
@@ -424,10 +500,13 @@ def test_github_size_cap_skips_oversize_files_within_cap() -> None:
                     ],
                 },
             )
-        if path == "/repos/szorg/app/contents/infra/ok.tf":
-            return httpx.Response(200, json={"encoding": "base64", "content": _b64("# ok\n")})
-        if path == "/repos/szorg/app/contents/infra/big_body.tf":
-            return httpx.Response(200, json={"encoding": "base64", "content": _b64("x" * (512 * 1024 + 1))})
+        if path.startswith("/repos/szorg/app/contents/"):
+            if qs.get("ref") != ["commit-sz"]:
+                return httpx.Response(404, json={"message": "No commit found for the ref"})
+            if path == "/repos/szorg/app/contents/infra/ok.tf":
+                return httpx.Response(200, json={"encoding": "base64", "content": _b64("# ok\n")})
+            if path == "/repos/szorg/app/contents/infra/big_body.tf":
+                return httpx.Response(200, json={"encoding": "base64", "content": _b64("x" * (512 * 1024 + 1))})
         if path == "/repos/szorg/app/actions/secrets":
             return httpx.Response(200, json={"secrets": []})
         return httpx.Response(404)
@@ -436,6 +515,7 @@ def test_github_size_cap_skips_oversize_files_within_cap() -> None:
         result = fetch_github_org("szorg", "tok", client=client, sleep_fn=lambda _: None)
 
     repo = result["repos"][0]
+    assert repo["commit_sha"] == "commit-sz"
     assert [f["path"] for f in repo["files"]] == ["infra/ok.tf"]
     assert repo["skipped_files"] == 2
     assert repo["errors"] == []
@@ -444,6 +524,7 @@ def test_github_size_cap_skips_oversize_files_within_cap() -> None:
 def test_github_403_and_timeout_isolated_per_repo() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
         if path == "/orgs/iso/repos":
             return httpx.Response(
                 200,
@@ -459,12 +540,16 @@ def test_github_403_and_timeout_isolated_per_repo() -> None:
             raise httpx.ReadTimeout("timed out reading /repos/iso/slow")
         if path == "/repos/iso/healthy":
             return httpx.Response(200, json={"default_branch": "main"})
-        if path == "/repos/iso/healthy/git/trees/main":
+        if path == "/repos/iso/healthy/commits/main":
+            return httpx.Response(200, json={"sha": "commit-ok", "commit": {"tree": {"sha": "tree-ok"}}})
+        if path == "/repos/iso/healthy/git/trees/tree-ok":
             return httpx.Response(
                 200,
-                json={"sha": "oksha", "truncated": False, "tree": [{"type": "blob", "path": "package.json", "sha": "p1", "size": 30}]},
+                json={"sha": "tree-ok", "truncated": False, "tree": [{"type": "blob", "path": "package.json", "sha": "p1", "size": 30}]},
             )
         if path == "/repos/iso/healthy/contents/package.json":
+            if qs.get("ref") != ["commit-ok"]:
+                return httpx.Response(404, json={"message": "No commit found for the ref"})
             return httpx.Response(200, json={"encoding": "base64", "content": _b64('{"dependencies":{"openai":"^4.0.0"}}')})
         if path == "/repos/iso/healthy/actions/secrets":
             return httpx.Response(403, json={"message": "Resource not accessible by integration"})
@@ -481,6 +566,7 @@ def test_github_403_and_timeout_isolated_per_repo() -> None:
     assert "timeout" in by_name["iso/slow"]["errors"][0]["message"].lower()
 
     healthy = by_name["iso/healthy"]
+    assert healthy["commit_sha"] == "commit-ok"
     assert len(healthy["files"]) == 1
     assert healthy["secret_names"] == []
     # Secrets 403 was isolated without dropping the repo's files
@@ -494,6 +580,7 @@ def test_github_429_retry_after_and_403_ratelimit_reset_retries() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
         if path == "/orgs/rl/repos":
             attempts["org"] += 1
             if attempts["org"] == 1:
@@ -507,7 +594,9 @@ def test_github_429_retry_after_and_403_ratelimit_reset_retries() -> None:
             )
         if path == "/repos/rl/good":
             return httpx.Response(200, json={"default_branch": "main"})
-        if path == "/repos/rl/good/git/trees/main":
+        if path == "/repos/rl/good/commits/main":
+            return httpx.Response(200, json={"sha": "commit-rl", "commit": {"tree": {"sha": "tree-rl"}}})
+        if path == "/repos/rl/good/git/trees/tree-rl":
             attempts["tree"] += 1
             if attempts["tree"] == 1:
                 return httpx.Response(
@@ -516,9 +605,11 @@ def test_github_429_retry_after_and_403_ratelimit_reset_retries() -> None:
                 )
             return httpx.Response(
                 200,
-                json={"sha": "s1", "truncated": False, "tree": [{"type": "blob", "path": ".mcp.json", "sha": "m1", "size": 12}]},
+                json={"sha": "tree-rl", "truncated": False, "tree": [{"type": "blob", "path": ".mcp.json", "sha": "m1", "size": 12}]},
             )
         if path == "/repos/rl/good/contents/.mcp.json":
+            if qs.get("ref") != ["commit-rl"]:
+                return httpx.Response(404, json={"message": "No commit found for the ref"})
             return httpx.Response(200, json={"encoding": "base64", "content": _b64('{"mcpServers":{}}')})
         if path == "/repos/rl/good/actions/secrets":
             return httpx.Response(200, json={"secrets": []})
@@ -544,6 +635,7 @@ def test_github_429_retry_after_and_403_ratelimit_reset_retries() -> None:
     assert sleeps == [2.0, 5.0, 1.0, 1.0, 1.0]
 
     by_name = {r["full_name"]: r for r in result["repos"]}
+    assert by_name["rl/good"]["commit_sha"] == "commit-rl"
     assert [f["path"] for f in by_name["rl/good"]["files"]] == [".mcp.json"]
     assert by_name["rl/exhaust"]["errors"][0]["status"] == 429
 

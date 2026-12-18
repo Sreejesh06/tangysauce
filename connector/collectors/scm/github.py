@@ -281,6 +281,47 @@ def _fetch_file_bytes(
     return raw_bytes, False
 
 
+def _resolve_branch_commit(
+    client: httpx.Client,
+    repo_path: str,
+    full_name: str,
+    default_branch: str,
+    *,
+    headers: dict[str, str],
+    wait_budget: WaitBudget,
+    repo_errors: list[dict[str, Any]],
+    secrets: tuple[str, ...],
+    now_fn: Callable[[], float],
+) -> tuple[str, str]:
+    """Resolve `(commit_sha, tree_ref)` from `GET /repos/{o}/{r}/commits/{default_branch}`.
+
+    On failure, records an isolated error and falls back to `("", default_branch)` so file
+    fetches use `ref=default_branch` without ever storing a tree SHA as `commit_sha`.
+    """
+    resp = safe_get(
+        client,
+        f"{GITHUB_API_BASE}/repos/{repo_path}/commits/{quote(default_branch, safe='')}",
+        scope=f"repo:{full_name}:commit",
+        errors=repo_errors,
+        headers=headers,
+        wait_budget=wait_budget,
+        github_rate_limit=True,
+        secrets=secrets,
+        now_fn=now_fn,
+    )
+    if resp is None:
+        return "", default_branch
+    data = decode_json(resp, scope=f"repo:{full_name}:commit", errors=repo_errors, secrets=secrets)
+    if not isinstance(data, dict):
+        return "", default_branch
+    commit_sha = str(data.get("sha") or "").strip()
+    commit_obj = data.get("commit")
+    tree_obj = commit_obj.get("tree") if isinstance(commit_obj, dict) else None
+    tree_sha = str(tree_obj.get("sha") or "").strip() if isinstance(tree_obj, dict) else ""
+    tree_ref = tree_sha or commit_sha or default_branch
+    return commit_sha, tree_ref
+
+
 def fetch_github_org(
     org: str,
     token: str,
@@ -402,9 +443,20 @@ def fetch_github_org(
                     continue
 
             if default_branch:
+                commit_sha, tree_ref = _resolve_branch_commit(
+                    http,
+                    repo_path,
+                    full_name,
+                    default_branch,
+                    headers=headers,
+                    wait_budget=wait_budget,
+                    repo_errors=repo_errors,
+                    secrets=secrets,
+                    now_fn=clock,
+                )
                 tree_resp = safe_get(
                     http,
-                    f"{GITHUB_API_BASE}/repos/{repo_path}/git/trees/{quote(default_branch, safe='')}",
+                    f"{GITHUB_API_BASE}/repos/{repo_path}/git/trees/{quote(tree_ref, safe='')}",
                     scope=f"repo:{full_name}:tree",
                     errors=repo_errors,
                     headers=headers,
@@ -419,10 +471,6 @@ def fetch_github_org(
                         tree_resp, scope=f"repo:{full_name}:tree", errors=repo_errors, secrets=secrets
                     )
                     if isinstance(tree_data, dict):
-                        # Note: GitHub's /git/trees/{branch} returns the root tree SHA in `sha` (not a
-                        # commit object SHA). Live GitHub `/contents?ref=` expects a branch/tag/commit SHA,
-                        # so live callers may want to resolve `/commits/{branch}` or pass `default_branch`.
-                        commit_sha = str(tree_data.get("sha") or "")
                         if bool(tree_data.get("truncated", False)):
                             repo_truncated = True
 
