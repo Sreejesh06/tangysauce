@@ -594,10 +594,10 @@ def test_bootstrap_sentinel_az_parsing_and_sp_isolation(
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": "sub-1", "tenantId": "tenant-1"}), stderr="")
         if cmd[:3] == ["az", "account", "list"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "sub-1", "name": "Prod", "tenantId": "tenant-1", "isDefault": True}]), stderr="")
-        if cmd[:4] == ["az", "monitor", "data-collection", "endpoint"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=dces_json, stderr="")
-        if cmd[:4] == ["az", "monitor", "data-collection", "rule"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=dcrs_json, stderr="")
+        if cmd[:2] == ["az", "rest"] and any("dataCollectionEndpoints" in part for part in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"value": json.loads(dces_json)}), stderr="")
+        if cmd[:2] == ["az", "rest"] and any("dataCollectionRules" in part for part in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"value": json.loads(dcrs_json)}), stderr="")
         if cmd[:4] == ["az", "ad", "sp", "create-for-rbac"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=same_sp_json, stderr="")
         if cmd[:3] == ["az", "role", "assignment"]:
@@ -619,10 +619,10 @@ def test_bootstrap_sentinel_az_parsing_and_sp_isolation(
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": "sub-1", "tenantId": "tenant-1"}), stderr="")
         if cmd[:3] == ["az", "account", "list"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "sub-1", "name": "Prod", "tenantId": "tenant-1", "isDefault": True}]), stderr="")
-        if cmd[:4] == ["az", "monitor", "data-collection", "endpoint"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=dces_json, stderr="")
-        if cmd[:4] == ["az", "monitor", "data-collection", "rule"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=dcrs_json, stderr="")
+        if cmd[:2] == ["az", "rest"] and any("dataCollectionEndpoints" in part for part in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"value": json.loads(dces_json)}), stderr="")
+        if cmd[:2] == ["az", "rest"] and any("dataCollectionRules" in part for part in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"value": json.loads(dcrs_json)}), stderr="")
         raise AssertionError(f"Dry-run must not invoke mutating az command: {cmd}")
 
     monkeypatch.setattr(wizard.subprocess, "run", fake_az_dry_run)
@@ -650,10 +650,10 @@ def test_bootstrap_sentinel_az_parsing_and_sp_isolation(
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": "sub-1", "tenantId": "tenant-1"}), stderr="")
         if cmd[:3] == ["az", "account", "list"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "sub-1", "name": "Prod", "tenantId": "tenant-1", "isDefault": True}]), stderr="")
-        if cmd[:4] == ["az", "monitor", "data-collection", "endpoint"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=dces_json, stderr="")
-        if cmd[:4] == ["az", "monitor", "data-collection", "rule"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=dcrs_json, stderr="")
+        if cmd[:2] == ["az", "rest"] and any("dataCollectionEndpoints" in part for part in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"value": json.loads(dces_json)}), stderr="")
+        if cmd[:2] == ["az", "rest"] and any("dataCollectionRules" in part for part in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"value": json.loads(dcrs_json)}), stderr="")
         if cmd[:4] == ["az", "ad", "sp", "create-for-rbac"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=isolated_sp_json, stderr="")
         if cmd[:3] == ["az", "role", "assignment"]:

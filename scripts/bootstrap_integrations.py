@@ -72,7 +72,7 @@ ALL_STEPS: tuple[str, ...] = (
 )
 
 GITHUB_FINE_GRAINED_PAT_URL = "https://github.com/settings/personal-access-tokens/new"
-BITBUCKET_APP_PASSWORD_URL = "https://bitbucket.org/account/settings/app-passwords/new"
+BITBUCKET_APP_PASSWORD_URL = "https://id.atlassian.com/manage-profile/security/api-tokens"
 
 ALERT_SOURCE_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("1", "defender_alerts_pull_enabled", "Defender AI"),
@@ -676,8 +676,9 @@ def bootstrap_alerts(
 # Step 5: Microsoft Sentinel Push (via `az` CLI)
 # --------------------------------------------------------------------------- #
 def parse_az_dces(raw_json: str) -> list[dict[str, str]]:
-    """Parse `az monitor data-collection endpoint list --output json` output."""
-    data = json.loads(raw_json or "[]")
+    """Parse Azure DCE list JSON (either raw list or ARM `az rest` `{\"value\": [...]}` envelope)."""
+    parsed = json.loads(raw_json or "[]")
+    data = parsed.get("value") if isinstance(parsed, dict) and isinstance(parsed.get("value"), list) else parsed
     if not isinstance(data, list):
         return []
     out: list[dict[str, str]] = []
@@ -702,8 +703,9 @@ def parse_az_dces(raw_json: str) -> list[dict[str, str]]:
 
 
 def parse_az_dcrs(raw_json: str) -> list[dict[str, Any]]:
-    """Parse `az monitor data-collection rule list --output json` output."""
-    data = json.loads(raw_json or "[]")
+    """Parse Azure DCR list JSON (either raw list or ARM `az rest` `{\"value\": [...]}` envelope)."""
+    parsed = json.loads(raw_json or "[]")
+    data = parsed.get("value") if isinstance(parsed, dict) and isinstance(parsed.get("value"), list) else parsed
     if not isinstance(data, list):
         return []
     out: list[dict[str, Any]] = []
@@ -795,7 +797,18 @@ def bootstrap_sentinel(
     sub_id = str(chosen_sub["id"]).strip()
 
     dces = parse_az_dces(
-        _run_az_json(["az", "monitor", "data-collection", "endpoint", "list", "--subscription", sub_id, "--output", "json"])
+        _run_az_json(
+            [
+                "az",
+                "rest",
+                "--method",
+                "get",
+                "--url",
+                f"https://management.azure.com/subscriptions/{sub_id}/providers/Microsoft.Insights/dataCollectionEndpoints?api-version=2022-06-01",
+                "--output",
+                "json",
+            ]
+        )
     )
     if not dces:
         raise RuntimeError(f"No Data Collection Endpoints found in subscription {sub_id}.")
@@ -815,7 +828,18 @@ def bootstrap_sentinel(
     ).rstrip("/")
 
     dcrs = parse_az_dcrs(
-        _run_az_json(["az", "monitor", "data-collection", "rule", "list", "--subscription", sub_id, "--output", "json"])
+        _run_az_json(
+            [
+                "az",
+                "rest",
+                "--method",
+                "get",
+                "--url",
+                f"https://management.azure.com/subscriptions/{sub_id}/providers/Microsoft.Insights/dataCollectionRules?api-version=2022-06-01",
+                "--output",
+                "json",
+            ]
+        )
     )
     if not dcrs:
         raise RuntimeError(f"No Data Collection Rules found in subscription {sub_id}.")
