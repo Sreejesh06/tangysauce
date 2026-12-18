@@ -9,9 +9,10 @@ the connector never falls back to a developer's admin `az login` session.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from azure.identity import ClientSecretCredential
 
@@ -115,6 +116,219 @@ def is_aws_configured() -> bool:
     """Return True only when AWS_REGIONS or AWS_ROLE_ARN is configured (loads .env first if needed)."""
     load_env()
     return bool(os.getenv("AWS_REGIONS", "").strip() or os.getenv("AWS_ROLE_ARN", "").strip())
+
+
+DEFAULT_GITLAB_BASE_URL = "https://gitlab.com"
+DEFAULT_SCM_MAX_REPOS = 200
+DEFAULT_SCM_SCAN_TIMEOUT_SECONDS = 1800
+DEFAULT_SCM_REFRESH_HOURS = 24
+
+
+def validate_scm_org_name(name: str) -> str | None:
+    """Validate an SCM org/group entry; return an error message if invalid, else `None`."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return "org/group name must not be empty"
+    if cleaned.startswith("/"):
+        return "org/group name must not start with '/'"
+    if cleaned in (".", ".."):
+        return "org/group name must not be '.' or '..'"
+    raw_segments = cleaned.split("/")
+    if any(seg.strip() in (".", "..") for seg in raw_segments):
+        return "org/group name must not contain '.' or '..' segments"
+    body = cleaned.rstrip("/")
+    if not body or any(not seg.strip() for seg in body.split("/")):
+        return "org/group name contains an empty path segment"
+    return None
+
+
+def is_valid_gitlab_base_url(url: str) -> bool:
+    """Return True iff `url` uses `https` and has a non-empty host."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return False
+    return parts.scheme.lower() == "https" and bool(parts.hostname)
+
+
+def _make_scm_config_error(provider: str, org: str, scope: str, message: str) -> dict[str, Any]:
+    return {
+        "provider": provider,
+        "org": org,
+        "scope": scope,
+        "status": None,
+        "message": message,
+    }
+
+
+def _parse_validated_csv(
+    raw: str,
+    *,
+    provider: str,
+    scope: str,
+    errors: list[dict[str, Any]],
+) -> tuple[str, ...]:
+    """Split and validate a comma-separated SCM org/group env var, recording config errors."""
+    if not (raw or "").strip():
+        return ()
+    seen: set[str] = set()
+    items: list[str] = []
+    for part in raw.split(","):
+        reason = validate_scm_org_name(part)
+        if reason is not None:
+            errors.append(_make_scm_config_error(provider, part.strip(), scope, reason))
+            continue
+        cleaned = part.strip().rstrip("/")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            items.append(cleaned)
+    return tuple(items)
+
+
+def parse_ado_org_entry(entry: str) -> tuple[str, str] | None:
+    """Parse an Azure DevOps org specification (`org` or `org/project`) into `(org, project)`."""
+    if validate_scm_org_name(entry) is not None:
+        return None
+    cleaned = entry.strip().rstrip("/")
+    if "/" in cleaned:
+        org, project = cleaned.split("/", 1)
+        org = org.strip()
+        project = project.strip()
+        if not org or "/" in project:
+            return None
+        return (org, project)
+    return (cleaned, "")
+
+
+def _parse_positive_int(raw: str | None, default: int) -> int:
+    """Parse a positive integer env var, falling back to `default` when blank or invalid."""
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+@dataclass(frozen=True)
+class SCMConfig:
+    """Read-only SCM org/group configuration for Code & CI/CD posture scanning.
+
+    Secret tokens are marked `repr=False` so they never appear in `repr()` or `str()`.
+    """
+
+    github_orgs: tuple[str, ...] = ()
+    github_token: str = field(default="", repr=False)
+    gitlab_groups: tuple[str, ...] = ()
+    gitlab_token: str = field(default="", repr=False)
+    gitlab_base_url: str = DEFAULT_GITLAB_BASE_URL
+    ado_orgs: tuple[tuple[str, str], ...] = ()
+    ado_pat: str = field(default="", repr=False)
+    ado_bearer_token: str = field(default="", repr=False)
+    max_repos: int = DEFAULT_SCM_MAX_REPOS
+    scan_timeout_seconds: int = DEFAULT_SCM_SCAN_TIMEOUT_SECONDS
+    refresh_hours: int = DEFAULT_SCM_REFRESH_HOURS
+    config_errors: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True when at least one GitHub org, GitLab group, or ADO org is configured."""
+        return bool(self.github_orgs or self.gitlab_groups or self.ado_orgs)
+
+    @classmethod
+    def from_env(cls) -> "SCMConfig":
+        """Load SCM configuration from environment variables (loading `.env` first if present)."""
+        load_env()
+        config_errors: list[dict[str, Any]] = []
+
+        github_orgs = _parse_validated_csv(
+            os.getenv("CONNECTOR_GITHUB_ORGS", ""),
+            provider="github",
+            scope="config:github_orgs",
+            errors=config_errors,
+        )
+        gitlab_groups = _parse_validated_csv(
+            os.getenv("CONNECTOR_GITLAB_GROUPS", ""),
+            provider="gitlab",
+            scope="config:gitlab_groups",
+            errors=config_errors,
+        )
+
+        ado_seen: set[tuple[str, str]] = set()
+        ado_list: list[tuple[str, str]] = []
+        raw_ado = os.getenv("CONNECTOR_ADO_ORGS", "")
+        if raw_ado.strip():
+            for raw_entry in raw_ado.split(","):
+                reason = validate_scm_org_name(raw_entry)
+                if reason is not None:
+                    config_errors.append(
+                        _make_scm_config_error("azure_devops", raw_entry.strip(), "config:ado_orgs", reason)
+                    )
+                    continue
+                parsed = parse_ado_org_entry(raw_entry)
+                if parsed is None:
+                    config_errors.append(
+                        _make_scm_config_error(
+                            "azure_devops",
+                            raw_entry.strip(),
+                            "config:ado_orgs",
+                            "ADO entry must be 'org' or 'org/project'",
+                        )
+                    )
+                    continue
+                if parsed not in ado_seen:
+                    ado_seen.add(parsed)
+                    ado_list.append(parsed)
+
+        raw_gitlab_url = os.getenv("GITLAB_BASE_URL", "").strip()
+        if raw_gitlab_url:
+            if not is_valid_gitlab_base_url(raw_gitlab_url):
+                # Never echo raw URL in error messages in case credentials were embedded in userinfo.
+                config_errors.append(
+                    _make_scm_config_error(
+                        "gitlab",
+                        "",
+                        "config:gitlab_base_url",
+                        "GITLAB_BASE_URL must use https with a valid host; GitLab scanning disabled",
+                    )
+                )
+                gitlab_groups = ()
+                gitlab_base_url = ""
+            else:
+                gitlab_base_url = raw_gitlab_url.rstrip("/")
+        else:
+            gitlab_base_url = DEFAULT_GITLAB_BASE_URL
+
+        return cls(
+            github_orgs=github_orgs,
+            github_token=os.getenv("GITHUB_TOKEN", "").strip(),
+            gitlab_groups=gitlab_groups,
+            gitlab_token=os.getenv("GITLAB_TOKEN", "").strip(),
+            gitlab_base_url=gitlab_base_url,
+            ado_orgs=tuple(ado_list),
+            ado_pat=os.getenv("ADO_PAT", "").strip(),
+            ado_bearer_token=os.getenv("ADO_BEARER_TOKEN", "").strip(),
+            max_repos=_parse_positive_int(os.getenv("SCM_MAX_REPOS"), DEFAULT_SCM_MAX_REPOS),
+            scan_timeout_seconds=_parse_positive_int(
+                os.getenv("SCM_SCAN_TIMEOUT_SECONDS"), DEFAULT_SCM_SCAN_TIMEOUT_SECONDS
+            ),
+            refresh_hours=_parse_positive_int(
+                os.getenv("SCM_REFRESH_HOURS"), DEFAULT_SCM_REFRESH_HOURS
+            ),
+            config_errors=tuple(config_errors),
+        )
+
+
+def is_scm_configured() -> bool:
+    """Return True when any SCM org/group list is non-empty (loads `.env` first if needed)."""
+    cfg = SCMConfig.from_env()
+    # Invalid org names still count, so their config errors are reported instead of hidden.
+    return cfg.is_configured or bool(cfg.config_errors)
 
 
 @dataclass(frozen=True)

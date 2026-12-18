@@ -5,7 +5,7 @@ Pydantic Data Contracts for Azure AI-SPM Discovery & Risk Benchmarking.
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class IdentityVerification(BaseModel):
@@ -668,6 +668,21 @@ class PostureSummary(BaseModel):
     gcp_posture: GCPPosture = Field(default_factory=GCPPosture)
     aws_identity: dict[str, Any] | None = None
     aws_posture: AWSPosture = Field(default_factory=AWSPosture)
+    code_and_cicd: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("code_and_cicd", mode="before")
+    @classmethod
+    def _slim_code_and_cicd(cls, value: Any) -> dict[str, Any]:
+        """Keep only slim summary metadata on PostureSummary (full detail lives on /api/cicd-posture)."""
+        if not isinstance(value, dict) or not value:
+            return {}
+        raw_summary = value.get("summary")
+        return {
+            "status": str(value.get("status") or "not_configured"),
+            "scanned_at": str(value.get("scanned_at") or ""),
+            "summary": dict(raw_summary) if isinstance(raw_summary, dict) else {},
+            "refresh_in_progress": bool(value.get("refresh_in_progress", False)),
+        }
 
 
 class ScanSnapshotMeta(BaseModel):
