@@ -385,6 +385,26 @@ TEAM_TAG_KEYS: tuple[str, ...] = (
 )
 
 
+def normalize_tags_dict(
+    tags: dict[str, Any] | list[dict[str, Any]] | None,
+) -> dict[str, str]:
+    """Normalize a tag/label mapping or AWS `[{\"Key\", \"Value\"}]` list into a stripped string dict."""
+    out: dict[str, str] = {}
+    if isinstance(tags, list):
+        for item in tags:
+            if not isinstance(item, dict):
+                continue
+            k = item.get("Key") if item.get("Key") is not None else item.get("key")
+            v = item.get("Value") if item.get("Value") is not None else item.get("value")
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+                out[k.strip()] = v.strip()
+    elif isinstance(tags, dict):
+        for tk, tv in tags.items():
+            if isinstance(tv, str) and tv.strip():
+                out[str(tk)] = tv.strip()
+    return out
+
+
 def resolve_owner_team(
     tags: dict[str, Any] | list[dict[str, Any]] | None,
 ) -> tuple[str | None, str | None]:
@@ -392,33 +412,19 @@ def resolve_owner_team(
 
     `created_by` / `createdby` are excluded from `OWNER_TAG_KEYS` and are never treated as an owner.
     """
-    tag_map: dict[str, Any]
-    if isinstance(tags, list):
-        tag_map = {}
-        for item in tags:
-            if not isinstance(item, dict):
-                continue
-            k = item.get("Key") if item.get("Key") is not None else item.get("key")
-            v = item.get("Value") if item.get("Value") is not None else item.get("value")
-            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
-                tag_map[k.strip()] = v.strip()
-    elif isinstance(tags, dict):
-        tag_map = tags
-    else:
+    tag_map = normalize_tags_dict(tags)
+    if not tag_map:
         return None, None
 
     lower_tags: dict[str, str] = {}
     for tk, tv in tag_map.items():
-        if isinstance(tv, str) and tv.strip():
-            lower_tags.setdefault(str(tk).strip().lower(), tv.strip())
+        lower_tags.setdefault(tk.strip().lower(), tv)
 
     owner: str | None = None
     for k in OWNER_TAG_KEYS:
-        val = tag_map.get(k)
-        if not (isinstance(val, str) and val.strip()):
-            val = lower_tags.get(str(k).strip().lower())
-        if isinstance(val, str) and val.strip():
-            owner = val.strip()
+        val = tag_map.get(k) or lower_tags.get(str(k).strip().lower())
+        if val:
+            owner = val
             break
 
     team: str | None = None
@@ -426,11 +432,9 @@ def resolve_owner_team(
         k_low = str(k).strip().lower()
         if k_low == "workload":
             continue
-        val = tag_map.get(k)
-        if not (isinstance(val, str) and val.strip()):
-            val = lower_tags.get(k_low)
-        if isinstance(val, str) and val.strip():
-            team = val.strip()
+        val = tag_map.get(k) or lower_tags.get(k_low)
+        if val:
+            team = val
             break
 
     return owner, team

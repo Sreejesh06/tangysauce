@@ -22,7 +22,6 @@ from registry_store import (  # noqa: E402
     AIRegistryStore,
     RegistryRecord,
     RegistryTriageRequest,
-    _default_validation,
     _extract_tags_ownership,
 )
 from workflow_store import (  # noqa: E402
@@ -260,12 +259,13 @@ def test_cold_start_ten_fresh_workloads_grace_then_expiry(tmp_path: Path) -> Non
     assert all(r.grace_ends_at == "" for r in expired)
 
 
-def test_default_validation_never_marks_shadow_at_first_sight() -> None:
+def test_default_validation_never_marks_shadow_at_first_sight(tmp_path: Path) -> None:
+    store = AIRegistryStore(db_path=tmp_path / "first_sight.sqlite3")
     w = _make_azure_workload("wl-new", is_shadow_ai=True, app_insights_enabled=False)
-    status, action = _default_validation(w, False)
-    assert status != "SHADOW_AI"
-    assert status == "PENDING_REVIEW"
-    assert action == "PENDING_TRIAGE"
+    rec = store.reconcile_posture(_make_summary([w], scanned_at=T0), reference_now=T0, root_dir=tmp_path)[0]
+    assert rec.governance_state == "UNREGISTERED_IN_GRACE"
+    assert rec.validation_status == "PENDING_REVIEW"
+    assert rec.triage_action == "PENDING_TRIAGE"
 
 
 # ---------------------------------------------------------------------------
@@ -794,3 +794,489 @@ def test_workflow_store_reject_uses_reject_action_and_board_uses_record_sla(tmp_
     assert len(rejected_cards) == 1
     assert rejected_cards[0]["workload_id"] == "wl-to-reject"
     assert rejected_cards[0]["is_sla_overdue"] is False
+
+
+# ---------------------------------------------------------------------------
+# 10. Upgrade resilience, IaC evidence preservation, owner promotion, and legacy migration
+# ---------------------------------------------------------------------------
+
+
+def test_interrupted_upgrade_backfills_empty_grace_started_at_on_next_open(tmp_path: Path) -> None:
+    """DB with new columns present but empty grace_started_at (interrupted upgrade) must backfill on open."""
+    db_path = tmp_path / "interrupted_upgrade.sqlite3"
+    ten_days_ago = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE ai_registry (
+                workload_id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                workload_kind TEXT NOT NULL,
+                is_agent INTEGER NOT NULL,
+                iac_matched INTEGER NOT NULL,
+                iac_source TEXT NOT NULL,
+                validation_status TEXT NOT NULL,
+                triage_action TEXT NOT NULL,
+                owner TEXT,
+                team TEXT,
+                first_seen_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sla_hours INTEGER NOT NULL,
+                retired_with_active_traffic INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT 'system',
+                grace_started_at TEXT NOT NULL DEFAULT '',
+                owner_source TEXT NOT NULL DEFAULT '',
+                created_by_hint TEXT,
+                registry_evidence TEXT NOT NULL DEFAULT '[]'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_registry VALUES (
+                'azure:sub-gov-001:interrupted-shadow', 'azure:sub-gov-001:interrupted-shadow',
+                'interrupted-shadow', 'NON_AGENT_LLM_APP', 0, 0, '', 'SHADOW_AI', 'PENDING_TRIAGE',
+                NULL, NULL, ?, ?, 72, 0, '', 'system', '', '', NULL, '[]'
+            )
+            """,
+            (ten_days_ago, ten_days_ago),
+        )
+        conn.commit()
+
+    before_open = datetime.now(timezone.utc) - timedelta(seconds=1)
+    store = AIRegistryStore(db_path=db_path)
+    after_open = datetime.now(timezone.utc) + timedelta(seconds=1)
+
+    rec = store.get_record("interrupted-shadow", reference_now=after_open)
+    assert rec is not None
+    assert rec.first_seen_at == ten_days_ago
+    assert rec.governance_state == "UNREGISTERED_IN_GRACE"
+    assert rec.grace_reason == "NO_OWNER"
+    assert rec.is_sla_overdue is False
+    grace_dt = datetime.fromisoformat(rec.grace_started_at)
+    assert before_open <= grace_dt <= after_open
+
+
+def test_concurrent_upgrade_tolerates_duplicate_column_and_backfills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two stores racing on an old-schema DB (one adds columns without backfill) must not crash and must backfill."""
+    db_path = tmp_path / "concurrent_upgrade.sqlite3"
+    ten_days_ago = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE ai_registry (
+                workload_id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                workload_kind TEXT NOT NULL,
+                is_agent INTEGER NOT NULL,
+                iac_matched INTEGER NOT NULL,
+                iac_source TEXT NOT NULL,
+                validation_status TEXT NOT NULL,
+                triage_action TEXT NOT NULL,
+                owner TEXT,
+                team TEXT,
+                first_seen_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sla_hours INTEGER NOT NULL,
+                retired_with_active_traffic INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT 'system'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_registry VALUES (
+                'azure:sub-gov-001:raced-row', 'azure:sub-gov-001:raced-row', 'raced-row',
+                'NON_AGENT_LLM_APP', 0, 0, '', 'SHADOW_AI', 'PENDING_TRIAGE',
+                NULL, NULL, ?, ?, 72, 0, '', 'system'
+            )
+            """,
+            (ten_days_ago, ten_days_ago),
+        )
+        conn.commit()
+
+    # Simulate process A having run ALTER TABLE (without backfill) AFTER process B read PRAGMA table_info
+    real_open = registry_store.open_db_connection
+    injected_race = {"done": False}
+
+    class _RacingConnProxy:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def commit(self) -> None:
+            self._inner.commit()
+
+        def execute(self, sql: str, params=()):
+            res = self._inner.execute(sql, params)
+            if not injected_race["done"] and "pragma table_info(ai_registry)" in sql.lower():
+                injected_race["done"] = True
+                rows = res.fetchall()
+                self._inner.commit()
+                # Another connection adds the columns right after PRAGMA table_info returns, without backfilling
+                with sqlite3.connect(db_path) as other:
+                    other.execute("ALTER TABLE ai_registry ADD COLUMN grace_started_at TEXT NOT NULL DEFAULT ''")
+                    other.execute("ALTER TABLE ai_registry ADD COLUMN owner_source TEXT NOT NULL DEFAULT ''")
+                    other.execute("ALTER TABLE ai_registry ADD COLUMN created_by_hint TEXT")
+                    other.execute("ALTER TABLE ai_registry ADD COLUMN registry_evidence TEXT NOT NULL DEFAULT '[]'")
+                    other.commit()
+
+                class _StaticCursor:
+                    def fetchall(self):
+                        return rows
+
+                return _StaticCursor()
+            return res
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(
+        registry_store,
+        "open_db_connection",
+        lambda backend, **kw: _RacingConnProxy(real_open(backend, **kw)),
+    )
+
+    before_open = datetime.now(timezone.utc) - timedelta(seconds=1)
+    store1 = AIRegistryStore(db_path=db_path)
+    after_open = datetime.now(timezone.utc) + timedelta(seconds=1)
+    assert injected_race["done"] is True
+
+    # Opening a second store afterwards must also succeed and keep the backfilled clock
+    monkeypatch.setattr(registry_store, "open_db_connection", real_open)
+    store2 = AIRegistryStore(db_path=db_path)
+
+    r1 = store1.get_record("raced-row", reference_now=after_open)
+    r2 = store2.get_record("raced-row", reference_now=after_open)
+    assert r1 is not None and r2 is not None
+    assert r1.governance_state == "UNREGISTERED_IN_GRACE"
+    assert r2.governance_state == "UNREGISTERED_IN_GRACE"
+    assert r1.is_sla_overdue is False
+    assert r1.grace_started_at == r2.grace_started_at
+    grace_dt = datetime.fromisoformat(r1.grace_started_at)
+    assert before_open <= grace_dt <= after_open
+
+
+def test_reconcile_without_extra_declarations_preserves_stored_iac_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reconciling with extra_declarations=None (e.g. workflow board) must not wipe stored IaC evidence."""
+    monkeypatch.setenv("AISPM_OWNER_TAG_REGISTERS", "false")
+
+    tf_text = '''
+resource "aws_bedrockagent_agent" "support" {
+  agent_name = "strict-iac-agent"
+}
+'''
+    decls = parse_iac_files(
+        [{"path": "infra/main.tf", "text": tf_text}],
+        repo_url="https://github.com/acme/infra",
+        commit_sha="deadbeef1234",
+    )
+    aws_w = _make_aws_workload(
+        "strict-iac-agent",
+        name="strict-iac-agent",
+        resource_type="AWS::Bedrock::Agent",
+        tags={"Owner": "alice@acme.com"},
+    )
+    summary = _make_summary([aws_w], scanned_at=T0)
+    store = AIRegistryStore(db_path=tmp_path / "iac_persist.sqlite3")
+    wf = WorkflowStore(store)
+
+    # 1. Reconcile WITH declarations -> REGISTERED with iac:... evidence
+    expected_src = "https://github.com/acme/infra@deadbeef1234:infra/main.tf"
+    r1 = store.reconcile_posture(summary, reference_now=T0, root_dir=tmp_path, extra_declarations=decls)[0]
+    assert r1.governance_state == "REGISTERED"
+    assert r1.iac_matched is True
+    assert r1.iac_source == expected_src
+    assert r1.registry_evidence == [f"iac:{expected_src}"]
+
+    # 2. Workflow board reconciles WITHOUT extra_declarations (None) -> must preserve IaC evidence & REGISTERED
+    board = wf.board(summary)
+    assert board["sla_overdue"] == 0
+    rec_after_board = store.get_record("strict-iac-agent", reference_now=T0 + timedelta(hours=80))
+    assert rec_after_board is not None
+    assert rec_after_board.governance_state == "REGISTERED"
+    assert rec_after_board.iac_matched is True
+    assert rec_after_board.iac_source == expected_src
+    assert f"iac:{expected_src}" in rec_after_board.registry_evidence
+    assert rec_after_board.is_sla_overdue is False
+
+    # 3. Direct reconcile with extra_declarations=None past 72h also preserves it
+    r2 = store.reconcile_posture(summary, reference_now=T0 + timedelta(hours=80), root_dir=tmp_path)[0]
+    assert r2.governance_state == "REGISTERED"
+    assert r2.iac_matched is True
+    assert r2.iac_source == expected_src
+    assert f"iac:{expected_src}" in r2.registry_evidence
+
+    # 4. Passing an explicit empty declaration list DOES replace/clear the stored IaC evidence
+    r3 = store.reconcile_posture(
+        summary,
+        reference_now=T0 + timedelta(hours=80),
+        root_dir=tmp_path,
+        extra_declarations=[],
+    )[0]
+    assert r3.iac_matched is False
+    assert r3.iac_source == ""
+    assert r3.registry_evidence == []
+    assert r3.governance_state == "SHADOW"
+    assert r3.shadow_reason == "SLA_EXPIRED_UNREGISTERED"
+    assert r3.is_sla_overdue is True
+
+
+def test_approve_relying_on_tag_owner_promotes_owner_source_to_triage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """APPROVE reusing an existing tag owner must set owner_source='triage' so tag removal cannot clear it."""
+    monkeypatch.delenv("AISPM_OWNER_TAG_REGISTERS", raising=False)
+    store = AIRegistryStore(db_path=tmp_path / "approve_tag_owner.sqlite3")
+
+    w_tagged = _make_azure_workload("wl-approve-tag", tags={"Owner": "tag-owner@acme.com"})
+    s1 = _make_summary([w_tagged], scanned_at=T0)
+    r1 = store.reconcile_posture(s1, reference_now=T0, root_dir=tmp_path)[0]
+    assert r1.owner == "tag-owner@acme.com"
+    assert r1.owner_source == "tag"
+
+    # Reviewer approves without re-typing owner (relying on the existing tag owner)
+    approved = store.apply_triage(
+        "wl-approve-tag",
+        RegistryTriageRequest(action="APPROVE", notes="Verified owner"),
+        s1,
+        reference_now=T0 + timedelta(hours=1),
+        root_dir=tmp_path,
+    )
+    assert approved.owner == "tag-owner@acme.com"
+    assert approved.owner_source == "triage"
+    assert approved.governance_state == "REGISTERED"
+
+    # Later scan has cloud tag removed -> approved owner must NOT be cleared
+    w_untagged = _make_azure_workload("wl-approve-tag", tags={})
+    r2 = store.reconcile_posture(
+        _make_summary([w_untagged], scanned_at=T0 + timedelta(hours=10)),
+        reference_now=T0 + timedelta(hours=10),
+        root_dir=tmp_path,
+    )[0]
+    assert r2.owner == "tag-owner@acme.com"
+    assert r2.owner_source == "triage"
+    assert r2.governance_state == "REGISTERED"
+
+
+def test_upgrade_legacy_owner_clears_created_by_and_promotes_real_owner_to_triage(tmp_path: Path) -> None:
+    """Upgraded pre-existing owners start as DB 'legacy'; created_by matches clear & restart grace, others become 'triage'."""
+    db_path = tmp_path / "legacy_owners.sqlite3"
+    ten_days_ago = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE ai_registry (
+                workload_id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                workload_kind TEXT NOT NULL,
+                is_agent INTEGER NOT NULL,
+                iac_matched INTEGER NOT NULL,
+                iac_source TEXT NOT NULL,
+                validation_status TEXT NOT NULL,
+                triage_action TEXT NOT NULL,
+                owner TEXT,
+                team TEXT,
+                first_seen_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sla_hours INTEGER NOT NULL,
+                retired_with_active_traffic INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT 'system'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_registry VALUES (
+                'azure:sub-gov-001:wl-from-creator', 'azure:sub-gov-001:wl-from-creator', 'wl-from-creator',
+                'NON_AGENT_LLM_APP', 0, 0, '', 'SHADOW_AI', 'PENDING_TRIAGE',
+                'Creator@Acme.com', NULL, ?, ?, 72, 0, '', 'system'
+            )
+            """,
+            (ten_days_ago, ten_days_ago),
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_registry VALUES (
+                'azure:sub-gov-001:wl-real-owner', 'azure:sub-gov-001:wl-real-owner', 'wl-real-owner',
+                'NON_AGENT_LLM_APP', 0, 0, '', 'SHADOW_AI', 'ASSIGN_OWNER',
+                'real-owner@acme.com', 'ai-sec', ?, ?, 72, 0, '', 'admin'
+            )
+            """,
+            (ten_days_ago, ten_days_ago),
+        )
+        conn.commit()
+
+    store = AIRegistryStore(db_path=db_path)
+
+    # Upgrade backfill writes 'legacy' for pre-existing owners in the database
+    with sqlite3.connect(db_path) as conn:
+        sources = dict(conn.execute("SELECT name, owner_source FROM ai_registry").fetchall())
+    assert sources == {"wl-from-creator": "legacy", "wl-real-owner": "legacy"}
+
+    # First reconcile sees the workloads:
+    # - wl-from-creator has created_by matching 'Creator@Acme.com' (case-insensitive) -> cleared, grace starts now
+    # - wl-real-owner has a different created_by -> promoted to owner_source='triage'
+    t_scan = datetime.now(timezone.utc) + timedelta(hours=5)
+    w_creator = _make_azure_workload(
+        "wl-from-creator",
+        tags={},
+        raw_evidence={"arm_account": {"tags": {}, "created_by": "creator@acme.com"}},
+    )
+    w_real = _make_azure_workload(
+        "wl-real-owner",
+        tags={},
+        raw_evidence={"arm_account": {"tags": {}, "created_by": "ci-bot@acme.com"}},
+    )
+    records = {
+        r.workload_id: r
+        for r in store.reconcile_posture(
+            _make_summary([w_creator, w_real], scanned_at=t_scan),
+            reference_now=t_scan,
+            root_dir=tmp_path,
+        )
+    }
+
+    rec_creator = records["wl-from-creator"]
+    assert rec_creator.owner is None
+    assert rec_creator.owner_source == ""
+    assert rec_creator.created_by_hint == "creator@acme.com"
+    assert rec_creator.grace_started_at == t_scan.isoformat()
+    assert rec_creator.governance_state == "UNREGISTERED_IN_GRACE"
+    assert rec_creator.grace_reason == "NO_OWNER"
+    assert rec_creator.is_sla_overdue is False
+
+    rec_real = records["wl-real-owner"]
+    assert rec_real.owner == "real-owner@acme.com"
+    assert rec_real.owner_source == "triage"
+    assert rec_real.created_by_hint == "ci-bot@acme.com"
+    assert rec_real.governance_state == "REGISTERED"
+
+    # Verify DB now persists '' and 'triage' (not 'legacy')
+    with sqlite3.connect(db_path) as conn:
+        sources_after = dict(conn.execute("SELECT name, owner_source FROM ai_registry").fetchall())
+    assert sources_after == {"wl-from-creator": "", "wl-real-owner": "triage"}
+
+
+def test_upgrade_rewrites_workflow_rejected_flag_shadow_to_reject(tmp_path: Path) -> None:
+    """Upgrade backfill rewrites FLAG_SHADOW -> REJECT when latest ai_workflow_events.to_state is 'REJECTED'."""
+    db_path = tmp_path / "legacy_wf_reject.sqlite3"
+    ten_days_ago = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE ai_registry (
+                workload_id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                workload_kind TEXT NOT NULL,
+                is_agent INTEGER NOT NULL,
+                iac_matched INTEGER NOT NULL,
+                iac_source TEXT NOT NULL,
+                validation_status TEXT NOT NULL,
+                triage_action TEXT NOT NULL,
+                owner TEXT,
+                team TEXT,
+                first_seen_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sla_hours INTEGER NOT NULL,
+                retired_with_active_traffic INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT 'system'
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE ai_workflow_events (
+                event_id TEXT PRIMARY KEY,
+                seq INTEGER NOT NULL,
+                workload_id TEXT NOT NULL,
+                at TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                from_state TEXT NOT NULL,
+                to_state TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        for wid in ("wl-wf-rejected", "wl-manual-flag", "wl-reopened-after-reject"):
+            aid = f"azure:sub-gov-001:{wid}"
+            conn.execute(
+                """
+                INSERT INTO ai_registry VALUES (
+                    ?, ?, ?, 'NON_AGENT_LLM_APP', 0, 0, '', 'SHADOW_AI', 'FLAG_SHADOW',
+                    NULL, NULL, ?, ?, 72, 0, '', 'reviewer'
+                )
+                """,
+                (aid, aid, wid, ten_days_ago, ten_days_ago),
+            )
+        # wl-wf-rejected: latest workflow event is REJECTED -> should rewrite to REJECT
+        conn.execute(
+            """
+            INSERT INTO ai_workflow_events VALUES (
+                'ev-1', 1, 'azure:sub-gov-001:wl-wf-rejected', ?, 'reviewer', 'CLASSIFIED', 'REJECTED', 'deny'
+            )
+            """,
+            (ten_days_ago,),
+        )
+        # wl-reopened-after-reject: was REJECTED at seq 2, then moved to REMEDIATING at seq 3 -> keep FLAG_SHADOW
+        conn.execute(
+            """
+            INSERT INTO ai_workflow_events VALUES (
+                'ev-2', 2, 'azure:sub-gov-001:wl-reopened-after-reject', ?, 'reviewer', 'CLASSIFIED', 'REJECTED', 'deny'
+            )
+            """,
+            (ten_days_ago,),
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_workflow_events VALUES (
+                'ev-3', 3, 'azure:sub-gov-001:wl-reopened-after-reject', ?, 'reviewer', 'REJECTED', 'REMEDIATING', 'fixing'
+            )
+            """,
+            (ten_days_ago,),
+        )
+        conn.commit()
+
+    store = AIRegistryStore(db_path=db_path)
+
+    wf_rej = store.get_record("wl-wf-rejected")
+    manual = store.get_record("wl-manual-flag")
+    reopened = store.get_record("wl-reopened-after-reject")
+
+    assert wf_rej is not None
+    assert wf_rej.triage_action == "REJECT"
+    assert wf_rej.governance_state == "REJECTED"
+    assert wf_rej.validation_status == "REJECTED_AI"
+    assert wf_rej.is_sla_overdue is False
+
+    assert manual is not None
+    assert manual.triage_action == "FLAG_SHADOW"
+    assert manual.governance_state == "SHADOW"
+    assert manual.shadow_reason == "MANUALLY_FLAGGED"
+
+    assert reopened is not None
+    assert reopened.triage_action == "FLAG_SHADOW"
+    assert reopened.governance_state == "SHADOW"
+    assert reopened.shadow_reason == "MANUALLY_FLAGGED"
