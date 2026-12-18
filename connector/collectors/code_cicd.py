@@ -69,6 +69,23 @@ def empty_code_cicd_result(
     }
 
 
+def slim_code_cicd_posture(
+    payload: dict[str, Any] | None,
+    *,
+    refresh_in_progress: bool = False,
+) -> dict[str, Any]:
+    """Project a Code & CI/CD posture payload to the slim PostureSummary shape."""
+    base = payload if isinstance(payload, dict) and payload else empty_code_cicd_result(status="not_configured")
+    raw_summary = base.get("summary")
+    summary = copy.deepcopy(raw_summary) if isinstance(raw_summary, dict) else empty_code_cicd_result()["summary"]
+    return {
+        "status": str(base.get("status") or "not_configured"),
+        "scanned_at": str(base.get("scanned_at") or ""),
+        "summary": summary,
+        "refresh_in_progress": bool(refresh_in_progress),
+    }
+
+
 def _manifest_kind(path: str) -> str | None:
     """Classify a repository file path if it is a supported dependency manifest."""
     norm = normalize_repo_path(path)

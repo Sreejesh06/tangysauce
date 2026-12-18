@@ -1445,6 +1445,103 @@ def test_cloud_scan_does_not_block_on_code_cicd_and_triggers_refresh_only_when_s
         connector_main.app.state.history_store = None
 
 
+# ---------------------------------------------------------------------------
+# Review Item 3: Slim PostureSummary.code_and_cicd in history & /api/posture
+# ---------------------------------------------------------------------------
+
+
+def test_posture_summary_and_api_posture_store_only_slim_code_and_cicd(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    expected_keys = {"status", "scanned_at", "summary", "refresh_in_progress"}
+    full_cached = {
+        "status": "scanned",
+        "scanned_at": datetime.now(timezone.utc).isoformat(),
+        "repositories": [{"full_name": "acme/agent-app", "provider": "github", "ai_sdks": ["openai"]}],
+        "findings": [{"rule_id": "CICD2-AI-SECRET-IN-PIPELINE", "severity": "high", "repo": "acme/agent-app"}],
+        "summary": {
+            "repositories": 1,
+            "ai_repositories": 1,
+            "pipelines": 1,
+            "iac_declarations": 1,
+            "findings_by_rule": {"CICD2-AI-SECRET-IN-PIPELINE": 1},
+            "high_findings": 1,
+        },
+        "errors": [],
+        "notes": ["secret names unavailable"],
+        "telemetry": {"stage": "code_cicd", "status": "ok"},
+    }
+
+    # 1) Direct model validation strips full payload down to the 4 slim keys.
+    direct = PostureSummary(
+        scanned_at="2026-12-18T10:00:00+00:00",
+        subscription_id="sub-1",
+        resource_group="rg-1",
+        location="eastus",
+        identity=sample_identity,
+        org_risk_score=0,
+        total_workloads=0,
+        native_count=0,
+        shadow_count=0,
+        agent_count=0,
+        multi_agent_count=0,
+        safe_count=0,
+        risky_count=0,
+        total_tokens_24h=0,
+        external_egress_bytes_24h=0,
+        code_and_cicd=copy.deepcopy(full_cached),
+    )
+    assert set(direct.code_and_cicd.keys()) == expected_keys
+    assert "repositories" not in direct.code_and_cicd
+    assert "findings" not in direct.code_and_cicd
+
+    # 2) Live scan, persisted history snapshot, and /api/posture keep only the slim 4-key dict,
+    #    while /api/cicd-posture serves full repositories and findings.
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    _stub_azure_collectors(monkeypatch, sample_config, sample_identity)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    monkeypatch.setattr(connector_main, "_last_platform", None)
+    monkeypatch.setattr(connector_main, "_code_cicd_cache", copy.deepcopy(full_cached))
+    monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", True)
+
+    store = ScanHistoryStore(db_path=tmp_path / "slim_hist.sqlite3")
+    connector_main.app.state.history_store = store
+    try:
+        summary = connector_main.execute_live_scan(cloud="azure")
+        assert set(summary.code_and_cicd.keys()) == expected_keys
+        assert summary.code_and_cicd["status"] == "scanned"
+        assert summary.code_and_cicd["summary"]["repositories"] == 1
+        assert summary.code_and_cicd["refresh_in_progress"] is False
+
+        latest = store.get_latest_two()
+        assert latest
+        persisted_cicd = latest[0][1].code_and_cicd
+        assert set(persisted_cicd.keys()) == expected_keys
+        assert "repositories" not in persisted_cicd
+        assert "findings" not in persisted_cicd
+
+        with TestClient(connector_main.app) as client:
+            r_posture = client.get("/api/posture")
+            assert r_posture.status_code == 200
+            posture_cicd = r_posture.json()["code_and_cicd"]
+            assert set(posture_cicd.keys()) == expected_keys
+            assert "repositories" not in posture_cicd
+            assert "findings" not in posture_cicd
+
+            r_detail = client.get("/api/cicd-posture")
+            assert r_detail.status_code == 200
+            detail = r_detail.json()
+            assert detail["repositories"] == full_cached["repositories"]
+            assert detail["findings"] == full_cached["findings"]
+            assert detail["refresh_in_progress"] is False
+    finally:
+        connector_main.app.state.history_store = None
+
+
+
 
 
 

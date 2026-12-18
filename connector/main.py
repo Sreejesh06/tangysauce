@@ -43,7 +43,12 @@ from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import apply_cost_metric_fallback, discover_control_plane
-from collectors.code_cicd import empty_code_cicd_result, filter_code_and_cicd, scan_code_and_cicd
+from collectors.code_cicd import (
+    empty_code_cicd_result,
+    filter_code_and_cicd,
+    scan_code_and_cicd,
+    slim_code_cicd_posture,
+)
 from collectors.network_flow_miner import mine_network_flows
 from collectors.repo_scanner import empty_repo_scan_result, scan_repository_ai_inventory
 from collectors.scm.base import scrub_secrets
@@ -596,10 +601,9 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
         }
     )
     cached_code_cicd = _get_cached_code_cicd()
-    code_cicd_for_summary = (
-        copy.deepcopy(cached_code_cicd)
-        if isinstance(cached_code_cicd, dict) and cached_code_cicd
-        else empty_code_cicd_result(status="not_configured")
+    code_cicd_for_summary = slim_code_cicd_posture(
+        cached_code_cicd,
+        refresh_in_progress=_is_code_cicd_refresh_in_progress(),
     )
     recent_eg_events = get_eventgrid_store(demo=False).list_recent(limit=50)
     _live_inputs = {
@@ -635,7 +639,9 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
         _pipeline.skip(_c, "persist", f"stored together with {_clouds_run[0]}")
     _pipeline.finish(summary)
     if is_scm_configured() and _is_code_cicd_cache_stale(cached_code_cicd):
-        refresh_code_and_cicd()
+        refresh_res = refresh_code_and_cicd()
+        if refresh_res.get("status") in ("started", "already_running"):
+            summary.code_and_cicd["refresh_in_progress"] = True
     return summary
 
 
@@ -794,7 +800,13 @@ def get_posture(cloud: CloudTarget | None = None) -> dict:
             return demo_replay.get_demo_gcp_empty_posture(load_or_scan()).model_dump()
         if cloud == "azure":
             return demo_replay.get_demo_azure_only_posture().model_dump()
-    return load_or_scan(cloud=cloud).model_dump()
+        return load_or_scan(cloud=cloud).model_dump()
+    data = load_or_scan(cloud=cloud).model_dump()
+    data["code_and_cicd"] = slim_code_cicd_posture(
+        _get_cached_code_cicd() or data.get("code_and_cicd"),
+        refresh_in_progress=_is_code_cicd_refresh_in_progress(),
+    )
+    return data
 
 
 @app.get("/api/workloads")
@@ -1414,6 +1426,8 @@ def _run_code_cicd_refresh_worker() -> None:
             _code_cicd_cache = result_copy
             _code_cicd_cache_loaded = True
         _persist_code_cicd_cache(result_copy)
+        if _live_posture is not None:
+            _live_posture.code_and_cicd = slim_code_cicd_posture(result_copy, refresh_in_progress=False)
     finally:
         _code_cicd_run_lock.release()
 
@@ -1500,8 +1514,10 @@ def _rebuild_aws_posture_from_inputs() -> PostureSummary:
         repo_scan=inp.get("repo_scan"),
     )
     cached_cicd = _get_cached_code_cicd()
-    if isinstance(cached_cicd, dict) and cached_cicd:
-        summary.code_and_cicd = cached_cicd
+    summary.code_and_cicd = slim_code_cicd_posture(
+        cached_cicd,
+        refresh_in_progress=_is_code_cicd_refresh_in_progress(),
+    )
     _live_posture = summary
     return summary
 
