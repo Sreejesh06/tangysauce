@@ -44,6 +44,7 @@ from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import apply_cost_metric_fallback, discover_control_plane
 from collectors.code_cicd import (
+    config_fingerprint,
     empty_code_cicd_result,
     filter_code_and_cicd,
     scan_code_and_cicd,
@@ -639,9 +640,11 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
         _pipeline.skip(_c, "persist", f"stored together with {_clouds_run[0]}")
     _pipeline.finish(summary)
     if is_scm_configured() and _is_code_cicd_cache_stale(cached_code_cicd):
+        # Set the flag before the thread starts: a fast refresh then overwrites it with False.
+        summary.code_and_cicd["refresh_in_progress"] = True
         refresh_res = refresh_code_and_cicd()
-        if refresh_res.get("status") in ("started", "already_running"):
-            summary.code_and_cicd["refresh_in_progress"] = True
+        if refresh_res.get("status") not in ("started", "already_running"):
+            summary.code_and_cicd["refresh_in_progress"] = False
     return summary
 
 
@@ -1317,7 +1320,7 @@ def _persist_code_cicd_cache(payload: dict[str, Any]) -> None:
             fh.flush()
         os.replace(tmp_path, target)
         tmp_path = None
-    except OSError:
+    except (OSError, TypeError, ValueError):
         if tmp_path is not None:
             try:
                 os.unlink(tmp_path)
@@ -1325,12 +1328,20 @@ def _persist_code_cicd_cache(payload: dict[str, Any]) -> None:
                 pass
 
 
+def _code_cicd_cache_matches_config(cached: dict[str, Any]) -> bool:
+    """A cached result is only valid for the org/group configuration that produced it."""
+    cfg = SCMConfig.from_env()
+    if not (cfg.is_configured or cfg.config_errors):
+        return False
+    return str(cached.get("config_fingerprint") or "") == config_fingerprint(cfg)
+
+
 def _get_cached_code_cicd() -> dict[str, Any] | None:
     """Return cached Code & CI/CD scan result, lazily loading from disk once after startup."""
     global _code_cicd_cache, _code_cicd_cache_loaded
     with _code_cicd_cache_lock:
         if _code_cicd_cache is not None:
-            return copy.deepcopy(_code_cicd_cache)
+            return copy.deepcopy(_code_cicd_cache) if _code_cicd_cache_matches_config(_code_cicd_cache) else None
         if _code_cicd_cache_loaded:
             return None
         _code_cicd_cache_loaded = True
@@ -1343,7 +1354,7 @@ def _get_cached_code_cicd() -> dict[str, Any] | None:
             return None
         if isinstance(loaded, dict) and loaded:
             _code_cicd_cache = loaded
-            return copy.deepcopy(loaded)
+            return copy.deepcopy(loaded) if _code_cicd_cache_matches_config(loaded) else None
         return None
 
 
@@ -1395,6 +1406,7 @@ def _run_code_cicd_refresh_worker() -> None:
             ]
 
         result_copy = copy.deepcopy(result)
+        result_copy["config_fingerprint"] = config_fingerprint(SCMConfig.from_env())
         cicd_status = str(result_copy.get("status") or "not_configured")
         if cicd_status == "scanned":
             tel_status = "ok"
@@ -1426,8 +1438,9 @@ def _run_code_cicd_refresh_worker() -> None:
             _code_cicd_cache = result_copy
             _code_cicd_cache_loaded = True
         _persist_code_cicd_cache(result_copy)
-        if _live_posture is not None:
-            _live_posture.code_and_cicd = slim_code_cicd_posture(result_copy, refresh_in_progress=False)
+        with _store_lock:
+            if _live_posture is not None:
+                _live_posture.code_and_cicd = slim_code_cicd_posture(result_copy, refresh_in_progress=False)
     finally:
         _code_cicd_run_lock.release()
 

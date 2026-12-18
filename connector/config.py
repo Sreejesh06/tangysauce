@@ -326,7 +326,9 @@ class SCMConfig:
 
 def is_scm_configured() -> bool:
     """Return True when any SCM org/group list is non-empty (loads `.env` first if needed)."""
-    return SCMConfig.from_env().is_configured
+    cfg = SCMConfig.from_env()
+    # Invalid org names still count, so their config errors are reported instead of hidden.
+    return cfg.is_configured or bool(cfg.config_errors)
 
 
 @dataclass(frozen=True)

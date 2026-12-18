@@ -44,6 +44,14 @@ def clear_scm_env(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", False)
 
 
+def _stamp_valid_cache(monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]) -> None:
+    """Configure SCM and stamp `payload` with the matching config fingerprint so it is served."""
+    from collectors.code_cicd import config_fingerprint
+
+    monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "acme")
+    payload["config_fingerprint"] = config_fingerprint(connector_config.SCMConfig.from_env())
+
+
 def _stub_azure_collectors(monkeypatch: pytest.MonkeyPatch, sample_config: Any, sample_identity: Any) -> None:
     monkeypatch.setattr(connector_main.ConnectorConfig, "from_env", classmethod(lambda cls: sample_config))
     monkeypatch.setattr(connector_main, "verify_reader_only_access", lambda _cfg: sample_identity)
@@ -662,6 +670,7 @@ def test_cicd_posture_endpoint_live_uncached_and_cached_with_filters(
             },
             "errors": [],
         }
+        _stamp_valid_cache(monkeypatch, cached_payload)
         snapshot_before = copy.deepcopy(cached_payload)
         monkeypatch.setattr(connector_main, "_code_cicd_cache", cached_payload)
         monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", True)
@@ -1504,6 +1513,7 @@ def test_posture_summary_and_api_posture_store_only_slim_code_and_cicd(
     _stub_azure_collectors(monkeypatch, sample_config, sample_identity)
     monkeypatch.setattr(connector_main, "_live_posture", None)
     monkeypatch.setattr(connector_main, "_last_platform", None)
+    _stamp_valid_cache(monkeypatch, full_cached)
     monkeypatch.setattr(connector_main, "_code_cicd_cache", copy.deepcopy(full_cached))
     monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", True)
 
@@ -1546,3 +1556,68 @@ def test_posture_summary_and_api_posture_store_only_slim_code_and_cicd(
 
 
 
+
+
+def test_cached_code_cicd_is_not_served_after_scm_config_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collectors.code_cicd import config_fingerprint
+
+    monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "acme")
+    cached = connector_main.empty_code_cicd_result(status="scanned")
+    cached["config_fingerprint"] = config_fingerprint(connector_config.SCMConfig.from_env())
+    monkeypatch.setattr(connector_main, "_code_cicd_cache", cached)
+    monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", True)
+    assert connector_main._get_cached_code_cicd() is not None
+
+    monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "other-org")
+    assert connector_main._get_cached_code_cicd() is None
+    monkeypatch.delenv("CONNECTOR_GITHUB_ORGS")
+    assert connector_main._get_cached_code_cicd() is None
+
+
+def test_config_fingerprint_ignores_tokens() -> None:
+    from collectors.code_cicd import config_fingerprint
+
+    a = connector_config.SCMConfig(github_orgs=("acme",), github_token="tok-one")
+    b = connector_config.SCMConfig(github_orgs=("acme",), github_token="tok-two")
+    assert config_fingerprint(a) == config_fingerprint(b)
+    assert "tok-one" not in config_fingerprint(a)
+
+
+def test_rate_limited_provider_skips_its_remaining_orgs() -> None:
+    from collectors.code_cicd import scan_code_and_cicd
+
+    called: list[str] = []
+
+    def fake_github(org: str, token: str, **_kw: Any) -> dict[str, Any]:
+        called.append(org)
+        return {"provider": "github", "org": org, "repos": [], "truncated": True, "notes": [],
+                "errors": [{"scope": "rate_limit", "status": 429, "message": "rate limit exhausted"}]}
+
+    cfg = connector_config.SCMConfig(github_orgs=("one", "two", "three"), github_token="t")
+    out = scan_code_and_cicd(cfg, fetchers={"github": fake_github})
+    assert called == ["one"]
+    assert any(e["scope"] == "rate_limit" and e["org"] == "two" for e in out["errors"])
+
+
+def test_persist_code_cicd_cache_survives_unserializable_payload(tmp_path: Any) -> None:
+    connector_main._persist_code_cicd_cache({"bad": {1, 2}})
+    data_dir = connector_main._code_cicd_cache_file().parent
+    leftovers = list(data_dir.glob(".code_cicd_latest.*.tmp")) if data_dir.exists() else []
+    assert leftovers == []
+
+
+def test_on_repo_error_message_never_carries_exception_text() -> None:
+    from collectors.scm.base import finalize_repo_snapshot
+
+    def boom(_snap: dict[str, Any]) -> dict[str, Any]:
+        raise ValueError("invalid literal for int(): 'sk-PLANTED-FILE-TEXT'")
+
+    errors: list[dict[str, Any]] = []
+    snap = {"full_name": "acme/app", "files": [{"path": "a", "text": "x"}], "errors": []}
+    finalize_repo_snapshot(snap, on_repo=boom, errors=errors, secrets=())
+    assert "sk-PLANTED-FILE-TEXT" not in json.dumps(errors)
+
+
+def test_only_invalid_org_names_still_count_as_configured_so_errors_surface(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "../evil")
+    assert connector_config.is_scm_configured() is True

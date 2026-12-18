@@ -15,6 +15,8 @@ is returned.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import inspect
 import re
 import time
@@ -67,6 +69,17 @@ def empty_code_cicd_result(
         "errors": [],
         "notes": [],
     }
+
+
+def config_fingerprint(cfg: Any) -> str:
+    """Short hash of WHICH orgs/groups are configured (never tokens), to detect a config change."""
+    scope = {
+        "github": sorted(getattr(cfg, "github_orgs", ()) or ()),
+        "gitlab": sorted(getattr(cfg, "gitlab_groups", ()) or ()),
+        "gitlab_base_url": str(getattr(cfg, "gitlab_base_url", "") or ""),
+        "ado": sorted("/".join(x) for x in (getattr(cfg, "ado_orgs", ()) or ())),
+    }
+    return hashlib.sha256(json.dumps(scope, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
 def slim_code_cicd_posture(
@@ -620,10 +633,14 @@ def scan_code_and_cicd(
             )
         )
 
+    rate_limited_providers: set[str] = set()
     for provider, org_label, fetch_scope, fetcher_fn, invoke in targets:
         if time.monotonic() >= deadline:
             _add_top_error(provider, org_label, "deadline", None, "scan time limit reached")
             break
+        if provider in rate_limited_providers:
+            _add_top_error(provider, org_label, "rate_limit", None, "skipped: provider rate limit exhausted earlier in this scan")
+            continue
 
         parsed_ids: set[int] = set()
         parsed_full_names: set[str] = set()
@@ -675,6 +692,9 @@ def scan_code_and_cicd(
                     err.get("status"),
                     str(err.get("message") or ""),
                 )
+
+        if any(isinstance(e, dict) and e.get("scope") == "rate_limit" for e in provider_errors):
+            rate_limited_providers.add(provider)
 
         provider_notes = provider_res.get("notes") if isinstance(provider_res.get("notes"), list) else []
         for note in provider_notes:
