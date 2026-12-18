@@ -1216,11 +1216,19 @@ def discover_bitbucket_workspaces(
     with httpx.Client(timeout=10.0, follow_redirects=False) as client:
         ok, status, _, msg, body = _probe_scm_target(
             client,
-            url=f"{clean_base}/workspaces?pagelen=100",
+            url=f"{clean_base}/user/workspaces?pagelen=100",
             headers=headers,
             allow_insecure_local=allow_insecure_local_for_tests,
             secrets=secret_tuple,
         )
+        if not ok and status == 404:
+            ok, status, _, msg, body = _probe_scm_target(
+                client,
+                url=f"{clean_base}/workspaces?pagelen=100",
+                headers=headers,
+                allow_insecure_local=allow_insecure_local_for_tests,
+                secrets=secret_tuple,
+            )
     values = body.get("values") if isinstance(body, dict) else None
     if not ok or not isinstance(values, list):
         err_msg = msg if not ok else f"Unexpected Bitbucket /workspaces payload (HTTP {status})."
@@ -1230,7 +1238,12 @@ def discover_bitbucket_workspaces(
             "items": [],
             "message": scrub_secrets(err_msg, secret_tuple),
         }
-    items = _extract_discovered_names(values, ("slug",), secret_tuple)
+    normalized_values = [
+        item["workspace"] if isinstance(item.get("workspace"), dict) and item["workspace"].get("slug") else item
+        for item in values
+        if isinstance(item, dict)
+    ]
+    items = _extract_discovered_names(normalized_values, ("slug",), secret_tuple)
     msg_out = (
         f"Discovered {len(items)} Bitbucket workspace(s)."
         if items

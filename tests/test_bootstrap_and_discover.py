@@ -840,3 +840,34 @@ def test_bootstrap_ux_defaults_enter_selects_all_and_normalizes_web_urls() -> No
     assert wizard._normalize_gitlab_base_url("https://gitlab.corp.local/team") == "https://gitlab.corp.local"
     assert wizard._normalize_bitbucket_base_url("https://bitbucket.org/account/workspaces") == "https://api.bitbucket.org/2.0"
     assert wizard._normalize_bitbucket_base_url("http://127.0.0.1:9999") == "http://127.0.0.1:9999"
+
+
+def test_discover_bitbucket_user_workspaces_nested_slug_fallback() -> None:
+    from routers.setup_router import discover_bitbucket_workspaces
+
+    stub = _StubServer(
+        routes={
+            "/user/workspaces": (
+                200,
+                {
+                    "values": [
+                        {
+                            "type": "workspace_access",
+                            "workspace": {"slug": "truvanai-sreejesh", "name": "truvanai-sreejesh"},
+                        }
+                    ]
+                },
+            )
+        }
+    )
+    try:
+        res = discover_bitbucket_workspaces(
+            username="sreejesh@truvanai.com",
+            app_password="ATATT_test_token",
+            base_url=stub.base_url,
+            allow_insecure_local_for_tests=True,
+        )
+        assert res["ok"] is True
+        assert res["items"] == ["truvanai-sreejesh"]
+    finally:
+        stub.close()
