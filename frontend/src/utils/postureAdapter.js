@@ -307,6 +307,113 @@ export function formatGovernanceReason(shadowReason, graceReason, slaHours) {
   return formatShadowReason(shadowReason, slaHours) || formatGraceReason(graceReason) || '';
 }
 
+export const RECONCILIATION_STATUS_ORDER = [
+  'MATCHED',
+  'MATCHED_WITH_DRIFT',
+  'OURS_ONLY',
+  'THEIRS_ONLY',
+  'POSSIBLY_RETIRED',
+  'COVERAGE_GAP',
+  'DECLARED_EXTERNAL',
+  'PLANNED',
+  'MATCH_CANDIDATE',
+  'DUPLICATE_CONFLICT',
+];
+
+export const RECONCILIATION_STATUS_META = {
+  MATCHED: {
+    label: 'Matched',
+    description: 'Matched to a discovered cloud workload with no conflicting fields.',
+    badge: 'border-[#4DAB9A]/35 bg-[#1F352E] text-[#4DAB9A]',
+  },
+  MATCHED_WITH_DRIFT: {
+    label: 'Drift',
+    description: 'Matched to a discovered workload, but declared and observed fields disagree.',
+    badge: 'border-[#FFA344]/35 bg-[#3F2A1D] text-[#FFA344]',
+  },
+  OURS_ONLY: {
+    label: 'Ours only',
+    description: 'Discovered in cloud scans with no matching entry in your imported register.',
+    badge: 'border-[#FF7369]/35 bg-[#3D2222] text-[#FF7369]',
+  },
+  THEIRS_ONLY: {
+    label: 'Theirs only',
+    description: 'Listed in your register within scan scope, but absent from the latest scan.',
+    badge: 'border-[#F2C94C]/35 bg-[#3B2E1D] text-[#F2C94C]',
+  },
+  POSSIBLY_RETIRED: {
+    label: 'Possibly retired',
+    description: 'Absent from two or more in-scope scans over 7+ days and likely decommissioned.',
+    badge: 'border-white/[0.14] bg-[#2A2626] text-[#D2B4B2]',
+  },
+  COVERAGE_GAP: {
+    label: 'Coverage gap',
+    description: 'Not scanned: this account or region was outside the last scan or its collector had errors.',
+    badge: 'border-[#9A6DD7]/35 bg-[#312442] text-[#C8A8F8]',
+  },
+  DECLARED_EXTERNAL: {
+    label: 'Off-cloud',
+    description: 'Declared off-cloud, SaaS, or on-prem AI tool; never retired by cloud scans.',
+    badge: 'border-[#529CCA]/35 bg-[#1E3244] text-[#529CCA]',
+  },
+  PLANNED: {
+    label: 'Planned',
+    description: 'Marked as planned in your register and not yet observed live in cloud scans.',
+    badge: 'border-[#38BDF8]/30 bg-[#17303D] text-[#7DD3FC]',
+  },
+  MATCH_CANDIDATE: {
+    label: 'Needs review',
+    description: 'Fuzzy or ambiguous match; confirm whether this register entry is the same discovered asset.',
+    badge: 'border-[#FFA344]/40 bg-[#3B2E1D] text-[#F2C94C]',
+  },
+  DUPLICATE_CONFLICT: {
+    label: 'Duplicates',
+    description: 'Two or more imported register entries matched the same discovered workload.',
+    badge: 'border-[#FF7369]/40 bg-[#3D2222] text-[#FF8A80]',
+  },
+};
+
+const DECLARED_STATUS_LABELS = {
+  approved: 'Approved',
+  rejected: 'Rejected',
+  retired: 'Retired',
+  planned: 'Planned',
+  active: 'Active',
+  under_review: 'Under review',
+};
+
+export function formatReconciliationStatus(status) {
+  if (!status) return 'Unknown';
+  const key = String(status).trim().toUpperCase();
+  return RECONCILIATION_STATUS_META[key]?.label || formatEnumLabel(status);
+}
+
+export function getReconciliationStatusDescription(status) {
+  if (!status) return '';
+  const key = String(status).trim().toUpperCase();
+  return RECONCILIATION_STATUS_META[key]?.description || '';
+}
+
+export function getReconciliationBadgeStyle(status) {
+  const key = String(status || '').trim().toUpperCase();
+  return RECONCILIATION_STATUS_META[key]?.badge || 'border-white/[0.10] bg-[#252525] text-[#9B9A97]';
+}
+
+export function formatDeclaredStatus(status) {
+  if (!status) return '—';
+  const key = String(status).trim().toLowerCase();
+  return DECLARED_STATUS_LABELS[key] || formatEnumLabel(status);
+}
+
+export function formatMatchTier(tier) {
+  const num = Number(tier);
+  if (num === 1) return 'Tier 1 · Exact ID / Linked';
+  if (num === 2) return 'Tier 2 · Cloud + Account + Name';
+  if (num === 3) return 'Tier 3 · Cloud + Unique Name';
+  if (num === 4) return 'Tier 4 · Fuzzy candidate';
+  return tier ? `Tier ${tier}` : '';
+}
+
 export function formatGraceTimeRemaining(graceEndsAt, nowMs = Date.now()) {
   if (!graceEndsAt) return '';
   const endMs = Date.parse(graceEndsAt);
