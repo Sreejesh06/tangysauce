@@ -569,9 +569,10 @@ def test_github_403_and_timeout_isolated_per_repo() -> None:
     assert healthy["commit_sha"] == "commit-ok"
     assert len(healthy["files"]) == 1
     assert healthy["secret_names"] == []
-    # Secrets 403 was isolated without dropping the repo's files
-    assert any(e["status"] == 403 for e in healthy["errors"])
-    assert len(result["errors"]) >= 3
+    # Secrets 403 becomes an informational note rather than an error
+    assert healthy["errors"] == []
+    assert result["notes"] == ["secret_names_unavailable: token cannot read Actions secret names"]
+    assert len(result["errors"]) == 2
 
 
 def test_github_429_retry_after_and_403_ratelimit_reset_retries() -> None:
@@ -1338,3 +1339,50 @@ def test_rate_limit_budget_exhausted_stops_provider_and_caps_requests() -> None:
     ado_rl_errors = [e for e in ado_res["errors"] if e["scope"] == "rate_limit"]
     assert len(ado_rl_errors) == 1
     assert ado_rl_errors[0]["status"] == 429
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 404])
+def test_github_secrets_denied_adds_note_and_skips_remaining_repos(status_code: int) -> None:
+    secret_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
+        if path == "/orgs/secorg/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {"full_name": f"secorg/r{i}", "html_url": f"https://github.com/secorg/r{i}", "default_branch": "main", "archived": False}
+                    for i in range(1, 4)
+                ],
+            )
+        for i in range(1, 4):
+            if path == f"/repos/secorg/r{i}":
+                return httpx.Response(200, json={"default_branch": "main"})
+            if path == f"/repos/secorg/r{i}/commits/main":
+                return httpx.Response(200, json={"sha": f"c{i}", "commit": {"tree": {"sha": f"t{i}"}}})
+            if path == f"/repos/secorg/r{i}/git/trees/t{i}":
+                return httpx.Response(
+                    200,
+                    json={"sha": f"t{i}", "truncated": False, "tree": [{"type": "blob", "path": "requirements.txt", "sha": "b1", "size": 10}]},
+                )
+            if path == f"/repos/secorg/r{i}/contents/requirements.txt":
+                if qs.get("ref") != [f"c{i}"]:
+                    return httpx.Response(404)
+                return httpx.Response(200, json={"encoding": "base64", "content": _b64("openai\n")})
+            if path == f"/repos/secorg/r{i}/actions/secrets":
+                secret_calls.append(path)
+                return httpx.Response(status_code, json={"message": "Resource not accessible"})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("secorg", "tok", client=client, sleep_fn=lambda _: None)
+
+    assert secret_calls == ["/repos/secorg/r1/actions/secrets"]
+    assert result["notes"] == ["secret_names_unavailable: token cannot read Actions secret names"]
+    assert result["errors"] == []
+    assert len(result["repos"]) == 3
+    for repo in result["repos"]:
+        assert repo["errors"] == []
+        assert repo["secret_names"] == []
+        assert [f["path"] for f in repo["files"]] == ["requirements.txt"]

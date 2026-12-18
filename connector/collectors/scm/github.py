@@ -31,6 +31,7 @@ from .base import (
 
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
+SECRET_NAMES_UNAVAILABLE_NOTE = "secret_names_unavailable: token cannot read Actions secret names"
 
 
 def _github_headers(token: str) -> dict[str, str]:
@@ -151,8 +152,12 @@ def _fetch_secret_names(
     repo_errors: list[dict[str, Any]],
     secrets: tuple[str, ...],
     now_fn: Callable[[], float],
-) -> list[str]:
-    """Fetch GitHub Actions secret NAMES only. Never calls `/actions/variables`."""
+) -> tuple[list[str], bool]:
+    """Fetch GitHub Actions secret NAMES only. Never calls `/actions/variables`.
+
+    Returns `(names, unavailable)` where `unavailable=True` on HTTP 401/403/404 so the caller
+    can emit a single note and skip `/actions/secrets` for remaining repos without recording an error.
+    """
     names: list[str] = []
     next_url: str | None = f"{GITHUB_API_BASE}/repos/{repo_path}/actions/secrets?per_page=100"
     seen_urls: set[str] = set()
@@ -173,9 +178,12 @@ def _fetch_secret_names(
             github_rate_limit=True,
             secrets=secrets,
             now_fn=now_fn,
+            return_on_status=frozenset({401, 403, 404}),
         )
         if resp is None:
             break
+        if resp.status_code in (401, 403, 404):
+            return sorted(set(names)), True
         data = decode_json(resp, scope=f"repo:{full_name}:secrets", errors=repo_errors, secrets=secrets)
         if not isinstance(data, dict):
             break
@@ -184,7 +192,7 @@ def _fetch_secret_names(
                 names.append(str(entry["name"]))
         next_url = parse_link_next(resp.headers.get("Link"), allowed_origin=GITHUB_API_BASE)
 
-    return sorted(set(names))
+    return sorted(set(names)), False
 
 
 def _fetch_file_bytes(
@@ -354,6 +362,7 @@ def fetch_github_org(
     notes: list[str] = []
     snapshots: list[dict[str, Any]] = []
     truncated = False
+    secrets_unavailable = False
 
     with borrow_client(client) as http:
         raw_repos, org_truncated = _list_org_repos(
@@ -546,16 +555,20 @@ def fetch_github_org(
                                 files.append({"path": norm_path, "text": raw_bytes.decode("utf-8", errors="replace")})
 
             if not wait_budget.should_stop():
-                secret_names = _fetch_secret_names(
-                    http,
-                    repo_path,
-                    full_name,
-                    headers=headers,
-                    wait_budget=wait_budget,
-                    repo_errors=repo_errors,
-                    secrets=secrets,
-                    now_fn=clock,
-                )
+                if not secrets_unavailable:
+                    secret_names, unavailable = _fetch_secret_names(
+                        http,
+                        repo_path,
+                        full_name,
+                        headers=headers,
+                        wait_budget=wait_budget,
+                        repo_errors=repo_errors,
+                        secrets=secrets,
+                        now_fn=clock,
+                    )
+                    if unavailable:
+                        secrets_unavailable = True
+                        notes.append(SECRET_NAMES_UNAVAILABLE_NOTE)
             else:
                 repo_truncated = True
 
