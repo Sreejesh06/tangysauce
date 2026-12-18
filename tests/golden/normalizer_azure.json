@@ -382,7 +382,7 @@
     }
    ],
    "updated_at": "<ts>",
-   "validation_status": "SHADOW_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -690,7 +690,7 @@
    "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
    "tools": [],
    "updated_at": "<ts>",
-   "validation_status": "SHADOW_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -1059,7 +1059,7 @@
     }
    ],
    "updated_at": "<ts>",
-   "validation_status": "APPROVED_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -1379,7 +1379,7 @@
    "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
    "tools": [],
    "updated_at": "<ts>",
-   "validation_status": "SHADOW_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -1689,7 +1689,7 @@
    "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
    "tools": [],
    "updated_at": "<ts>",
-   "validation_status": "APPROVED_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -2014,7 +2014,7 @@
    "tenant_ref": "a1b2c3d4-0000-4000-8000-000000000001",
    "tools": [],
    "updated_at": "<ts>",
-   "validation_status": "APPROVED_AI"
+   "validation_status": "PENDING_REVIEW"
   }
  ],
  "passports": [
@@ -2354,7 +2354,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "SHADOW_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -2619,7 +2619,7 @@
      "run_sql_query"
     ]
    },
-   "validation_status": "SHADOW_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "ca-ops-triage-crew",
    "workload_kind": "MULTI_AGENT_SYSTEM"
   },
@@ -2761,7 +2761,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "SHADOW_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -2926,7 +2926,7 @@
     "C01"
    ],
    "tools_and_mcp": null,
-   "validation_status": "SHADOW_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "ca-stealth-shadow-bot",
    "workload_kind": "STEALTH_SHADOW_LLM"
   },
@@ -3098,7 +3098,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "APPROVED_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -3321,7 +3321,7 @@
      "send_external_email"
     ]
    },
-   "validation_status": "APPROVED_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "ca-support-refund-agent",
    "workload_kind": "SINGLE_AGENT"
   },
@@ -3468,7 +3468,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "SHADOW_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -3637,7 +3637,7 @@
     "C01"
    ],
    "tools_and_mcp": null,
-   "validation_status": "SHADOW_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "app-contract-shadow-a1b2c3",
    "workload_kind": "NON_AGENT_LLM_APP"
   },
@@ -3782,7 +3782,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "APPROVED_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -3945,7 +3945,7 @@
     "C01"
    ],
    "tools_and_mcp": null,
-   "validation_status": "APPROVED_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "aoai-aispm-a1b2c3",
    "workload_kind": "NATIVE_MODEL_SERVICE"
   },
@@ -4088,7 +4088,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "APPROVED_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -4256,7 +4256,7 @@
     "C01"
    ],
    "tools_and_mcp": null,
-   "validation_status": "APPROVED_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "ca-hr-policy-chat",
    "workload_kind": "NON_AGENT_LLM_APP"
   }

@@ -2036,7 +2036,8 @@ def test_extended_cai_bigquery_ml_artifact_image_managed_ai_and_created_by(tmp_p
     assets = normalize_posture(summary, arm_data=cp, platform="gcp", root_dir=tmp_path)
     by_name = {a.name: a for a in assets}
 
-    assert by_name["ep-owner"].owner == "creator@corp.com"
+    assert by_name["ep-owner"].owner is None
+    assert by_name["ep-owner"].created_by_hint == "creator@corp.com"
     assert any(ks.name == "kb-index" and ks.kind == "vertex_knowledge_asset" for ks in by_name["ep-owner"].knowledge_sources)
     assert "churn-bqml" in by_name
     assert any(ks.name == "churn-bqml" and ks.kind == "bigquery_ml_model" for ks in by_name["churn-bqml"].knowledge_sources)

@@ -679,7 +679,7 @@ def test_adr003_activity_logs_rest_api_primary_and_correlator_wiring(monkeypatch
     assert "Azure Activity Log" in workloads[0].discovery_sources
     summary = build_posture_summary(sample_config, sample_identity, workloads, arm_data=arm_data)
     assets = normalize_posture(summary, arm_data=arm_data)
-    assert assets[0].owner == "rest-operator@example.com"
+    assert assets[0].owner is None
     assert assets[0].last_activity == "2026-12-13T11:00:00Z"
     assert "R05" in assets[0].collected_by
     assert workloads[0].providers == ["azure.ai.openai"]
