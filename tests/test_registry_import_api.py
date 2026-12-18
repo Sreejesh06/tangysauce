@@ -15,8 +15,10 @@ from fastapi.testclient import TestClient
 import demo_replay
 import main as connector_main
 from analyzer.benchmark_engine import build_posture_summary
+from declared_registry_store import DeclaredRegistryStore
 from history_store import ScanHistoryStore
 from models import DiscoveredWorkload, PostureSummary
+from reconciliation import normalize_name
 from registry_import import MAX_IMPORT_BYTES
 from registry_store import AIRegistryStore
 
@@ -35,6 +37,73 @@ _ENV_VARS_TO_CLEAR = (
 )
 
 
+def _entry_supersedes_contract(new_e: dict[str, Any], old_e: dict[str, Any]) -> bool:
+    """Contract identity rule for re-import superseding (external_id else normalized name+cloud+account_ref)."""
+    new_batch = str(new_e.get("batch_id") or "")
+    old_batch = str(old_e.get("batch_id") or "")
+    if new_batch and old_batch == new_batch:
+        return False
+    new_ext = str(new_e.get("external_id") or "").strip().lower()
+    old_ext = str(old_e.get("external_id") or "").strip().lower()
+    if new_ext and old_ext:
+        return new_ext == old_ext
+    return (
+        normalize_name(str(new_e.get("name") or "")) == normalize_name(str(old_e.get("name") or ""))
+        and str(new_e.get("cloud") or "").strip().lower() == str(old_e.get("cloud") or "").strip().lower()
+        and str(new_e.get("account_ref") or "").strip().lower()
+        == str(old_e.get("account_ref") or "").strip().lower()
+    )
+
+
+def _install_pre_integration_superseding_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provide the parallel store worker's `superseding_map` + superseding commit until merged."""
+    if hasattr(DeclaredRegistryStore, "superseding_map"):
+        return
+
+    def _superseding_map(self: DeclaredRegistryStore, batch_id: str) -> dict[str, list[str]]:
+        preview_entries = self.list_entries(active_only=False, batch_id=batch_id)
+        active_entries = self.list_entries(active_only=True)
+        out: dict[str, list[str]] = {}
+        for new_e in preview_entries:
+            new_eid = str(new_e.get("entry_id") or "")
+            if not new_eid:
+                continue
+            replaced = [
+                str(old_e["entry_id"])
+                for old_e in active_entries
+                if str(old_e.get("entry_id") or "") != new_eid
+                and _entry_supersedes_contract(new_e, old_e)
+            ]
+            if replaced:
+                out[new_eid] = replaced
+        return out
+
+    orig_commit = DeclaredRegistryStore.commit_batch
+
+    def _commit_with_superseding(
+        self: DeclaredRegistryStore,
+        batch_id: str,
+        actor: str = "",
+        *,
+        reference_now: datetime | None = None,
+    ) -> dict[str, Any]:
+        sup = _superseding_map(self, batch_id)
+        old_ids = [oid for oids in sup.values() for oid in oids]
+        result = orig_commit(self, batch_id, actor=actor, reference_now=reference_now)
+        if old_ids:
+            with self._lock, self._connect() as conn:
+                for oid in old_ids:
+                    conn.execute(
+                        self._sql("UPDATE registry_entries SET active = 0 WHERE entry_id = ?"),
+                        (oid,),
+                    )
+                conn.commit()
+        return result
+
+    monkeypatch.setattr(DeclaredRegistryStore, "superseding_map", _superseding_map, raising=False)
+    monkeypatch.setattr(DeclaredRegistryStore, "commit_batch", _commit_with_superseding)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_import_api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate each test from host env vars, global caches, and demo mode."""
@@ -46,6 +115,7 @@ def _isolate_import_api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(connector_main, "_last_platform", None)
     monkeypatch.setattr(connector_main, "_last_arm_data", None)
     monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    _install_pre_integration_superseding_stub(monkeypatch)
     connector_main._invalidate_normalized_cache()
 
 
@@ -938,6 +1008,7 @@ def test_demo_mode_import_manual_add_and_rollback_work_without_admin_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.undo()
+    _install_pre_integration_superseding_stub(monkeypatch)
     monkeypatch.delenv("REGISTRY_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("AISPM_DEMO_INCLUDE_AWS", raising=False)
     monkeypatch.setattr(connector_main, "DEFAULT_DATA_DIR", tmp_path / "demo-data")
@@ -1059,5 +1130,345 @@ def test_absence_updates_once_per_distinct_scanned_at_and_promotes_possibly_reti
             r2_again = client.get("/api/registry/reconciliation").json()
             item2_again = next(it for it in r2_again["items"] if it["kind"] == "entry")
             assert item2_again["missed_scans"] == 2
+    finally:
+        _clear_store_overrides()
+
+
+# ---------------------------------------------------------------------------
+# 12. BLOCKER 2: demo mode read once per request (no TOCTOU into live store)
+# ---------------------------------------------------------------------------
+
+
+def test_demo_mode_flip_after_first_call_cannot_write_live_store_without_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    # REGISTRY_ADMIN_TOKEN is unset; live writes must never succeed without a token.
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [_make_workload("wl-toctou")],
+        scanned_at=datetime.now(timezone.utc).isoformat(),
+    )
+    _wire_live_stores(tmp_path, monkeypatch, summary)
+    demo_hist = ScanHistoryStore(db_path=tmp_path / "demo_toctou_hist.sqlite3", max_history=10)
+    demo_hist.record_scan(summary)
+    demo_reg = AIRegistryStore(db_path=tmp_path / "demo_toctou_reg.sqlite3")
+    connector_main.app.state.demo_history_store = demo_hist
+    connector_main.app.state.demo_registry_store = demo_reg
+
+    try:
+        with TestClient(connector_main.app) as client:
+            # 1. Manual add: is_demo_mode returns True on 1st call, then flips to False.
+            calls = {"n": 0}
+
+            def flip_demo_to_live() -> bool:
+                calls["n"] += 1
+                return calls["n"] == 1
+
+            monkeypatch.setattr(demo_replay, "is_demo_mode", flip_demo_to_live)
+            res = client.post("/api/registry/entries", json={"name": "planted-live"})
+            assert res.status_code == 201
+            assert calls["n"] == 1
+            assert connector_main.get_declared_registry_store(demo=False).list_entries(active_only=False) == []
+            demo_entries = connector_main.get_declared_registry_store(demo=True).list_entries(active_only=True)
+            assert [e["name"] for e in demo_entries] == ["planted-live"]
+
+            # 2. Preview + commit + rollback with flipping is_demo_mode: never touches live store.
+            monkeypatch.setattr(demo_replay, "is_demo_mode", lambda: True)
+            prev = _preview_csv(client, "name,platform\nDemo Batch Tool,SaaS\n")
+            batch_id = prev["batch_id"]
+
+            calls["n"] = 0
+            monkeypatch.setattr(demo_replay, "is_demo_mode", flip_demo_to_live)
+            c_res = client.post(f"/api/registry/import/{batch_id}/commit", json={})
+            assert c_res.status_code == 200
+            assert calls["n"] == 1
+            assert connector_main.get_declared_registry_store(demo=False).list_entries(active_only=False) == []
+
+            calls["n"] = 0
+            monkeypatch.setattr(demo_replay, "is_demo_mode", flip_demo_to_live)
+            rb_res = client.post(f"/api/registry/import/{batch_id}/rollback", json={})
+            assert rb_res.status_code == 200
+            assert calls["n"] == 1
+            assert connector_main.get_declared_registry_store(demo=False).list_batches() == []
+
+            # 3. Link / not-same with flipping is_demo_mode: writes links only to demo store, never live.
+            demo_eid = demo_entries[0]["entry_id"]
+            asset_id = f"azure:{TEST_SUB_ID}:wl-toctou"
+            calls["n"] = 0
+            monkeypatch.setattr(demo_replay, "is_demo_mode", flip_demo_to_live)
+            link_res = client.post(
+                f"/api/registry/reconciliation/{demo_eid}/link",
+                json={"asset_id": asset_id},
+            )
+            assert link_res.status_code == 200
+            assert calls["n"] == 1
+            assert connector_main.get_declared_registry_store(demo=False).list_links() == []
+            assert connector_main.get_declared_registry_store(demo=True).confirmed_links() == {demo_eid: asset_id}
+
+            calls["n"] = 0
+            monkeypatch.setattr(demo_replay, "is_demo_mode", flip_demo_to_live)
+            rej_res = client.post(
+                f"/api/registry/reconciliation/{demo_eid}/not-same",
+                json={"asset_id": asset_id},
+            )
+            assert rej_res.status_code == 200
+            assert calls["n"] == 1
+            assert connector_main.get_declared_registry_store(demo=False).list_links() == []
+            assert (demo_eid, asset_id) in connector_main.get_declared_registry_store(demo=True).rejected_pairs()
+
+            # 4. Opposite flip (False on 1st call, True afterwards): still 403 and zero writes.
+            calls["n"] = 0
+
+            def flip_live_to_demo() -> bool:
+                calls["n"] += 1
+                return calls["n"] > 1
+
+            monkeypatch.setattr(demo_replay, "is_demo_mode", flip_live_to_demo)
+            blocked = client.post("/api/registry/entries", json={"name": "must-be-blocked"})
+            assert blocked.status_code == 403
+            assert calls["n"] == 1
+            assert connector_main.get_declared_registry_store(demo=False).list_entries(active_only=False) == []
+    finally:
+        connector_main.app.state.demo_history_store = None
+        connector_main.app.state.demo_registry_store = None
+        _clear_store_overrides()
+
+
+# ---------------------------------------------------------------------------
+# 13. MAJOR 3: Re-import preview reconciles active (minus superseded) + preview
+# ---------------------------------------------------------------------------
+
+
+def test_reimport_preview_uses_superseding_map_warns_and_keeps_registered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    monkeypatch.setenv("REGISTRY_ADMIN_TOKEN", TEST_ADMIN_TOKEN)
+    monkeypatch.setenv("AISPM_OWNER_TAG_REGISTERS", "false")
+    w = _make_workload("bot")
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [w],
+        scanned_at=datetime.now(timezone.utc).isoformat(),
+    )
+    _wire_live_stores(tmp_path, monkeypatch, summary)
+    try:
+        with TestClient(connector_main.app) as client:
+            csv_body = f"name,cloud,subscription,status,owner\nbot,azure,{TEST_SUB_ID},approved,a@x.com\n"
+            b1 = _preview_csv(client, csv_body, filename="r.csv")
+            assert b1["rows"][0]["reconciliation_status"] == "MATCHED"
+            assert "replaces an existing register entry" not in b1["rows"][0]["warnings"]
+
+            c1 = client.post(
+                f"/api/registry/import/{b1['batch_id']}/commit",
+                json={"actor": "admin"},
+                headers=ADMIN_HEADER,
+            )
+            assert c1.status_code == 200
+            assert client.get("/api/registry").json()["records"][0]["governance_state"] == "REGISTERED"
+
+            # Re-import the exact same file: preview supersedes old entry -> MATCHED + warning
+            b2 = _preview_csv(client, csv_body, filename="r.csv")
+            assert b2["rows"][0]["reconciliation_status"] == "MATCHED"
+            assert b2["summary"]["MATCHED"] == 1
+            assert b2["summary"]["DUPLICATE_CONFLICT"] == 0
+            assert "replaces an existing register entry" in b2["rows"][0]["warnings"]
+
+            # Previewing a DIFFERENT entry targeting the same workload (not superseding) surfaces DUPLICATE_CONFLICT
+            conflict_csv = (
+                "name,cloud,subscription,resource_id,status,owner\n"
+                f"bot-alias,azure,{TEST_SUB_ID},{w.resource_id},approved,b@x.com\n"
+            )
+            b_conflict = _preview_csv(client, conflict_csv, filename="conflict.csv")
+            assert b_conflict["rows"][0]["reconciliation_status"] == "DUPLICATE_CONFLICT"
+            assert b_conflict["summary"]["DUPLICATE_CONFLICT"] >= 1
+            assert "replaces an existing register entry" not in b_conflict["rows"][0]["warnings"]
+
+            # Commit re-import batch b2 -> workload stays REGISTERED and reconciliation stays MATCHED
+            c2 = client.post(
+                f"/api/registry/import/{b2['batch_id']}/commit",
+                json={"actor": "admin"},
+                headers=ADMIN_HEADER,
+            )
+            assert c2.status_code == 200
+            recon = client.get("/api/registry/reconciliation").json()
+            assert recon["summary"]["MATCHED"] == 1
+            assert recon["summary"]["DUPLICATE_CONFLICT"] == 0
+            assert client.get("/api/registry").json()["records"][0]["governance_state"] == "REGISTERED"
+    finally:
+        _clear_store_overrides()
+
+
+# ---------------------------------------------------------------------------
+# 14. MAJOR 6: >6 MB body rejected 413 before JSON parsing + Field(max_length)
+# ---------------------------------------------------------------------------
+
+
+def test_import_preview_rejects_over_6mb_before_json_parsing_content_length_and_chunked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [_make_workload("wl-limit")],
+        scanned_at=datetime.now(timezone.utc).isoformat(),
+    )
+    _wire_live_stores(tmp_path, monkeypatch, summary)
+    try:
+        with TestClient(connector_main.app) as client:
+            over_6mb = 6 * 1024 * 1024 + 128
+
+            def forbid_json_loads(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("json.loads must not be called for request bodies > 6 MB")
+
+            monkeypatch.setattr(connector_main.json, "loads", forbid_json_loads)
+
+            # 1. Standard request with Content-Length > 6 MB
+            raw_big = b"{" + (b" " * over_6mb) + b"}"
+            res_cl = client.post(
+                "/api/registry/import/preview",
+                content=raw_big,
+                headers={"Content-Type": "application/json"},
+            )
+            assert res_cl.status_code == 413
+
+            # 2. Chunked streaming body (no Content-Length header) > 6 MB
+            seen_cl: list[str | None] = []
+            orig_read = connector_main._read_bounded_import_body
+
+            async def spy_read(request: Any, *, max_bytes: int = connector_main.MAX_IMPORT_REQUEST_BYTES) -> bytes:
+                seen_cl.append(request.headers.get("content-length"))
+                return await orig_read(request, max_bytes=max_bytes)
+
+            monkeypatch.setattr(connector_main, "_read_bounded_import_body", spy_read)
+
+            def _chunked_over_6mb():
+                chunk = b"x" * (1024 * 1024)
+                for _ in range(7):
+                    yield chunk
+
+            res_chunked = client.post(
+                "/api/registry/import/preview",
+                content=_chunked_over_6mb(),
+                headers={"Content-Type": "application/json"},
+            )
+            assert res_chunked.status_code == 413
+            assert seen_cl == [None]
+    finally:
+        _clear_store_overrides()
+
+
+def test_import_pydantic_max_length_constraints_content_filename_actor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    monkeypatch.setenv("REGISTRY_ADMIN_TOKEN", TEST_ADMIN_TOKEN)
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [_make_workload("wl-pyd")],
+        scanned_at=datetime.now(timezone.utc).isoformat(),
+    )
+    _wire_live_stores(tmp_path, monkeypatch, summary)
+
+    # Verify Pydantic Field(max_length) metadata directly on request schemas
+    def _field_max_length(model_cls: type, field_name: str) -> int | None:
+        info = model_cls.model_fields[field_name]
+        for meta in info.metadata:
+            if hasattr(meta, "max_length"):
+                return getattr(meta, "max_length")
+        return None
+
+    assert _field_max_length(connector_main.RegistryImportPreviewRequest, "content") == MAX_IMPORT_BYTES
+    assert _field_max_length(connector_main.RegistryImportPreviewRequest, "filename") == 255
+    assert _field_max_length(connector_main.RegistryImportPreviewRequest, "actor") == 128
+    assert _field_max_length(connector_main.RegistryActorRequest, "actor") == 128
+    assert _field_max_length(connector_main.RegistryLinkRequest, "actor") == 128
+
+    try:
+        with TestClient(connector_main.app) as client:
+            # filename > 255 -> 422
+            res_fn = client.post(
+                "/api/registry/import/preview",
+                json={
+                    "format": "csv",
+                    "filename": "a" * 256,
+                    "content": "name\nwl-pyd\n",
+                    "actor": "sec",
+                },
+            )
+            assert res_fn.status_code == 422
+
+            # actor > 128 on preview -> 422
+            res_actor = client.post(
+                "/api/registry/import/preview",
+                json={
+                    "format": "csv",
+                    "filename": "ok.csv",
+                    "content": "name\nwl-pyd\n",
+                    "actor": "a" * 129,
+                },
+            )
+            assert res_actor.status_code == 422
+
+            # content > 5 MB (body still < 6 MB) -> 413
+            res_content = client.post(
+                "/api/registry/import/preview",
+                json={
+                    "format": "csv",
+                    "filename": "ok.csv",
+                    "content": "a" * (MAX_IMPORT_BYTES + 1),
+                    "actor": "sec",
+                },
+            )
+            assert res_content.status_code == 413
+
+            # actor > 128 on commit / rollback / link / not-same -> 422
+            prev = _preview_csv(client, "name,cloud\nwl-pyd,azure\n")
+            bid = prev["batch_id"]
+            assert (
+                client.post(
+                    f"/api/registry/import/{bid}/commit",
+                    json={"actor": "a" * 129},
+                    headers=ADMIN_HEADER,
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    f"/api/registry/import/{bid}/rollback",
+                    json={"actor": "a" * 129},
+                    headers=ADMIN_HEADER,
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/registry/reconciliation/some-id/link",
+                    json={"asset_id": f"azure:{TEST_SUB_ID}:wl-pyd", "actor": "a" * 129},
+                    headers=ADMIN_HEADER,
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/registry/reconciliation/some-id/not-same",
+                    json={"asset_id": f"azure:{TEST_SUB_ID}:wl-pyd", "actor": "a" * 129},
+                    headers=ADMIN_HEADER,
+                ).status_code
+                == 422
+            )
     finally:
         _clear_store_overrides()
