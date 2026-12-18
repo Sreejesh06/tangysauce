@@ -236,18 +236,11 @@ def _scrub_finding(finding: dict[str, Any], *, provider: str, repo: str, secrets
 
 
 def _repo_has_ai_signal(repo: dict[str, Any], repo_findings: list[dict[str, Any]]) -> bool:
+    """Return True iff repo has AI SDKs, AI IaC declarations, or findings from CICD1/2/3/4/7."""
     if repo.get("ai_sdks"):
         return True
     if repo.get("iac_declarations"):
         return True
-    for pipe in repo.get("pipelines") or []:
-        if not isinstance(pipe, dict):
-            continue
-        if pipe.get("ai_signals"):
-            return True
-        for rule in pipe.get("rules") or []:
-            if str(rule).strip().upper() in _AI_PIPELINE_RULE_PREFIXES:
-                return True
     for finding in repo_findings:
         rule_id = str(finding.get("rule_id") or "").strip().upper()
         if any(rule_id == p or rule_id.startswith(f"{p}-") for p in _AI_PIPELINE_RULE_PREFIXES):

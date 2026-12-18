@@ -1030,3 +1030,90 @@ def test_scm_config_rejects_invalid_org_and_group_names_and_scans_valid_ones(
     assert len(direct_res["errors"]) == 5
 
 
+# ---------------------------------------------------------------------------
+# Review Item 5: ai_repositories strictly counts AI evidence
+# ---------------------------------------------------------------------------
+
+
+def test_ai_repositories_excludes_cicd5_cicd6_and_non_finding_pipeline_signals() -> None:
+    from collectors.code_cicd import summarize_code_and_cicd
+
+    repositories = [
+        {
+            "full_name": "acme/non-ai-cicd5-cicd6",
+            "ai_sdks": [],
+            "iac_declarations": [],
+            "pipelines": [{"ai_signals": ["ai_infra_deploy:terraform_apply"], "rules": ["CICD5", "CICD6"]}],
+        },
+        {
+            "full_name": "acme/non-ai-cicd6-only",
+            "ai_sdks": [],
+            "iac_declarations": [],
+            "pipelines": [{"ai_signals": [], "rules": ["CICD6"]}],
+        },
+        {
+            "full_name": "acme/non-ai-stale-rule",
+            "ai_sdks": [],
+            "iac_declarations": [],
+            "pipelines": [{"ai_signals": [], "rules": ["CICD4"]}],
+        },
+        {
+            "full_name": "acme/ai-sdk-repo",
+            "ai_sdks": ["openai"],
+            "iac_declarations": [],
+            "pipelines": [],
+        },
+        {
+            "full_name": "acme/ai-iac-repo",
+            "ai_sdks": [],
+            "iac_declarations": [{"canonical_resource_type": "AWS::Bedrock::Agent"}],
+            "pipelines": [],
+        },
+        {
+            "full_name": "acme/ai-cicd1",
+            "ai_sdks": [],
+            "iac_declarations": [],
+            "pipelines": [],
+        },
+        {
+            "full_name": "acme/ai-cicd2",
+            "ai_sdks": [],
+            "iac_declarations": [],
+            "pipelines": [],
+        },
+        {
+            "full_name": "acme/ai-cicd3",
+            "ai_sdks": [],
+            "iac_declarations": [],
+            "pipelines": [],
+        },
+        {
+            "full_name": "acme/ai-cicd4",
+            "ai_sdks": [],
+            "iac_declarations": [],
+            "pipelines": [],
+        },
+        {
+            "full_name": "acme/ai-cicd7",
+            "ai_sdks": [],
+            "iac_declarations": [],
+            "pipelines": [],
+        },
+    ]
+    findings = [
+        {"repo": "acme/non-ai-cicd5-cicd6", "rule_id": "CICD5-MISSING-IAC-OPA-GATE", "severity": "medium"},
+        {"repo": "acme/non-ai-cicd5-cicd6", "rule_id": "CICD6-LONGLIVED-CLOUD-KEY", "severity": "high"},
+        {"repo": "acme/non-ai-cicd6-only", "rule_id": "CICD6-OIDC-MISCONFIG", "severity": "high"},
+        {"repo": "acme/ai-cicd1", "rule_id": "CICD1-PIPELINE-AI-CALL", "severity": "low"},
+        {"repo": "acme/ai-cicd2", "rule_id": "CICD2-AI-SECRET-IN-PIPELINE", "severity": "medium"},
+        {"repo": "acme/ai-cicd3", "rule_id": "CICD3-UNVERIFIED-MODEL-DOWNLOAD", "severity": "medium"},
+        {"repo": "acme/ai-cicd4", "rule_id": "CICD4-AI-INFRA-DEPLOY", "severity": "low"},
+        {"repo": "acme/ai-cicd7", "rule_id": "CICD7-UNTRUSTED-AI-ACTION-TRIGGER", "severity": "high"},
+    ]
+
+    summary = summarize_code_and_cicd(repositories, findings)
+    assert summary["repositories"] == 10
+    assert summary["ai_repositories"] == 7
+
+
+
