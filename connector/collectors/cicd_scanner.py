@@ -242,14 +242,26 @@ _AI_API_HOST_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"[A-Za-z0-9_${}-]+-aiplatform\.googleapis\.com\b", re.IGNORECASE), "*-aiplatform.googleapis.com"),
 )
 
-# Exact GitHub Marketplace AI action slugs are unverified; detect via bounded pattern match
-# on owner/name and explicitly label findings/signals as pattern-based.
+# Exact GitHub Marketplace AI action slugs are unverified; detect via delimited segment
+# matching on owner/name with explicit non-AI exclusions and label matches pattern-based.
+_AI_ACTION_EXCLUDE_RE = re.compile(
+    r"(?:^|[/._-])aws[-_]?copilot(?:$|[/._-])",
+    re.IGNORECASE,
+)
 _AI_ACTION_RE = re.compile(
-    r"(?:^|[/._-])(openai|anthropics?|claude|gemini|copilot|ai[-_]review|llm)(?:$|[/._-])",
+    r"(?:^github/copilot(?:$|[/._-])|"
+    r"(?:^|[/._-])(?:openai|anthropics?|claude|gemini|llm|ai[-_](?:code[-_])?review|coderabbit(?:ai)?)(?:$|[/._-]))",
     re.IGNORECASE,
 )
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+$")
+
+
+def _is_ai_action_slug(slug: str) -> bool:
+    """Return True if an action `owner/name` slug matches an AI-specific pattern without exclusions."""
+    if _AI_ACTION_EXCLUDE_RE.search(slug):
+        return False
+    return bool(_AI_ACTION_RE.search(slug))
 
 # CICD2 secret-name classification (names only; never inspect or store values).
 _VALID_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1672,7 +1684,7 @@ def _scan_gha_uses(
     with_keys_lower = {k.lower(): v for k, v in with_map.items()}
 
     # CICD1 + CICD7: AI action pattern match.
-    if _AI_ACTION_RE.search(slug):
+    if _is_ai_action_slug(slug):
         state.ai_signals.add(f"ai_action:{slug} (pattern-based)")
         state.add_finding(
             rule_id="CICD1-PIPELINE-AI-CALL",

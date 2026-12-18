@@ -1124,3 +1124,58 @@ def test_cicd4_generic_deploys_gated_by_ai_context_and_record_deploys() -> None:
     assert "CICD5-MISSING-IAC-OPA-GATE" in _finding_ids(ai_svc_res)
 
 
+def test_ai_action_matching_excludes_aws_copilot_and_non_segment_llm() -> None:
+    false_positives_wf = {
+        "path": ".github/workflows/deploy-ecs.yml",
+        "text": (
+            "name: Deploy via AWS Copilot\n"
+            "on: [pull_request_target]\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: ksivamuthu/aws-copilot-github-action@v1\n"
+            "      - uses: someorg/copilot-deploy@v1\n"
+            "      - uses: someorg/allmighty-linter@v1\n"
+            "      - uses: someorg/myllmtools@v1\n"
+        ),
+    }
+    fp_res = scan_pipelines([false_positives_wf])
+    assert fp_res["findings"] == []
+    assert fp_res["pipelines"][0]["ai_signals"] == []
+
+    true_positives_wf = {
+        "path": ".github/workflows/ai-actions.yml",
+        "text": (
+            "name: AI Actions\n"
+            "on: [push]\n"
+            "jobs:\n"
+            "  review:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: anthropics/claude-code-action@v1\n"
+            "      - uses: acme/openai-review@v1\n"
+            "      - uses: acme/ai-code-review@v1\n"
+            "      - uses: coderabbitai/coderabbit-action@v1\n"
+            "      - uses: github/copilot-review@v1\n"
+            "      - uses: acme/llm-eval@v1\n"
+        ),
+    }
+    tp_res = scan_pipelines([true_positives_wf])
+    cicd1 = [f for f in tp_res["findings"] if f["rule_id"] == "CICD1-PIPELINE-AI-CALL"]
+    assert len(cicd1) == 6
+    evidences = " | ".join(f["evidence"] for f in cicd1)
+    for slug in (
+        "anthropics/claude-code-action",
+        "acme/openai-review",
+        "acme/ai-code-review",
+        "coderabbitai/coderabbit-action",
+        "github/copilot-review",
+        "acme/llm-eval",
+    ):
+        assert slug in evidences
+
+
+
