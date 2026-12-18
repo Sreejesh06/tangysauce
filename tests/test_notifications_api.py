@@ -285,8 +285,9 @@ def test_evaluation_happens_once_per_distinct_scanned_at(
     connector_main.app.state.history_store = history
     connector_main.app.state.registry_store = reg
 
+    from notifications.events import evaluate_triggers as orig_eval
+
     eval_calls = {"n": 0}
-    orig_eval = connector_main.evaluate_triggers
 
     def counting_eval(*args: Any, **kwargs: Any) -> Any:
         eval_calls["n"] += 1
@@ -552,3 +553,131 @@ def test_no_secret_url_password_or_prompt_leaks_in_api_logs_or_db(
                             assert val not in cell_str, f"Leaked {key} in DB table {tbl}"
     finally:
         _clear_store_overrides()
+
+
+# ---------------------------------------------------------------------------
+# 6. Review regression tests: demo ?cloud=aws, notifier exception logging,
+#    send_test when disabled, unused import cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_repeated_demo_aws_posture_gets_do_not_add_suppressed_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not demo_replay.aws_demo_available():
+        pytest.skip("AWS demo fixture not bundled")
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    clock = {"now": t0}
+    monkeypatch.setattr(connector_main, "_utc_now", lambda: clock["now"])
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: True)
+    demo_hist = ScanHistoryStore(db_path=tmp_path / "demo_aws_hist.sqlite3", max_history=10)
+    demo_reg = AIRegistryStore(db_path=tmp_path / "demo_aws_reg.sqlite3")
+    connector_main.app.state.demo_history_store = demo_hist
+    connector_main.app.state.demo_registry_store = demo_reg
+
+    from notifications.events import evaluate_triggers as orig_eval
+
+    eval_calls = {"n": 0}
+
+    def _counting_eval(*args: Any, **kwargs: Any) -> Any:
+        eval_calls["n"] += 1
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr("notifications.dispatcher.evaluate_triggers", _counting_eval)
+    try:
+        with TestClient(connector_main.app) as client:
+            assert client.get("/api/posture?cloud=aws").status_code == 200
+            first_events = client.get("/api/notifications/events?limit=500").json()["events"]
+            first_count = len(first_events)
+            assert first_count > 0
+            assert eval_calls["n"] == 1
+
+            # Repeated AWS demo GETs must NOT re-evaluate or add suppressed_demo rows
+            for _ in range(3):
+                assert client.get("/api/posture?cloud=aws").status_code == 200
+            assert eval_calls["n"] == 1
+            assert len(client.get("/api/notifications/events?limit=500").json()["events"]) == first_count
+
+            # Advance clock past 72h grace so GRACE_EXPIRED is active, then alternate AWS & Azure demo GETs
+            clock["now"] = t0 + timedelta(hours=80)
+            connector_main._invalidate_normalized_cache()
+            assert client.get("/api/posture?cloud=azure").status_code == 200
+            after_first_pair = len(client.get("/api/notifications/events?limit=500").json()["events"])
+
+            for _ in range(3):
+                assert client.get("/api/posture?cloud=aws").status_code == 200
+                assert client.get("/api/posture?cloud=azure").status_code == 200
+            final_count = len(client.get("/api/notifications/events?limit=500").json()["events"])
+            assert final_count == after_first_pair
+    finally:
+        _clear_store_overrides()
+
+
+def test_main_notifier_failure_logs_warning_with_exception_type_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("AISPM_NOTIFICATIONS_ENABLED", "true")
+    t0 = datetime(2026, 12, 18, 10, 0, 0, tzinfo=timezone.utc)
+    summary = _make_summary(sample_config, sample_identity, [_make_workload("wl-log")], scanned_at=t0.isoformat())
+    _wire_live_stores(tmp_path, monkeypatch, summary)
+
+    secret_url = "https://hooks.slack.com/services/TSECRET/BSECRET/NEVERLOG"
+    disp = connector_main.get_notification_dispatcher(demo=False)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(f"boom while calling {secret_url}")
+
+    monkeypatch.setattr(disp, "evaluate_scan", _boom)
+    try:
+        with caplog.at_level(logging.WARNING, logger="notifications"):
+            with TestClient(connector_main.app) as client:
+                assert client.get("/api/registry").status_code == 200
+        assert "RuntimeError" in caplog.text
+        assert secret_url not in caplog.text
+        assert "NEVERLOG" not in caplog.text
+    finally:
+        _clear_store_overrides()
+
+
+def test_send_test_works_while_notifications_disabled_with_admin_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    # AISPM_NOTIFICATIONS_ENABLED is deliberately unset (False)
+    monkeypatch.setenv("REGISTRY_ADMIN_TOKEN", TEST_ADMIN_TOKEN)
+    monkeypatch.setenv("AISPM_NOTIFY_SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T/B/PRECHECK")
+
+    t0 = datetime(2026, 12, 18, 10, 0, 0, tzinfo=timezone.utc)
+    summary = _make_summary(sample_config, sample_identity, [_make_workload("wl-pre")], scanned_at=t0.isoformat())
+    _wire_live_stores(tmp_path, monkeypatch, summary)
+    sent: list[str] = []
+    try:
+        disp = connector_main.get_notification_dispatcher(demo=False)
+        disp.set_send_fn(lambda ch, _ev, _cfg: sent.append(ch))
+
+        with TestClient(connector_main.app) as client:
+            assert client.get("/api/notifications/status").json()["enabled"] is False
+            # Still requires admin token
+            assert client.post("/api/notifications/test", json={"channel": "slack"}).status_code == 403
+            # Works with admin token even while master switch is off
+            res = client.post(
+                "/api/notifications/test",
+                json={"channel": "slack", "actor": "admin"},
+                headers=ADMIN_HEADER,
+            )
+            assert res.status_code == 200
+            assert res.json() == {"channel": "slack", "status": "sent"}
+            assert sent == ["slack"]
+    finally:
+        _clear_store_overrides()
+
+
+def test_main_does_not_import_unused_evaluate_triggers() -> None:
+    assert not hasattr(connector_main, "evaluate_triggers")
