@@ -12,7 +12,7 @@ import hmac
 import os
 from pathlib import Path
 import re
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -477,6 +477,17 @@ class ScmTestRequest(BaseModel):
     app_password: str | None = None
     pat: str | None = None
     bearer_token: str | None = None
+
+
+class ScmDiscoverRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["github", "gitlab", "bitbucket"]
+    base_url: str | None = None
+    token: str | None = None
+    username: str | None = None
+    app_password: str | None = None
+    auth_mode: Literal["token", "app_password"] | None = None
 
 
 class AlertsSetupRequest(BaseModel):
@@ -979,6 +990,364 @@ def test_scm_connection(
         "message": "Connection verified." if all_ok else "One or more targets failed connection check.",
         "results": results,
     }
+
+
+def _extract_discovered_names(
+    records: list[Any],
+    keys: tuple[str, ...],
+    secrets: tuple[str, ...],
+) -> list[str]:
+    """Extract deduplicated non-empty identifiers from API response records."""
+    items: list[str] = []
+    seen: set[str] = set()
+    for entry in records:
+        if not isinstance(entry, dict):
+            continue
+        raw = ""
+        for key in keys:
+            candidate = str(entry.get(key) or "").strip()
+            if candidate:
+                raw = candidate
+                break
+        if not raw:
+            continue
+        cleaned = scrub_secrets(raw, secrets)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            items.append(cleaned)
+    return items
+
+
+def _build_discover_secrets(
+    *,
+    extra_secrets: Sequence[str] = (),
+    token: str = "",
+    username: str = "",
+    app_password: str = "",
+) -> tuple[str, ...]:
+    pool: set[str] = {str(s).strip() for s in extra_secrets if str(s or "").strip()}
+    for cand in (token, app_password):
+        if cand and cand.strip():
+            pool.add(cand.strip())
+    if username.strip() and app_password.strip():
+        pool.add(f"{username.strip()}:{app_password.strip()}")
+    return tuple(pool)
+
+
+def _validate_discover_base_url(
+    base_url: str,
+    *,
+    allow_insecure_local_for_tests: bool,
+) -> str:
+    cleaned = sanitize_setup_url(str(base_url or "").strip()).rstrip("/")
+    if not cleaned or not is_valid_scm_base_url(
+        str(base_url or "").strip(),
+        allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+    ):
+        raise OutboundUrlValidationError("SCM base_url failed outbound SSRF / HTTPS validation.")
+    validate_outbound_url(
+        cleaned,
+        allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        require_dns_resolution=False,
+    )
+    return cleaned
+
+
+def discover_github_orgs(
+    *,
+    token: str = "",
+    base_url: str = GITHUB_API_BASE,
+    allow_insecure_local_for_tests: bool = False,
+    extra_secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Discover GitHub organizations accessible to `token` via `/user/orgs` (and `/user` hint)."""
+    secret_tuple = _build_discover_secrets(extra_secrets=extra_secrets, token=token)
+    try:
+        clean_base = _validate_discover_base_url(
+            base_url or GITHUB_API_BASE,
+            allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        )
+    except OutboundUrlValidationError as exc:
+        return {
+            "ok": False,
+            "provider": "github",
+            "items": [],
+            "message": scrub_secrets(str(exc), secret_tuple),
+        }
+
+    headers = _github_headers(token.strip())
+    with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+        ok, status, _, msg, body = _probe_scm_target(
+            client,
+            url=f"{clean_base}/user/orgs?per_page=100",
+            headers=headers,
+            allow_insecure_local=allow_insecure_local_for_tests,
+            secrets=secret_tuple,
+        )
+        if not ok or not isinstance(body, list):
+            err_msg = msg if not ok else f"Unexpected GitHub /user/orgs payload (HTTP {status})."
+            return {
+                "ok": False,
+                "provider": "github",
+                "items": [],
+                "message": scrub_secrets(err_msg, secret_tuple),
+            }
+
+        items = _extract_discovered_names(body, ("login",), secret_tuple)
+        if items:
+            return {
+                "ok": True,
+                "provider": "github",
+                "items": items,
+                "message": f"Discovered {len(items)} GitHub organization(s).",
+            }
+
+        user_ok, _, _, _, user_body = _probe_scm_target(
+            client,
+            url=f"{clean_base}/user",
+            headers=headers,
+            allow_insecure_local=allow_insecure_local_for_tests,
+            secrets=secret_tuple,
+        )
+        user_login = ""
+        if user_ok and isinstance(user_body, dict):
+            user_login = scrub_secrets(str(user_body.get("login") or "").strip(), secret_tuple)
+        hint_msg = (
+            f"Authenticated as @{user_login}, but no GitHub organizations were returned "
+            "(ensure read:org / organization membership or enter an org slug manually)."
+            if user_login
+            else "Connected, but no GitHub organizations were returned."
+        )
+        return {
+            "ok": True,
+            "provider": "github",
+            "items": [],
+            "message": scrub_secrets(hint_msg, secret_tuple),
+        }
+
+
+def discover_gitlab_groups(
+    *,
+    token: str = "",
+    base_url: str = DEFAULT_GITLAB_BASE_URL,
+    allow_insecure_local_for_tests: bool = False,
+    extra_secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Discover GitLab groups with Reporter+ access (`min_access_level=20`)."""
+    secret_tuple = _build_discover_secrets(extra_secrets=extra_secrets, token=token)
+    try:
+        clean_base = _validate_discover_base_url(
+            base_url or DEFAULT_GITLAB_BASE_URL,
+            allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        )
+    except OutboundUrlValidationError as exc:
+        return {
+            "ok": False,
+            "provider": "gitlab",
+            "items": [],
+            "message": scrub_secrets(str(exc), secret_tuple),
+        }
+
+    headers = _gitlab_headers(token.strip())
+    with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+        ok, status, _, msg, body = _probe_scm_target(
+            client,
+            url=f"{clean_base}/api/v4/groups?min_access_level=20&per_page=100",
+            headers=headers,
+            allow_insecure_local=allow_insecure_local_for_tests,
+            secrets=secret_tuple,
+        )
+    if not ok or not isinstance(body, list):
+        err_msg = msg if not ok else f"Unexpected GitLab /api/v4/groups payload (HTTP {status})."
+        return {
+            "ok": False,
+            "provider": "gitlab",
+            "items": [],
+            "message": scrub_secrets(err_msg, secret_tuple),
+        }
+    items = _extract_discovered_names(body, ("full_path", "path"), secret_tuple)
+    msg_out = (
+        f"Discovered {len(items)} GitLab group(s)."
+        if items
+        else "Connected, but no GitLab groups with Reporter+ access were found."
+    )
+    return {
+        "ok": True,
+        "provider": "gitlab",
+        "items": items,
+        "message": scrub_secrets(msg_out, secret_tuple),
+    }
+
+
+def discover_bitbucket_workspaces(
+    *,
+    token: str = "",
+    username: str = "",
+    app_password: str = "",
+    base_url: str = DEFAULT_BITBUCKET_BASE_URL,
+    allow_insecure_local_for_tests: bool = False,
+    extra_secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Discover Bitbucket workspaces accessible to the provided token or app password."""
+    secret_tuple = _build_discover_secrets(
+        extra_secrets=extra_secrets,
+        token=token,
+        username=username,
+        app_password=app_password,
+    )
+    try:
+        clean_base = _validate_discover_base_url(
+            base_url or DEFAULT_BITBUCKET_BASE_URL,
+            allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        )
+    except OutboundUrlValidationError as exc:
+        return {
+            "ok": False,
+            "provider": "bitbucket",
+            "items": [],
+            "message": scrub_secrets(str(exc), secret_tuple),
+        }
+
+    headers = _bitbucket_headers(
+        token=token.strip(),
+        username=username.strip(),
+        app_password=app_password.strip(),
+    )
+    with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+        ok, status, _, msg, body = _probe_scm_target(
+            client,
+            url=f"{clean_base}/workspaces?pagelen=100",
+            headers=headers,
+            allow_insecure_local=allow_insecure_local_for_tests,
+            secrets=secret_tuple,
+        )
+    values = body.get("values") if isinstance(body, dict) else None
+    if not ok or not isinstance(values, list):
+        err_msg = msg if not ok else f"Unexpected Bitbucket /workspaces payload (HTTP {status})."
+        return {
+            "ok": False,
+            "provider": "bitbucket",
+            "items": [],
+            "message": scrub_secrets(err_msg, secret_tuple),
+        }
+    items = _extract_discovered_names(values, ("slug",), secret_tuple)
+    msg_out = (
+        f"Discovered {len(items)} Bitbucket workspace(s)."
+        if items
+        else "Connected, but no Bitbucket workspaces were returned."
+    )
+    return {
+        "ok": True,
+        "provider": "bitbucket",
+        "items": items,
+        "message": scrub_secrets(msg_out, secret_tuple),
+    }
+
+
+@router.post("/scm/discover")
+def discover_scm_targets(
+    req: ScmDiscoverRequest,
+    request: Request,
+    _auth: None = Depends(require_setup_auth),
+) -> dict[str, Any]:
+    """Auto-discover GitHub orgs, GitLab groups, or Bitbucket workspaces without leaking saved secrets."""
+    _require_live_mode(request)
+    allow_local = _allow_local_scm(request)
+    cfg = SCMConfig.from_env(allow_insecure_local_for_tests=allow_local)
+    active_secrets = get_active_runtime_secrets(data_dir=_data_dir(request))
+
+    if req.provider == "github":
+        saved_base = GITHUB_API_BASE
+        draft_base = (
+            _validate_scm_base_url_or_422(req.base_url, label="base_url", allow_insecure_local=allow_local)
+            if req.base_url is not None and req.base_url.strip()
+            else saved_base
+        )
+        url_changed = _normalize_compare_url(draft_base) != _normalize_compare_url(saved_base)
+        token = _resolve_url_bound_secret(
+            req.token,
+            cfg.github_token,
+            url_changed=url_changed,
+            label="token",
+        )
+        return discover_github_orgs(
+            token=token,
+            base_url=draft_base,
+            allow_insecure_local_for_tests=allow_local,
+            extra_secrets=active_secrets,
+        )
+
+    if req.provider == "gitlab":
+        saved_base = cfg.gitlab_base_url or DEFAULT_GITLAB_BASE_URL
+        draft_base = (
+            _validate_scm_base_url_or_422(req.base_url, label="base_url", allow_insecure_local=allow_local)
+            if req.base_url is not None and req.base_url.strip()
+            else saved_base
+        )
+        url_changed = _normalize_compare_url(draft_base) != _normalize_compare_url(saved_base)
+        token = _resolve_url_bound_secret(
+            req.token,
+            cfg.gitlab_token,
+            url_changed=url_changed,
+            label="token",
+        )
+        return discover_gitlab_groups(
+            token=token,
+            base_url=draft_base,
+            allow_insecure_local_for_tests=allow_local,
+            extra_secrets=active_secrets,
+        )
+
+    # bitbucket
+    saved_base = cfg.bitbucket_base_url or DEFAULT_BITBUCKET_BASE_URL
+    draft_base = (
+        _validate_scm_base_url_or_422(req.base_url, label="base_url", allow_insecure_local=allow_local)
+        if req.base_url is not None and req.base_url.strip()
+        else saved_base
+    )
+    url_changed = _normalize_compare_url(draft_base) != _normalize_compare_url(saved_base)
+
+    if req.auth_mode in ("token", "app_password"):
+        auth_mode = req.auth_mode
+    elif (req.token or "").strip():
+        auth_mode = "token"
+    elif (req.app_password or "").strip() or (req.username is not None and req.username.strip()):
+        auth_mode = "app_password"
+    elif (cfg.bitbucket_app_password or cfg.bitbucket_username) and not cfg.bitbucket_token:
+        auth_mode = "app_password"
+    else:
+        auth_mode = "token"
+
+    bb_token = ""
+    bb_user = ""
+    bb_pw = ""
+    if auth_mode == "app_password":
+        if url_changed:
+            bb_user = (req.username or "").strip()
+        else:
+            bb_user = (req.username if req.username is not None else cfg.bitbucket_username).strip()
+        bb_pw = _resolve_url_bound_secret(
+            req.app_password,
+            cfg.bitbucket_app_password,
+            url_changed=url_changed,
+            label="app_password",
+        )
+    else:
+        bb_token = _resolve_url_bound_secret(
+            req.token,
+            cfg.bitbucket_token,
+            url_changed=url_changed,
+            label="token",
+        )
+
+    return discover_bitbucket_workspaces(
+        token=bb_token,
+        username=bb_user,
+        app_password=bb_pw,
+        base_url=draft_base,
+        allow_insecure_local_for_tests=allow_local,
+        extra_secrets=active_secrets,
+    )
 
 
 @router.post("/scm/scan")
