@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 import registry
 from models import DiscoveredWorkload, PostureSummary
-from registry_store import RegistryRecord
+from registry_store import RegistryRecord, _extract_asset_id
 
 PolicyMode = Literal["default", "client", "merged"]
 
@@ -393,6 +393,7 @@ def evaluate_runtime_policies(
     """Evaluate 6 runtime behavioral signals against learned baselines & effective policy."""
     effective = _resolve_effective_policy(mode, client_policy)
     reg_by_id = {r.workload_id: r for r in (registry_records or [])}
+    reg_by_asset = {r.asset_id: r for r in (registry_records or [])}
 
     prior_scans = [
         s for s in (history_scans or [])
@@ -419,12 +420,8 @@ def evaluate_runtime_policies(
     learned_baselines_count = 0
 
     for w in summary.workloads:
-        reg = reg_by_id.get(w.id)
-        validation_status = (
-            reg.validation_status
-            if reg is not None
-            else ("SHADOW_AI" if (w.is_shadow_ai or not w.app_insights_enabled) else "APPROVED_AI")
-        )
+        reg = reg_by_asset.get(_extract_asset_id(w, summary.subscription_id)) or reg_by_id.get(w.id)
+        validation_status = reg.validation_status if reg is not None else "PENDING_REVIEW"
         baseline = _build_learned_baseline(w.id, prior_scans, samples_by_wid=history_by_wid)
         if baseline["baseline_status"] == "learned":
             learned_baselines_count += 1

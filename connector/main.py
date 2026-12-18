@@ -83,7 +83,7 @@ from normalizer import (
     normalize_posture,
 )
 from registry import WORKLOAD_ENV_HINTS
-from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest
+from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest, _extract_asset_id
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from fastapi.responses import FileResponse, Response
@@ -804,9 +804,21 @@ def get_posture(cloud: CloudTarget | None = None) -> dict:
         if cloud == "azure":
             return demo_replay.get_demo_azure_only_posture().model_dump()
         return load_or_scan(cloud=cloud).model_dump()
-    data = load_or_scan(cloud=cloud).model_dump()
+    summary = load_or_scan(cloud=cloud)
+    cached_cicd = _get_cached_code_cicd()
+    records = get_registry_store(demo=False).reconcile_posture(
+        summary,
+        extra_declarations=_extract_code_cicd_iac_declarations(cached_cicd),
+    )
+    state_by_asset = {r.asset_id: r.governance_state for r in records}
+    state_by_wid = {r.workload_id: r.governance_state for r in records}
+    data = summary.model_dump()
+    data["governance_summary"] = _summarize_registry_records(records)
+    for w, w_dict in zip(summary.workloads, data.get("workloads") or []):
+        aid = _extract_asset_id(w, summary.subscription_id)
+        w_dict["governance_state"] = state_by_asset.get(aid) or state_by_wid.get(w.id, "")
     data["code_and_cicd"] = slim_code_cicd_posture(
-        _get_cached_code_cicd() or data.get("code_and_cicd"),
+        cached_cicd or data.get("code_and_cicd"),
         refresh_in_progress=_is_code_cicd_refresh_in_progress(),
     )
     return data
@@ -942,6 +954,17 @@ def _build_normalized_context(
     demo = demo_replay.is_demo_mode()
     arm_data = None if demo else _last_arm_data
     explicit_plat = "gcp" if active_plat == "gcp" else None
+    cached_cicd = None if demo else _get_cached_code_cicd()
+    extra_declarations = _extract_code_cicd_iac_declarations(cached_cicd)
+    cicd_stamp = (
+        (
+            str(cached_cicd.get("scanned_at") or ""),
+            str(cached_cicd.get("config_fingerprint") or ""),
+            len(extra_declarations) if extra_declarations is not None else 0,
+        )
+        if isinstance(cached_cicd, dict) and cached_cicd
+        else None
+    )
     cache_key = (
         id(summary),
         summary.scanned_at,
@@ -953,13 +976,14 @@ def _build_normalized_context(
         id(arm_data),
         active_plat,
         demo,
+        cicd_stamp,
     )
     with _context_cache_lock:
         if _context_cache_key == cache_key and _context_cache_val is not None:
             return _context_cache_val
 
     drift = _resolve_drift_for_summary(summary)
-    registry_records = reg_store.reconcile_posture(summary)
+    registry_records = reg_store.reconcile_posture(summary, extra_declarations=extra_declarations)
     assets = normalize_posture(
         summary,
         drift=drift,
@@ -975,15 +999,27 @@ def _build_normalized_context(
     return result
 
 
+def _summarize_registry_records(records: list[RegistryRecord]) -> dict[str, int]:
+    registered_count = sum(1 for r in records if r.governance_state == "REGISTERED")
+    shadow_agent_count = sum(1 for r in records if r.governance_state == "SHADOW" and r.is_agent)
+    shadow_non_agent_count = sum(1 for r in records if r.governance_state == "SHADOW" and not r.is_agent)
+    return {
+        "total": len(records),
+        "registered_count": registered_count,
+        "unregistered_in_grace_count": sum(1 for r in records if r.governance_state == "UNREGISTERED_IN_GRACE"),
+        "shadow_count": shadow_agent_count + shadow_non_agent_count,
+        "shadow_agent_count": shadow_agent_count,
+        "shadow_non_agent_count": shadow_non_agent_count,
+        "rejected_count": sum(1 for r in records if r.governance_state == "REJECTED"),
+        "retired_count": sum(1 for r in records if r.governance_state == "RETIRED"),
+        "sla_overdue_count": sum(1 for r in records if r.is_sla_overdue),
+        "approved_count": registered_count,
+    }
+
+
 def _format_registry_response(records: list[RegistryRecord]) -> dict[str, Any]:
     return {
-        "summary": {
-            "total": len(records),
-            "approved_count": sum(1 for r in records if r.validation_status == "APPROVED_AI"),
-            "shadow_count": sum(1 for r in records if r.validation_status == "SHADOW_AI"),
-            "retired_count": sum(1 for r in records if r.validation_status == "RETIRED"),
-            "sla_overdue_count": sum(1 for r in records if r.is_sla_overdue),
-        },
+        "summary": _summarize_registry_records(records),
         "records": [r.model_dump() for r in records],
     }
 
@@ -1003,7 +1039,10 @@ def _evaluate_policies_for_posture(
     client_policy: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary = load_or_scan()
-    registry_records = get_registry_store().reconcile_posture(summary)
+    registry_records = get_registry_store().reconcile_posture(
+        summary,
+        extra_declarations=_cached_code_cicd_iac_declarations(),
+    )
     history_scans = _load_recent_history_scans(limit=10)
     return evaluate_runtime_policies(
         summary,
@@ -1111,7 +1150,10 @@ def get_cross_cloud_observability(cloud: str | None = None) -> dict:
 @app.get("/api/registry")
 def get_ai_registry() -> dict:
     summary = load_or_scan()
-    records = get_registry_store().reconcile_posture(summary)
+    records = get_registry_store().reconcile_posture(
+        summary,
+        extra_declarations=_cached_code_cicd_iac_declarations(),
+    )
     return _format_registry_response(records)
 
 
@@ -1120,9 +1162,16 @@ def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) ->
     global _registry_revision
     summary = load_or_scan()
     try:
-        record = get_registry_store().apply_triage(workload_id, req, summary)
-    except (KeyError, ValueError) as exc:
+        record = get_registry_store().apply_triage(
+            workload_id,
+            req,
+            summary,
+            extra_declarations=_cached_code_cicd_iac_declarations(),
+        )
+    except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     get_workflow_store().record_triage(summary, workload_id, req.action, req.actor, req.notes)
     _registry_revision += 1
     _invalidate_normalized_cache()
@@ -1164,12 +1213,16 @@ def workflow_remediation(workload_id: str) -> dict:
 
 @app.post("/api/workflow/{workload_id}/transition")
 def workflow_transition(workload_id: str, req: WorkflowTransitionRequest) -> dict:
+    global _registry_revision
     try:
-        return get_workflow_store().transition(load_or_scan(), workload_id, req)
+        result = get_workflow_store().transition(load_or_scan(), workload_id, req)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except WorkflowError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _registry_revision += 1
+    _invalidate_normalized_cache()
+    return result
 
 
 @app.get("/api/capabilities")
@@ -1358,6 +1411,31 @@ def _get_cached_code_cicd() -> dict[str, Any] | None:
         return None
 
 
+def _extract_code_cicd_iac_declarations(cached: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+    if not isinstance(cached, dict) or not cached:
+        return None
+    repos = cached.get("repositories")
+    if not isinstance(repos, list):
+        return []
+    declarations: list[dict[str, Any]] = []
+    for repo in repos:
+        if not isinstance(repo, dict):
+            continue
+        repo_decls = repo.get("iac_declarations")
+        if isinstance(repo_decls, list):
+            for decl in repo_decls:
+                if isinstance(decl, dict):
+                    declarations.append(decl)
+    return declarations
+
+
+def _cached_code_cicd_iac_declarations() -> list[dict[str, Any]] | None:
+    """Return flattened IaC declarations from cached Code & CI/CD repos (None when uncached; never scans)."""
+    if demo_replay.is_demo_mode():
+        return None
+    return _extract_code_cicd_iac_declarations(_get_cached_code_cicd())
+
+
 def _is_code_cicd_cache_stale(cached: dict[str, Any] | None) -> bool:
     """Return True when the Code & CI/CD cache is absent or older than `SCM_REFRESH_HOURS`."""
     if not isinstance(cached, dict) or not cached:
@@ -1438,6 +1516,7 @@ def _run_code_cicd_refresh_worker() -> None:
             _code_cicd_cache = result_copy
             _code_cicd_cache_loaded = True
         _persist_code_cicd_cache(result_copy)
+        _invalidate_normalized_cache()
         with _store_lock:
             if _live_posture is not None:
                 _live_posture.code_and_cicd = slim_code_cicd_posture(result_copy, refresh_in_progress=False)

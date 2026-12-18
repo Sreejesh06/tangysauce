@@ -56,8 +56,10 @@ def _items(section: Any) -> list[tuple[str, Any]]:
 
 def passport_to_markdown(p: AIPassport) -> str:
     d = p.model_dump()
+    gov = str(getattr(p, "governance_state", "") or "").strip()
+    gov_part = f"  ·  governance {gov}" if gov else ""
     lines = [f"# AI Passport: {p.name}", "", f"- Passport: `{p.passport_id}`  (schema v{p.schema_version})",
-             f"- Asset: `{p.asset_id}`", f"- Classification: **{p.classification}**  ·  kind {p.workload_kind}  ·  status {p.validation_status}", ""]
+             f"- Asset: `{p.asset_id}`", f"- Classification: **{p.classification}**  ·  kind {p.workload_kind}  ·  status {p.validation_status}{gov_part}", ""]
     for key, title in _SECTIONS:
         sec = d.get(key)
         if not sec:
@@ -83,10 +85,12 @@ dl{margin:0;display:grid;grid-template-columns:max-content 1fr;gap:2px 10px}dt{c
 
 def passport_to_html(p: AIPassport) -> str:
     d = p.model_dump()
+    gov = str(getattr(p, "governance_state", "") or "").strip()
+    gov_badge = f"<span class='badge'>{html.escape(gov)}</span>" if gov else ""
     parts = [f"<!doctype html><html><head><meta charset='utf-8'><title>AI Passport - {html.escape(p.name)}</title><style>{_CSS}</style></head><body>",
              f"<h1>AI Passport: {html.escape(p.name)}</h1>",
              f"<div class='meta'><span class='badge'>{html.escape(p.classification)}</span><span class='badge'>{html.escape(p.workload_kind)}</span>"
-             f"<span class='badge'>{html.escape(p.validation_status)}</span><span class='badge'>schema v{html.escape(p.schema_version)}</span><br>"
+             f"<span class='badge'>{html.escape(p.validation_status)}</span>{gov_badge}<span class='badge'>schema v{html.escape(p.schema_version)}</span><br>"
              f"{html.escape(p.passport_id)} &middot; {html.escape(p.asset_id)}</div><div class='grid'>"]
     for key, title in _SECTIONS:
         sec = d.get(key)

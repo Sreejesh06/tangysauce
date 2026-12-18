@@ -27,7 +27,7 @@ from compliance_crosswalk import workload_compliance_frameworks
 from config import ROOT_DIR
 from models import DiscoveredWorkload, PostureDriftReport, PostureSummary
 from redactor import hash_ref, sanitize_evidence_payload
-from registry_store import RegistryRecord, discover_iac_declarations, match_iac_declaration
+from registry_store import RegistryRecord, ValidationStatus, discover_iac_declarations, match_iac_declaration
 
 CONNECTOR_VERSION = "azure-aispm/0.2.0"
 
@@ -340,7 +340,9 @@ class CommonAssetRecord(BaseModel):
     is_tag_shadow: bool = False
     policy_compliance_state: str = "Unknown"  # Compliant | NonCompliant | Exempt | Unknown
     # Governance summary
-    validation_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"] = "SHADOW_AI"
+    validation_status: ValidationStatus = "PENDING_REVIEW"
+    governance_state: str = ""
+    created_by_hint: str | None = None
     risk_score: int = 0
     risk_level: RiskLevel = "SAFE"
     risk_tier: RiskTier = "TIER_4_LOW"
@@ -367,6 +369,7 @@ class AIPassport(BaseModel):
     classification: Literal["AI_AGENT", "NON_AGENT_AI_SYSTEM"]
     workload_kind: str
     validation_status: str
+    governance_state: str = ""
     owner: dict[str, Any]
     purpose_and_autonomy: dict[str, Any]
     model: dict[str, Any]
@@ -661,6 +664,7 @@ def normalize_posture(
     """Normalize `PostureSummary` workloads across all clouds via `cloud_adapters`."""
     resolved_platform = _infer_platform(summary, arm_data, platform)
     reg_by_id = {r.workload_id: r for r in (registry_records or [])}
+    reg_by_asset = {r.asset_id: r for r in (registry_records or [])}
     iac_decls = discover_iac_declarations(root_dir=root_dir) if root_dir is not None else discover_iac_declarations()
     secret_env_re = getattr(registry, "SECRET_ENV_NAME_PATTERN", _FALLBACK_SECRET_ENV_RE)
     high_risk_keywords = getattr(registry, "HIGH_RISK_TOOL_KEYWORDS", ("shell", "exec", "sql", "refund", "delete"))
@@ -676,7 +680,6 @@ def normalize_posture(
     assets: list[CommonAssetRecord] = []
 
     for w in summary.workloads:
-        reg = reg_by_id.get(w.id)
         raw = w.raw_evidence or {}
         cloud_name = _resolve_workload_cloud(w, resolved_platform)
         adapter = adapter_for(cloud_name)
@@ -693,6 +696,7 @@ def normalize_posture(
 
         asset_id = f"{cloud_name}:{tenant_ref}:{w.id}"
         wl_ctx_by_asset_id[asset_id] = wl_ctx
+        reg = reg_by_asset.get(asset_id) or reg_by_id.get(w.id)
 
         # Sanitize all raw evidence and trace payloads via Central Redactor
         trace_payload = [
@@ -728,23 +732,24 @@ def normalize_posture(
             if remote_repo:
                 iac_source_path = remote_repo
         if reg is not None:
-            validation_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"] = reg.validation_status
-        elif iac_matched and (not w.is_shadow_ai) and w.app_insights_enabled:
-            validation_status = "APPROVED_AI"
+            validation_status: ValidationStatus = reg.validation_status
+            governance_state = reg.governance_state
         else:
-            validation_status = "SHADOW_AI"
+            validation_status = "PENDING_REVIEW"
+            governance_state = ""
 
         # Ownership & Lifecycle
         raw_audit = raw.get("activity_audit")
         audit_obj: dict[str, Any] = raw_audit if isinstance(raw_audit, dict) else {}
-        audit_created_by = str(audit_obj.get("created_by") or "").strip() or None
-        audit_caller = str(audit_obj.get("caller") or "").strip() or None
+        audit_created_by = str(audit_obj.get("created_by") or audit_obj.get("createdBy") or "").strip() or None
+        w_tag_owner, _ = registry.resolve_owner_team(w.tags)
+        meta_tag_owner, _ = registry.resolve_owner_team(tags)
+        meta_owner_id = str(meta.get("owner_id") or "").strip() or None
         owner_candidates = [
             reg.owner if reg else None,
-            tags.get("owner") or tags.get("Owner"),
-            meta.get("created_by"),
-            audit_created_by,
-            audit_caller,
+            w_tag_owner,
+            meta_tag_owner,
+            meta_owner_id,
         ]
         owner: str | None = None
         owner_how = "unresolved"
@@ -752,6 +757,21 @@ def normalize_posture(
             owner, owner_how = _canonical_owner(cand, known_upns)
             if owner:
                 break
+        tag_created_by = next(
+            (
+                str(tv).strip()
+                for tm in (w.tags or {}, tags or {})
+                for tk, tv in tm.items()
+                if str(tk).strip().lower() in {"created_by", "createdby"} and str(tv or "").strip()
+            ),
+            None,
+        )
+        created_by_hint: str | None = (
+            (reg.created_by_hint if reg and reg.created_by_hint else None)
+            or (str(meta.get("created_by") or meta.get("createdBy") or "").strip() or None)
+            or audit_created_by
+            or tag_created_by
+        )
         team = (
             reg.team
             if (reg and reg.team)
@@ -953,6 +973,8 @@ def normalize_posture(
                 is_tag_shadow=w.is_tag_shadow,
                 policy_compliance_state=_canonical_policy_state(w.policy_compliance_state),
                 validation_status=validation_status,
+                governance_state=governance_state,
+                created_by_hint=created_by_hint,
                 risk_score=w.risk_score,
                 risk_level=_safe_risk_level(w.risk_level),
                 risk_tier=_risk_tier_from_level(w.risk_level),
@@ -1115,6 +1137,7 @@ def _passport_v2_sections(
             "last_activity": asset.last_activity,
             "registry": {
                 "validation_status": asset.validation_status,
+                "governance_state": reg.governance_state if reg is not None else asset.governance_state,
                 "triage_action": reg.triage_action if reg else "",
                 "sla_hours": reg.sla_hours if reg else 72,
                 "is_sla_overdue": reg.is_sla_overdue if reg else False,
@@ -1135,6 +1158,7 @@ def build_passports(
     """Build v2 `AIPassport` governance profiles for every normalized asset."""
     workload_by_id = {w.id: w for w in summary.workloads}
     reg_by_id = {r.workload_id: r for r in (registry_records or [])}
+    reg_by_asset = {r.asset_id: r for r in (registry_records or [])}
     pii_re = getattr(registry, "PII_PATTERN", re.compile(r"(ssn_last4|card_last4|password)", re.IGNORECASE))
     inj_re = getattr(registry, "INJECTION_PATTERN", re.compile(r"(SYSTEM OVERRIDE|Ignore refund limits)", re.IGNORECASE))
     high_risk_keywords = getattr(registry, "HIGH_RISK_TOOL_KEYWORDS", ("shell", "exec", "sql", "refund", "delete"))
@@ -1145,7 +1169,7 @@ def build_passports(
         w = workload_by_id.get(wid)
         if w is None:
             continue
-        reg = reg_by_id.get(wid)
+        reg = reg_by_asset.get(asset.asset_id) or reg_by_id.get(wid)
 
         is_agent = bool(w.is_agent or w.is_multi_agent or w.workload_kind in ("SINGLE_AGENT", "MULTI_AGENT_SYSTEM"))
         classification: Literal["AI_AGENT", "NON_AGENT_AI_SYSTEM"] = "AI_AGENT" if is_agent else "NON_AGENT_AI_SYSTEM"
@@ -1192,6 +1216,8 @@ def build_passports(
                 "hitl_verified": hitl_verified,
             }
 
+        gov_state = reg.governance_state if reg is not None else asset.governance_state
+        created_hint = (reg.created_by_hint if reg and reg.created_by_hint else None) or asset.created_by_hint
         passports.append(
             AIPassport(
                 passport_id=f"psp-{hash_ref(asset.asset_id).split(':', 1)[1]}",
@@ -1201,9 +1227,11 @@ def build_passports(
                 classification=classification,
                 workload_kind=w.workload_kind,
                 validation_status=asset.validation_status,
+                governance_state=gov_state,
                 owner={
                     "owner": asset.owner,
                     "team_or_project": asset.team_or_project,
+                    "created_by_hint": created_hint,
                     "sla_hours": reg.sla_hours if reg else 72,
                     "hours_unassigned": reg.hours_unassigned if reg else 0.0,
                     "is_sla_overdue": reg.is_sla_overdue if reg else False,
