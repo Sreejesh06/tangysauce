@@ -1238,7 +1238,7 @@ def _build_normalized_context_with_reconciliation(
             prev_for_engine = {
                 "missed_scans": int(prev_state.get("missed_scans") or 0),
                 "first_missed_at": str(prev_state.get("first_missed_at") or ""),
-                "last_missed_scan_at": str(prev_state.get("last_counted_scan_at") or ""),
+                "last_counted_scan_at": str(prev_state.get("last_counted_scan_at") or ""),
             }
             upd = absence_update(
                 prev_for_engine,
@@ -1247,7 +1247,7 @@ def _build_normalized_context_with_reconciliation(
                 scanned_at=scanned_at,
             )
             updated_absence_by_eid[eid] = upd
-            new_last_counted = str(upd.get("last_missed_scan_at") or "")
+            new_last_counted = str(upd.get("last_counted_scan_at") or "")
             new_last_matched = scanned_at if is_matched else str(prev_state.get("last_matched_at") or "")
             if (
                 int(upd["missed_scans"]) != int(prev_state.get("missed_scans") or 0)
