@@ -894,34 +894,68 @@ class AIRegistryStore:
             existing_by_id = {str(r["workload_id"]): r for r in existing_rows}
             existing_by_asset = {str(r["asset_id"]): r for r in existing_rows}
 
-            bare_to_assets: dict[str, set[str]] = {}
+            existing_by_cloud_bare: dict[tuple[str, str], list[Any]] = {}
             for r in existing_rows:
-                r_asset = str(r["asset_id"])
-                _, r_bare = _parse_asset_id(r_asset, str(r["workload_id"]))
-                if r_bare:
-                    bare_to_assets.setdefault(r_bare, set()).add(r_asset)
-            for w in summary.workloads:
-                w_asset = _extract_asset_id(w, summary.subscription_id)
-                bare_to_assets.setdefault(w.id, set()).add(w_asset)
+                r_cloud, r_bare = _parse_asset_id(str(r["asset_id"]), str(r["workload_id"]))
+                if r_cloud and r_bare:
+                    existing_by_cloud_bare.setdefault((r_cloud, r_bare), []).append(r)
 
-            for w in summary.workloads:
-                asset_id = _extract_asset_id(w, summary.subscription_id)
-                db_key = asset_id
-                public_wid = db_key if len(bare_to_assets.get(w.id, set())) > 1 else w.id
-                decl = match_iac_declaration(w.name, w.resource_type, declarations)
-                iac_matched = decl is not None
-                iac_source = decl["source"] if decl is not None else ""
-                active_traffic = _has_active_traffic(w)
+            workload_entries = [
+                (w, _extract_asset_id(w, summary.subscription_id), _workload_cloud(w))
+                for w in summary.workloads
+            ]
+            current_assets = {aid for _, aid, _ in workload_entries}
+            summary_cloud_bare_counts: dict[tuple[str, str], int] = {}
+            for w, _aid, w_cloud in workload_entries:
+                summary_cloud_bare_counts[(w_cloud, w.id)] = summary_cloud_bare_counts.get((w_cloud, w.id), 0) + 1
 
-                existing = existing_by_id.get(db_key)
+            matched_existing: list[Any | None] = []
+            claimed_pks: set[str] = set()
+            retired_old_assets: set[str] = set()
+            for w, asset_id, w_cloud in workload_entries:
+                existing = existing_by_id.get(asset_id)
                 if existing is None:
                     existing = existing_by_asset.get(asset_id)
                 if existing is None:
                     cand = existing_by_id.get(w.id)
                     if cand is not None:
                         cand_cloud, _ = _parse_asset_id(str(cand["asset_id"]), str(cand["workload_id"]))
-                        if cand_cloud == _workload_cloud(w):
+                        if cand_cloud == w_cloud and str(cand["workload_id"]) not in claimed_pks:
                             existing = cand
+                if existing is None and summary_cloud_bare_counts.get((w_cloud, w.id), 0) == 1:
+                    same_cloud_cands = [
+                        r
+                        for r in existing_by_cloud_bare.get((w_cloud, w.id), [])
+                        if str(r["asset_id"]) not in current_assets
+                        and str(r["workload_id"]) not in claimed_pks
+                    ]
+                    if len(same_cloud_cands) == 1:
+                        existing = same_cloud_cands[0]
+                if existing is not None:
+                    claimed_pks.add(str(existing["workload_id"]))
+                    old_asset = str(existing["asset_id"])
+                    if old_asset != asset_id:
+                        retired_old_assets.add(old_asset)
+                matched_existing.append(existing)
+
+            bare_to_assets: dict[str, set[str]] = {}
+            for r in existing_rows:
+                r_asset = str(r["asset_id"])
+                if r_asset in retired_old_assets:
+                    continue
+                _, r_bare = _parse_asset_id(r_asset, str(r["workload_id"]))
+                if r_bare:
+                    bare_to_assets.setdefault(r_bare, set()).add(r_asset)
+            for w, w_asset, _w_cloud in workload_entries:
+                bare_to_assets.setdefault(w.id, set()).add(w_asset)
+
+            for (w, asset_id, _w_cloud), existing in zip(workload_entries, matched_existing):
+                db_key = asset_id
+                public_wid = db_key if len(bare_to_assets.get(w.id, set())) > 1 else w.id
+                decl = match_iac_declaration(w.name, w.resource_type, declarations)
+                iac_matched = decl is not None
+                iac_source = decl["source"] if decl is not None else ""
+                active_traffic = _has_active_traffic(w)
 
                 if existing is None:
                     val_status, triage_action = _default_validation(w, iac_matched)

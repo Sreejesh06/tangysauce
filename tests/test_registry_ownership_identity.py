@@ -484,3 +484,82 @@ def test_workflow_store_classified_and_lifecycle_with_colliding_asset_ids(tmp_pa
     assert wf.describe(summary, "unique-agent")["events"][-1]["to_state"] == "OWNER_ASSIGNED"
 
 
+def test_reconcile_carries_over_triage_when_same_cloud_asset_id_changes(tmp_path: Path) -> None:
+    """When a workload's asset_id changes within the same cloud, carry over its unique prior row."""
+    db_path = tmp_path / "changed_asset_id.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE ai_registry (
+                workload_id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                workload_kind TEXT NOT NULL,
+                is_agent INTEGER NOT NULL,
+                iac_matched INTEGER NOT NULL,
+                iac_source TEXT NOT NULL,
+                validation_status TEXT NOT NULL,
+                triage_action TEXT NOT NULL,
+                owner TEXT,
+                team TEXT,
+                first_seen_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                sla_hours INTEGER NOT NULL,
+                retired_with_active_traffic INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT 'system'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_registry VALUES (
+                'vertex-bot', 'gcp:sub-legacy:vertex-bot', 'vertex-bot', 'NON_AGENT_LLM_APP',
+                0, 0, '', 'APPROVED_AI', 'APPROVE', 'ml-owner@example.com', 'vertex-team',
+                '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', 72, 0, 'approved in Q4', 'admin'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_registry VALUES (
+                'azure:sub-az-1:other-bot', 'azure:sub-az-1:other-bot', 'other-bot', 'NON_AGENT_LLM_APP',
+                0, 0, '', 'APPROVED_AI', 'APPROVE', 'az-only@example.com', 'az-team',
+                '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', 72, 0, 'azure approval', 'admin'
+            )
+            """
+        )
+        conn.commit()
+
+    # Construction migrates legacy PK 'vertex-bot' -> 'gcp:sub-legacy:vertex-bot'
+    store = AIRegistryStore(db_path=db_path)
+
+    # Next reconcile derives the real GCP project_id ('gcp:proj-real:vertex-bot')
+    gcp_moved = _make_gcp_workload("vertex-bot", project_id="proj-real", is_shadow_ai=True)
+    # Cross-cloud same-name workload must NOT inherit Azure's approval
+    gcp_cross = _make_gcp_workload("other-bot", project_id="proj-real", is_shadow_ai=True)
+    summary = _make_summary([gcp_moved, gcp_cross], subscription_id="sub-az-1")
+
+    records = {r.asset_id: r for r in store.reconcile_posture(summary, root_dir=tmp_path)}
+    moved = records["gcp:proj-real:vertex-bot"]
+    assert moved.workload_id == "vertex-bot"
+    assert moved.validation_status == "APPROVED_AI"
+    assert moved.triage_action == "APPROVE"
+    assert moved.owner == "ml-owner@example.com"
+    assert moved.team == "vertex-team"
+    assert moved.notes == "approved in Q4"
+
+    cross = records["gcp:proj-real:other-bot"]
+    assert cross.validation_status == "SHADOW_AI"
+    assert cross.owner is None
+
+    # Old 'gcp:sub-legacy:vertex-bot' row must be migrated in-place (not orphaned)
+    with sqlite3.connect(db_path) as conn:
+        pks = {r[0] for r in conn.execute("SELECT workload_id FROM ai_registry").fetchall()}
+    assert "gcp:sub-legacy:vertex-bot" not in pks
+    assert "gcp:proj-real:vertex-bot" in pks
+    assert "azure:sub-az-1:other-bot" in pks
+    assert "gcp:proj-real:other-bot" in pks
+
+
+
