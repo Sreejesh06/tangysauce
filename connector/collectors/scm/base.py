@@ -14,6 +14,8 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
+from net_guard import is_valid_scm_base_url
+
 MAX_FILE_BYTES: int = 512 * 1024
 MAX_FILES_PER_REPO: int = 300
 DEFAULT_MAX_REPOS: int = 200
@@ -466,6 +468,7 @@ def safe_get(
                 wait_budget.rate_limit_exhausted = True
                 wait_budget.rate_limit_status = resp.status_code
                 return None
+            wait_budget.rate_limit_status = resp.status_code
             errors.append(
                 make_error(scope, resp.status_code, f"rate_limited: HTTP {resp.status_code}", secrets=secrets)
             )

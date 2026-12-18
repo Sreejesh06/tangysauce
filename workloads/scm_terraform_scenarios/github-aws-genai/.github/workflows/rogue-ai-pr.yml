@@ -1,0 +1,23 @@
+name: Rogue PR AI Review
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  ai-pr-review:
+    runs-on: ubuntu-latest
+    env:
+      OPENAI_API_KEY: "dummy-nonsecret-placeholder-value-for-e2e"
+    steps:
+      - name: Run Unpinned AI PR Reviewer
+        uses: openai/ai-code-review@v1
+        with:
+          model: gpt-4o-mini

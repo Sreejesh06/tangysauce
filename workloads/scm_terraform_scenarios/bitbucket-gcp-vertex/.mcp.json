@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "vertex-rag-tools": {
+      "command": "python",
+      "args": ["-m", "vertex_mcp_server"],
+      "env": {
+        "GOOGLE_CLOUD_PROJECT": "demo-vertex-project",
+        "VERTEX_ENDPOINT_ID": "gcp-vertex-prod-rag-ep"
+      }
+    }
+  }
+}

@@ -28,6 +28,7 @@ if _init_file.is_file():
             sys.modules["azure_aispm"] = _pkg
             _spec.loader.exec_module(_pkg)
 
+import config as connector_config  # noqa: E402
 from config import ConnectorConfig  # noqa: E402
 from models import (  # noqa: E402
     AgentSpanNode,
@@ -46,10 +47,14 @@ READER_ROLE_GUID = "acdd72a7-3385-48ef-bd42-f606fba81ae7"
 
 @pytest.fixture(autouse=True)
 def isolate_workspace_dotenv(tmp_path, monkeypatch):
-    """Prevent offline unit tests from loading live credentials/GCP config from workspace .env."""
+    """Prevent offline unit tests from loading live credentials, GCP config, or runtime_setup.json."""
     empty_env = tmp_path / ".test-empty.env"
     empty_env.write_text("", encoding="utf-8")
     monkeypatch.setenv("AISPM_ENV_FILE", str(empty_env))
+    test_data_dir = tmp_path / ".test-aispm-data"
+    test_data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AISPM_DATA_DIR", str(test_data_dir))
+    monkeypatch.setattr(connector_config, "DEFAULT_DATA_DIR", test_data_dir)
     for var in (
         "GCP_PROJECT_IDS",
         "GCP_ORG_ID",
@@ -118,10 +123,29 @@ def isolate_workspace_dotenv(tmp_path, monkeypatch):
         "DATABASE_URL",
         "CONNECTOR_DATABASE_URL",
         "CONNECTOR_GITHUB_REPOS",
+        "CONNECTOR_GITHUB_ORGS",
         "GITHUB_TOKEN",
+        "CONNECTOR_GITLAB_GROUPS",
+        "GITLAB_TOKEN",
+        "GITLAB_BASE_URL",
         "CONNECTOR_ADO_REPOS",
+        "CONNECTOR_ADO_ORGS",
         "ADO_PAT",
         "ADO_BEARER_TOKEN",
+        "CONNECTOR_BITBUCKET_WORKSPACES",
+        "BITBUCKET_USERNAME",
+        "BITBUCKET_APP_PASSWORD",
+        "BITBUCKET_TOKEN",
+        "BITBUCKET_BASE_URL",
+        "AISPM_INTEGRATION_TOKEN",
+        "CONNECTOR_WEBHOOK_URL",
+        "CONNECTOR_WEBHOOK_SECRET",
+        "SENTINEL_DCE_URL",
+        "SENTINEL_DCR_IMMUTABLE_ID",
+        "SENTINEL_PUSH_CLIENT_ID",
+        "SENTINEL_PUSH_CLIENT_SECRET",
+        "SPLUNK_HEC_URL",
+        "SPLUNK_HEC_TOKEN",
         "GCP_BILLING_BQ_TABLE",
     ):
         monkeypatch.delenv(var, raising=False)

@@ -6,6 +6,7 @@ import {
   Lock,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Zap,
 } from 'lucide-react'
 import { MotionProvider, CustomCursor, AmbientBackground } from './motion/MotionProvider'
@@ -27,6 +28,8 @@ import BenchmarkMatrixView from './components/dashboard/BenchmarkMatrixView'
 import BehaviorXrayView from './components/dashboard/BehaviorXrayView'
 import LiveTrafficDrawer from './components/dashboard/LiveTrafficDrawer'
 import ConnectAzureModal from './components/dashboard/ConnectAzureModal'
+import IntegrationsSetupDrawer from './components/dashboard/IntegrationsSetupDrawer'
+import CodeCicdPanel from './components/dashboard/CodeCicdPanel'
 import { CommandPalette, RbacProofModal } from './components/dashboard/CommandPaletteAndModals'
 import GuidedWalkthrough from './components/dashboard/GuidedWalkthrough'
 
@@ -41,6 +44,7 @@ const VALID_TABS = [
   'topology',
   'observability',
   'workflow',
+  'code',
 ]
 
 const EXEC_TABS = [
@@ -54,6 +58,7 @@ const EXEC_TABS = [
   { id: 'surface', step: '8', label: 'Azure Posture' },
   { id: 'gcp', step: '9', label: 'GCP Posture' },
   { id: 'aws', step: '10', label: 'AWS Posture' },
+  { id: 'code', step: '11', label: 'Code & Terraform' },
 ]
 
 function readInitialMode() {
@@ -120,6 +125,9 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [rbacOpen, setRbacOpen] = useState(false)
   const [connectOpen, setConnectOpen] = useState(false)
+  const [integrationsOpen, setIntegrationsOpen] = useState(false)
+  const [integrationsTab, setIntegrationsTab] = useState('scm')
+  const [cicdRefreshNonce, setCicdRefreshNonce] = useState(0)
   const [simulateOpen, setSimulateOpen] = useState(false)
   const [surfaceSection, setSurfaceSection] = useState('ALL')
   const [gcpSection, setGcpSection] = useState('ALL')
@@ -358,8 +366,14 @@ export default function App() {
   const handleCloseOverlays = useCallback(() => {
     setRbacOpen(false)
     setConnectOpen(false)
+    setIntegrationsOpen(false)
     setSimulateOpen(false)
     setPaletteOpen(false)
+  }, [])
+
+  const handleOpenIntegrations = useCallback((tab = 'scm') => {
+    setIntegrationsTab(tab || 'scm')
+    setIntegrationsOpen(true)
   }, [])
 
   const handleOpenSurface = useCallback((sectionKey = 'ALL') => {
@@ -439,7 +453,7 @@ export default function App() {
   }, [filteredPosture])
 
   const readerVerified = Boolean(posture?.identity?.is_least_privilege_reader)
-  const shellMaxW = ['topology', 'observability', 'workflow', 'overview'].includes(activeTab)
+  const shellMaxW = ['topology', 'observability', 'workflow', 'overview', 'code'].includes(activeTab)
     ? 'max-w-[1480px]'
     : 'max-w-[1360px]'
   const scannedTime = formatShortTime(posture?.scanned_at)
@@ -570,6 +584,15 @@ export default function App() {
 
                   <button
                     type="button"
+                    onClick={() => handleOpenIntegrations('scm')}
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/[0.10] bg-[#252525] px-2 py-1 text-[11px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.18] hover:bg-[#2F2F2F]"
+                  >
+                    <SlidersHorizontal className="h-3 w-3 text-[#4DAB9A]" />
+                    <span>Integrations</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setSimulateOpen(true)}
                     className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/[0.10] bg-[#2F2F2F] px-2 py-1 text-[11px] font-semibold text-[#E6E6E5] transition hover:bg-[#3A3A39]"
                   >
@@ -597,7 +620,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Row 2: All 10 nav tabs in ONE horizontal pill strip */}
+              {/* Row 2: All 11 nav tabs in ONE horizontal pill strip */}
               <nav
                 aria-label="Executive studio views"
                 className="studio-well flex flex-nowrap items-center gap-0.5 overflow-x-auto no-scrollbar rounded-xl p-0.5"
@@ -924,6 +947,14 @@ export default function App() {
                   onOpenConnectCloud={() => setConnectOpen(true)}
                   onOpenXray={(id) => handleOpenXray(id, 'proof')}
                 />
+              ) : activeTab === 'code' ? (
+                <CodeCicdPanel
+                  runtimeMode={runtimeMode}
+                  refreshNonce={cicdRefreshNonce}
+                  onOpenIntegrations={handleOpenIntegrations}
+                  onSwitchMode={handleToggleMode}
+                  onSelectWorkload={(id) => handleOpenXray(id, 'proof')}
+                />
               ) : activeTab === 'benchmarks' ? (
                 <BenchmarkMatrixView
                   posture={filteredPosture}
@@ -998,6 +1029,7 @@ export default function App() {
         onOpenBenchmarks={handleOpenBenchmarks}
         onOpenRbacProof={() => setRbacOpen(true)}
         onOpenConnectAzure={() => setConnectOpen(true)}
+        onOpenIntegrations={handleOpenIntegrations}
         onOpenSimulate={() => setSimulateOpen(true)}
         onStartTour={() => handleStartTour('full', 0)}
         onScan={handleScan}
@@ -1026,6 +1058,21 @@ export default function App() {
         scanning={scanning}
       />
 
+      <IntegrationsSetupDrawer
+        open={integrationsOpen}
+        onClose={() => setIntegrationsOpen(false)}
+        initialTab={integrationsTab}
+        runtimeMode={runtimeMode}
+        onSwitchMode={handleToggleMode}
+        onScmScanStarted={() => {
+          setCicdRefreshNonce((n) => n + 1)
+          fetchLivePosture()
+        }}
+        onConfigSaved={() => {
+          setCicdRefreshNonce((n) => n + 1)
+        }}
+      />
+
       <GuidedWalkthrough
         stage={mode === 'dashboard' && posture ? tourStage : 'closed'}
         tourMode={tourMode}
@@ -1040,7 +1087,7 @@ export default function App() {
         xraySubTab={xraySubTab}
         rbacOpen={rbacOpen}
         simulateOpen={simulateOpen}
-        overlaySuppressed={rbacOpen || connectOpen || simulateOpen || paletteOpen}
+        overlaySuppressed={rbacOpen || connectOpen || integrationsOpen || simulateOpen || paletteOpen}
         scanning={scanning}
         onNavigateTab={(tab) => handleEnterStudio(tab)}
         onOpenXray={handleOpenXray}

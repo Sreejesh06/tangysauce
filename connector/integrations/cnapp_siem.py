@@ -15,12 +15,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.parse import urlparse
 
 import httpx
+
+try:
+    from redactor import sanitize_evidence_payload
+except ImportError:  # pragma: no cover
+    from ..redactor import sanitize_evidence_payload
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_RECORDS = 20000
@@ -627,6 +634,546 @@ def run_gcp_integrations(gcp_data: dict[str, Any]) -> dict[str, Any] | None:
     result["telemetry_assurance"] = verify_gcp_telemetry_controls(gcp_data, result["siem"])
     result["telemetry_findings"] = telemetry_findings(result["telemetry_assurance"])
     return result
+
+
+# --------------------------------------------------------------------------- AI-relevance alert filtering & redaction (Phase 4)
+_DROPPED_ALERT_STATUSES: frozenset[str] = frozenset({"resolved", "dismissed", "closed"})
+_DROPPED_INCIDENT_STATUSES: frozenset[str] = frozenset({"closed"})
+_DROPPED_CLASSIFICATIONS: frozenset[str] = frozenset({"falsepositive", "false_positive"})
+_ECHO_PROVIDER_NAMES: frozenset[str] = frozenset({"truvanai", "truvan ai"})
+_ECHO_TABLE_MARKER = "truvanaifindings_cl"
+
+_AI_ALERT_PREFIXES: tuple[str, ...] = ("ai.", "ai_")
+_AI_PRODUCT_COMPONENTS: frozenset[str] = frozenset(
+    {"ai", "aiservices", "openai", "cognitiveservices", "machinelearning", "foundry"}
+)
+_INHERENTLY_AI_ARM_TYPES: tuple[str, ...] = (
+    "microsoft.cognitiveservices/accounts",
+    "microsoft.machinelearningservices/workspaces",
+    "microsoft.search/searchservices",
+    "microsoft.botservice/botservices",
+)
+_LINKED_DEPENDENCY_ARM_TYPES: tuple[str, ...] = (
+    "microsoft.app/containerapps",
+    "microsoft.web/sites",
+    "microsoft.containerservice/managedclusters",
+    "microsoft.apimanagement/service",
+    "microsoft.compute/virtualmachines",
+    "microsoft.logic/workflows",
+    "microsoft.storage/storageaccounts",
+    "microsoft.keyvault/vaults",
+)
+_STRIPPED_ALERT_KEYS: frozenset[str] = frozenset(
+    {
+        "extendedproperties",
+        "extended_properties",
+        "description",
+        "prompt",
+        "raw_prompt",
+        "system_prompt",
+        "user_prompt",
+        "assistant_prompt",
+        "completion",
+        "messages",
+        "properties",
+    }
+)
+_ENTITY_TYPE_ALIASES: dict[str, str] = {
+    "azureresource": "AzureResource",
+    "azure_resource": "AzureResource",
+    "azure-resource": "AzureResource",
+    "cloudapplication": "CloudApplication",
+    "cloud_application": "CloudApplication",
+    "cloud-application": "CloudApplication",
+    "account": "Account",
+    "host": "Host",
+    "dnsresolution": "DnsResolution",
+    "dns_resolution": "DnsResolution",
+    "dns-resolution": "DnsResolution",
+    "ip": "Ip",
+    "url": "Url",
+}
+_ENTITY_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "resource_id": ("ResourceId", "resourceId", "resource_id", "AzureResourceId", "azureResourceId"),
+    "aad_user_id": ("AadUserId", "aadUserId", "aad_user_id"),
+    "object_guid": ("ObjectGuid", "objectGuid", "object_guid"),
+    "app_id": ("AppId", "appId", "app_id"),
+    "host_name": ("HostName", "hostName", "host_name"),
+    "domain_name": ("DomainName", "domainName", "domain_name", "DnsDomain", "dnsDomain"),
+    "ip": ("Ip", "ip", "Address", "address", "IpAddress", "ipAddress"),
+    "url": ("Url", "url"),
+    "name": ("Name", "name", "AccountName", "accountName"),
+    "azure_id": ("AzureID", "AzureId", "azureId", "azure_id"),
+}
+
+
+def normalize_external_alert_id(raw: Any) -> str:
+    """Canonicalize external alert IDs across ARM resource IDs and LAW SystemAlertId/VendorOriginalId."""
+    if raw is None:
+        return ""
+    text = str(raw).strip().rstrip("/")
+    if not text:
+        return ""
+    segment = text.rsplit("/", 1)[-1].strip()
+    segment = re.sub(r"^\d+_(?=.+)", "", segment)
+    return segment.lower()
+
+
+def _parse_json_container(raw: Any) -> Any:
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            return json.loads(stripped)
+        except ValueError:
+            return None
+    return raw
+
+
+def normalize_defender_entities(raw_entities: Any) -> list[dict[str, str]]:
+    """Normalize Sentinel/Defender Entities (JSON string or list, PascalCase/camelCase) into sanitized dicts."""
+    parsed = _parse_json_container(raw_entities)
+    if isinstance(parsed, dict):
+        items = [parsed]
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        return []
+
+    normalized: list[dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_type = str(item.get("Type") or item.get("type") or "").strip()
+        canon_type = _ENTITY_TYPE_ALIASES.get(raw_type.lower(), raw_type)
+        entry: dict[str, str] = {}
+        if canon_type:
+            entry["type"] = canon_type
+        for target_key, aliases in _ENTITY_FIELD_ALIASES.items():
+            for alias in aliases:
+                val = item.get(alias)
+                if val is not None and str(val).strip():
+                    entry[target_key] = str(val).strip()
+                    break
+        if entry:
+            clean_entry, _ = sanitize_evidence_payload(entry)
+            if isinstance(clean_entry, dict):
+                normalized.append({str(k): str(v) for k, v in clean_entry.items() if str(v).strip()})
+    return normalized
+
+
+def _parse_utc_timestamp(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    normalized = text.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _contains_echo_marker(obj: Any, *, depth: int = 0) -> bool:
+    if depth > 4:
+        return False
+    if isinstance(obj, str):
+        return _ECHO_TABLE_MARKER in obj.lower()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if _ECHO_TABLE_MARKER in str(k).lower() or _contains_echo_marker(v, depth=depth + 1):
+                return True
+    elif isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            if _contains_echo_marker(item, depth=depth + 1):
+                return True
+    return False
+
+
+def _is_echo_loop_record(record: dict[str, Any]) -> bool:
+    for key in ("provider_name", "providerName", "vendor_name", "vendorName", "product_name", "productName", "source"):
+        val = str(record.get(key) or "").strip().lower()
+        if val in _ECHO_PROVIDER_NAMES:
+            return True
+    return _contains_echo_marker(record)
+
+
+def _extract_alert_resource_ids(alert: dict[str, Any]) -> list[str]:
+    """Collect deduplicated lowercased ARM/cloud resource IDs from an alert or incident."""
+    candidates: list[str] = []
+    props = alert.get("properties") if isinstance(alert.get("properties"), dict) else {}
+    for container in (alert, props):
+        for key in (
+            "resource_id",
+            "resourceId",
+            "ResourceId",
+            "_ResourceId",
+            "AltResourceId",
+            "associated_resource",
+            "associatedResource",
+        ):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+        for list_key in ("resource_ids", "resourceIds"):
+            rlist = container.get(list_key)
+            if isinstance(rlist, (list, tuple, set)):
+                for item in rlist:
+                    if isinstance(item, str) and item.strip():
+                        candidates.append(item.strip())
+        for idents_key in ("resource_identifiers", "resourceIdentifiers"):
+            idents = container.get(idents_key)
+            if isinstance(idents, list):
+                for ident in idents:
+                    if isinstance(ident, str) and ident.strip():
+                        candidates.append(ident.strip())
+                    elif isinstance(ident, dict):
+                        rid = ident.get("azureResourceId") or ident.get("resourceId") or ident.get("$id")
+                        if isinstance(rid, str) and rid.strip():
+                            candidates.append(rid.strip())
+
+    raw_entities = (
+        alert.get("entities")
+        or alert.get("Entities")
+        or props.get("entities")
+        or props.get("Entities")
+    )
+    for ent in normalize_defender_entities(raw_entities):
+        for key in ("resource_id", "azure_id"):
+            val = ent.get(key, "")
+            if val and (key == "resource_id" or val.lower().startswith(("/subscriptions/", "/providers/"))):
+                candidates.append(val)
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for cand in candidates:
+        low = cand.lower()
+        if low not in seen:
+            seen.add(low)
+            ordered.append(low)
+    return ordered
+
+
+def _matches_arm_type(resource_id: str, arm_types: tuple[str, ...]) -> bool:
+    low = resource_id.lower()
+    return any(f"/providers/{t}" in low for t in arm_types)
+
+
+def _passes_ai_resource_gates(
+    record: dict[str, Any],
+    known_ai_resource_ids: set[str],
+    linked_dependency_ids: set[str],
+) -> tuple[bool, str]:
+    resource_ids = _extract_alert_resource_ids(record)
+    explicit_rtype = str(record.get("resource_type") or record.get("resourceType") or "").strip().lower()
+
+    if any(_matches_arm_type(rid, _INHERENTLY_AI_ARM_TYPES) for rid in resource_ids) or any(
+        explicit_rtype == t or explicit_rtype.startswith(f"{t}/") for t in _INHERENTLY_AI_ARM_TYPES
+    ):
+        return True, "gate_b_ai_resource_type"
+
+    if any(rid in known_ai_resource_ids for rid in resource_ids):
+        return True, "gate_c_known_ai_resource"
+
+    for rid in resource_ids:
+        if rid in linked_dependency_ids:
+            if "/providers/" not in rid or _matches_arm_type(rid, _LINKED_DEPENDENCY_ARM_TYPES):
+                return True, "gate_c_linked_dependency"
+
+    return False, "dropped_non_ai"
+
+
+def is_ai_relevant_alert(
+    alert: dict[str, Any],
+    known_ai_resource_ids: set[str],
+    linked_dependency_ids: set[str] | None = None,
+    *,
+    lookback_hours: int = 168,
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """Evaluate Gate 0 (lifecycle/lookback/echo-loop) and Gates A/B/C for AI relevance."""
+    status = str(alert.get("status") or "").strip().lower()
+    if status in _DROPPED_ALERT_STATUSES:
+        return False, f"dropped_status:{status}"
+
+    classification = str(alert.get("classification") or "").strip().lower()
+    if classification in _DROPPED_CLASSIFICATIONS:
+        return False, f"dropped_classification:{classification}"
+
+    if _is_echo_loop_record(alert):
+        return False, "dropped_echo_loop"
+
+    if lookback_hours > 0:
+        ts = _parse_utc_timestamp(
+            alert.get("time_generated_utc") or alert.get("timeGeneratedUtc") or alert.get("TimeGenerated")
+        )
+        if ts is not None:
+            ref_now = now or datetime.now(timezone.utc)
+            if ts < ref_now - timedelta(hours=lookback_hours):
+                return False, "dropped_expired_lookback"
+
+    alert_type = str(alert.get("alert_type") or alert.get("alertType") or "").strip().lower()
+    if alert_type.startswith(_AI_ALERT_PREFIXES):
+        return True, "gate_a_alert_type"
+
+    component = str(alert.get("product_component_name") or alert.get("productComponentName") or "").strip().lower()
+    if component in _AI_PRODUCT_COMPONENTS:
+        return True, "gate_a_product_component"
+
+    known_low = {str(x).strip().lower() for x in (known_ai_resource_ids or set()) if str(x).strip()}
+    linked_low = {str(x).strip().lower() for x in (linked_dependency_ids or set()) if str(x).strip()}
+    return _passes_ai_resource_gates(alert, known_low, linked_low)
+
+
+def _extract_safe_scalar_context(alert: dict[str, Any]) -> tuple[str, str]:
+    """Pull only safe scalar `application_name` and `deployment_name` before stripping extended blobs."""
+    props = alert.get("properties") if isinstance(alert.get("properties"), dict) else {}
+    ext_raw = (
+        alert.get("extendedProperties")
+        or alert.get("extended_properties")
+        or alert.get("ExtendedProperties")
+        or props.get("extendedProperties")
+    )
+    ext = _parse_json_container(ext_raw)
+    ext_dict = ext if isinstance(ext, dict) else {}
+
+    usc_raw = (
+        alert.get("user_security_context")
+        or alert.get("userSecurityContext")
+        or ext_dict.get("user_security_context")
+        or ext_dict.get("userSecurityContext")
+        or ext_dict.get("UserSecurityContext")
+    )
+    usc = _parse_json_container(usc_raw)
+    usc_dict = usc if isinstance(usc, dict) else {}
+
+    app_name = str(
+        alert.get("application_name")
+        or usc_dict.get("application_name")
+        or usc_dict.get("applicationName")
+        or ext_dict.get("application_name")
+        or ext_dict.get("applicationName")
+        or ext_dict.get("ApplicationName")
+        or ""
+    ).strip()
+    deployment_name = str(
+        alert.get("deployment_name")
+        or ext_dict.get("deployment_name")
+        or ext_dict.get("deploymentName")
+        or ext_dict.get("DeploymentName")
+        or ext_dict.get("modelDeploymentName")
+        or ""
+    ).strip()
+    return app_name, deployment_name
+
+
+def _canonical_id_from_alert(alert: dict[str, Any]) -> str:
+    props = alert.get("properties") if isinstance(alert.get("properties"), dict) else {}
+    for raw in (
+        alert.get("canonical_alert_id"),
+        alert.get("system_alert_id"),
+        alert.get("systemAlertId"),
+        props.get("systemAlertId"),
+        alert.get("vendor_original_id"),
+        alert.get("vendorOriginalId"),
+        alert.get("id"),
+        alert.get("name"),
+    ):
+        cid = normalize_external_alert_id(raw)
+        if cid:
+            return cid
+    return ""
+
+
+def _strip_sensitive_alert_keys(payload: Any) -> Any:
+    if isinstance(payload, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in payload.items():
+            key_str = str(k)
+            if key_str.lower() in _STRIPPED_ALERT_KEYS:
+                continue
+            cleaned[key_str] = _strip_sensitive_alert_keys(v)
+        return cleaned
+    if isinstance(payload, list):
+        return [_strip_sensitive_alert_keys(item) for item in payload]
+    if isinstance(payload, tuple):
+        return [_strip_sensitive_alert_keys(item) for item in payload]
+    return payload
+
+
+def _sanitize_alert_record(raw: dict[str, Any], *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    app_name, deployment_name = _extract_safe_scalar_context(raw)
+    entities = normalize_defender_entities(raw.get("entities") or raw.get("Entities"))
+    resource_ids = _extract_alert_resource_ids(raw)
+    stripped = _strip_sensitive_alert_keys(raw)
+    cleaned: dict[str, Any] = stripped if isinstance(stripped, dict) else {}
+    for k in list(cleaned):
+        if k.lower() == "entities":
+            cleaned.pop(k, None)
+    if entities:
+        cleaned["entities"] = entities
+    if resource_ids:
+        cleaned["resource_ids"] = resource_ids
+    if app_name:
+        cleaned["application_name"] = app_name
+        cleaned["user_security_context"] = {"application_name": app_name}
+    elif "user_security_context" in cleaned:
+        cleaned.pop("user_security_context", None)
+    if deployment_name:
+        cleaned["deployment_name"] = deployment_name
+    if extra:
+        cleaned.update(extra)
+    sanitized, _ = sanitize_evidence_payload(cleaned)
+    return sanitized if isinstance(sanitized, dict) else cleaned
+
+
+def _derive_known_and_linked_ids(
+    workloads: list[Any] | None,
+    linked_dependency_ids: set[str] | None,
+) -> tuple[set[str], set[str]]:
+    known: set[str] = set()
+    linked: set[str] = {str(x).strip().lower() for x in (linked_dependency_ids or set()) if str(x).strip()}
+    for w in workloads or []:
+        rid = w.get("resource_id", "") if isinstance(w, dict) else getattr(w, "resource_id", "")
+        if isinstance(rid, str) and rid.strip():
+            known.add(rid.strip().lower())
+        raw_ev = (w.get("raw_evidence") if isinstance(w, dict) else getattr(w, "raw_evidence", None)) or {}
+        if isinstance(raw_ev, dict):
+            for key in ("linked_dependency_ids", "storage_account_id", "key_vault_id"):
+                val = raw_ev.get(key)
+                if isinstance(val, str) and val.strip():
+                    linked.add(val.strip().lower())
+                elif isinstance(val, (list, tuple, set)):
+                    for item in val:
+                        if isinstance(item, str) and item.strip():
+                            linked.add(item.strip().lower())
+    return known, linked
+
+
+def _normalize_incident_alert_ids(incident: dict[str, Any]) -> list[str]:
+    raw_ids = _parse_json_container(incident.get("alert_ids") or incident.get("alertIds"))
+    if not isinstance(raw_ids, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_ids:
+        cid = normalize_external_alert_id(item)
+        if cid and cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
+def filter_ai_security_alerts(
+    alerts: list[dict[str, Any]],
+    incidents: list[dict[str, Any]] | None = None,
+    workloads: list[Any] | None = None,
+    *,
+    linked_dependency_ids: set[str] | None = None,
+    lookback_hours: int = 168,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Filter Defender/CNAPP alerts and Sentinel incidents to active AI-relevant signals with ingress redaction."""
+    ref_now = now or datetime.now(timezone.utc)
+    known_ids, linked_ids = _derive_known_and_linked_ids(workloads, linked_dependency_ids)
+
+    kept_alerts: list[dict[str, Any]] = []
+    kept_alert_ids: set[str] = set()
+    drop_reasons: dict[str, int] = {}
+    dropped_alerts = 0
+
+    for raw in alerts or []:
+        if not isinstance(raw, dict):
+            continue
+        keep, reason = is_ai_relevant_alert(
+            raw,
+            known_ids,
+            linked_ids,
+            lookback_hours=lookback_hours,
+            now=ref_now,
+        )
+        if not keep:
+            dropped_alerts += 1
+            drop_reasons[reason] = drop_reasons.get(reason, 0) + 1
+            continue
+        cid = _canonical_id_from_alert(raw)
+        clean = _sanitize_alert_record(
+            raw,
+            extra={
+                "canonical_alert_id": cid,
+                "ai_relevance_reason": reason,
+            },
+        )
+        kept_alerts.append(clean)
+        for key in (
+            cid,
+            normalize_external_alert_id(raw.get("system_alert_id")),
+            normalize_external_alert_id(raw.get("vendor_original_id")),
+            normalize_external_alert_id(raw.get("id")),
+            normalize_external_alert_id(raw.get("name")),
+        ):
+            if key:
+                kept_alert_ids.add(key)
+
+    kept_incidents: list[dict[str, Any]] = []
+    dropped_incidents = 0
+    for inc in incidents or []:
+        if not isinstance(inc, dict):
+            continue
+        status = str(inc.get("status") or "").strip().lower()
+        classification = str(inc.get("classification") or "").strip().lower()
+        if status in _DROPPED_INCIDENT_STATUSES or status in _DROPPED_ALERT_STATUSES:
+            dropped_incidents += 1
+            reason = f"dropped_incident_status:{status}"
+            drop_reasons[reason] = drop_reasons.get(reason, 0) + 1
+            continue
+        if classification in _DROPPED_CLASSIFICATIONS:
+            dropped_incidents += 1
+            reason = f"dropped_incident_classification:{classification}"
+            drop_reasons[reason] = drop_reasons.get(reason, 0) + 1
+            continue
+        if _is_echo_loop_record(inc):
+            dropped_incidents += 1
+            drop_reasons["dropped_echo_loop"] = drop_reasons.get("dropped_echo_loop", 0) + 1
+            continue
+        if lookback_hours > 0:
+            ts = _parse_utc_timestamp(inc.get("time_generated_utc") or inc.get("timeGeneratedUtc"))
+            if ts is not None and ts < ref_now - timedelta(hours=lookback_hours):
+                dropped_incidents += 1
+                drop_reasons["dropped_expired_lookback"] = drop_reasons.get("dropped_expired_lookback", 0) + 1
+                continue
+
+        norm_inc_alert_ids = _normalize_incident_alert_ids(inc)
+        if set(norm_inc_alert_ids) & kept_alert_ids:
+            inc_reason = "incident_linked_ai_alert"
+        else:
+            res_ok, inc_reason = _passes_ai_resource_gates(inc, known_ids, linked_ids)
+            if not res_ok:
+                dropped_incidents += 1
+                drop_reasons["dropped_incident_non_ai"] = drop_reasons.get("dropped_incident_non_ai", 0) + 1
+                continue
+
+        kept_incidents.append(
+            _sanitize_alert_record(
+                inc,
+                extra={
+                    "normalized_alert_ids": norm_inc_alert_ids,
+                    "ai_relevance_reason": inc_reason,
+                },
+            )
+        )
+
+    return {
+        "alerts": kept_alerts,
+        "incidents": kept_incidents,
+        "filtered_out_alerts_count": dropped_alerts,
+        "filtered_out_incidents_count": dropped_incidents,
+        "filtered_out_count": dropped_alerts + dropped_incidents,
+        "drop_reasons": drop_reasons,
+    }
 
 
 # --------------------------------------------------------------------------- Azure CNAPP / SIEM

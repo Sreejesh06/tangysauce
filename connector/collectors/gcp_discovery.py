@@ -63,6 +63,28 @@ def _extract_location_from_name(resource_name: str, fallback: str = "") -> str:
     return m2.group(1) if m2 else fallback
 
 
+def _extract_cai_project(item: dict[str, Any], fallback: str) -> str:
+    name = str(item.get("name") or "")
+    m = re.search(r"projects/([^/]+)", name)
+    if m and not m.group(1).isdigit():
+        return m.group(1)
+    proj_raw = str(item.get("project") or item.get("project_number") or "").strip()
+    if proj_raw:
+        return proj_raw.removeprefix("projects/")
+    if m:
+        return m.group(1)
+    return fallback
+
+
+def _extract_cai_location(item: dict[str, Any], fallback: str = "global") -> str:
+    loc = str(item.get("location") or "").strip()
+    if loc:
+        return loc
+    name = str(item.get("name") or "")
+    m = re.search(r"(?:locations|regions|zones)/([^/]+)", name)
+    return m.group(1) if m else fallback
+
+
 def _unique_strs(values: list[str]) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()

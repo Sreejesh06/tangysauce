@@ -33,6 +33,7 @@ export function CommandPalette({
   onOpenBenchmarks,
   onOpenRbacProof,
   onOpenConnectAzure,
+  onOpenIntegrations,
   onOpenSimulate,
   onStartTour,
   onScan,
@@ -133,6 +134,14 @@ export function CommandPalette({
         run: () => onNavigateTab('aws'),
       },
       {
+        id: 'view-code',
+        group: 'Views',
+        title: '11. Code & Terraform',
+        subtitle: 'Scanned GitHub, GitLab & Bitbucket repos, Terraform/IaC AI resources & CI/CD findings',
+        keywords: 'code terraform iac cicd github gitlab bitbucket repo pipeline',
+        run: () => onNavigateTab('code'),
+      },
+      {
         id: 'view-cover',
         group: 'Views',
         title: 'Overview cover',
@@ -165,6 +174,18 @@ export function CommandPalette({
               subtitle: 'Azure Reader SP, AWS STS AssumeRole & GCP keyless WIF onboarding',
               keywords: 'connect cloud onboard azure aws gcp credentials',
               run: () => onOpenConnectAzure(),
+            },
+          ]
+        : []),
+      ...(onOpenIntegrations
+        ? [
+            {
+              id: 'act-integrations-setup',
+              group: 'Actions',
+              title: 'Open Integrations & SCM Setup',
+              subtitle: 'Configure GitHub/GitLab/Bitbucket, AI Alert Pull & OCSF 1.3 SIEM Push',
+              keywords: 'integrations setup scm github gitlab bitbucket alerts siem ocsf webhook splunk sentinel',
+              run: () => onOpenIntegrations('scm'),
             },
           ]
         : []),
@@ -252,6 +273,7 @@ export function CommandPalette({
     onOpenBenchmarks,
     onOpenRbacProof,
     onOpenConnectAzure,
+    onOpenIntegrations,
     onOpenSimulate,
     onStartTour,
     onScan,

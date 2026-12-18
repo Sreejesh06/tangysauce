@@ -1,0 +1,23 @@
+include:
+  - local: ci/terraform-opa.yml
+
+stages:
+  - validate
+  - model-prep
+  - deploy
+
+model-weights-prep:
+  stage: model-prep
+  tags:
+    - gpu
+    - azure-ai
+  script:
+    - huggingface-cli download microsoft/Phi-3-mini-4k-instruct
+
+deploy-foundry:
+  stage: deploy
+  extends: .terraform_oidc_base
+  variables:
+    AZURE_OPENAI_API_KEY: "${AZURE_OPENAI_API_KEY}"
+  script:
+    - terraform apply -auto-approve

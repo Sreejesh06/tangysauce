@@ -21,6 +21,7 @@ from .base import (
     is_in_skipped_dir,
     is_relevant_path,
     is_secret_env_file,
+    is_valid_scm_base_url,
     make_error,
     make_provider_result,
     make_repo_snapshot,
@@ -252,6 +253,7 @@ def fetch_gitlab_group(
     now_fn: Callable[[], float] | None = None,
     on_repo: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     deadline: float | None = None,
+    allow_insecure_local_for_tests: bool = False,
 ) -> dict[str, Any]:
     """Enumerate projects in a GitLab group (including subgroups) and fetch AI-relevant files.
 
@@ -270,7 +272,20 @@ def fetch_gitlab_group(
             truncated=False,
         )
 
-    api_base = f"{base_url.rstrip('/')}/api/v4"
+    if not is_valid_scm_base_url(
+        base_url,
+        allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+    ):
+        return make_provider_result(
+            provider="gitlab",
+            org=group_clean,
+            repos=[],
+            errors=[make_error("config", None, "base_url must use https with a valid host", secrets=secrets)],
+            notes=[],
+            truncated=False,
+        )
+
+    api_base = f"{base_url.strip().rstrip('/')}/api/v4"
     headers = _gitlab_headers(token)
     clock = now_fn or time.time
     wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep, deadline=deadline)

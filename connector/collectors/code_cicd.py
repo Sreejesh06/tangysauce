@@ -21,11 +21,16 @@ import inspect
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import yaml
 
-from config import SCMConfig, is_valid_gitlab_base_url, parse_ado_org_entry, validate_scm_org_name
+from config import (
+    SCMConfig,
+    parse_ado_org_entry,
+    validate_bitbucket_workspace,
+    validate_scm_org_name,
+)
 
 from .cicd_scanner import scan_pipelines
 from .iac_core import parse_iac_files
@@ -39,8 +44,8 @@ from .repo_scanner import (
     _parse_requirements,
     _py_token,
 )
-from .scm import fetch_ado_org, fetch_github_org, fetch_gitlab_group
-from .scm.base import normalize_repo_path, sanitize_web_url, scrub_secrets
+from .scm import fetch_ado_org, fetch_bitbucket_workspace, fetch_github_org, fetch_gitlab_group
+from .scm.base import is_valid_scm_base_url, normalize_repo_path, sanitize_web_url, scrub_secrets
 
 _AI_PIPELINE_RULE_PREFIXES: tuple[str, ...] = ("CICD1", "CICD2", "CICD3", "CICD4", "CICD7")
 _PIPFILE_KEY_RE = re.compile(r"^\s*['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?\s*=")
@@ -78,6 +83,8 @@ def config_fingerprint(cfg: Any) -> str:
         "gitlab": sorted(getattr(cfg, "gitlab_groups", ()) or ()),
         "gitlab_base_url": str(getattr(cfg, "gitlab_base_url", "") or ""),
         "ado": sorted("/".join(x) for x in (getattr(cfg, "ado_orgs", ()) or ())),
+        "bitbucket": sorted(getattr(cfg, "bitbucket_workspaces", ()) or ()),
+        "bitbucket_base_url": str(getattr(cfg, "bitbucket_base_url", "") or ""),
     }
     return hashlib.sha256(json.dumps(scope, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
@@ -409,8 +416,10 @@ def scan_code_and_cicd(
     cfg: SCMConfig | None = None,
     *,
     fetchers: dict[str, Callable[..., dict[str, Any]]] | None = None,
+    allow_insecure_local_for_tests: bool = False,
+    extra_secrets: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Scan configured GitHub, GitLab, and Azure DevOps orgs for AI SDKs, IaC, and CI/CD posture.
+    """Scan configured GitHub, GitLab, Azure DevOps, and Bitbucket orgs for AI SDKs, IaC, and CI/CD posture.
 
     Each org/group fetch runs in isolation so one failing provider never aborts the others.
     Raw repository file contents and secret tokens are never included in the returned dict.
@@ -424,20 +433,26 @@ def scan_code_and_cicd(
         "github": fetch_github_org,
         "gitlab": fetch_gitlab_group,
         "azure_devops": fetch_ado_org,
+        "bitbucket": fetch_bitbucket_workspace,
     }
     if fetchers:
         active_fetchers.update(fetchers)
 
-    secret_values = tuple(
-        s
-        for s in (
-            resolved_cfg.github_token,
-            resolved_cfg.gitlab_token,
-            resolved_cfg.ado_pat,
-            resolved_cfg.ado_bearer_token,
-        )
-        if s
-    )
+    bb_user = getattr(resolved_cfg, "bitbucket_username", "") or ""
+    bb_pw = getattr(resolved_cfg, "bitbucket_app_password", "") or ""
+    bb_pair = f"{bb_user}:{bb_pw}" if (bb_user and bb_pw) else ""
+    raw_secrets = [
+        resolved_cfg.github_token,
+        resolved_cfg.gitlab_token,
+        resolved_cfg.ado_pat,
+        resolved_cfg.ado_bearer_token,
+        getattr(resolved_cfg, "bitbucket_token", ""),
+        bb_pw,
+        bb_pair,
+    ]
+    if extra_secrets:
+        raw_secrets.extend(str(s or "") for s in extra_secrets)
+    secret_values = tuple(s for s in raw_secrets if s)
 
     repositories: list[dict[str, Any]] = []
     all_findings: list[dict[str, Any]] = []
@@ -579,7 +594,11 @@ def scan_code_and_cicd(
             )
         )
     if resolved_cfg.gitlab_groups:
-        if not is_valid_gitlab_base_url(resolved_cfg.gitlab_base_url):
+        gl_valid = is_valid_scm_base_url(
+            resolved_cfg.gitlab_base_url,
+            allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        )
+        if not gl_valid:
             _add_top_error(
                 "gitlab",
                 "",
@@ -632,6 +651,45 @@ def scan_code_and_cicd(
                 ),
             )
         )
+    bb_workspaces = getattr(resolved_cfg, "bitbucket_workspaces", ()) or ()
+    if bb_workspaces:
+        bb_base_url = str(getattr(resolved_cfg, "bitbucket_base_url", "") or "")
+        if not is_valid_scm_base_url(
+            bb_base_url,
+            allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        ):
+            _add_top_error(
+                "bitbucket",
+                "",
+                "config:bitbucket_base_url",
+                None,
+                "BITBUCKET_BASE_URL must use https with a valid host; Bitbucket scanning disabled",
+            )
+        else:
+            for bb_ws in bb_workspaces:
+                reason = validate_bitbucket_workspace(bb_ws)
+                if reason is not None:
+                    _add_top_error("bitbucket", str(bb_ws).strip(), "config:bitbucket_workspaces", None, reason)
+                    continue
+                clean_ws = bb_ws.strip()
+                fn = active_fetchers["bitbucket"]
+                targets.append(
+                    (
+                        "bitbucket",
+                        clean_ws,
+                        f"fetch:bitbucket:{clean_ws}",
+                        fn,
+                        lambda extra, _fn=fn, _ws=clean_ws, _base=bb_base_url: _fn(
+                            _ws,
+                            getattr(resolved_cfg, "bitbucket_token", ""),
+                            username=getattr(resolved_cfg, "bitbucket_username", ""),
+                            app_password=getattr(resolved_cfg, "bitbucket_app_password", ""),
+                            base_url=_base,
+                            max_repos=resolved_cfg.max_repos,
+                            **extra,
+                        ),
+                    )
+                )
 
     rate_limited_providers: set[str] = set()
     for provider, org_label, fetch_scope, fetcher_fn, invoke in targets:
@@ -670,6 +728,8 @@ def scan_code_and_cicd(
             extra_kwargs["on_repo"] = _on_repo
         if _accepts_kwarg(fetcher_fn, "deadline"):
             extra_kwargs["deadline"] = deadline
+        if allow_insecure_local_for_tests and _accepts_kwarg(fetcher_fn, "allow_insecure_local_for_tests"):
+            extra_kwargs["allow_insecure_local_for_tests"] = True
 
         try:
             provider_res = invoke(extra_kwargs)
