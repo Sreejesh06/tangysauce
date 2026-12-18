@@ -159,6 +159,10 @@ def owner_tag_registers_enabled() -> bool:
     return raw not in {"false", "0", "no"}
 
 
+class AmbiguousWorkloadError(ValueError):
+    """Raised when an unqualified workload_id matches multiple workloads across clouds or tenants."""
+
+
 @dataclass(frozen=True)
 class GovernanceDecision:
     governance_state: GovernanceState
@@ -1654,7 +1658,7 @@ class AIRegistryStore:
         ref_now = _normalize_ref_now(reference_now)
         workload, summary_ambiguous = _match_workload_in_summary(summary, workload_id)
         if summary_ambiguous:
-            raise ValueError(
+            raise AmbiguousWorkloadError(
                 f"Ambiguous workload_id '{workload_id}' matches multiple workloads; qualify with cloud or asset_id"
             )
 
@@ -1663,7 +1667,7 @@ class AIRegistryStore:
         with self._lock, self._connect() as conn:
             existing_row, db_ambiguous, colliding = self._find_row_locked(conn, lookup_id)
         if db_ambiguous:
-            raise ValueError(
+            raise AmbiguousWorkloadError(
                 f"Ambiguous workload_id '{workload_id}' matches multiple workloads; qualify with cloud or asset_id"
             )
         if existing_row is None:

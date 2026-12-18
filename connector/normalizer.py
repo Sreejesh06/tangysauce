@@ -742,15 +742,12 @@ def normalize_posture(
         raw_audit = raw.get("activity_audit")
         audit_obj: dict[str, Any] = raw_audit if isinstance(raw_audit, dict) else {}
         audit_created_by = str(audit_obj.get("created_by") or audit_obj.get("createdBy") or "").strip() or None
-        w_tag_owner, _ = registry.resolve_owner_team(w.tags)
-        meta_tag_owner, _ = registry.resolve_owner_team(tags)
-        meta_owner_id = str(meta.get("owner_id") or "").strip() or None
-        owner_candidates = [
-            reg.owner if reg else None,
-            w_tag_owner,
-            meta_tag_owner,
-            meta_owner_id,
-        ]
+        if reg is not None:
+            owner_candidates: list[Any] = [reg.owner]
+        else:
+            w_tag_owner, _ = registry.resolve_owner_team(w.tags)
+            meta_tag_owner, _ = registry.resolve_owner_team(tags)
+            owner_candidates = [w_tag_owner, meta_tag_owner]
         owner: str | None = None
         owner_how = "unresolved"
         for cand in owner_candidates:

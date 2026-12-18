@@ -171,6 +171,9 @@ class WorkflowStore:
         return {
             "workload_id": workload_id, "asset_id": rec.asset_id, "name": rec.name, "cloud": cloud_of(rec), "state": state,
             "allowed_transitions": list(ALLOWED[state]), "owner": rec.owner, "team": rec.team,
+            "governance_state": rec.governance_state, "validation_status": rec.validation_status,
+            "shadow_reason": rec.shadow_reason, "grace_reason": rec.grace_reason,
+            "grace_ends_at": rec.grace_ends_at, "created_by_hint": rec.created_by_hint,
             "sla": {"sla_hours": rec.sla_hours, "hours_unassigned": rec.hours_unassigned, "is_overdue": rec.is_sla_overdue},
             "events": self._record_events(rec),
         }
@@ -226,6 +229,9 @@ class WorkflowStore:
             st = self.current_state(summary, rec.workload_id, rec)
             cards[st].append({"workload_id": rec.workload_id, "asset_id": rec.asset_id, "name": rec.name, "cloud": c, "owner": rec.owner,
                               "is_agent": rec.is_agent, "is_sla_overdue": rec.is_sla_overdue, "hours_unassigned": rec.hours_unassigned,
+                              "governance_state": rec.governance_state, "validation_status": rec.validation_status,
+                              "shadow_reason": rec.shadow_reason, "grace_reason": rec.grace_reason,
+                              "grace_ends_at": rec.grace_ends_at, "created_by_hint": rec.created_by_hint,
                               "allowed_transitions": list(ALLOWED[st])})
             counts.setdefault(c, {s: 0 for s in STATES})[st] += 1
         return {

@@ -83,7 +83,14 @@ from normalizer import (
     normalize_posture,
 )
 from registry import WORKLOAD_ENV_HINTS
-from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest, _extract_asset_id
+from registry_store import (
+    AIRegistryStore,
+    AmbiguousWorkloadError,
+    RegistryRecord,
+    RegistryTriageRequest,
+    _extract_asset_id,
+    _parse_utc,
+)
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from fastapi.responses import FileResponse, Response
@@ -156,16 +163,22 @@ _context_cache_key: tuple[Any, ...] | None = None
 
 
 _context_cache_val: tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]] | None = None
+_context_cache_next_expiry: datetime | None = None
 
 
 _registry_revision: int = 0
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _invalidate_normalized_cache() -> None:
-    global _context_cache_key, _context_cache_val
+    global _context_cache_key, _context_cache_val, _context_cache_next_expiry
     with _context_cache_lock:
         _context_cache_key = None
         _context_cache_val = None
+        _context_cache_next_expiry = None
 _demo_registry_store: AIRegistryStore | None = None
 _eventgrid_store: EventGridEventStore | None = None
 _demo_eventgrid_store: EventGridEventStore | None = None
@@ -792,24 +805,10 @@ def run_scan(cloud: CloudTarget | None = None) -> dict:
     return execute_live_scan(cloud=cloud).model_dump()
 
 
-@app.get("/api/posture")
-def get_posture(cloud: CloudTarget | None = None) -> dict:
-    if demo_replay.is_demo_mode():
-        if cloud == "aws":
-            if not demo_replay.aws_demo_available():
-                raise HTTPException(status_code=404, detail="AWS demo replay data is not bundled.")
-            return demo_replay.get_demo_aws_posture(refresh_timestamp=True).model_dump()
-        if cloud == "gcp":
-            return demo_replay.get_demo_gcp_empty_posture(load_or_scan()).model_dump()
-        if cloud == "azure":
-            return demo_replay.get_demo_azure_only_posture().model_dump()
-        return load_or_scan(cloud=cloud).model_dump()
-    summary = load_or_scan(cloud=cloud)
-    cached_cicd = _get_cached_code_cicd()
-    records = get_registry_store(demo=False).reconcile_posture(
-        summary,
-        extra_declarations=_extract_code_cicd_iac_declarations(cached_cicd),
-    )
+def _apply_posture_governance_overlay(
+    summary: PostureSummary,
+    records: list[RegistryRecord],
+) -> dict[str, Any]:
     state_by_asset = {r.asset_id: r.governance_state for r in records}
     state_by_wid = {r.workload_id: r.governance_state for r in records}
     data = summary.model_dump()
@@ -817,8 +816,35 @@ def get_posture(cloud: CloudTarget | None = None) -> dict:
     for w, w_dict in zip(summary.workloads, data.get("workloads") or []):
         aid = _extract_asset_id(w, summary.subscription_id)
         w_dict["governance_state"] = state_by_asset.get(aid) or state_by_wid.get(w.id, "")
+    return data
+
+
+@app.get("/api/posture")
+def get_posture(cloud: CloudTarget | None = None) -> dict:
+    if demo_replay.is_demo_mode():
+        if cloud == "aws":
+            if not demo_replay.aws_demo_available():
+                raise HTTPException(status_code=404, detail="AWS demo replay data is not bundled.")
+            summary = demo_replay.get_demo_aws_posture(refresh_timestamp=True)
+            _, records, _, _ = _build_normalized_context(summary)
+            return _apply_posture_governance_overlay(summary, records)
+        if cloud == "gcp":
+            summary = demo_replay.get_demo_gcp_empty_posture(load_or_scan())
+            data = summary.model_dump()
+            data["governance_summary"] = _summarize_registry_records([])
+            return data
+        if cloud == "azure":
+            summary = demo_replay.get_demo_azure_only_posture()
+            _, records, _, _ = _build_normalized_context(summary)
+            return _apply_posture_governance_overlay(summary, records)
+        summary = load_or_scan(cloud=cloud)
+        _, records, _, _ = _build_normalized_context(summary)
+        return _apply_posture_governance_overlay(summary, records)
+    summary = load_or_scan(cloud=cloud)
+    _, records, _, _ = _build_normalized_context(summary)
+    data = _apply_posture_governance_overlay(summary, records)
     data["code_and_cicd"] = slim_code_cicd_posture(
-        cached_cicd or data.get("code_and_cicd"),
+        _get_slim_cached_code_cicd() or data.get("code_and_cicd"),
         refresh_in_progress=_is_code_cicd_refresh_in_progress(),
     )
     return data
@@ -947,24 +973,16 @@ def _build_normalized_context(
     summary: PostureSummary,
 ) -> tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]]:
     """Resolve drift, Step-2 registry records, 34-field Common Assets, and 11-section AI Passports."""
-    global _context_cache_key, _context_cache_val
+    global _context_cache_key, _context_cache_val, _context_cache_next_expiry
     hist_store = get_history_store()
     reg_store = get_registry_store()
     active_plat = _active_platform()
     demo = demo_replay.is_demo_mode()
     arm_data = None if demo else _last_arm_data
     explicit_plat = "gcp" if active_plat == "gcp" else None
-    cached_cicd = None if demo else _get_cached_code_cicd()
-    extra_declarations = _extract_code_cicd_iac_declarations(cached_cicd)
-    cicd_stamp = (
-        (
-            str(cached_cicd.get("scanned_at") or ""),
-            str(cached_cicd.get("config_fingerprint") or ""),
-            len(extra_declarations) if extra_declarations is not None else 0,
-        )
-        if isinstance(cached_cicd, dict) and cached_cicd
-        else None
-    )
+    now = _utc_now()
+    hour_bucket = int(now.timestamp() // 3600)
+    cicd_stamp = None if demo else _get_cached_code_cicd_stamp()
     cache_key = (
         id(summary),
         summary.scanned_at,
@@ -977,13 +995,23 @@ def _build_normalized_context(
         active_plat,
         demo,
         cicd_stamp,
+        hour_bucket,
     )
     with _context_cache_lock:
-        if _context_cache_key == cache_key and _context_cache_val is not None:
+        if (
+            _context_cache_key == cache_key
+            and _context_cache_val is not None
+            and (_context_cache_next_expiry is None or now < _context_cache_next_expiry)
+        ):
             return _context_cache_val
 
+    extra_declarations = None if demo else _cached_code_cicd_iac_declarations()
     drift = _resolve_drift_for_summary(summary)
-    registry_records = reg_store.reconcile_posture(summary, extra_declarations=extra_declarations)
+    registry_records = reg_store.reconcile_posture(
+        summary,
+        reference_now=now,
+        extra_declarations=extra_declarations,
+    )
     assets = normalize_posture(
         summary,
         drift=drift,
@@ -993,9 +1021,16 @@ def _build_normalized_context(
     )
     passports = build_passports(summary, assets, registry_records=registry_records)
     result = (drift, registry_records, assets, passports)
+    grace_deadlines = [
+        dt
+        for r in registry_records
+        if r.grace_ends_at and (dt := _parse_utc(r.grace_ends_at)) is not None
+    ]
+    next_expiry = min(grace_deadlines) if grace_deadlines else None
     with _context_cache_lock:
         _context_cache_key = cache_key
         _context_cache_val = result
+        _context_cache_next_expiry = next_expiry
     return result
 
 
@@ -1041,6 +1076,7 @@ def _evaluate_policies_for_posture(
     summary = load_or_scan()
     registry_records = get_registry_store().reconcile_posture(
         summary,
+        reference_now=_utc_now(),
         extra_declarations=_cached_code_cicd_iac_declarations(),
     )
     history_scans = _load_recent_history_scans(limit=10)
@@ -1152,6 +1188,7 @@ def get_ai_registry() -> dict:
     summary = load_or_scan()
     records = get_registry_store().reconcile_posture(
         summary,
+        reference_now=_utc_now(),
         extra_declarations=_cached_code_cicd_iac_declarations(),
     )
     return _format_registry_response(records)
@@ -1166,10 +1203,13 @@ def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) ->
             workload_id,
             req,
             summary,
+            reference_now=_utc_now(),
             extra_declarations=_cached_code_cicd_iac_declarations(),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AmbiguousWorkloadError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     get_workflow_store().record_triage(summary, workload_id, req.action, req.actor, req.notes)
@@ -1389,30 +1429,76 @@ def _code_cicd_cache_matches_config(cached: dict[str, Any]) -> bool:
     return str(cached.get("config_fingerprint") or "") == config_fingerprint(cfg)
 
 
+def _get_cached_code_cicd_unlocked() -> dict[str, Any] | None:
+    """Internal helper (caller holds `_code_cicd_cache_lock`): return cached dict without deepcopy."""
+    global _code_cicd_cache, _code_cicd_cache_loaded
+    if _code_cicd_cache is not None:
+        return _code_cicd_cache if _code_cicd_cache_matches_config(_code_cicd_cache) else None
+    if _code_cicd_cache_loaded:
+        return None
+    _code_cicd_cache_loaded = True
+    cache_file = _code_cicd_cache_file()
+    if not cache_file.is_file():
+        return None
+    try:
+        loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(loaded, dict) and loaded:
+        _code_cicd_cache = loaded
+        return loaded if _code_cicd_cache_matches_config(loaded) else None
+    return None
+
+
 def _get_cached_code_cicd() -> dict[str, Any] | None:
     """Return cached Code & CI/CD scan result, lazily loading from disk once after startup."""
-    global _code_cicd_cache, _code_cicd_cache_loaded
     with _code_cicd_cache_lock:
-        if _code_cicd_cache is not None:
-            return copy.deepcopy(_code_cicd_cache) if _code_cicd_cache_matches_config(_code_cicd_cache) else None
-        if _code_cicd_cache_loaded:
+        raw = _get_cached_code_cicd_unlocked()
+        return copy.deepcopy(raw) if raw is not None else None
+
+
+def _get_cached_code_cicd_stamp() -> tuple[str, str, str, int] | None:
+    """Return a cheap cache-key stamp for Code & CI/CD without deep-copying the cached payload."""
+    with _code_cicd_cache_lock:
+        raw = _get_cached_code_cicd_unlocked()
+        if not isinstance(raw, dict) or not raw:
             return None
-        _code_cicd_cache_loaded = True
-        cache_file = _code_cicd_cache_file()
-        if not cache_file.is_file():
+        repos = raw.get("repositories")
+        decl_count = (
+            sum(
+                len(repo.get("iac_declarations") or ())
+                for repo in repos
+                if isinstance(repo, dict) and isinstance(repo.get("iac_declarations"), list)
+            )
+            if isinstance(repos, list)
+            else 0
+        )
+        return (
+            str(raw.get("status") or ""),
+            str(raw.get("scanned_at") or ""),
+            str(raw.get("config_fingerprint") or ""),
+            decl_count,
+        )
+
+
+def _get_slim_cached_code_cicd() -> dict[str, Any] | None:
+    """Return only top-level summary metadata from the Code & CI/CD cache without deep-copying repos."""
+    with _code_cicd_cache_lock:
+        raw = _get_cached_code_cicd_unlocked()
+        if not isinstance(raw, dict) or not raw:
             return None
-        try:
-            loaded = json.loads(cache_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if isinstance(loaded, dict) and loaded:
-            _code_cicd_cache = loaded
-            return copy.deepcopy(loaded) if _code_cicd_cache_matches_config(loaded) else None
-        return None
+        raw_summary = raw.get("summary")
+        return {
+            "status": str(raw.get("status") or "not_configured"),
+            "scanned_at": str(raw.get("scanned_at") or ""),
+            "summary": copy.deepcopy(raw_summary) if isinstance(raw_summary, dict) else {},
+        }
 
 
 def _extract_code_cicd_iac_declarations(cached: dict[str, Any] | None) -> list[dict[str, Any]] | None:
     if not isinstance(cached, dict) or not cached:
+        return None
+    if str(cached.get("status") or "") != "scanned":
         return None
     repos = cached.get("repositories")
     if not isinstance(repos, list):
@@ -1430,10 +1516,13 @@ def _extract_code_cicd_iac_declarations(cached: dict[str, Any] | None) -> list[d
 
 
 def _cached_code_cicd_iac_declarations() -> list[dict[str, Any]] | None:
-    """Return flattened IaC declarations from cached Code & CI/CD repos (None when uncached; never scans)."""
+    """Return flattened IaC declarations from cached Code & CI/CD repos (None unless status == 'scanned'; never scans)."""
     if demo_replay.is_demo_mode():
         return None
-    return _extract_code_cicd_iac_declarations(_get_cached_code_cicd())
+    with _code_cicd_cache_lock:
+        raw = _get_cached_code_cicd_unlocked()
+        decls = _extract_code_cicd_iac_declarations(raw)
+        return [dict(d) for d in decls] if decls is not None else None
 
 
 def _is_code_cicd_cache_stale(cached: dict[str, Any] | None) -> bool:
