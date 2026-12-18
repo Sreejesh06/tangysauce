@@ -552,6 +552,10 @@ _POLICY_GATE_ACTION_PREFIXES = (
     "snyk/actions/iac",
     "microsoft/ps-rule",
 )
+_SOFT_FAIL_GATE_RE = re.compile(
+    r"(?:--soft-fail\b|\|\|\s*(?:true|:|exit\s+0)\b)",
+    re.IGNORECASE,
+)
 
 # CICD6 long-lived cloud credentials.
 _CLOUD_LONG_LIVED_KEY_NAMES = frozenset(
@@ -603,6 +607,7 @@ class _YamlNode:
     line: int
     end_line: int
     raw_scalar: str | None = None
+    tag: str | None = None
 
 
 class _YamlBudget:
@@ -656,11 +661,12 @@ def _convert_yaml_node(node: yaml.Node, depth: int, budget: _YamlBudget) -> _Yam
             line=start_line,
             end_line=end_line,
             raw_scalar=node.value,
+            tag=node.tag,
         )
 
     if isinstance(node, yaml.SequenceNode):
         items = [_convert_yaml_node(child, depth + 1, budget) for child in node.value]
-        return _YamlNode(value=items, line=start_line, end_line=end_line)
+        return _YamlNode(value=items, line=start_line, end_line=end_line, tag=node.tag)
 
     if isinstance(node, yaml.MappingNode):
         merged: dict[str, _YamlNode] = {}
@@ -694,10 +700,11 @@ def _convert_yaml_node(node: yaml.Node, depth: int, budget: _YamlBudget) -> _Yam
                     line=k_line,
                     end_line=max(k_line, val_wrapped.end_line),
                     raw_scalar=val_wrapped.raw_scalar,
+                    tag=val_wrapped.tag,
                 )
             explicit[key_str] = val_wrapped
         merged.update(explicit)
-        return _YamlNode(value=merged, line=start_line, end_line=end_line)
+        return _YamlNode(value=merged, line=start_line, end_line=end_line, tag=node.tag)
 
     return _YamlNode(value=None, line=start_line, end_line=end_line)
 
@@ -855,6 +862,23 @@ def _extract_gitlab_local_includes(root_map: dict[str, _YamlNode]) -> list[str]:
         if p not in seen:
             seen.add(p)
             out.append(p)
+    return out
+
+
+def _extract_gitlab_trigger_includes(root_map: dict[str, _YamlNode]) -> list[str]:
+    """Extract `trigger: include: local:` child pipeline paths from GitLab jobs."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for key, node in root_map.items():
+        if key in _GITLAB_RESERVED_TOP_KEYS or not isinstance(node.value, dict):
+            continue
+        trig = node.value.get("trigger")
+        if trig is None or not isinstance(trig.value, dict):
+            continue
+        for p in _extract_gitlab_local_includes(trig.value):
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
     return out
 
 
@@ -1073,6 +1097,7 @@ class _PipelineState:
     deploys: set[str] = None  # type: ignore[assignment]
     deploy_candidates: list[_DeployCandidate] = None  # type: ignore[assignment]
     iac_deploy_refs: list[tuple[str, int | None, str | None]] = None  # type: ignore[assignment]
+    local_reusable_paths: list[str] = None  # type: ignore[assignment]
     has_enforcing_policy_gate: bool = False
     has_bypassed_policy_gate: bool = False
 
@@ -1083,6 +1108,8 @@ class _PipelineState:
             self.deploy_candidates = []
         if self.iac_deploy_refs is None:
             self.iac_deploy_refs = []
+        if self.local_reusable_paths is None:
+            self.local_reusable_paths = []
 
     def record_deploy(
         self,
@@ -1366,12 +1393,14 @@ def _scan_script_node(
                 is_ai_service=is_ai_service,
             )
 
-    # 6. CICD5: policy gate detection.
+    # 6. CICD5: policy gate detection (treat `--soft-fail` and `|| true` as bypassed).
     if _POLICY_GATE_SCRIPT_RE.search(joined_script):
-        if is_bypassed:
-            state.has_bypassed_policy_gate = True
-        else:
+        gate_lines = [ln for ln in joined_script.splitlines() if _POLICY_GATE_SCRIPT_RE.search(ln)]
+        enforcing_line = any(not is_bypassed and not _SOFT_FAIL_GATE_RE.search(ln) for ln in gate_lines)
+        if enforcing_line:
             state.has_enforcing_policy_gate = True
+        else:
+            state.has_bypassed_policy_gate = True
 
 
 def _extract_script_var_refs(script_text: str) -> list[str]:
@@ -1527,6 +1556,50 @@ def _extract_gha_runner_labels(runs_on_node: _YamlNode | None) -> list[str]:
     return labels
 
 
+_MATRIX_REF_RE = re.compile(r"\bmatrix\.([A-Za-z_][A-Za-z0-9_-]*)\b")
+
+
+def _extract_gha_matrix_runners(jmap: dict[str, _YamlNode], runner_labels: list[str]) -> list[str]:
+    """Expand `${{ matrix.<key> }}` runner references from `strategy.matrix`."""
+    strategy = jmap.get("strategy")
+    if strategy is None or not isinstance(strategy.value, dict):
+        return []
+    matrix = strategy.value.get("matrix")
+    if matrix is None or not isinstance(matrix.value, dict):
+        return []
+    referenced_keys: set[str] = set()
+    for lbl in runner_labels:
+        for m in _MATRIX_REF_RE.finditer(lbl):
+            referenced_keys.add(m.group(1))
+    if not referenced_keys:
+        return []
+
+    expanded: list[str] = []
+    for rkey in referenced_keys:
+        axis = matrix.value.get(rkey)
+        if axis is not None:
+            expanded.extend(_extract_gha_runner_labels(axis))
+        include_node = matrix.value.get("include")
+        if include_node is not None and isinstance(include_node.value, list):
+            for inc in include_node.value:
+                if isinstance(inc.value, dict) and rkey in inc.value:
+                    expanded.extend(_extract_gha_runner_labels(inc.value[rkey]))
+    return expanded
+
+
+def _extract_local_reusable_path(raw_uses: str) -> str | None:
+    s = raw_uses.strip()
+    if not s.startswith("./"):
+        return None
+    path_only = s.split("@", 1)[0].strip()
+    norm = _normalize_posix_path(path_only)
+    if not norm or norm.startswith("..") or ".." in norm.split("/"):
+        return None
+    if not norm.lower().endswith((".yml", ".yaml")):
+        return None
+    return norm
+
+
 def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) -> _PipelineState:
     root_map: dict[str, _YamlNode] = root.value
     name_node = root_map.get("name")
@@ -1597,9 +1670,10 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
         else:
             eff_id_token_write, eff_risky_write = wf_id_token_write, wf_risky_write
 
-        # Runner labels (GPU + self-hosted ambient identity).
+        # Runner labels (GPU + self-hosted ambient identity, including matrix.* expansion).
         runs_on_node = jmap.get("runs-on")
         runner_labels = _extract_gha_runner_labels(runs_on_node)
+        runner_labels.extend(_extract_gha_matrix_runners(jmap, runner_labels))
         if any(_is_gpu_label(lbl) for lbl in runner_labels):
             state.ai_signals.add("gpu_runner")
             state.add_finding(
@@ -1623,6 +1697,9 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
                 job_passes_secrets = _scan_env_mapping(state, job_secrets_node, job_id) or bool(job_secrets_node.value)
         job_uses = jmap.get("uses")
         if job_uses is not None and isinstance(job_uses.value, str):
+            local_wf = _extract_local_reusable_path(job_uses.value)
+            if local_wf and local_wf not in state.local_reusable_paths:
+                state.local_reusable_paths.append(local_wf)
             _scan_gha_uses(
                 state=state,
                 uses_node=job_uses,
@@ -1797,30 +1874,122 @@ def _extract_gitlab_triggers(root_map: dict[str, _YamlNode]) -> list[str]:
     return sorted(triggers)
 
 
+def _resolve_gitlab_extends(
+    job_id: str,
+    jmap: dict[str, _YamlNode],
+    templates: dict[str, dict[str, _YamlNode]],
+    *,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+) -> dict[str, _YamlNode]:
+    if depth > 5 or job_id in seen:
+        return jmap
+    ext_node = jmap.get("extends")
+    if ext_node is None:
+        return jmap
+
+    base_names: list[str] = []
+    if isinstance(ext_node.value, str) and ext_node.value.strip():
+        base_names.append(ext_node.value.strip())
+    elif isinstance(ext_node.value, list):
+        for item in ext_node.value:
+            if isinstance(item.value, str) and item.value.strip():
+                base_names.append(item.value.strip())
+
+    if not base_names:
+        return jmap
+
+    merged: dict[str, _YamlNode] = {}
+    next_seen = seen | {job_id}
+    for bname in base_names:
+        bmap = templates.get(bname)
+        if bmap is None or bname in next_seen:
+            continue
+        resolved_base = _resolve_gitlab_extends(bname, bmap, templates, depth=depth + 1, seen=next_seen)
+        for k, v in resolved_base.items():
+            if k in ("variables", "id_tokens") and k in merged and isinstance(merged[k].value, dict) and isinstance(v.value, dict):
+                comb = dict(merged[k].value)
+                comb.update(v.value)
+                merged[k] = _YamlNode(value=comb, line=v.line, end_line=v.end_line, tag=v.tag)
+            else:
+                merged[k] = v
+
+    for k, v in jmap.items():
+        if k in ("variables", "id_tokens") and k in merged and isinstance(merged[k].value, dict) and isinstance(v.value, dict):
+            comb = dict(merged[k].value)
+            comb.update(v.value)
+            merged[k] = _YamlNode(value=comb, line=v.line, end_line=v.end_line, tag=v.tag)
+        else:
+            merged[k] = v
+    return merged
+
+
 def _scan_gitlab_script_block(
     state: _PipelineState,
     block_node: _YamlNode | None,
     job: str | None,
     *,
     is_bypassed: bool = False,
+    templates: dict[str, dict[str, _YamlNode]] | None = None,
+    ref_seen: frozenset[tuple[str, str]] = frozenset(),
 ) -> None:
     if block_node is None:
+        return
+    if block_node.tag == "!reference" and isinstance(block_node.value, list) and len(block_node.value) == 2:
+        if templates is not None and len(ref_seen) < 5:
+            ref_job = str(block_node.value[0].value or "").strip()
+            ref_sec = str(block_node.value[1].value or "").strip()
+            key_pair = (ref_job, ref_sec)
+            if ref_job and ref_sec and key_pair not in ref_seen:
+                target_map = templates.get(ref_job)
+                if target_map and ref_sec in target_map:
+                    _scan_gitlab_script_block(
+                        state,
+                        target_map[ref_sec],
+                        job,
+                        is_bypassed=is_bypassed,
+                        templates=templates,
+                        ref_seen=ref_seen | {key_pair},
+                    )
         return
     if isinstance(block_node.value, str):
         _scan_script_node(state, block_node, job, is_bypassed=is_bypassed)
     elif isinstance(block_node.value, list):
         for item in block_node.value:
-            if isinstance(item.value, str):
+            if item.tag == "!reference":
+                _scan_gitlab_script_block(
+                    state,
+                    item,
+                    job,
+                    is_bypassed=is_bypassed,
+                    templates=templates,
+                    ref_seen=ref_seen,
+                )
+            elif isinstance(item.value, str):
                 _scan_script_node(state, item, job, is_bypassed=is_bypassed)
             elif isinstance(item.value, list):
-                _scan_gitlab_script_block(state, item, job, is_bypassed=is_bypassed)
+                _scan_gitlab_script_block(
+                    state,
+                    item,
+                    job,
+                    is_bypassed=is_bypassed,
+                    templates=templates,
+                    ref_seen=ref_seen,
+                )
 
 
-def _scan_gitlab_ci(path: str, root: _YamlNode, source_lines: list[str]) -> _PipelineState:
+def _scan_gitlab_ci(
+    path: str,
+    root: _YamlNode,
+    source_lines: list[str],
+    *,
+    shared_templates: dict[str, dict[str, _YamlNode]] | None = None,
+) -> _PipelineState:
     root_map: dict[str, _YamlNode] = root.value
     default_name = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
     triggers = _extract_gitlab_triggers(root_map)
 
+    local_templates: dict[str, dict[str, _YamlNode]] = {}
     job_entries: list[tuple[str, _YamlNode]] = []
     active_job_count = 0
     for key, node in root_map.items():
@@ -1828,11 +1997,15 @@ def _scan_gitlab_ci(path: str, root: _YamlNode, source_lines: list[str]) -> _Pip
             continue
         if not isinstance(node.value, dict):
             continue
-        if not (set(node.value.keys()) & _GITLAB_JOB_INDICATOR_KEYS):
+        local_templates[key] = node.value
+        if not (set(node.value.keys()) & _GITLAB_JOB_INDICATOR_KEYS) and "variables" not in node.value:
             continue
         job_entries.append((key, node))
         if not key.startswith("."):
             active_job_count += 1
+
+    merged_templates: dict[str, dict[str, _YamlNode]] = dict(shared_templates or {})
+    merged_templates.update(local_templates)
 
     state = _PipelineState(
         provider="gitlab_ci",
@@ -1858,18 +2031,30 @@ def _scan_gitlab_ci(path: str, root: _YamlNode, source_lines: list[str]) -> _Pip
         if id_tokens and isinstance(id_tokens.value, dict) and id_tokens.value:
             state.has_oidc = True
         for sk in ("before_script", "after_script"):
-            _scan_gitlab_script_block(state, dmap.get(sk), None)
+            _scan_gitlab_script_block(state, dmap.get(sk), None, templates=merged_templates)
     for sk in ("before_script", "after_script"):
-        _scan_gitlab_script_block(state, root_map.get(sk), None)
+        _scan_gitlab_script_block(state, root_map.get(sk), None, templates=merged_templates)
 
     for job_id, job_node in job_entries:
-        jmap: dict[str, _YamlNode] = job_node.value
+        raw_jmap: dict[str, _YamlNode] = job_node.value
+        is_hidden = job_id.startswith(".")
+        jmap = raw_jmap if is_hidden else _resolve_gitlab_extends(job_id, raw_jmap, merged_templates)
+
+        _scan_env_mapping(state, jmap.get("variables"), job_id, allow_empty_gitlab_decl=True)
+
+        rules_node = jmap.get("rules")
+        if rules_node and isinstance(rules_node.value, list):
+            for rule_item in rules_node.value:
+                if isinstance(rule_item.value, dict):
+                    _scan_env_mapping(state, rule_item.value.get("variables"), job_id, allow_empty_gitlab_decl=True)
+
+        if is_hidden:
+            continue
+
         allow_fail = jmap.get("allow_failure")
         job_bypassed = _is_truthy_bool(allow_fail) or (
             allow_fail is not None and isinstance(allow_fail.value, dict) and bool(allow_fail.value)
         )
-
-        _scan_env_mapping(state, jmap.get("variables"), job_id, allow_empty_gitlab_decl=True)
 
         id_tokens = jmap.get("id_tokens")
         if id_tokens and isinstance(id_tokens.value, dict) and id_tokens.value:
@@ -1878,6 +2063,18 @@ def _scan_gitlab_ci(path: str, root: _YamlNode, source_lines: list[str]) -> _Pip
         tags_node = jmap.get("tags")
         if tags_node and isinstance(tags_node.value, list):
             tag_vals = [str(t.value) for t in tags_node.value if isinstance(t.value, str)]
+            # Also expand parallel.matrix values if tags reference matrix variables.
+            par_node = jmap.get("parallel")
+            if par_node and isinstance(par_node.value, dict):
+                mat_node = par_node.value.get("matrix")
+                if mat_node and isinstance(mat_node.value, list):
+                    for m_entry in mat_node.value:
+                        if isinstance(m_entry.value, dict):
+                            for mv in m_entry.value.values():
+                                if isinstance(mv.value, str):
+                                    tag_vals.append(mv.value)
+                                elif isinstance(mv.value, list):
+                                    tag_vals.extend(str(x.value) for x in mv.value if isinstance(x.value, str))
             if any(_is_gpu_label(t) for t in tag_vals):
                 state.ai_signals.add("gpu_runner")
                 state.add_finding(
@@ -1897,7 +2094,9 @@ def _scan_gitlab_ci(path: str, root: _YamlNode, source_lines: list[str]) -> _Pip
                     state.triggers.append(item.value)
 
         for sk in ("before_script", "script", "after_script"):
-            _scan_gitlab_script_block(state, jmap.get(sk), job_id, is_bypassed=job_bypassed)
+            _scan_gitlab_script_block(
+                state, jmap.get(sk), job_id, is_bypassed=job_bypassed, templates=merged_templates
+            )
 
     return state
 
@@ -2200,59 +2399,120 @@ def scan_pipelines(
     states: list[_PipelineState] = []
     processed: set[str] = set()
 
-    def _scan_one(path: str, text: str, provider: str, parsed_root: _YamlNode | None = None) -> _YamlNode | None:
-        if path in processed:
-            return parsed_root
-        processed.add(path)
-
-        root = parsed_root
-        if root is None:
-            root, err = _parse_yaml_doc(text)
-            if err is not None:
-                parse_errors.append({"path": path, "error": err})
-                return None
+    def _parse_one(path: str, text: str) -> _YamlNode | None:
+        root, err = _parse_yaml_doc(text)
+        if err is not None:
+            parse_errors.append({"path": path, "error": err})
+            return None
         if root is None:
             return None
         if not isinstance(root.value, dict):
             parse_errors.append({"path": path, "error": "YAML root must be a mapping"})
             return None
+        return root
+
+    def _scan_one(
+        path: str,
+        text: str,
+        provider: str,
+        parsed_root: _YamlNode | None = None,
+        *,
+        shared_templates: dict[str, dict[str, _YamlNode]] | None = None,
+    ) -> tuple[_YamlNode | None, _PipelineState | None]:
+        if path in processed:
+            return parsed_root, None
+        processed.add(path)
+
+        root = parsed_root if parsed_root is not None else _parse_one(path, text)
+        if root is None:
+            return None, None
 
         source_lines = text.splitlines()
         if provider == "github_actions":
             st = _scan_github_actions(path, root, source_lines)
         elif provider == "gitlab_ci":
-            st = _scan_gitlab_ci(path, root, source_lines)
+            st = _scan_gitlab_ci(path, root, source_lines, shared_templates=shared_templates)
         else:
             st = _scan_azure_pipelines(path, root, source_lines)
 
         st.finalize_deploys(ai_context=ai_context)
         states.append(st)
-        return root
+        return root, st
 
     for path, text in ordered_files:
         if path in processed:
             continue
         if _is_github_workflow_path(path):
-            _scan_one(path, text, "github_actions")
+            _root, root_st = _scan_one(path, text, "github_actions")
+            if root_st is not None and root_st.local_reusable_paths:
+                gha_queue: list[tuple[str, int]] = [(rp, 1) for rp in root_st.local_reusable_paths]
+                seen_gha: set[str] = {path}
+                while gha_queue:
+                    rw_path, depth = gha_queue.pop(0)
+                    if rw_path in seen_gha or depth > _MAX_GITLAB_INCLUDE_DEPTH:
+                        continue
+                    seen_gha.add(rw_path)
+                    rw_text = by_path.get(rw_path)
+                    if rw_text is None:
+                        continue
+                    _rw_root, rw_st = _scan_one(rw_path, rw_text, "github_actions")
+                    if rw_st is not None and depth < _MAX_GITLAB_INCLUDE_DEPTH:
+                        for next_rw in rw_st.local_reusable_paths:
+                            if next_rw not in seen_gha:
+                                gha_queue.append((next_rw, depth + 1))
         elif path.lower() in _GITLAB_ROOT_NAMES:
-            root = _scan_one(path, text, "gitlab_ci")
-            if root is not None and isinstance(root.value, dict):
-                # BFS transitive resolution of `include: local:` files present in `files`.
-                queue: list[tuple[str, int]] = [(inc_p, 1) for inc_p in _extract_gitlab_local_includes(root.value)]
-                seen_inc: set[str] = {path}
-                while queue:
-                    inc_path, depth = queue.pop(0)
-                    if inc_path in seen_inc or depth > _MAX_GITLAB_INCLUDE_DEPTH:
-                        continue
-                    seen_inc.add(inc_path)
-                    inc_text = by_path.get(inc_path)
-                    if inc_text is None:
-                        continue
-                    inc_root = _scan_one(inc_path, inc_text, "gitlab_ci")
-                    if inc_root is not None and isinstance(inc_root.value, dict) and depth < _MAX_GITLAB_INCLUDE_DEPTH:
-                        for next_p in _extract_gitlab_local_includes(inc_root.value):
-                            if next_p not in seen_inc:
-                                queue.append((next_p, depth + 1))
+            root = _parse_one(path, text)
+            if root is None:
+                processed.add(path)
+                continue
+            # Collect all reachable local `include: local:` (shared templates) and `trigger: include: local:` (child pipelines).
+            parsed_gl: dict[str, tuple[_YamlNode, str]] = {path: (root, text)}
+            include_order: list[str] = [path]
+            child_roots: list[str] = []
+            gl_queue: list[tuple[str, int, bool]] = [
+                (inc_p, 1, False) for inc_p in _extract_gitlab_local_includes(root.value)
+            ]
+            gl_queue.extend((trig_p, 1, True) for trig_p in _extract_gitlab_trigger_includes(root.value))
+            seen_gl: set[str] = {path}
+            while gl_queue:
+                inc_path, depth, is_child = gl_queue.pop(0)
+                if inc_path in seen_gl or depth > _MAX_GITLAB_INCLUDE_DEPTH:
+                    continue
+                seen_gl.add(inc_path)
+                inc_text = by_path.get(inc_path)
+                if inc_text is None:
+                    continue
+                inc_root = _parse_one(inc_path, inc_text)
+                if inc_root is None:
+                    processed.add(inc_path)
+                    continue
+                parsed_gl[inc_path] = (inc_root, inc_text)
+                if is_child:
+                    child_roots.append(inc_path)
+                else:
+                    include_order.append(inc_path)
+                if depth < _MAX_GITLAB_INCLUDE_DEPTH:
+                    for next_p in _extract_gitlab_local_includes(inc_root.value):
+                        if next_p not in seen_gl:
+                            gl_queue.append((next_p, depth + 1, is_child))
+                    for next_trig in _extract_gitlab_trigger_includes(inc_root.value):
+                        if next_trig not in seen_gl:
+                            gl_queue.append((next_trig, depth + 1, True))
+
+            # Build shared template table from root + top-level `include: local:` files.
+            shared_templates: dict[str, dict[str, _YamlNode]] = {}
+            for inc_p in include_order:
+                inc_root, _ = parsed_gl[inc_p]
+                for k, node in inc_root.value.items():
+                    if k not in _GITLAB_RESERVED_TOP_KEYS and isinstance(node.value, dict):
+                        shared_templates[k] = node.value
+
+            for inc_p in include_order:
+                inc_root, inc_text = parsed_gl[inc_p]
+                _scan_one(inc_p, inc_text, "gitlab_ci", parsed_root=inc_root, shared_templates=shared_templates)
+            for child_p in child_roots:
+                child_root, child_text = parsed_gl[child_p]
+                _scan_one(child_p, child_text, "gitlab_ci", parsed_root=child_root)
         elif _is_azure_root_path(path):
             _scan_one(path, text, "azure_pipelines")
         elif _is_azure_common_path(path):

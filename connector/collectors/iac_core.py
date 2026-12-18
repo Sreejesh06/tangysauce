@@ -18,6 +18,7 @@ defaults, and raw file contents are never returned or stored.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -80,6 +81,7 @@ _TF_AI_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     # AWS Managed AI
     "aws_kendra_index": ("aws", "AWS::Kendra::Index", ("name",)),
     "aws_lexv2models_bot": ("aws", "AWS::Lex::Bot", ("name",)),
+    "aws_lex_bot": ("aws", "AWS::Lex::Bot", ("name",)),
     "aws_qbusiness_application": ("aws", "AWS::QBusiness::Application", ("display_name", "name")),
     # Azure AI (azurerm provider)
     "azurerm_cognitive_account": ("azure", "Microsoft.CognitiveServices/accounts", ("name",)),
@@ -213,6 +215,17 @@ _DISCOVERY_ENGINE_ATTRS: tuple[str, ...] = ("display_name", "engine_id", "data_s
 _NAME_WILDCARD = "[A-Za-z0-9_.-]+"
 _INTERP_SPLIT_RE = re.compile(r"\$\{[^}]+\}|%\{[^}]+\}")
 _MAX_RECURSION_DEPTH = 32
+_MAX_LOCAL_MODULE_DEPTH = 3
+
+_SAFE_TAG_KEYS = frozenset({"owner", "team", "env", "environment", "cost_center", "service"})
+_TF_SENSITIVE_IDENT_RE = re.compile(
+    r"(?:^|_)(?:"
+    r"secrets?|tokens?|passwords?|passwds?|pwd|keys?|credentials?|creds|"
+    r"api_?key|access_?key|secret_?key|private_?key|client_?secret|auth_?token|bearer"
+    r")(?:_|$)",
+    re.IGNORECASE,
+)
+_TF_META_SKIP_KEYS = frozenset({"source", "version", "providers", "depends_on", "count", "for_each"})
 
 
 # ---------------------------------------------------------------------------
@@ -247,8 +260,10 @@ def _make_declaration(
     line: int | None,
     repo_url: str,
     commit_sha: str,
+    tags: dict[str, str] | None = None,
+    is_dynamic_collection: bool = False,
 ) -> dict[str, Any]:
-    return {
+    decl: dict[str, Any] = {
         "cloud": cloud,
         "canonical_resource_type": canonical_resource_type,
         "iac_format": iac_format,
@@ -263,6 +278,13 @@ def _make_declaration(
         "repo_url": repo_url,
         "commit_sha": commit_sha,
     }
+    if tags:
+        decl["tags"] = dict(tags)
+        decl["owner_hint"] = tags.get("owner", "")
+        decl["team_hint"] = tags.get("team", "")
+    if is_dynamic_collection:
+        decl["is_dynamic_collection"] = True
+    return decl
 
 
 def _lookup_tf_spec(tf_type: str) -> tuple[str, str, tuple[str, ...]] | None:
@@ -352,9 +374,29 @@ def _infer_module_cloud(source: str) -> str:
 
 _TF_RESOURCE_HEAD_RE = re.compile(r'^\s*resource\s+"([A-Za-z0-9_]+)"\s+"([^"]+)"\s*\{')
 _TF_MODULE_HEAD_RE = re.compile(r'^\s*module\s+"([^"]+)"\s*\{')
+_TF_VARIABLE_HEAD_RE = re.compile(r'^\s*variable\s+"([^"]+)"\s*\{')
+_TF_LOCALS_HEAD_RE = re.compile(r"^\s*locals\s*\{")
 _TF_ATTR_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$")
+_TF_MAP_ENTRY_RE = re.compile(r'^\s*(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_-]*))\s*=\s*(.+)$')
 _TF_HEREDOC_RE = re.compile(r"<<-?\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
-_TF_FORMAT_RE = re.compile(r'^format\(\s*"((?:[^"\\]|\\.)*)"\s*,')
+_TF_FORMAT_RE = re.compile(r"^format\((.+)\)$", re.DOTALL)
+_TF_JOIN_RE = re.compile(r"^join\((.+)\)$", re.DOTALL)
+_TF_VAR_REF_RE = re.compile(r"^var\.([A-Za-z_][A-Za-z0-9_]*)$")
+_TF_LOCAL_REF_RE = re.compile(r"^local\.([A-Za-z_][A-Za-z0-9_]*)$")
+_TF_INTERP_REF_RE = re.compile(r"\$\{\s*(var|local)\.([A-Za-z_][A-Za-z0-9_]*)\s*\}")
+
+
+def _is_sensitive_tf_ident(name: str) -> bool:
+    """Return True if a Terraform variable/local identifier looks secret or sensitive."""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return True
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", cleaned)
+    return bool(_TF_SENSITIVE_IDENT_RE.search(snake))
+
+
+def _normalize_tag_key(raw_key: str) -> str:
+    return raw_key.strip().strip('"').strip("'").lower().replace("-", "_")
 
 
 def _strip_hcl_line_comment(text: str) -> str:
@@ -424,46 +466,342 @@ def _hcl_brace_delta(line: str, in_block_comment: bool) -> tuple[int, bool]:
     return depth, in_block_comment
 
 
-def _resolve_tf_expr(raw_expr: str) -> tuple[str, str, bool]:
+def _split_hcl_delimited(text: str, delim: str) -> list[str]:
+    """Split HCL text on `delim` outside strings, parens, brackets, and braces."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_str = False
+    esc = False
+    p_depth = 0
+    b_depth = 0
+    c_depth = 0
+    for ch in text:
+        if in_str:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append(ch)
+        elif ch == "(":
+            p_depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+            cur.append(ch)
+        elif ch == "[":
+            b_depth += 1
+            cur.append(ch)
+        elif ch == "]":
+            b_depth = max(0, b_depth - 1)
+            cur.append(ch)
+        elif ch == "{":
+            c_depth += 1
+            cur.append(ch)
+        elif ch == "}":
+            c_depth = max(0, c_depth - 1)
+            cur.append(ch)
+        elif ch == delim and p_depth == 0 and b_depth == 0 and c_depth == 0:
+            item = "".join(cur).strip()
+            if item:
+                parts.append(item)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_hcl_inline_map(raw_expr: str) -> dict[str, str]:
+    expr = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")
+    if not (expr.startswith("{") and expr.endswith("}")):
+        return {}
+    inner = expr[1:-1].strip()
+    out: dict[str, str] = {}
+    for entry in _split_hcl_delimited(inner, ","):
+        for sub in _split_hcl_delimited(entry, "\n"):
+            m = _TF_MAP_ENTRY_RE.match(sub)
+            if m:
+                k = m.group(1) or m.group(2)
+                out[k] = m.group(3).strip()
+    return out
+
+
+def _resolve_tf_expr_with_ctx(
+    raw_expr: str,
+    ctx_vars: dict[str, str] | None = None,
+    ctx_locals: dict[str, str] | None = None,
+    ctx_partial_locals: dict[str, str] | None = None,
+) -> tuple[str, str, bool]:
     expr = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")
     if not expr:
         return "", "", False
+
+    vars_map = ctx_vars or {}
+    locals_map = ctx_locals or {}
+    partial_map = ctx_partial_locals or {}
+
+    vm = _TF_VAR_REF_RE.match(expr)
+    if vm:
+        vname = vm.group(1)
+        if vname in vars_map:
+            val = vars_map[vname]
+            return (val, "", True) if val else ("", "", False)
+        return "", "", False
+
+    lm = _TF_LOCAL_REF_RE.match(expr)
+    if lm:
+        lname = lm.group(1)
+        if lname in locals_map:
+            val = locals_map[lname]
+            return (val, "", True) if val else ("", "", False)
+        if lname in partial_map:
+            return "", _build_template_pattern(partial_map[lname]), False
+        return "", "", False
+
     m = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', expr)
     if m:
         val = m.group(1)
         if not val:
             return "", "", False
         if "${" in val or "%{" in val:
-            return "", _build_template_pattern(val), False
+            def _sub_ref(rm: re.Match[str]) -> str:
+                kind, ident = rm.group(1), rm.group(2)
+                if kind == "var" and ident in vars_map:
+                    return vars_map[ident]
+                if kind == "local":
+                    if ident in locals_map:
+                        return locals_map[ident]
+                    if ident in partial_map:
+                        return partial_map[ident]
+                return rm.group(0)
+
+            substituted = _TF_INTERP_REF_RE.sub(_sub_ref, val)
+            if "${" in substituted or "%{" in substituted:
+                return "", _build_template_pattern(substituted), False
+            return substituted, "", True
         return val, "", True
+
     fm = _TF_FORMAT_RE.match(expr)
     if fm:
-        tmpl = re.sub(r"%[sdv]", "${_}", fm.group(1))
-        return "", _build_template_pattern(tmpl), False
+        args = _split_hcl_delimited(fm.group(1), ",")
+        if args:
+            fmt_match = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', args[0].strip())
+            if fmt_match:
+                fmt_str = fmt_match.group(1)
+                arg_vals: list[str] = []
+                for raw_arg in args[1:]:
+                    av, _, ok = _resolve_tf_expr_with_ctx(raw_arg, vars_map, locals_map, partial_map)
+                    arg_vals.append(av if ok else "${_}")
+                idx_iter = iter(arg_vals)
+                rendered = re.sub(r"%[sdv]", lambda _m: next(idx_iter, "${_}"), fmt_str)
+                if not rendered:
+                    return "", "", False
+                if "${" in rendered or "%{" in rendered:
+                    return "", _build_template_pattern(rendered), False
+                return rendered, "", True
+
+    jm = _TF_JOIN_RE.match(expr)
+    if jm:
+        args = _split_hcl_delimited(jm.group(1), ",")
+        if len(args) == 2:
+            delim, _, delim_ok = _resolve_tf_expr_with_ctx(args[0], vars_map, locals_map, partial_map)
+            list_raw = args[1].strip()
+            if delim_ok and list_raw.startswith("[") and list_raw.endswith("]"):
+                items = _split_hcl_delimited(list_raw[1:-1], ",")
+                if items:
+                    rendered_items: list[str] = []
+                    for item in items:
+                        iv, _, iok = _resolve_tf_expr_with_ctx(item, vars_map, locals_map, partial_map)
+                        rendered_items.append(iv if iok else "${_}")
+                    joined = delim.join(rendered_items)
+                    if not joined:
+                        return "", "", False
+                    if "${" in joined or "%{" in joined:
+                        return "", _build_template_pattern(joined), False
+                    return joined, "", True
+
     return "", "", False
 
 
-def _resolve_tf_json_val(val: Any) -> tuple[str, str, bool]:
+def _resolve_tf_expr(raw_expr: str) -> tuple[str, str, bool]:
+    return _resolve_tf_expr_with_ctx(raw_expr)
+
+
+def _resolve_tf_json_val(
+    val: Any,
+    ctx_vars: dict[str, str] | None = None,
+    ctx_locals: dict[str, str] | None = None,
+    ctx_partial_locals: dict[str, str] | None = None,
+) -> tuple[str, str, bool]:
     if not isinstance(val, str) or not val.strip():
         return "", "", False
     s = val.strip()
     if "${" in s or "%{" in s:
-        return "", _build_template_pattern(s), False
+        vars_map = ctx_vars or {}
+        locals_map = ctx_locals or {}
+        partial_map = ctx_partial_locals or {}
+        if s.startswith("${") and s.endswith("}") and s.count("${") == 1:
+            inner = s[2:-1].strip()
+            vm = _TF_VAR_REF_RE.match(inner)
+            if vm:
+                vname = vm.group(1)
+                if vname in vars_map and vars_map[vname]:
+                    return vars_map[vname], "", True
+                return "", "", False
+            lm = _TF_LOCAL_REF_RE.match(inner)
+            if lm:
+                lname = lm.group(1)
+                if lname in locals_map and locals_map[lname]:
+                    return locals_map[lname], "", True
+                if lname in partial_map:
+                    return "", _build_template_pattern(partial_map[lname]), False
+                return "", "", False
+
+        def _sub_ref(rm: re.Match[str]) -> str:
+            kind, ident = rm.group(1), rm.group(2)
+            if kind == "var" and ident in vars_map:
+                return vars_map[ident]
+            if kind == "local":
+                if ident in locals_map:
+                    return locals_map[ident]
+                if ident in partial_map:
+                    return partial_map[ident]
+            return rm.group(0)
+
+        substituted = _TF_INTERP_REF_RE.sub(_sub_ref, s)
+        if "${" in substituted or "%{" in substituted:
+            return "", _build_template_pattern(substituted), False
+        return (substituted, "", True) if substituted else ("", "", False)
     return s, "", True
 
 
-def _pick_tf_name_from_map(attrs: dict[str, Any], preferred: tuple[str, ...], *, from_hcl: bool) -> tuple[str, str, bool]:
+def _pick_tf_name_from_map(
+    attrs: dict[str, Any],
+    preferred: tuple[str, ...],
+    *,
+    from_hcl: bool,
+    ctx_vars: dict[str, str] | None = None,
+    ctx_locals: dict[str, str] | None = None,
+    ctx_partial_locals: dict[str, str] | None = None,
+) -> tuple[str, str, bool]:
     for key in preferred:
         if key in attrs:
             raw = attrs[key]
             if from_hcl and isinstance(raw, str):
-                return _resolve_tf_expr(raw)
-            return _resolve_tf_json_val(raw)
+                return _resolve_tf_expr_with_ctx(raw, ctx_vars, ctx_locals, ctx_partial_locals)
+            return _resolve_tf_json_val(raw, ctx_vars, ctx_locals, ctx_partial_locals)
     return "", "", False
 
 
-def _parse_terraform_hcl(text: str, file_path: str, repo_url: str, commit_sha: str) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
+def _extract_safe_tags_from_json_map(
+    container: dict[str, Any],
+    *,
+    ctx_vars: dict[str, str] | None = None,
+    ctx_locals: dict[str, str] | None = None,
+    ctx_partial_locals: dict[str, str] | None = None,
+    resolve_templates: bool = False,
+) -> dict[str, str]:
+    safe: dict[str, str] = {}
+    for attr_name in ("tags_all", "tags", "labels"):
+        raw_map = container.get(attr_name)
+        if not isinstance(raw_map, dict):
+            continue
+        for k, v in raw_map.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            k_norm = _normalize_tag_key(k)
+            if k_norm not in _SAFE_TAG_KEYS:
+                continue
+            if resolve_templates:
+                val, _, ok = _resolve_tf_json_val(v, ctx_vars, ctx_locals, ctx_partial_locals)
+                if ok and val:
+                    safe[k_norm] = val
+            else:
+                cleaned = v.strip()
+                if cleaned and "${" not in cleaned and "%{" not in cleaned:
+                    safe[k_norm] = cleaned
+    return safe
+
+
+def _extract_safe_tags_from_hcl(
+    attrs: dict[str, str],
+    inline_tag_attrs: dict[str, str],
+    ctx_vars: dict[str, str],
+    ctx_locals: dict[str, str],
+    ctx_partial_locals: dict[str, str],
+    ctx_local_maps: dict[str, dict[str, str]],
+) -> dict[str, str]:
+    safe: dict[str, str] = {}
+
+    def _apply_hcl_map(entries: dict[str, str]) -> None:
+        for rk, rv in entries.items():
+            k_norm = _normalize_tag_key(rk)
+            if k_norm not in _SAFE_TAG_KEYS:
+                continue
+            val, _, ok = _resolve_tf_expr_with_ctx(rv, ctx_vars, ctx_locals, ctx_partial_locals)
+            if ok and val:
+                safe[k_norm] = val
+
+    for attr_key in ("tags", "labels"):
+        raw_expr = attrs.get(attr_key, "")
+        cleaned = _strip_hcl_line_comment(raw_expr).strip()
+        if cleaned.startswith("merge("):
+            for lm in re.finditer(r"\blocal\.([A-Za-z_][A-Za-z0-9_]*)\b", cleaned):
+                lmap = ctx_local_maps.get(lm.group(1))
+                if lmap:
+                    safe.update(lmap)
+            inner_m = re.fullmatch(r"merge\((.+)\)", cleaned, re.DOTALL)
+            if inner_m:
+                for arg in _split_hcl_delimited(inner_m.group(1), ","):
+                    arg_s = arg.strip()
+                    if arg_s.startswith("{") and arg_s.endswith("}"):
+                        _apply_hcl_map(_parse_hcl_inline_map(arg_s))
+        elif cleaned:
+            lm = _TF_LOCAL_REF_RE.match(cleaned)
+            if lm:
+                lmap = ctx_local_maps.get(lm.group(1))
+                if lmap:
+                    safe.update(lmap)
+            elif cleaned.startswith("{") and cleaned.endswith("}"):
+                _apply_hcl_map(_parse_hcl_inline_map(cleaned))
+
+    if inline_tag_attrs:
+        _apply_hcl_map(inline_tag_attrs)
+    return safe
+
+
+def _resolve_local_module_dir(caller_dir: str, raw_source: str) -> str | None:
+    """Resolve a relative `./` or `../` Terraform module source safely within repo root."""
+    src = str(raw_source or "").strip().replace("\\", "/")
+    if not src or "\x00" in src or not src.startswith(("./", "../")):
+        return None
+    joined = f"{caller_dir}/{src}" if caller_dir else src
+    norm = posixpath.normpath(joined)
+    if norm == ".":
+        return ""
+    if norm == ".." or norm.startswith("../") or norm.startswith("/"):
+        return None
+    if ".." in norm.split("/"):
+        return None
+    return norm
+
+
+def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
+    """Parse one `.tf` file into raw variables, locals, AI/module candidate blocks."""
+    vars_meta: dict[str, dict[str, Any]] = {}
+    raw_locals: dict[str, str] = {}
+    raw_local_maps: dict[str, dict[str, str]] = {}
+    resources: list[dict[str, Any]] = []
+    modules: list[dict[str, Any]] = []
+
     lines = text.splitlines()
     i = 0
     n = len(lines)
@@ -478,7 +816,9 @@ def _parse_terraform_hcl(text: str, file_path: str, repo_url: str, commit_sha: s
 
         rm = _TF_RESOURCE_HEAD_RE.match(line)
         mm = _TF_MODULE_HEAD_RE.match(line) if not rm else None
-        if not rm and not mm:
+        vm = _TF_VARIABLE_HEAD_RE.match(line) if (not rm and not mm) else None
+        lm = _TF_LOCALS_HEAD_RE.match(line) if (not rm and not mm and not vm) else None
+        if not rm and not mm and not vm and not lm:
             _, in_block_comment = _hcl_brace_delta(line, in_block_comment)
             i += 1
             continue
@@ -486,19 +826,30 @@ def _parse_terraform_hcl(text: str, file_path: str, repo_url: str, commit_sha: s
         start_line = i + 1
         depth, in_block_comment = _hcl_brace_delta(line, in_block_comment)
         attrs: dict[str, str] = {}
+        inline_tag_attrs: dict[str, str] = {}
+        local_map_entries: dict[str, dict[str, str]] = {}
 
-        # Handle single-line blocks such as `resource "t" "n" { name = "x" }`
         if depth <= 0:
             open_idx = line.find("{")
             close_idx = line.rfind("}")
             if open_idx != -1 and close_idx > open_idx:
                 inner = line[open_idx + 1 : close_idx].strip()
-                am = _TF_ATTR_ASSIGN_RE.match(inner)
-                if am:
-                    attrs[am.group(1)] = am.group(2)
+                for stmt in _split_hcl_delimited(inner, ";"):
+                    am = _TF_ATTR_ASSIGN_RE.match(stmt)
+                    if am:
+                        attrs[am.group(1)] = am.group(2)
+                        if lm and am.group(2).strip().startswith("{"):
+                            parsed_m = _parse_hcl_inline_map(am.group(2))
+                            if parsed_m:
+                                local_map_entries[am.group(1)] = parsed_m
             i += 1
         else:
             heredoc_delim: str | None = None
+            active_tag_block = False
+            active_local_map_key: str | None = None
+            collecting_tag_merge = False
+            tag_merge_key = ""
+            tag_merge_parts: list[str] = []
             i += 1
             while i < n and depth > 0:
                 cur = lines[i]
@@ -507,76 +858,165 @@ def _parse_terraform_hcl(text: str, file_path: str, repo_url: str, commit_sha: s
                         heredoc_delim = None
                     i += 1
                     continue
-                if not in_block_comment and depth == 1:
-                    am = _TF_ATTR_ASSIGN_RE.match(cur)
-                    if am:
-                        key, rhs = am.group(1), am.group(2)
-                        hm = _TF_HEREDOC_RE.search(_strip_hcl_line_comment(rhs))
-                        if hm:
-                            heredoc_delim = hm.group(1)
-                        elif key not in attrs:
-                            attrs[key] = rhs
+
                 delta, in_block_comment = _hcl_brace_delta(cur, in_block_comment)
-                depth += delta
+                next_depth = depth + delta
+
+                if not in_block_comment:
+                    if depth == 1:
+                        if collecting_tag_merge:
+                            stripped_cur = _strip_hcl_line_comment(cur).strip()
+                            if stripped_cur:
+                                tag_merge_parts.append(stripped_cur)
+                            if delta > 0 and "{" in stripped_cur:
+                                active_tag_block = True
+                            if next_depth == 1 and stripped_cur.endswith(")"):
+                                attrs[tag_merge_key] = " ".join(tag_merge_parts)
+                                collecting_tag_merge = False
+                        else:
+                            am = _TF_ATTR_ASSIGN_RE.match(cur)
+                            if am:
+                                key, rhs = am.group(1), am.group(2)
+                                cleaned_rhs = _strip_hcl_line_comment(rhs).strip()
+                                hm = _TF_HEREDOC_RE.search(cleaned_rhs)
+                                if hm:
+                                    heredoc_delim = hm.group(1)
+                                elif key not in attrs:
+                                    attrs[key] = rhs
+                                    if rm and key in ("tags", "labels"):
+                                        if delta > 0:
+                                            active_tag_block = True
+                                        elif cleaned_rhs.startswith("merge(") and not cleaned_rhs.endswith(")"):
+                                            collecting_tag_merge = True
+                                            tag_merge_key = key
+                                            tag_merge_parts = [cleaned_rhs]
+                                    elif lm:
+                                        if delta > 0 and cleaned_rhs.startswith("{"):
+                                            active_local_map_key = key
+                                            local_map_entries.setdefault(key, {})
+                                        elif cleaned_rhs.startswith("{") and cleaned_rhs.endswith("}"):
+                                            parsed_m = _parse_hcl_inline_map(cleaned_rhs)
+                                            if parsed_m:
+                                                local_map_entries[key] = parsed_m
+                    elif depth == 2:
+                        if active_tag_block and rm:
+                            mm_tag = _TF_MAP_ENTRY_RE.match(_strip_hcl_line_comment(cur))
+                            if mm_tag and delta == 0:
+                                tk = mm_tag.group(1) or mm_tag.group(2)
+                                inline_tag_attrs[tk] = mm_tag.group(3).strip()
+                        elif active_local_map_key and lm:
+                            mm_loc = _TF_MAP_ENTRY_RE.match(_strip_hcl_line_comment(cur))
+                            if mm_loc and delta == 0:
+                                lk = mm_loc.group(1) or mm_loc.group(2)
+                                local_map_entries[active_local_map_key][lk] = mm_loc.group(3).strip()
+
+                if next_depth <= 1:
+                    active_tag_block = False
+                    active_local_map_key = None
+                    if collecting_tag_merge and next_depth == 1 and _strip_hcl_line_comment(cur).strip().endswith(")"):
+                        attrs[tag_merge_key] = " ".join(tag_merge_parts)
+                        collecting_tag_merge = False
+
+                depth = next_depth
                 i += 1
 
         if rm:
             tf_type, tf_label = rm.group(1), rm.group(2)
             spec = _lookup_tf_spec(tf_type)
-            if spec is None:
-                continue
-            cloud, canonical_type, name_attrs = spec
-            name, pattern, resolved = _pick_tf_name_from_map(attrs, name_attrs, from_hcl=True)
-            out.append(
-                _make_declaration(
-                    cloud=cloud,
-                    canonical_resource_type=canonical_type,
-                    iac_format="terraform",
-                    source_type=tf_type,
-                    name=name,
-                    name_pattern=pattern,
-                    resolved=resolved,
-                    logical_id="",
-                    address=f"{tf_type}.{tf_label}",
-                    file_path=file_path,
-                    line=start_line,
-                    repo_url=repo_url,
-                    commit_sha=commit_sha,
+            if spec is not None:
+                resources.append(
+                    {
+                        "tf_type": tf_type,
+                        "tf_label": tf_label,
+                        "start_line": start_line,
+                        "file_path": file_path,
+                        "attrs": attrs,
+                        "inline_tag_attrs": inline_tag_attrs,
+                        "is_dynamic_collection": ("count" in attrs or "for_each" in attrs),
+                        "is_json": False,
+                    }
                 )
-            )
         elif mm:
-            mod_label = mm.group(1)
-            src_raw = attrs.get("source", "")
-            src_val, _, src_ok = _resolve_tf_expr(src_raw)
-            if not src_ok:
-                continue
-            src_low = src_val.lower()
-            if not any(kw in src_low for kw in _AI_MODULE_KEYWORDS):
-                continue
-            sanitized = _sanitize_module_source(src_val)
-            out.append(
-                _make_declaration(
-                    cloud=_infer_module_cloud(sanitized),
-                    canonical_resource_type="terraform_module",
-                    iac_format="terraform",
-                    source_type=sanitized,
-                    name=mod_label,
-                    name_pattern="",
-                    resolved=True,
-                    logical_id="",
-                    address=f"module.{mod_label}",
-                    file_path=file_path,
-                    line=start_line,
-                    repo_url=repo_url,
-                    commit_sha=commit_sha,
-                )
+            modules.append(
+                {
+                    "mod_label": mm.group(1),
+                    "start_line": start_line,
+                    "file_path": file_path,
+                    "attrs": attrs,
+                    "is_dynamic_collection": ("count" in attrs or "for_each" in attrs),
+                    "is_json": False,
+                }
             )
+        elif vm:
+            vname = vm.group(1)
+            sens_raw = _strip_hcl_line_comment(attrs.get("sensitive", "")).strip().lower()
+            is_sensitive = sens_raw == "true" or _is_sensitive_tf_ident(vname)
+            default_val = None
+            if not is_sensitive and "default" in attrs:
+                dv, _, dok = _resolve_tf_expr_with_ctx(attrs["default"])
+                if dok and dv:
+                    default_val = dv
+            vars_meta[vname] = {"sensitive": is_sensitive, "default": default_val}
+        elif lm:
+            for lk, lmap in local_map_entries.items():
+                if not _is_sensitive_tf_ident(lk):
+                    raw_local_maps[lk] = lmap
+            for lk, lrhs in attrs.items():
+                if lk in local_map_entries or _is_sensitive_tf_ident(lk):
+                    continue
+                raw_locals[lk] = lrhs
 
-    return out
+    return {
+        "vars_meta": vars_meta,
+        "raw_locals": raw_locals,
+        "raw_local_maps": raw_local_maps,
+        "resources": resources,
+        "modules": modules,
+    }
 
 
-def _parse_terraform_tf_json(doc: dict[str, Any], file_path: str, repo_url: str, commit_sha: str) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
+def _parse_tf_json_file_blocks(doc: dict[str, Any], file_path: str) -> dict[str, Any]:
+    vars_meta: dict[str, dict[str, Any]] = {}
+    raw_locals: dict[str, Any] = {}
+    raw_local_maps: dict[str, dict[str, Any]] = {}
+    resources: list[dict[str, Any]] = []
+    modules: list[dict[str, Any]] = []
+
+    var_blocks = doc.get("variable")
+    if isinstance(var_blocks, dict):
+        var_blocks = [var_blocks]
+    if isinstance(var_blocks, list):
+        for vb in var_blocks:
+            if not isinstance(vb, dict):
+                continue
+            for vname, cfg in vb.items():
+                if isinstance(cfg, list) and cfg and isinstance(cfg[0], dict):
+                    cfg = cfg[0]
+                if not isinstance(cfg, dict):
+                    continue
+                sens = cfg.get("sensitive")
+                is_sensitive = sens is True or str(sens).strip().lower() == "true" or _is_sensitive_tf_ident(str(vname))
+                default_val = None
+                if not is_sensitive and isinstance(cfg.get("default"), str) and cfg["default"].strip():
+                    dv = cfg["default"].strip()
+                    if "${" not in dv and "%{" not in dv:
+                        default_val = dv
+                vars_meta[str(vname)] = {"sensitive": is_sensitive, "default": default_val}
+
+    loc_blocks = doc.get("locals")
+    if isinstance(loc_blocks, dict):
+        loc_blocks = [loc_blocks]
+    if isinstance(loc_blocks, list):
+        for lb in loc_blocks:
+            if not isinstance(lb, dict):
+                continue
+            for lk, lval in lb.items():
+                if _is_sensitive_tf_ident(str(lk)):
+                    continue
+                if isinstance(lval, str):
+                    raw_locals[str(lk)] = lval
+                elif isinstance(lval, dict):
+                    raw_local_maps[str(lk)] = {str(k): v for k, v in lval.items() if isinstance(v, str)}
 
     res_blocks = doc.get("resource")
     if isinstance(res_blocks, dict):
@@ -589,29 +1029,23 @@ def _parse_terraform_tf_json(doc: dict[str, Any], file_path: str, repo_url: str,
                 spec = _lookup_tf_spec(str(tf_type))
                 if spec is None or not isinstance(entries, dict):
                     continue
-                cloud, canonical_type, name_attrs = spec
                 for label, cfg in entries.items():
                     if isinstance(cfg, list) and cfg and isinstance(cfg[0], dict):
                         cfg = cfg[0]
                     if not isinstance(cfg, dict):
                         continue
-                    name, pattern, resolved = _pick_tf_name_from_map(cfg, name_attrs, from_hcl=False)
-                    out.append(
-                        _make_declaration(
-                            cloud=cloud,
-                            canonical_resource_type=canonical_type,
-                            iac_format="terraform",
-                            source_type=str(tf_type),
-                            name=name,
-                            name_pattern=pattern,
-                            resolved=resolved,
-                            logical_id="",
-                            address=f"{tf_type}.{label}",
-                            file_path=file_path,
-                            line=None,
-                            repo_url=repo_url,
-                            commit_sha=commit_sha,
-                        )
+                    is_dyn = cfg.get("count") is not None or cfg.get("for_each") is not None
+                    resources.append(
+                        {
+                            "tf_type": str(tf_type),
+                            "tf_label": str(label),
+                            "start_line": None,
+                            "file_path": file_path,
+                            "attrs": cfg,
+                            "inline_tag_attrs": {},
+                            "is_dynamic_collection": is_dyn,
+                            "is_json": True,
+                        }
                     )
 
     mod_blocks = doc.get("module")
@@ -626,30 +1060,310 @@ def _parse_terraform_tf_json(doc: dict[str, Any], file_path: str, repo_url: str,
                     cfg = cfg[0]
                 if not isinstance(cfg, dict):
                     continue
-                src_val = cfg.get("source")
-                if not isinstance(src_val, str) or not src_val.strip():
-                    continue
-                if not any(kw in src_val.lower() for kw in _AI_MODULE_KEYWORDS):
-                    continue
-                sanitized = _sanitize_module_source(src_val)
-                out.append(
-                    _make_declaration(
-                        cloud=_infer_module_cloud(sanitized),
-                        canonical_resource_type="terraform_module",
-                        iac_format="terraform",
-                        source_type=sanitized,
-                        name=str(mod_label),
-                        name_pattern="",
-                        resolved=True,
-                        logical_id="",
-                        address=f"module.{mod_label}",
-                        file_path=file_path,
-                        line=None,
-                        repo_url=repo_url,
-                        commit_sha=commit_sha,
-                    )
+                is_dyn = cfg.get("count") is not None or cfg.get("for_each") is not None
+                modules.append(
+                    {
+                        "mod_label": str(mod_label),
+                        "start_line": None,
+                        "file_path": file_path,
+                        "attrs": cfg,
+                        "is_dynamic_collection": is_dyn,
+                        "is_json": True,
+                    }
                 )
 
+    return {
+        "vars_meta": vars_meta,
+        "raw_locals": raw_locals,
+        "raw_local_maps": raw_local_maps,
+        "resources": resources,
+        "modules": modules,
+    }
+
+
+def _resolve_module_contexts(
+    mod_data: dict[str, Any],
+    input_overrides: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, dict[str, str]]]:
+    """Resolve non-secret variables, locals, partial locals, and tag maps for one module."""
+    vars_meta: dict[str, dict[str, Any]] = mod_data["vars_meta"]
+    ctx_vars: dict[str, str] = {}
+    for vname, meta in vars_meta.items():
+        if meta.get("sensitive") or _is_sensitive_tf_ident(vname):
+            continue
+        if isinstance(meta.get("default"), str) and meta["default"]:
+            ctx_vars[vname] = meta["default"]
+
+    if input_overrides:
+        for k, v in input_overrides.items():
+            meta = vars_meta.get(k)
+            if meta is not None and meta.get("sensitive"):
+                continue
+            if _is_sensitive_tf_ident(k):
+                continue
+            if v:
+                ctx_vars[k] = v
+
+    raw_locals: dict[str, Any] = mod_data["raw_locals"]
+    ctx_locals: dict[str, str] = {}
+    ctx_partial_locals: dict[str, str] = {}
+
+    def _sub_partial(raw_val: str) -> str:
+        def _sub(rm: re.Match[str]) -> str:
+            kind, ident = rm.group(1), rm.group(2)
+            if kind == "var" and ident in ctx_vars:
+                return ctx_vars[ident]
+            if kind == "local":
+                if ident in ctx_locals:
+                    return ctx_locals[ident]
+                if ident in ctx_partial_locals:
+                    return ctx_partial_locals[ident]
+            return rm.group(0)
+
+        return _TF_INTERP_REF_RE.sub(_sub, raw_val)
+
+    for _ in range(8):
+        changed = False
+        for lname, raw_expr in raw_locals.items():
+            if _is_sensitive_tf_ident(lname):
+                continue
+            if isinstance(raw_expr, str):
+                stripped_raw = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")
+                if stripped_raw.startswith('"') or stripped_raw.startswith(("var.", "local.", "format(", "join(")):
+                    val, _, ok = _resolve_tf_expr_with_ctx(raw_expr, ctx_vars, ctx_locals, ctx_partial_locals)
+                    if ok and val:
+                        if ctx_locals.get(lname) != val:
+                            ctx_locals[lname] = val
+                            ctx_partial_locals.pop(lname, None)
+                            changed = True
+                        continue
+                    # Capture partially resolved string templates (preserving unresolved placeholders).
+                    qm = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', stripped_raw)
+                    if qm:
+                        subbed = _sub_partial(qm.group(1))
+                        if ("${" in subbed or "%{" in subbed) and ctx_partial_locals.get(lname) != subbed:
+                            ctx_partial_locals[lname] = subbed
+                            changed = True
+                    else:
+                        lm_ref = _TF_LOCAL_REF_RE.match(stripped_raw)
+                        if lm_ref and lm_ref.group(1) in ctx_partial_locals:
+                            subbed = ctx_partial_locals[lm_ref.group(1)]
+                            if ctx_partial_locals.get(lname) != subbed:
+                                ctx_partial_locals[lname] = subbed
+                                changed = True
+                else:
+                    # JSON string local
+                    val, _, ok = _resolve_tf_json_val(raw_expr, ctx_vars, ctx_locals, ctx_partial_locals)
+                    if ok and val:
+                        if ctx_locals.get(lname) != val:
+                            ctx_locals[lname] = val
+                            ctx_partial_locals.pop(lname, None)
+                            changed = True
+                    elif "${" in stripped_raw or "%{" in stripped_raw:
+                        subbed = _sub_partial(stripped_raw)
+                        if ctx_partial_locals.get(lname) != subbed:
+                            ctx_partial_locals[lname] = subbed
+                            changed = True
+        if not changed:
+            break
+
+    ctx_local_maps: dict[str, dict[str, str]] = {}
+    for lmap_name, entries in mod_data["raw_local_maps"].items():
+        if _is_sensitive_tf_ident(lmap_name) or not isinstance(entries, dict):
+            continue
+        safe_map: dict[str, str] = {}
+        for rk, rv in entries.items():
+            k_norm = _normalize_tag_key(str(rk))
+            if k_norm not in _SAFE_TAG_KEYS or not isinstance(rv, str):
+                continue
+            val, _, ok = _resolve_tf_expr_with_ctx(rv, ctx_vars, ctx_locals, ctx_partial_locals)
+            if not ok:
+                val, _, ok = _resolve_tf_json_val(rv, ctx_vars, ctx_locals, ctx_partial_locals)
+            if ok and val:
+                safe_map[k_norm] = val
+        if safe_map:
+            ctx_local_maps[lmap_name] = safe_map
+
+    return ctx_vars, ctx_locals, ctx_partial_locals, ctx_local_maps
+
+
+def _emit_tf_module_declarations(
+    mod_dir: str,
+    tf_modules: dict[str, dict[str, Any]],
+    *,
+    repo_url: str,
+    commit_sha: str,
+    out: list[dict[str, Any]],
+    visited_dirs: set[str],
+    skipped_dirs: set[str] | None = None,
+    module_prefix: str = "",
+    input_overrides: dict[str, str] | None = None,
+    depth: int = 0,
+    stack: frozenset[str] = frozenset(),
+    parent_dynamic: bool = False,
+) -> None:
+    mod_data = tf_modules.get(mod_dir)
+    if mod_data is None:
+        return
+    visited_dirs.add(mod_dir)
+
+    ctx_vars, ctx_locals, ctx_partial_locals, ctx_local_maps = _resolve_module_contexts(
+        mod_data, input_overrides=input_overrides
+    )
+
+    for res in mod_data["resources"]:
+        tf_type = res["tf_type"]
+        tf_label = res["tf_label"]
+        spec = _lookup_tf_spec(tf_type)
+        if spec is None:
+            continue
+        cloud, canonical_type, name_attrs = spec
+        is_json = bool(res["is_json"])
+        attrs = res["attrs"]
+        name, pattern, resolved = _pick_tf_name_from_map(
+            attrs,
+            name_attrs,
+            from_hcl=not is_json,
+            ctx_vars=ctx_vars,
+            ctx_locals=ctx_locals,
+            ctx_partial_locals=ctx_partial_locals,
+        )
+        if is_json:
+            safe_tags = _extract_safe_tags_from_json_map(
+                attrs,
+                ctx_vars=ctx_vars,
+                ctx_locals=ctx_locals,
+                ctx_partial_locals=ctx_partial_locals,
+                resolve_templates=True,
+            )
+        else:
+            safe_tags = _extract_safe_tags_from_hcl(
+                attrs,
+                res.get("inline_tag_attrs") or {},
+                ctx_vars,
+                ctx_locals,
+                ctx_partial_locals,
+                ctx_local_maps,
+            )
+        is_dyn = bool(res.get("is_dynamic_collection")) or parent_dynamic
+        out.append(
+            _make_declaration(
+                cloud=cloud,
+                canonical_resource_type=canonical_type,
+                iac_format="terraform",
+                source_type=tf_type,
+                name=name,
+                name_pattern=pattern,
+                resolved=resolved,
+                logical_id="",
+                address=f"{module_prefix}{tf_type}.{tf_label}",
+                file_path=res["file_path"],
+                line=res["start_line"],
+                repo_url=repo_url,
+                commit_sha=commit_sha,
+                tags=safe_tags or None,
+                is_dynamic_collection=is_dyn,
+            )
+        )
+
+    for mod in mod_data["modules"]:
+        mod_label = mod["mod_label"]
+        is_json = bool(mod["is_json"])
+        attrs = mod["attrs"]
+        if is_json:
+            src_val, _, src_ok = _resolve_tf_json_val(
+                attrs.get("source"), ctx_vars, ctx_locals, ctx_partial_locals
+            )
+        else:
+            src_val, _, src_ok = _resolve_tf_expr_with_ctx(
+                attrs.get("source", ""), ctx_vars, ctx_locals, ctx_partial_locals
+            )
+        if not src_ok:
+            continue
+
+        mod_addr = f"{module_prefix}module.{mod_label}"
+        mod_dyn = bool(mod.get("is_dynamic_collection")) or parent_dynamic
+        target_dir = _resolve_local_module_dir(mod_dir, src_val)
+        if target_dir is not None and target_dir in tf_modules:
+            if target_dir not in stack and depth < _MAX_LOCAL_MODULE_DEPTH:
+                child_overrides: dict[str, str] = {}
+                for ak, av in attrs.items():
+                    if ak in _TF_META_SKIP_KEYS or _is_sensitive_tf_ident(ak):
+                        continue
+                    if is_json:
+                        rv, _, rok = _resolve_tf_json_val(av, ctx_vars, ctx_locals, ctx_partial_locals)
+                    elif isinstance(av, str):
+                        rv, _, rok = _resolve_tf_expr_with_ctx(av, ctx_vars, ctx_locals, ctx_partial_locals)
+                    else:
+                        rv, rok = "", False
+                    if rok and rv:
+                        child_overrides[ak] = rv
+                _emit_tf_module_declarations(
+                    target_dir,
+                    tf_modules,
+                    repo_url=repo_url,
+                    commit_sha=commit_sha,
+                    out=out,
+                    visited_dirs=visited_dirs,
+                    skipped_dirs=skipped_dirs,
+                    module_prefix=f"{mod_addr}.",
+                    input_overrides=child_overrides,
+                    depth=depth + 1,
+                    stack=stack | {mod_dir},
+                    parent_dynamic=mod_dyn,
+                )
+            elif skipped_dirs is not None:
+                skipped_dirs.add(target_dir)
+            continue
+
+        if not any(kw in src_val.lower() for kw in _AI_MODULE_KEYWORDS):
+            continue
+        sanitized = _sanitize_module_source(src_val)
+        out.append(
+            _make_declaration(
+                cloud=_infer_module_cloud(sanitized),
+                canonical_resource_type="terraform_module",
+                iac_format="terraform",
+                source_type=sanitized,
+                name=mod_label,
+                name_pattern="",
+                resolved=True,
+                logical_id="",
+                address=mod_addr,
+                file_path=mod["file_path"],
+                line=mod["start_line"],
+                repo_url=repo_url,
+                commit_sha=commit_sha,
+                is_dynamic_collection=mod_dyn,
+            )
+        )
+
+
+def _parse_terraform_hcl(text: str, file_path: str, repo_url: str, commit_sha: str) -> list[dict[str, Any]]:
+    parsed = _parse_hcl_file_blocks(text, file_path)
+    out: list[dict[str, Any]] = []
+    _emit_tf_module_declarations(
+        "",
+        {"": parsed},
+        repo_url=repo_url,
+        commit_sha=commit_sha,
+        out=out,
+        visited_dirs=set(),
+    )
+    return out
+
+
+def _parse_terraform_tf_json(doc: dict[str, Any], file_path: str, repo_url: str, commit_sha: str) -> list[dict[str, Any]]:
+    parsed = _parse_tf_json_file_blocks(doc, file_path)
+    out: list[dict[str, Any]] = []
+    _emit_tf_module_declarations(
+        "",
+        {"": parsed},
+        repo_url=repo_url,
+        commit_sha=commit_sha,
+        out=out,
+        visited_dirs=set(),
+    )
     return out
 
 
@@ -680,6 +1394,8 @@ def _walk_tf_plan_module(
             address = str(r.get("address") or "").strip()
             if not address and tf_type and tf_label:
                 address = f"{mod_addr}.{tf_type}.{tf_label}" if mod_addr else f"{tf_type}.{tf_label}"
+            safe_tags = _extract_safe_tags_from_json_map(values, resolve_templates=False)
+            is_dyn = r.get("index") is not None or bool(re.search(r"\[[^\]]+\]$", address))
             out.append(
                 _make_declaration(
                     cloud=cloud,
@@ -695,6 +1411,8 @@ def _walk_tf_plan_module(
                     line=None,
                     repo_url=repo_url,
                     commit_sha=commit_sha,
+                    tags=safe_tags or None,
+                    is_dynamic_collection=is_dyn,
                 )
             )
     children = module.get("child_modules")
@@ -731,6 +1449,8 @@ def _parse_terraform_plan_json(
             name, pattern, resolved = _pick_tf_name_from_map(after, name_attrs, from_hcl=False)
             tf_label = str(rc.get("name") or "").strip()
             address = str(rc.get("address") or (f"{tf_type}.{tf_label}" if tf_label else "")).strip()
+            safe_tags = _extract_safe_tags_from_json_map(after, resolve_templates=False)
+            is_dyn = rc.get("index") is not None or bool(re.search(r"\[[^\]]+\]$", address))
             out.append(
                 _make_declaration(
                     cloud=cloud,
@@ -746,6 +1466,8 @@ def _parse_terraform_plan_json(
                     line=None,
                     repo_url=repo_url,
                     commit_sha=commit_sha,
+                    tags=safe_tags or None,
+                    is_dynamic_collection=is_dyn,
                 )
             )
     return out
@@ -1220,23 +1942,64 @@ def _parse_cloudformation(doc: dict[str, Any], file_path: str, repo_url: str, co
 # ---------------------------------------------------------------------------
 
 
+def _kind_enabled(kind: str, allowed_kinds: set[str] | None) -> bool:
+    if allowed_kinds is None:
+        return True
+    if kind == "terraform":
+        return "terraform" in allowed_kinds
+    if kind == "terraform_plan":
+        return "terraform_plan" in allowed_kinds or "terraform" in allowed_kinds
+    if kind == "cloudformation":
+        return "cloudformation" in allowed_kinds or "cfn" in allowed_kinds
+    return kind in allowed_kinds
+
+
 def parse_iac_files(
     files: list[dict[str, Any]],
     *,
     repo_url: str = "",
     commit_sha: str = "",
+    iac_kinds: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse AI resource declarations from an in-memory list of IaC files.
 
     Each item in `files` is `{"path": "<repo-relative path>", "text": "<content>"}`.
+    When `iac_kinds` is provided (e.g. `("terraform",)`), only those IaC kinds are parsed.
     Non-IaC files are ignored and malformed files never raise exceptions.
     """
     declarations: list[dict[str, Any]] = []
     if not isinstance(files, list):
         return declarations
 
+    allowed_kinds: set[str] | None = None
+    if iac_kinds is not None:
+        allowed_kinds = {str(k).strip().lower() for k in iac_kinds if str(k).strip()}
+        if not allowed_kinds:
+            return declarations
+
     repo_str = str(repo_url or "")
     sha_str = str(commit_sha or "")
+
+    tf_modules: dict[str, dict[str, Any]] = {}
+
+    def _ensure_tf_mod(mod_dir: str) -> dict[str, Any]:
+        if mod_dir not in tf_modules:
+            tf_modules[mod_dir] = {
+                "vars_meta": {},
+                "raw_locals": {},
+                "raw_local_maps": {},
+                "resources": [],
+                "modules": [],
+            }
+        return tf_modules[mod_dir]
+
+    def _merge_tf_blocks(mod_dir: str, blocks: dict[str, Any]) -> None:
+        bucket = _ensure_tf_mod(mod_dir)
+        bucket["vars_meta"].update(blocks["vars_meta"])
+        bucket["raw_locals"].update(blocks["raw_locals"])
+        bucket["raw_local_maps"].update(blocks["raw_local_maps"])
+        bucket["resources"].extend(blocks["resources"])
+        bucket["modules"].extend(blocks["modules"])
 
     for item in files:
         if not isinstance(item, dict):
@@ -1251,18 +2014,27 @@ def parse_iac_files(
 
         try:
             if low_path.endswith(".tf.json"):
+                if not (_kind_enabled("terraform", allowed_kinds) or _kind_enabled("terraform_plan", allowed_kinds)):
+                    continue
                 doc = json.loads(text)
                 if not isinstance(doc, dict):
                     continue
                 if "planned_values" in doc or (
                     isinstance(doc.get("values"), dict) and "root_module" in doc["values"]
                 ):
-                    declarations.extend(_parse_terraform_plan_json(doc, file_path, repo_str, sha_str))
-                else:
-                    declarations.extend(_parse_terraform_tf_json(doc, file_path, repo_str, sha_str))
+                    if _kind_enabled("terraform_plan", allowed_kinds):
+                        declarations.extend(_parse_terraform_plan_json(doc, file_path, repo_str, sha_str))
+                elif _kind_enabled("terraform", allowed_kinds):
+                    mod_dir = posixpath.dirname(file_path)
+                    _merge_tf_blocks(mod_dir, _parse_tf_json_file_blocks(doc, file_path))
             elif low_path.endswith(".tf"):
-                declarations.extend(_parse_terraform_hcl(text, file_path, repo_str, sha_str))
+                if not _kind_enabled("terraform", allowed_kinds):
+                    continue
+                mod_dir = posixpath.dirname(file_path)
+                _merge_tf_blocks(mod_dir, _parse_hcl_file_blocks(text, file_path))
             elif low_path.endswith(".bicep"):
+                if not _kind_enabled("bicep", allowed_kinds):
+                    continue
                 declarations.extend(_parse_bicep(text, file_path, repo_str, sha_str))
             elif low_path.endswith(".json"):
                 doc = json.loads(text)
@@ -1273,12 +2045,17 @@ def parse_iac_files(
                     or (isinstance(doc.get("values"), dict) and "root_module" in doc["values"])
                     or ("terraform_version" in doc and "resource_changes" in doc)
                 ):
-                    declarations.extend(_parse_terraform_plan_json(doc, file_path, repo_str, sha_str))
+                    if _kind_enabled("terraform_plan", allowed_kinds):
+                        declarations.extend(_parse_terraform_plan_json(doc, file_path, repo_str, sha_str))
                 elif "deploymenttemplate" in str(doc.get("$schema") or "").lower():
-                    declarations.extend(_parse_arm_json(doc, file_path, repo_str, sha_str))
+                    if _kind_enabled("arm", allowed_kinds):
+                        declarations.extend(_parse_arm_json(doc, file_path, repo_str, sha_str))
                 elif _is_cloudformation_doc(doc):
-                    declarations.extend(_parse_cloudformation(doc, file_path, repo_str, sha_str))
+                    if _kind_enabled("cloudformation", allowed_kinds):
+                        declarations.extend(_parse_cloudformation(doc, file_path, repo_str, sha_str))
             elif low_path.endswith((".yaml", ".yml", ".template")):
+                if not _kind_enabled("cloudformation", allowed_kinds):
+                    continue
                 if text.lstrip().startswith("{"):
                     doc = json.loads(text)
                 else:
@@ -1287,6 +2064,51 @@ def parse_iac_files(
                     declarations.extend(_parse_cloudformation(doc, file_path, repo_str, sha_str))
         except Exception:  # noqa: BLE001 — malformed IaC files must never crash parsing
             continue
+
+    if tf_modules and _kind_enabled("terraform", allowed_kinds):
+        child_module_dirs: set[str] = set()
+        for mod_dir, mod_data in tf_modules.items():
+            ctx_vars, ctx_locals, ctx_partial_locals, _ = _resolve_module_contexts(mod_data)
+            for mod in mod_data["modules"]:
+                is_json = bool(mod["is_json"])
+                if is_json:
+                    src_val, _, src_ok = _resolve_tf_json_val(
+                        mod["attrs"].get("source"), ctx_vars, ctx_locals, ctx_partial_locals
+                    )
+                else:
+                    src_val, _, src_ok = _resolve_tf_expr_with_ctx(
+                        mod["attrs"].get("source", ""), ctx_vars, ctx_locals, ctx_partial_locals
+                    )
+                if not src_ok:
+                    continue
+                target_dir = _resolve_local_module_dir(mod_dir, src_val)
+                if target_dir is not None and target_dir != mod_dir and target_dir in tf_modules:
+                    child_module_dirs.add(target_dir)
+
+        visited_dirs: set[str] = set()
+        skipped_dirs: set[str] = set()
+        for mod_dir in tf_modules:
+            if mod_dir not in child_module_dirs:
+                _emit_tf_module_declarations(
+                    mod_dir,
+                    tf_modules,
+                    repo_url=repo_str,
+                    commit_sha=sha_str,
+                    out=declarations,
+                    visited_dirs=visited_dirs,
+                    skipped_dirs=skipped_dirs,
+                )
+        for mod_dir in tf_modules:
+            if mod_dir not in visited_dirs and mod_dir not in skipped_dirs:
+                _emit_tf_module_declarations(
+                    mod_dir,
+                    tf_modules,
+                    repo_url=repo_str,
+                    commit_sha=sha_str,
+                    out=declarations,
+                    visited_dirs=visited_dirs,
+                    skipped_dirs=skipped_dirs,
+                )
 
     return declarations
 
