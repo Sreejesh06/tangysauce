@@ -10,14 +10,36 @@ resource), must not carry `aispm:protected=true`, and quarantine is rate-limited
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import time
 from collections import deque
 from typing import Any
+from urllib.parse import urlparse
 
-from integrations.cnapp_siem import KIND_ALIASES
+try:
+    from integrations.cnapp_siem import (
+        KIND_ALIASES,
+        _extract_alert_resource_ids,
+        _extract_safe_scalar_context,
+        normalize_defender_entities,
+        normalize_external_alert_id,
+    )
+except ImportError:  # pragma: no cover
+    from .cnapp_siem import (
+        KIND_ALIASES,
+        _extract_alert_resource_ids,
+        _extract_safe_scalar_context,
+        normalize_defender_entities,
+        normalize_external_alert_id,
+    )
+
+try:
+    from redactor import sanitize_evidence_payload
+except ImportError:  # pragma: no cover
+    from ..redactor import sanitize_evidence_payload
 
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 EVENT_SOURCE = "aispm.connector"
@@ -260,3 +282,785 @@ def handle_gcp_alert(payload: dict[str, Any], gcp_data: dict[str, Any] | None, *
     _GCP_SENT.append(now)
     record["action"] = "quarantine_requested"
     return {"accepted": True, "action": "quarantine_requested", "topic": topic, "message": msg_data}
+
+
+# --------------------------------------------------------------------------- AI alert attribution, dedupe & suppression (Phase 4)
+_SOURCE_PRECEDENCE: dict[str, int] = {
+    "law_sentinel_incident": 3,
+    "sentinel_incident": 3,
+    "law_security_alert": 2,
+    "arm_defender_alerts": 1,
+}
+
+_RULE_TO_THREAT_CATEGORY: dict[str, str] = {
+    "R1-GOAL-HIJACK": "prompt_injection",
+    "R6-RUNAWAY-LOOP": "cost_anomaly",
+    "A23-TELEMETRY-CONTROL-OFF": "logging_disabled",
+    "R7-PII-EXPOSURE": "pii_leak",
+}
+
+
+def _wget(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _workload_asset_id(w: Any) -> str:
+    explicit = str(_wget(w, "asset_id", "") or "").strip()
+    if explicit:
+        return explicit
+    w_id = str(_wget(w, "id", "") or "").strip()
+    if not w_id:
+        return ""
+    cloud = str(_wget(w, "cloud", "azure") or "azure").strip().lower()
+    rid = str(_wget(w, "resource_id", "") or "").strip()
+    raw = _wget(w, "raw_evidence", None)
+    raw_dict = raw if isinstance(raw, dict) else {}
+
+    tenant_ref = ""
+    if cloud == "azure":
+        m = re.search(r"/subscriptions/([^/]+)", rid, re.IGNORECASE)
+        if m:
+            tenant_ref = m.group(1)
+        elif raw_dict.get("subscription_id"):
+            tenant_ref = str(raw_dict["subscription_id"]).strip()
+    elif cloud == "gcp":
+        tenant_ref = str(raw_dict.get("project_id") or "").strip()
+        if not tenant_ref:
+            m = re.search(r"projects/([^/]+)", rid, re.IGNORECASE)
+            if m:
+                tenant_ref = m.group(1)
+    elif cloud == "aws":
+        tenant_ref = str(raw_dict.get("account_id") or "").strip()
+        if not tenant_ref:
+            m = re.match(r"^arn:aws[^:]*:[^:]*:[^:]*:(\d{12}):", rid)
+            if m:
+                tenant_ref = m.group(1)
+
+    tenant_ref = tenant_ref or "default"
+    return f"{cloud}:{tenant_ref}:{w_id}"
+
+
+def _workload_evidence_containers(w: Any) -> list[dict[str, Any]]:
+    raw = _wget(w, "raw_evidence", None)
+    if not isinstance(raw, dict):
+        return []
+    containers = [raw]
+    for sub_key in (
+        "arm_account",
+        "arm_compute",
+        "arm_ml_endpoint",
+        "arm_ml_workspace",
+        "entra_app",
+        "entra_service_principal",
+        "gcp_resource",
+    ):
+        sub = raw.get(sub_key)
+        if isinstance(sub, dict):
+            containers.append(sub)
+    return containers
+
+
+def _workload_app_ids(w: Any) -> set[str]:
+    out: set[str] = set()
+    for c in _workload_evidence_containers(w):
+        for key in ("app_id", "msa_app_id", "client_id"):
+            val = c.get(key)
+            if isinstance(val, str) and val.strip():
+                out.add(val.strip().lower())
+    return out
+
+
+def _workload_principal_ids(w: Any) -> set[str]:
+    out: set[str] = set()
+    for c in _workload_evidence_containers(w):
+        for key in ("principal_id", "instance_identity_principal_id", "object_id"):
+            val = c.get(key)
+            if isinstance(val, str) and val.strip():
+                out.add(val.strip().lower())
+        sp = c.get("entra_service_principal")
+        if isinstance(sp, dict) and sp.get("id"):
+            out.add(str(sp["id"]).strip().lower())
+    return out
+
+
+def _hostname_from_url_or_host(value: str) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if "://" in text:
+        parsed = urlparse(text)
+        return (parsed.hostname or "").lower()
+    return text.split("/", 1)[0].split(":", 1)[0]
+
+
+def _workload_own_endpoints(w: Any) -> tuple[set[str], set[str]]:
+    """Return `(host_or_url_tokens, ip_tokens)` belonging to the workload itself (never egress targets)."""
+    hosts: set[str] = set()
+    ips: set[str] = set()
+    w_name = str(_wget(w, "name", "") or "").strip().lower()
+    if w_name:
+        hosts.add(w_name)
+
+    for c in _workload_evidence_containers(w):
+        for key in ("fqdn", "endpoint", "uri", "scoring_uri", "access_endpoint"):
+            val = c.get(key)
+            if isinstance(val, str) and val.strip():
+                low = val.strip().lower().rstrip("/")
+                hosts.add(low)
+                h = _hostname_from_url_or_host(low)
+                if h:
+                    hosts.add(h)
+        for map_key in ("endpoints", "connectivity_endpoints"):
+            ep_map = c.get(map_key)
+            if isinstance(ep_map, dict):
+                for val in ep_map.values():
+                    if isinstance(val, str) and val.strip():
+                        low = val.strip().lower().rstrip("/")
+                        hosts.add(low)
+                        h = _hostname_from_url_or_host(low)
+                        if h:
+                            hosts.add(h)
+        for ip_key in ("private_ips", "ips"):
+            ip_list = c.get(ip_key)
+            if isinstance(ip_list, (list, tuple, set)):
+                for ip in ip_list:
+                    if isinstance(ip, str) and ip.strip():
+                        ips.add(ip.strip().lower())
+        for ip_key in ("private_ip", "ip"):
+            val = c.get(ip_key)
+            if isinstance(val, str) and val.strip():
+                ips.add(val.strip().lower())
+    return hosts, ips
+
+
+def _alert_host_ip_tokens(alert: dict[str, Any], entities: list[dict[str, str]]) -> tuple[set[str], set[str]]:
+    hosts: set[str] = set()
+    ips: set[str] = set()
+    comp = str(alert.get("compromised_entity") or alert.get("compromisedEntity") or "").strip().lower()
+    if comp:
+        hosts.add(comp)
+        if "." in comp:
+            hosts.add(comp.split(".", 1)[0])
+        h = _hostname_from_url_or_host(comp)
+        if h:
+            hosts.add(h)
+
+    for ent in entities:
+        etype = ent.get("type", "")
+        if etype in ("Host", "DnsResolution", "Url"):
+            for k in ("host_name", "domain_name", "url", "azure_id", "name"):
+                val = ent.get(k, "").strip().lower()
+                if val:
+                    hosts.add(val.rstrip("/"))
+                    h = _hostname_from_url_or_host(val)
+                    if h:
+                        hosts.add(h)
+                        if "." in h and etype == "Host":
+                            hosts.add(h.split(".", 1)[0])
+        elif etype == "Ip":
+            ip_val = ent.get("ip", "").strip().lower()
+            if ip_val:
+                ips.add(ip_val)
+    return hosts, ips
+
+
+def _workload_calls_model_account(
+    caller: Any,
+    model_workload: Any,
+    model_hosts: set[str],
+    deployment_name: str,
+) -> bool:
+    caller_rid = str(_wget(caller, "resource_id", "") or "").strip().lower()
+    model_rid = str(_wget(model_workload, "resource_id", "") or "").strip().lower()
+    if caller_rid and model_rid and caller_rid == model_rid:
+        return False
+    if str(_wget(caller, "workload_kind", "") or "") == "NATIVE_MODEL_SERVICE":
+        return False
+
+    # 1. Explicit egress host / flow / evidence match against this model account's host(s)
+    egress_hosts = {str(h).strip().lower() for h in (_wget(caller, "network_egress_hosts", None) or []) if str(h).strip()}
+    for fl in _wget(caller, "network_flows", None) or []:
+        sni = str(_wget(fl, "tls_sni", "") or "").strip().lower()
+        if sni:
+            egress_hosts.add(sni)
+    if model_hosts and (egress_hosts & model_hosts):
+        return True
+
+    # 2. Explicit RBAC role scoped to the model account resource ID
+    for role in _wget(caller, "managed_identity_roles", None) or []:
+        scope = str(_wget(role, "scope", "") or "").strip().lower()
+        if model_rid and scope and scope == model_rid:
+            return True
+
+    # 3. Caller's raw_evidence explicitly lists target resource ID / endpoint
+    caller_raw = _wget(caller, "raw_evidence", None)
+    if isinstance(caller_raw, dict):
+        for hit_key in ("shadow_http_hits", "console_ai_hits", "dns_query_evidence"):
+            for hit in caller_raw.get(hit_key) or []:
+                if isinstance(hit, dict):
+                    dom = str(hit.get("domain") or hit.get("url") or "").strip().lower()
+                    if model_hosts and _hostname_from_url_or_host(dom) in model_hosts:
+                        return True
+
+    # 4. Shared deployment/model match when caller is native Azure AI and doesn't exclusively target another AI host
+    caller_models = {str(m).strip().lower() for m in (_wget(caller, "models", None) or []) if str(m).strip()}
+    dep_low = deployment_name.strip().lower()
+    if dep_low and dep_low in caller_models and bool(_wget(caller, "is_native_azure_ai", False)):
+        if not egress_hosts or (egress_hosts & model_hosts):
+            return True
+    return False
+
+
+def _find_candidate_calling_workloads(
+    model_workload: Any,
+    workloads: list[Any],
+    deployment_name: str,
+) -> list[str]:
+    model_hosts, _ = _workload_own_endpoints(model_workload)
+    model_name = str(_wget(model_workload, "name", "") or "").strip().lower()
+    # Keep FQDN/hostnames for matching (avoid bare short workload name colliding as a domain)
+    fqdn_hosts = {h for h in model_hosts if "." in h}
+    if not fqdn_hosts and model_name:
+        fqdn_hosts = {
+            f"{model_name}.openai.azure.com",
+            f"{model_name}.cognitiveservices.azure.com",
+            f"{model_name}.services.ai.azure.com",
+        }
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for w in workloads:
+        if _workload_calls_model_account(w, model_workload, fqdn_hosts, deployment_name):
+            cid = str(_wget(w, "id", "") or _wget(w, "name", "") or "").strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                candidates.append(cid)
+    return candidates
+
+
+def _stamp_attribution(
+    alert: dict[str, Any],
+    *,
+    matched: Any | None,
+    application_name: str = "",
+    agent_name: str = "",
+    deployment_name: str = "",
+    attribution_scope: str = "unattributed",
+    candidate_calling_workloads: list[str] | None = None,
+    match_method: str = "",
+    match_confidence: str = "",
+) -> dict[str, Any]:
+    out = dict(alert)
+    if matched is not None:
+        out["asset_id"] = _workload_asset_id(matched)
+        out["workload_id"] = str(_wget(matched, "id", "") or "")
+    else:
+        out["asset_id"] = ""
+        out["workload_id"] = ""
+    out["application_name"] = application_name
+    out["agent_name"] = agent_name
+    out["deployment_name"] = deployment_name
+    out["attribution_scope"] = attribution_scope
+    out["candidate_calling_workloads"] = list(candidate_calling_workloads or [])
+    out["match_method"] = match_method
+    out["match_confidence"] = match_confidence
+    return out
+
+
+def attribute_alert_to_workload(alert: dict[str, Any], workloads: list[Any]) -> dict[str, Any]:
+    """Attribute an alert to a TruvanAI workload/agent using 4-tier matching (with shared-model fallback)."""
+    pool = list(workloads or [])
+    raw_entities = alert.get("entities") or alert.get("Entities")
+    entities = (
+        [dict(e) for e in raw_entities if isinstance(e, dict) and "type" in e and any(k.islower() for k in e)]
+        if isinstance(raw_entities, list) and all(isinstance(e, dict) and "type" in e for e in raw_entities)
+        else normalize_defender_entities(raw_entities)
+    )
+    scalar_app_name, scalar_dep_name = _extract_safe_scalar_context(alert)
+    deployment_name = str(alert.get("deployment_name") or scalar_dep_name or "").strip()
+
+    # Tier 1: application_name or CloudApplication entity (AppId / Name)
+    cloud_apps = [e for e in entities if e.get("type") == "CloudApplication"]
+    app_names = [n for n in [scalar_app_name, *(e.get("name", "") for e in cloud_apps)] if n]
+    app_ids = {e.get("app_id", "").strip().lower() for e in cloud_apps if e.get("app_id", "").strip()}
+
+    for app_name in app_names:
+        low_app = app_name.lower()
+        for w in pool:
+            w_name = str(_wget(w, "name", "") or "").strip()
+            w_id = str(_wget(w, "id", "") or "").strip()
+            if low_app == w_name.lower() or low_app == w_id.lower():
+                is_agent = bool(_wget(w, "is_agent", False))
+                return _stamp_attribution(
+                    alert,
+                    matched=w,
+                    application_name=app_name,
+                    agent_name=w_name if is_agent else "",
+                    deployment_name=deployment_name,
+                    attribution_scope="direct",
+                    match_method="app_context",
+                    match_confidence="high",
+                )
+
+    if app_ids:
+        for w in pool:
+            if app_ids & _workload_app_ids(w):
+                w_name = str(_wget(w, "name", "") or "").strip()
+                is_agent = bool(_wget(w, "is_agent", False))
+                return _stamp_attribution(
+                    alert,
+                    matched=w,
+                    application_name=scalar_app_name or w_name,
+                    agent_name=w_name if is_agent else "",
+                    deployment_name=deployment_name,
+                    attribution_scope="direct",
+                    match_method="app_context",
+                    match_confidence="high",
+                )
+
+    # Tier 2: Exact resource_id match OR Account entity AadUserId/ObjectGuid -> principal_id
+    alert_rids = set(_extract_alert_resource_ids(alert))
+    tier2_match: Any | None = None
+    tier2_method = ""
+    if alert_rids:
+        for w in pool:
+            w_rid = str(_wget(w, "resource_id", "") or "").strip().lower()
+            if w_rid and w_rid in alert_rids:
+                tier2_match = w
+                tier2_method = "resource_id"
+                break
+
+    if tier2_match is None:
+        acct_ids: set[str] = set()
+        for e in entities:
+            if e.get("type") == "Account":
+                for k in ("aad_user_id", "object_guid"):
+                    val = e.get(k, "").strip().lower()
+                    if val:
+                        acct_ids.add(val)
+        if acct_ids:
+            for w in pool:
+                if acct_ids & _workload_principal_ids(w):
+                    tier2_match = w
+                    tier2_method = "principal_id"
+                    break
+
+    if tier2_match is not None:
+        w_kind = str(_wget(tier2_match, "workload_kind", "") or "")
+        w_name = str(_wget(tier2_match, "name", "") or "").strip()
+        is_agent = bool(_wget(tier2_match, "is_agent", False))
+
+        # Tier 4: Shared model account fallback when Tier 2 matches NATIVE_MODEL_SERVICE without Tier 1 caller context
+        if w_kind == "NATIVE_MODEL_SERVICE":
+            callers = _find_candidate_calling_workloads(tier2_match, pool, deployment_name)
+            if callers:
+                return _stamp_attribution(
+                    alert,
+                    matched=tier2_match,
+                    application_name=scalar_app_name,
+                    agent_name="",
+                    deployment_name=deployment_name,
+                    attribution_scope="shared_model_account",
+                    candidate_calling_workloads=callers,
+                    match_method="shared_model_fallback",
+                    match_confidence="inferred_shared_model",
+                )
+
+        return _stamp_attribution(
+            alert,
+            matched=tier2_match,
+            application_name=scalar_app_name or (w_name if w_kind != "NATIVE_MODEL_SERVICE" else ""),
+            agent_name=w_name if is_agent else "",
+            deployment_name=deployment_name,
+            attribution_scope="direct",
+            match_method=tier2_method,
+            match_confidence="high",
+        )
+
+    # Tier 3: Host / DnsResolution / Ip / Url / domain-stripped compromised_entity exact match (never substring in title)
+    alert_hosts, alert_ips = _alert_host_ip_tokens(alert, entities)
+    if alert_hosts or alert_ips:
+        for w in pool:
+            w_hosts, w_ips = _workload_own_endpoints(w)
+            if (alert_hosts & w_hosts) or (alert_ips & w_ips):
+                w_kind = str(_wget(w, "workload_kind", "") or "")
+                w_name = str(_wget(w, "name", "") or "").strip()
+                is_agent = bool(_wget(w, "is_agent", False))
+                return _stamp_attribution(
+                    alert,
+                    matched=w,
+                    application_name=scalar_app_name or (w_name if w_kind != "NATIVE_MODEL_SERVICE" else ""),
+                    agent_name=w_name if is_agent else "",
+                    deployment_name=deployment_name,
+                    attribution_scope="direct",
+                    match_method="endpoint_or_host",
+                    match_confidence="medium",
+                )
+
+    return _stamp_attribution(
+        alert,
+        matched=None,
+        application_name=scalar_app_name,
+        agent_name="",
+        deployment_name=deployment_name,
+        attribution_scope="unattributed",
+    )
+
+
+def _infer_vendor(alert: dict[str, Any]) -> str:
+    explicit = str(alert.get("vendor") or "").strip().lower()
+    if explicit:
+        return explicit
+    haystack = " ".join(
+        str(alert.get(k) or "")
+        for k in ("source", "provider_name", "providerName", "product_name", "productName", "alert_type")
+    ).lower()
+    if "guardduty" in haystack:
+        return "guardduty"
+    if "scc" in haystack or "security_command_center" in haystack or "securitycenter" in haystack:
+        return "scc"
+    if "purview" in haystack:
+        return "purview"
+    return "defender"
+
+
+def canonical_external_alert_key(alert: dict[str, Any]) -> str:
+    """Build deterministic `f'{vendor}:{canonical_uuid}'` across ARM, LAW, and multi-cloud alerts."""
+    vendor = _infer_vendor(alert)
+    props = alert.get("properties") if isinstance(alert.get("properties"), dict) else {}
+    canonical_uuid = ""
+    for raw in (
+        alert.get("canonical_alert_id"),
+        alert.get("system_alert_id"),
+        alert.get("systemAlertId"),
+        props.get("systemAlertId"),
+        alert.get("vendor_original_id"),
+        alert.get("vendorOriginalId"),
+        alert.get("id"),
+        alert.get("name"),
+    ):
+        cid = normalize_external_alert_id(raw)
+        if cid:
+            canonical_uuid = cid
+            break
+
+    if not canonical_uuid:
+        seed = "|".join(
+            [
+                str(alert.get("alert_display_name") or alert.get("title") or "").strip().lower(),
+                str(alert.get("time_generated_utc") or "").strip(),
+                str(alert.get("resource_id") or "").strip().lower(),
+            ]
+        )
+        if not seed.strip("|"):
+            return ""
+        canonical_uuid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+    return f"{vendor}:{canonical_uuid}"
+
+
+def build_alert_suppression_key(asset_id: str, threat_category: str, external_alert_key: str) -> str:
+    """Return deterministic suppression key `f'{asset_id}|{threat_category}|{external_alert_key}'`."""
+    return f"{str(asset_id or '').strip()}|{str(threat_category or '').strip().lower()}|{str(external_alert_key or '').strip().lower()}"
+
+
+def _infer_alert_threat_category(alert: dict[str, Any]) -> str:
+    explicit = str(alert.get("threat_category") or "").strip().lower()
+    if explicit:
+        return explicit
+    text = " ".join(
+        str(alert.get(k) or "")
+        for k in ("alert_type", "alertType", "alert_display_name", "title", "vendor", "source", "product_name")
+    ).lower()
+
+    if any(tok in text for tok in ("jailbreak", "promptinjection", "prompt_injection", "prompt injection")):
+        return "prompt_injection"
+    if any(tok in text for tok in ("costharvesting", "cost_harvesting", "runaway")):
+        return "cost_anomaly"
+    if any(tok in text for tok in ("bedrockloggingdisabled", "loggingdisabled", "logging_disabled", "telemetry_control_off")):
+        return "logging_disabled"
+    if "purview" in text and any(tok in text for tok in ("dlp", "pii", "sensitiveinfo", "sensitive_info")):
+        return "pii_leak"
+    if any(tok in text for tok in ("dlp_", "pii_leak", "sensitiveinfo")):
+        return "pii_leak"
+    if any(tok in text for tok in ("credentialtheft", "compromisedcredentials", "credential_leak")):
+        return "credential_theft"
+    return ""
+
+
+def _source_rank(record: dict[str, Any]) -> int:
+    src = str(record.get("source") or "").strip().lower()
+    if src in _SOURCE_PRECEDENCE:
+        return _SOURCE_PRECEDENCE[src]
+    if "incident" in src:
+        return 3
+    if "law" in src or "security_alert" in src:
+        return 2
+    return 1
+
+
+def _merge_alert_records(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    existing_rank = _source_rank(existing)
+    incoming_rank = _source_rank(incoming)
+    merged = dict(existing)
+
+    sources: list[str] = list(existing.get("sources") or [])
+    for candidate in (existing.get("source"), incoming.get("source"), *(incoming.get("sources") or [])):
+        s = str(candidate or "").strip()
+        if s and s not in sources:
+            sources.append(s)
+    merged["sources"] = sources
+
+    # Fill missing metadata from incoming
+    for key, val in incoming.items():
+        if key in ("sources", "status", "owner", "classification"):
+            continue
+        if not merged.get(key) and val:
+            merged[key] = val
+
+    # Higher-precedence feed owns triage status / owner / classification
+    for triage_key in ("status", "owner", "classification"):
+        inc_val = incoming.get(triage_key)
+        ex_val = existing.get(triage_key)
+        if inc_val and (incoming_rank > existing_rank or not ex_val):
+            merged[triage_key] = inc_val
+
+    if incoming_rank > existing_rank and incoming.get("source"):
+        merged["source"] = incoming["source"]
+    return merged
+
+
+def _build_failing_finding_index(
+    findings: list[Any] | None,
+    workloads: list[Any],
+) -> tuple[list[dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+    """Copy findings and index failing TruvanAI rules by `(asset_id, threat_category)` and `(workload_id, threat_category)`."""
+    wl_asset_by_id = {
+        str(_wget(w, "id", "") or ""): _workload_asset_id(w)
+        for w in workloads
+        if _wget(w, "id", "")
+    }
+    wl_asset_by_rid = {
+        str(_wget(w, "resource_id", "") or "").lower(): _workload_asset_id(w)
+        for w in workloads
+        if _wget(w, "resource_id", "")
+    }
+
+    raw_list: list[Any] = list(findings) if findings is not None else []
+    if findings is None:
+        for w in workloads:
+            w_asset = _workload_asset_id(w)
+            w_id = str(_wget(w, "id", "") or "")
+            for wf in _wget(w, "findings", None) or []:
+                fdict = wf.model_dump() if hasattr(wf, "model_dump") else dict(wf)
+                fdict.setdefault("asset_id", w_asset)
+                fdict.setdefault("workload_id", w_id)
+                raw_list.append(fdict)
+
+    copied_findings: list[dict[str, Any]] = []
+    index: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for item in raw_list:
+        fdict = item.model_dump() if hasattr(item, "model_dump") else (dict(item) if isinstance(item, dict) else None)
+        if fdict is None:
+            continue
+        fdict["corroborating_signals"] = list(fdict.get("corroborating_signals") or [])
+        copied_findings.append(fdict)
+
+        if bool(fdict.get("passed", False)):
+            continue
+        rule_id = str(fdict.get("rule_id") or fdict.get("rule") or "").strip()
+        threat_cat = _RULE_TO_THREAT_CATEGORY.get(rule_id)
+        if not threat_cat:
+            continue
+
+        f_wl_id = str(fdict.get("workload_id") or "").strip()
+        f_rid = str(fdict.get("resource_id") or "").strip().lower()
+        f_asset = str(fdict.get("asset_id") or "").strip()
+        if not f_asset and f_wl_id:
+            f_asset = wl_asset_by_id.get(f_wl_id, "")
+        if not f_asset and f_rid:
+            f_asset = wl_asset_by_rid.get(f_rid, "")
+
+        if f_asset:
+            index.setdefault((f_asset, threat_cat), fdict)
+        if f_wl_id:
+            index.setdefault((f_wl_id, threat_cat), fdict)
+
+    return copied_findings, index
+
+
+def dedupe_and_correlate_alerts(
+    alerts: list[dict[str, Any]],
+    incidents: list[dict[str, Any]],
+    workloads: list[Any],
+    findings: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Dedupe ARM/LAW alerts, roll up Sentinel incidents, attribute to workloads/agents, and suppress overlaps with TruvanAI findings."""
+    pool = list(workloads or [])
+    merged_by_key: dict[str, dict[str, Any]] = {}
+    ordered_keys: list[str] = []
+
+    # 1. Merge alerts across ARM / LAW / CNAPP feeds by canonical external alert key
+    for raw in alerts or []:
+        if not isinstance(raw, dict):
+            continue
+        ext_key = canonical_external_alert_key(raw)
+        canon_uuid = ext_key.split(":", 1)[1] if ":" in ext_key else normalize_external_alert_id(raw.get("id"))
+        row = dict(raw)
+        row["external_alert_key"] = ext_key
+        if canon_uuid:
+            row["canonical_alert_id"] = canon_uuid
+        row["sources"] = [str(row.get("source")).strip()] if row.get("source") else []
+        row["linked_incident_numbers"] = list(row.get("linked_incident_numbers") or [])
+
+        dedupe_key = ext_key or f"anon:{len(ordered_keys)}"
+        if dedupe_key in merged_by_key:
+            merged_by_key[dedupe_key] = _merge_alert_records(merged_by_key[dedupe_key], row)
+        else:
+            merged_by_key[dedupe_key] = row
+            ordered_keys.append(dedupe_key)
+
+    merged_alerts = [merged_by_key[k] for k in ordered_keys]
+
+    # 2. Roll up Sentinel incidents onto matching alerts (`Sentinel Incident > LAW > ARM` precedence)
+    alerts_by_uuid: dict[str, list[dict[str, Any]]] = {}
+    for a in merged_alerts:
+        for raw_id in (
+            a.get("canonical_alert_id"),
+            a.get("system_alert_id"),
+            a.get("vendor_original_id"),
+            a.get("id"),
+            a.get("name"),
+        ):
+            cid = normalize_external_alert_id(raw_id)
+            if cid:
+                alerts_by_uuid.setdefault(cid, [])
+                if a not in alerts_by_uuid[cid]:
+                    alerts_by_uuid[cid].append(a)
+
+    attributed_incidents: list[dict[str, Any]] = []
+    for inc in incidents or []:
+        if not isinstance(inc, dict):
+            continue
+        inc_copy = dict(inc)
+        inc_num = str(inc_copy.get("incident_number") or inc_copy.get("id") or "").strip()
+        raw_alert_ids = inc_copy.get("alert_ids") or inc_copy.get("alertIds") or []
+        if isinstance(raw_alert_ids, str):
+            try:
+                parsed = json.loads(raw_alert_ids)
+                raw_alert_ids = parsed if isinstance(parsed, list) else [raw_alert_ids]
+            except ValueError:
+                raw_alert_ids = [raw_alert_ids]
+        norm_inc_ids = [cid for x in raw_alert_ids if (cid := normalize_external_alert_id(x))]
+        inc_copy["normalized_alert_ids"] = list(dict.fromkeys(norm_inc_ids))
+
+        linked_alert_keys: list[str] = []
+        matched_any = False
+        for cid in inc_copy["normalized_alert_ids"]:
+            for target_alert in alerts_by_uuid.get(cid, []):
+                matched_any = True
+                if inc_num and inc_num not in target_alert["linked_incident_numbers"]:
+                    target_alert["linked_incident_numbers"].append(inc_num)
+                if inc_copy.get("external_alert_key") or target_alert.get("external_alert_key"):
+                    ek = str(target_alert.get("external_alert_key") or "")
+                    if ek and ek not in linked_alert_keys:
+                        linked_alert_keys.append(ek)
+                # Sentinel Incident > LAW > ARM for triage status & owner
+                inc_rank = max(_source_rank(inc_copy), 3)
+                if inc_rank > _source_rank(target_alert):
+                    if inc_copy.get("status"):
+                        target_alert["status"] = inc_copy["status"]
+                    if inc_copy.get("owner"):
+                        target_alert["owner"] = inc_copy["owner"]
+                    if inc_copy.get("classification"):
+                        target_alert["classification"] = inc_copy["classification"]
+
+        inc_attr = attribute_alert_to_workload(inc_copy, pool)
+        inc_attr["linked_alert_keys"] = linked_alert_keys
+        inc_attr["rolled_up"] = matched_any
+        attributed_incidents.append(inc_attr)
+
+    # 3. Attribute alerts + correlate against TruvanAI findings (TruvanAI primary for posture, CNAPP primary for inline/TI)
+    enriched_findings, finding_index = _build_failing_finding_index(findings, pool)
+    active_alerts: list[dict[str, Any]] = []
+    suppressed_alerts: list[dict[str, Any]] = []
+    corroborating_signals_by_rule: dict[str, list[dict[str, Any]]] = {}
+    corroborating_signals_list: list[dict[str, Any]] = []
+    seen_suppression_keys: set[str] = set()
+
+    for alert in merged_alerts:
+        attributed = attribute_alert_to_workload(alert, pool)
+        threat_cat = _infer_alert_threat_category(attributed)
+        attributed["threat_category"] = threat_cat
+        ext_key = str(attributed.get("external_alert_key") or canonical_external_alert_key(attributed))
+        attributed["external_alert_key"] = ext_key
+
+        asset_id = str(attributed.get("asset_id") or "").strip()
+        wl_id = str(attributed.get("workload_id") or "").strip()
+        matched_finding = (
+            finding_index.get((asset_id, threat_cat))
+            or finding_index.get((wl_id, threat_cat))
+            if threat_cat
+            else None
+        )
+
+        if matched_finding is not None:
+            rule_id = str(matched_finding.get("rule_id") or matched_finding.get("rule") or "")
+            canon_asset = asset_id or str(matched_finding.get("asset_id") or wl_id)
+            supp_key = build_alert_suppression_key(canon_asset, threat_cat, ext_key)
+            attributed["corroborated_by_rule_id"] = rule_id
+            attributed["suppressed_reason"] = "corroborated_by_truvan_finding"
+            attributed["suppression_key"] = supp_key
+            suppressed_alerts.append(attributed)
+
+            if supp_key not in seen_suppression_keys:
+                seen_suppression_keys.add(supp_key)
+                signal_raw = {
+                    "external_alert_key": ext_key,
+                    "canonical_alert_id": attributed.get("canonical_alert_id", ""),
+                    "vendor": _infer_vendor(attributed),
+                    "alert_type": attributed.get("alert_type", ""),
+                    "alert_display_name": attributed.get("alert_display_name", ""),
+                    "severity": attributed.get("severity", ""),
+                    "time_generated_utc": attributed.get("time_generated_utc", ""),
+                    "asset_id": canon_asset,
+                    "workload_id": wl_id,
+                    "application_name": attributed.get("application_name", ""),
+                    "agent_name": attributed.get("agent_name", ""),
+                    "threat_category": threat_cat,
+                    "suppression_key": supp_key,
+                    "linked_incident_numbers": list(attributed.get("linked_incident_numbers") or []),
+                }
+                signal, _ = sanitize_evidence_payload(signal_raw)
+                if isinstance(signal, dict):
+                    matched_finding["corroborating_signals"].append(signal)
+                    corroborating_signals_by_rule.setdefault(rule_id, []).append(signal)
+                    corroborating_signals_list.append(signal)
+        else:
+            attributed["corroborated_by_rule_id"] = None
+            attributed["suppressed_reason"] = None
+            attributed["suppression_key"] = ""
+            active_alerts.append(attributed)
+
+    unlinked_active = sum(1 for a in active_alerts if not a.get("linked_incident_numbers"))
+    unique_alert_groups = unlinked_active + len(attributed_incidents)
+
+    return {
+        "alerts": active_alerts,
+        "suppressed_alerts": suppressed_alerts,
+        "all_alerts": [*active_alerts, *suppressed_alerts],
+        "incidents": attributed_incidents,
+        "corroborating_signals": corroborating_signals_by_rule,
+        "corroborating_signals_list": corroborating_signals_list,
+        "findings": enriched_findings,
+        "stats": {
+            "input_alerts": len(alerts or []),
+            "merged_alerts": len(merged_alerts),
+            "active_alerts": len(active_alerts),
+            "suppressed_alerts": len(suppressed_alerts),
+            "incidents": len(attributed_incidents),
+            "unique_alert_groups": unique_alert_groups,
+        },
+    }
