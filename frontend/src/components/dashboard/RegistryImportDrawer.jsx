@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -519,9 +520,9 @@ export default function RegistryImportDrawer({
 
   if (!open) return null
 
-  return (
+  const drawerContent = (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-[#121212]/72 backdrop-blur-sm"
+      className="fixed inset-0 z-[100] flex justify-end bg-[#121212]/72 backdrop-blur-sm"
       onClick={() => {
         if (!confirmRollbackBatch) onClose?.()
       }}
@@ -994,25 +995,33 @@ export default function RegistryImportDrawer({
                                   </span>
                                   {entry.cloud ? (
                                     <CloudBadge cloud={entry.cloud} />
-                                  ) : (
+                                  ) : entry.platform || !hasErrors ? (
                                     <span className="rounded border border-white/[0.10] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] text-[#9B9A97]">
                                       {entry.platform || 'Off-cloud'}
                                     </span>
-                                  )}
+                                  ) : null}
                                 </div>
 
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  {r.reconciliation_status && (
-                                    <span
-                                      className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${getReconciliationBadgeStyle(r.reconciliation_status)}`}
-                                    >
-                                      {formatReconciliationStatus(r.reconciliation_status)}
+                                  {hasErrors ? (
+                                    <span className="rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#FF7369]">
+                                      Rejected
                                     </span>
-                                  )}
-                                  {r.match_tier != null && (
-                                    <span className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] text-[#9B9A97]">
-                                      {formatMatchTier(r.match_tier)}
-                                    </span>
+                                  ) : (
+                                    <>
+                                      {r.reconciliation_status && (
+                                        <span
+                                          className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${getReconciliationBadgeStyle(r.reconciliation_status)}`}
+                                        >
+                                          {formatReconciliationStatus(r.reconciliation_status)}
+                                        </span>
+                                      )}
+                                      {r.match_tier != null && (
+                                        <span className="rounded border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 font-mono text-[9.5px] text-[#9B9A97]">
+                                          {formatMatchTier(r.match_tier)}
+                                        </span>
+                                      )}
+                                    </>
                                   )}
                                 </div>
                               </div>
@@ -1026,7 +1035,7 @@ export default function RegistryImportDrawer({
                                 {entry.declared_status && (
                                   <span>Status: {formatDeclaredStatus(entry.declared_status)}</span>
                                 )}
-                                {r.matched_asset_id && (
+                                {!hasErrors && r.matched_asset_id && (
                                   <span className="font-mono text-[#529CCA]">
                                     Matches: {r.matched_asset_id}
                                   </span>
@@ -1439,7 +1448,7 @@ export default function RegistryImportDrawer({
         {/* Rollback Confirmation Dialog Overlay */}
         {confirmRollbackBatch && (
           <div
-            className="absolute inset-0 z-10 flex items-center justify-center bg-[#121212]/80 p-5 backdrop-blur-xs"
+            className="absolute inset-0 z-20 flex items-center justify-center bg-[#121212]/80 p-5 backdrop-blur-xs"
             role="alertdialog"
             aria-modal="true"
             aria-labelledby="rollback-confirm-title"
@@ -1491,4 +1500,8 @@ export default function RegistryImportDrawer({
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined'
+    ? createPortal(drawerContent, document.body)
+    : drawerContent
 }
