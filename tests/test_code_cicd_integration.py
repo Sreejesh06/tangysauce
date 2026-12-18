@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import copy
+from datetime import datetime, timedelta, timezone
 import json
+import threading
 from typing import Any
 
 import httpx
@@ -28,14 +30,18 @@ _SCM_ENV_VARS = (
     "ADO_BEARER_TOKEN",
     "SCM_MAX_REPOS",
     "SCM_SCAN_TIMEOUT_SECONDS",
+    "SCM_REFRESH_HOURS",
 )
 
 
 @pytest.fixture(autouse=True)
-def clear_scm_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep every test isolated from host SCM environment variables."""
+def clear_scm_env(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every test isolated from host SCM env vars and disk cache."""
     for name in _SCM_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(connector_main, "DEFAULT_DATA_DIR", tmp_path / "scm-data")
+    monkeypatch.setattr(connector_main, "_code_cicd_cache", None)
+    monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", False)
 
 
 def _stub_azure_collectors(monkeypatch: pytest.MonkeyPatch, sample_config: Any, sample_identity: Any) -> None:
@@ -657,31 +663,15 @@ def test_cicd_posture_endpoint_live_uncached_and_cached_with_filters(
             "errors": [],
         }
         snapshot_before = copy.deepcopy(cached_payload)
-        posture = PostureSummary(
-            scanned_at="2026-12-18T10:00:00+00:00",
-            subscription_id="sub-1",
-            resource_group="rg-1",
-            location="eastus",
-            identity=sample_identity,
-            org_risk_score=10,
-            total_workloads=0,
-            native_count=0,
-            shadow_count=0,
-            agent_count=0,
-            multi_agent_count=0,
-            safe_count=0,
-            risky_count=0,
-            total_tokens_24h=0,
-            external_egress_bytes_24h=0,
-            code_and_cicd=cached_payload,
-        )
-        monkeypatch.setattr(connector_main, "_live_posture", posture)
+        monkeypatch.setattr(connector_main, "_code_cicd_cache", cached_payload)
+        monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", True)
 
         # Unfiltered cached response
         resp_all = client.get("/api/cicd-posture")
         assert resp_all.status_code == 200
         body_all = resp_all.json()
         assert body_all["status"] == "scanned"
+        assert body_all["refresh_in_progress"] is False
         assert len(body_all["repositories"]) == 2
         assert len(body_all["findings"]) == 3
 
@@ -714,10 +704,10 @@ def test_cicd_posture_endpoint_live_uncached_and_cached_with_filters(
         assert body_both["summary"]["high_findings"] == 0
 
         # Cached posture was never mutated by filtering
-        assert posture.code_and_cicd == snapshot_before
+        assert connector_main._code_cicd_cache == snapshot_before
 
 
-def test_live_scan_records_code_cicd_telemetry_and_survives_scanner_exception(
+def test_live_scan_skips_code_cicd_refresh_when_scm_not_configured(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
     sample_config: Any,
@@ -728,78 +718,15 @@ def test_live_scan_records_code_cicd_telemetry_and_survives_scanner_exception(
     monkeypatch.setattr(connector_main, "_live_posture", None)
     monkeypatch.setattr(connector_main, "_last_platform", None)
 
+    def forbid_scan(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("scan_code_and_cicd should not run when SCM is not configured")
+
+    monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
     connector_main.app.state.history_store = ScanHistoryStore(db_path=tmp_path / "cicd_hist.sqlite3")
     try:
-        # 1) When SCM is NOT configured -> scanner not called, telemetry status "skipped"
-        def forbid_scan(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            raise AssertionError("scan_code_and_cicd should not run when SCM is not configured")
-
-        monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
-        summary_skipped = connector_main.execute_live_scan(cloud="azure")
-        assert summary_skipped.code_and_cicd["status"] == "not_configured"
-        tel_skipped = next(t for t in summary_skipped.collector_telemetry if t["stage"] == "code_cicd")
-        assert tel_skipped["collector"] == "code_cicd"
-        assert tel_skipped["api_or_table"] == "github+gitlab+ado"
-        assert tel_skipped["status"] == "skipped"
-        assert tel_skipped["row_count"] == 0
-        assert tel_skipped["note"] == "repos=0, pipelines=0, findings=0"
-
-        # 2) When SCM IS configured and scanner succeeds -> telemetry status "ok" and cached on posture
-        monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "acme")
-        fake_result = {
-            "status": "scanned",
-            "scanned_at": "2026-12-18T10:15:00+00:00",
-            "repositories": [{"full_name": "acme/ai-api", "provider": "github"}],
-            "findings": [{"rule_id": "CICD2-AI-SECRET-IN-PIPELINE", "severity": "medium", "repo": "acme/ai-api"}],
-            "summary": {
-                "repositories": 1,
-                "ai_repositories": 1,
-                "pipelines": 2,
-                "iac_declarations": 1,
-                "findings_by_rule": {"CICD2-AI-SECRET-IN-PIPELINE": 1},
-                "high_findings": 0,
-            },
-            "errors": [],
-        }
-        monkeypatch.setattr(connector_main, "scan_code_and_cicd", lambda: copy.deepcopy(fake_result))
-        summary_ok = connector_main.execute_live_scan(cloud="azure")
-        assert summary_ok.code_and_cicd == fake_result
-        tel_ok = next(t for t in summary_ok.collector_telemetry if t["stage"] == "code_cicd")
-        assert tel_ok["status"] == "ok"
-        assert tel_ok["row_count"] == 1
-        assert tel_ok["note"] == "repos=1, pipelines=2, findings=1"
-
-        # 3) When SCM scanner raises -> cloud scan still completes, telemetry status "error", token scrubbed
-        monkeypatch.setenv("GITHUB_TOKEN", "ghp_PLANTED_LIVE_CRASH_TOKEN_321")
-
-        def crash_scan() -> dict[str, Any]:
-            raise RuntimeError("boom with ghp_PLANTED_LIVE_CRASH_TOKEN_321")
-
-        monkeypatch.setattr(connector_main, "scan_code_and_cicd", crash_scan)
-        summary_err = connector_main.execute_live_scan(cloud="azure")
-        assert summary_err.code_and_cicd["status"] == "error"
-        assert len(summary_err.code_and_cicd["errors"]) == 1
-        assert "ghp_PLANTED_LIVE_CRASH_TOKEN_321" not in json.dumps(summary_err.code_and_cicd)
-        tel_err = next(t for t in summary_err.collector_telemetry if t["stage"] == "code_cicd")
-        assert tel_err["status"] == "error"
-        assert tel_err["row_count"] == 0
-
-        # 4) When SCM scanner returns "partial" -> telemetry status is "partial" and /api/cicd-posture serves cache
-        partial_result = copy.deepcopy(fake_result)
-        partial_result["status"] = "partial"
-        partial_result["errors"] = [
-            {"provider": "gitlab", "org": "ml", "scope": "group:ml:projects", "status": 403, "message": "HTTP 403"}
-        ]
-        monkeypatch.setattr(connector_main, "scan_code_and_cicd", lambda: copy.deepcopy(partial_result))
-        summary_partial = connector_main.execute_live_scan(cloud="azure")
-        tel_partial = next(t for t in summary_partial.collector_telemetry if t["stage"] == "code_cicd")
-        assert tel_partial["status"] == "partial"
-
-        monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
-        with TestClient(connector_main.app) as client:
-            resp = client.get("/api/cicd-posture")
-            assert resp.status_code == 200
-            assert resp.json() == partial_result
+        summary = connector_main.execute_live_scan(cloud="azure")
+        assert summary.code_and_cicd["status"] == "not_configured"
+        assert all(t.get("stage") != "code_cicd" for t in summary.collector_telemetry)
     finally:
         connector_main.app.state.history_store = None
 
@@ -1304,6 +1231,219 @@ def test_scan_code_and_cicd_streams_on_repo_passes_deadline_and_ai_context(
     assert calls_order == ["org-1"]
     assert res_dl["status"] == "partial"
     assert any(e["scope"] == "deadline" and "time limit" in e["message"] for e in res_dl["errors"])
+
+
+# ---------------------------------------------------------------------------
+# Review Item 1: Background refresh, lock, persistence, and decoupled cloud scan
+# ---------------------------------------------------------------------------
+
+
+def test_scm_config_refresh_hours_default_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert connector_config.SCMConfig.from_env().refresh_hours == 24
+
+    monkeypatch.setenv("SCM_REFRESH_HOURS", "12")
+    assert connector_config.SCMConfig.from_env().refresh_hours == 12
+
+    for bad in ("", "bad", "0", "-3"):
+        monkeypatch.setenv("SCM_REFRESH_HOURS", bad)
+        assert connector_config.SCMConfig.from_env().refresh_hours == 24
+
+
+def test_cicd_posture_refresh_endpoint_states_concurrency_telemetry_and_persistence(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(connector_main, "DEFAULT_DATA_DIR", tmp_path)
+    monkeypatch.setattr(connector_main, "_code_cicd_cache", None)
+    monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", False)
+
+    def forbid_scan(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("scan_code_and_cicd must not be called")
+
+    with TestClient(connector_main.app) as client:
+        # Demo mode -> "demo"
+        monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: True)
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
+        r_demo = client.post("/api/cicd-posture/refresh")
+        assert r_demo.status_code == 200
+        assert r_demo.json() == {"status": "demo"}
+
+        # Live mode, not configured -> "not_configured"
+        monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+        r_nc = client.post("/api/cicd-posture/refresh")
+        assert r_nc.status_code == 200
+        assert r_nc.json() == {"status": "not_configured"}
+
+        # Live mode, configured -> background thread, non-blocking lock, telemetry, atomic persistence
+        monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "acme")
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        scan_calls = {"count": 0}
+
+        def controlled_scan() -> dict[str, Any]:
+            scan_calls["count"] += 1
+            started_evt.set()
+            assert release_evt.wait(timeout=5.0)
+            return {
+                "status": "scanned",
+                "scanned_at": datetime.now(timezone.utc).isoformat(),
+                "repositories": [{"full_name": "acme/ai-api", "provider": "github"}],
+                "findings": [{"rule_id": "CICD2-AI-SECRET-IN-PIPELINE", "severity": "medium", "repo": "acme/ai-api"}],
+                "summary": {
+                    "repositories": 1,
+                    "ai_repositories": 1,
+                    "pipelines": 1,
+                    "iac_declarations": 0,
+                    "findings_by_rule": {"CICD2-AI-SECRET-IN-PIPELINE": 1},
+                    "high_findings": 0,
+                },
+                "errors": [],
+                "notes": [],
+            }
+
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", controlled_scan)
+
+        r1 = client.post("/api/cicd-posture/refresh")
+        assert r1.status_code == 200
+        assert r1.json() == {"status": "started"}
+        assert started_evt.wait(timeout=5.0)
+
+        # Second concurrent call must return "already_running" and never spawn a second scan.
+        r2 = client.post("/api/cicd-posture/refresh")
+        assert r2.status_code == 200
+        assert r2.json() == {"status": "already_running"}
+
+        # GET while refresh runs reports refresh_in_progress=True and does not block.
+        r_mid = client.get("/api/cicd-posture")
+        assert r_mid.status_code == 200
+        assert r_mid.json()["refresh_in_progress"] is True
+
+        release_evt.set()
+        assert connector_main._code_cicd_thread is not None
+        connector_main._code_cicd_thread.join(timeout=5.0)
+        assert scan_calls["count"] == 1
+
+        # GET after completion serves cached data + telemetry + refresh_in_progress=False.
+        r_done = client.get("/api/cicd-posture")
+        assert r_done.status_code == 200
+        body = r_done.json()
+        assert body["status"] == "scanned"
+        assert body["refresh_in_progress"] is False
+        assert body["telemetry"]["stage"] == "code_cicd"
+        assert body["telemetry"]["collector"] == "code_cicd"
+        assert body["telemetry"]["status"] == "ok"
+        assert body["telemetry"]["row_count"] == 1
+        assert body["telemetry"]["note"] == "repos=1, pipelines=1, findings=1"
+
+        # Persisted atomically to DEFAULT_DATA_DIR/code_cicd_latest.json with no leftover .tmp files.
+        persisted_path = tmp_path / "code_cicd_latest.json"
+        assert persisted_path.is_file()
+        assert not list(tmp_path.glob("*.tmp"))
+
+        # Simulate restart: clear in-memory cache and forbid scanner -> lazy-load from disk on GET.
+        monkeypatch.setattr(connector_main, "_code_cicd_cache", None)
+        monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", False)
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
+
+        r_restart = client.get("/api/cicd-posture")
+        assert r_restart.status_code == 200
+        restarted = r_restart.json()
+        assert restarted["status"] == "scanned"
+        assert restarted["refresh_in_progress"] is False
+        assert restarted["repositories"] == [{"full_name": "acme/ai-api", "provider": "github"}]
+        assert restarted["telemetry"]["status"] == "ok"
+
+        # Background crash survival + token scrubbing + lock release.
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_PLANTED_BG_CRASH_TOKEN_999")
+
+        def crash_scan() -> dict[str, Any]:
+            raise RuntimeError("bg boom ghp_PLANTED_BG_CRASH_TOKEN_999")
+
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", crash_scan)
+        r_crash = client.post("/api/cicd-posture/refresh")
+        assert r_crash.status_code == 200
+        assert r_crash.json() == {"status": "started"}
+        assert connector_main._code_cicd_thread is not None
+        connector_main._code_cicd_thread.join(timeout=5.0)
+
+        r_after_crash = client.get("/api/cicd-posture")
+        err_body = r_after_crash.json()
+        assert err_body["status"] == "error"
+        assert err_body["refresh_in_progress"] is False
+        assert err_body["telemetry"]["status"] == "error"
+        assert "ghp_PLANTED_BG_CRASH_TOKEN_999" not in json.dumps(err_body)
+
+
+def test_cloud_scan_does_not_block_on_code_cicd_and_triggers_refresh_only_when_stale(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    monkeypatch.setattr(connector_main, "DEFAULT_DATA_DIR", tmp_path)
+    monkeypatch.setattr(connector_main, "_code_cicd_cache", None)
+    monkeypatch.setattr(connector_main, "_code_cicd_cache_loaded", False)
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    _stub_azure_collectors(monkeypatch, sample_config, sample_identity)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    monkeypatch.setattr(connector_main, "_last_platform", None)
+
+    monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "acme")
+    started_evt = threading.Event()
+    release_evt = threading.Event()
+
+    def slow_scm_scan() -> dict[str, Any]:
+        started_evt.set()
+        assert release_evt.wait(timeout=5.0)
+        return {
+            "status": "scanned",
+            "scanned_at": datetime.now(timezone.utc).isoformat(),
+            "repositories": [{"full_name": "acme/svc", "provider": "github"}],
+            "findings": [],
+            "summary": {
+                "repositories": 1,
+                "ai_repositories": 0,
+                "pipelines": 0,
+                "iac_declarations": 0,
+                "findings_by_rule": {},
+                "high_findings": 0,
+            },
+            "errors": [],
+            "notes": [],
+        }
+
+    monkeypatch.setattr(connector_main, "scan_code_and_cicd", slow_scm_scan)
+    connector_main.app.state.history_store = ScanHistoryStore(db_path=tmp_path / "decoupled_hist.sqlite3")
+    try:
+        # 1) Empty cache: cloud scan returns immediately WITHOUT waiting on release_evt!
+        summary1 = connector_main.execute_live_scan(cloud="azure")
+        assert all(t.get("stage") != "code_cicd" for t in summary1.collector_telemetry)
+        assert started_evt.wait(timeout=5.0)
+        release_evt.set()
+        assert connector_main._code_cicd_thread is not None
+        connector_main._code_cicd_thread.join(timeout=5.0)
+
+        # 2) Fresh cache (< SCM_REFRESH_HOURS): cloud scan does NOT trigger refresh.
+        refresh_calls = {"count": 0}
+
+        def spy_refresh() -> dict[str, Any]:
+            refresh_calls["count"] += 1
+            return {"status": "started"}
+
+        monkeypatch.setattr(connector_main, "refresh_code_and_cicd", spy_refresh)
+        connector_main.execute_live_scan(cloud="azure")
+        assert refresh_calls["count"] == 0
+
+        # 3) Stale cache (> SCM_REFRESH_HOURS): cloud scan DOES trigger background refresh.
+        stale_ts = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        connector_main._code_cicd_cache["scanned_at"] = stale_ts
+        connector_main.execute_live_scan(cloud="azure")
+        assert refresh_calls["count"] == 1
+    finally:
+        release_evt.set()
+        if getattr(connector_main, "_code_cicd_thread", None) is not None:
+            connector_main._code_cicd_thread.join(timeout=5.0)
+        connector_main.app.state.history_store = None
+
 
 
 

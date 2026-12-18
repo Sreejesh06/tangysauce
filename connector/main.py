@@ -11,10 +11,13 @@ from __future__ import annotations
 import copy
 import hmac
 import inspect
+import json
 import os
 import sys
+import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -50,6 +53,7 @@ from config import (
     DEFAULT_DATA_DIR,
     GCPConfig,
     ROOT_DIR,
+    SCMConfig,
     get_local_repo_path,
     is_aws_configured,
     is_gcp_configured,
@@ -121,6 +125,11 @@ WORKLOAD_HINTS = WORKLOAD_ENV_HINTS
 
 _scan_lock = threading.Lock()
 _store_lock = threading.Lock()
+_code_cicd_run_lock = threading.Lock()
+_code_cicd_cache_lock = threading.Lock()
+_code_cicd_cache: dict[str, Any] | None = None
+_code_cicd_cache_loaded: bool = False
+_code_cicd_thread: threading.Thread | None = None
 _live_posture: PostureSummary | None = None
 _live_inputs: dict[str, Any] | None = None  # unscored inputs of the last live scan (EventBridge incremental updates)
 _demo_posture: PostureSummary | None = None
@@ -586,67 +595,17 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
             ),
         }
     )
-    cicd_t0 = time.perf_counter()
-    if is_scm_configured():
-        try:
-            code_cicd_data = scan_code_and_cicd()
-        except Exception as exc:  # noqa: BLE001 — SCM failure must never abort cloud scan
-            scm_secrets = tuple(
-                val
-                for val in (
-                    os.getenv("GITHUB_TOKEN", "").strip(),
-                    os.getenv("GITLAB_TOKEN", "").strip(),
-                    os.getenv("ADO_PAT", "").strip(),
-                    os.getenv("ADO_BEARER_TOKEN", "").strip(),
-                )
-                if val
-            )
-            code_cicd_data = empty_code_cicd_result(status="error")
-            code_cicd_data["errors"] = [
-                {
-                    "provider": "scm",
-                    "org": "",
-                    "scope": "code_cicd",
-                    "status": None,
-                    "message": scrub_secrets(f"{type(exc).__name__}: {exc}", scm_secrets),
-                }
-            ]
-    else:
-        code_cicd_data = empty_code_cicd_result(status="not_configured")
-    cicd_status = str(code_cicd_data.get("status") or "not_configured")
-    if cicd_status == "scanned":
-        cicd_telemetry_status = "ok"
-    elif cicd_status == "partial":
-        cicd_telemetry_status = "partial"
-    elif cicd_status == "error":
-        cicd_telemetry_status = "error"
-    else:
-        cicd_telemetry_status = "skipped"
-    cicd_summary = code_cicd_data.get("summary") or {}
-    cicd_repos_count = int(cicd_summary.get("repositories", len(code_cicd_data.get("repositories") or [])))
-    cicd_pipelines_count = int(cicd_summary.get("pipelines", 0))
-    cicd_findings_count = len(code_cicd_data.get("findings") or [])
-    collector_telemetry.append(
-        {
-            "stage": "code_cicd",
-            "collector": "code_cicd",
-            "api_or_table": "github+gitlab+ado",
-            "status": cicd_telemetry_status,
-            "duration_ms": round(max(0.0, (time.perf_counter() - cicd_t0) * 1000.0), 2),
-            "row_count": cicd_repos_count,
-            "note": (
-                f"repos={cicd_repos_count}, "
-                f"pipelines={cicd_pipelines_count}, "
-                f"findings={cicd_findings_count}"
-            ),
-        }
+    cached_code_cicd = _get_cached_code_cicd()
+    code_cicd_for_summary = (
+        copy.deepcopy(cached_code_cicd)
+        if isinstance(cached_code_cicd, dict) and cached_code_cicd
+        else empty_code_cicd_result(status="not_configured")
     )
     recent_eg_events = get_eventgrid_store(demo=False).list_recent(limit=50)
     _live_inputs = {
         "cfg": cfg, "identity": identity, "base_workloads": copy.deepcopy([w for w in correlated if w.cloud not in ("aws", "gcp")]),
         "arm_data": arm_data, "app_logs": app_logs, "net_flows": net_flows, "gcp_data": copy.deepcopy(gcp_data), "gcp_identity": gcp_identity,
         "aws_data": copy.deepcopy(aws_data), "aws_identity": aws_identity, "repo_scan": copy.deepcopy(repo_scan_data),
-        "code_and_cicd": copy.deepcopy(code_cicd_data),
     } if (aws_data is not None or gcp_data is not None) else None
     _clouds_run = [c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on]
     with _pipeline.stage(_clouds_run[0], "benchmark"):
@@ -665,7 +624,7 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
             aws_data=aws_data,
             aws_identity=aws_identity,
         )
-    summary.code_and_cicd = code_cicd_data
+    summary.code_and_cicd = code_cicd_for_summary
     for _c in _clouds_run[1:]:
         _pipeline.skip(_c, "benchmark", f"scored together with {_clouds_run[0]} in one pass")
     _live_posture = summary
@@ -675,6 +634,8 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
     for _c in _clouds_run[1:]:
         _pipeline.skip(_c, "persist", f"stored together with {_clouds_run[0]}")
     _pipeline.finish(summary)
+    if is_scm_configured() and _is_code_cicd_cache_stale(cached_code_cicd):
+        refresh_code_and_cicd()
     return summary
 
 
@@ -1317,26 +1278,194 @@ def get_repo_ai_scan() -> dict:
     return fresh
 
 
+def _code_cicd_cache_file() -> Path:
+    return DEFAULT_DATA_DIR / "code_cicd_latest.json"
+
+
+def _is_code_cicd_refresh_in_progress() -> bool:
+    return _code_cicd_run_lock.locked()
+
+
+def _persist_code_cicd_cache(payload: dict[str, Any]) -> None:
+    """Atomically write the latest Code & CI/CD scan result via temp file + `os.replace`."""
+    target = _code_cicd_cache_file()
+    tmp_path: str | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=".code_cicd_latest.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(payload, fh)
+            fh.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _get_cached_code_cicd() -> dict[str, Any] | None:
+    """Return cached Code & CI/CD scan result, lazily loading from disk once after startup."""
+    global _code_cicd_cache, _code_cicd_cache_loaded
+    with _code_cicd_cache_lock:
+        if _code_cicd_cache is not None:
+            return copy.deepcopy(_code_cicd_cache)
+        if _code_cicd_cache_loaded:
+            return None
+        _code_cicd_cache_loaded = True
+        cache_file = _code_cicd_cache_file()
+        if not cache_file.is_file():
+            return None
+        try:
+            loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(loaded, dict) and loaded:
+            _code_cicd_cache = loaded
+            return copy.deepcopy(loaded)
+        return None
+
+
+def _is_code_cicd_cache_stale(cached: dict[str, Any] | None) -> bool:
+    """Return True when the Code & CI/CD cache is absent or older than `SCM_REFRESH_HOURS`."""
+    if not isinstance(cached, dict) or not cached:
+        return True
+    if str(cached.get("status") or "") == "not_configured":
+        return True
+    raw_ts = str(cached.get("scanned_at") or "").strip()
+    if not raw_ts:
+        return True
+    try:
+        scanned_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if scanned_dt.tzinfo is None:
+        scanned_dt = scanned_dt.replace(tzinfo=timezone.utc)
+    max_age_seconds = SCMConfig.from_env().refresh_hours * 3600.0
+    return (datetime.now(timezone.utc) - scanned_dt).total_seconds() >= max_age_seconds
+
+
+def _run_code_cicd_refresh_worker() -> None:
+    global _code_cicd_cache, _code_cicd_cache_loaded
+    t0 = time.perf_counter()
+    try:
+        try:
+            result = scan_code_and_cicd()
+        except Exception as exc:  # noqa: BLE001 — background refresh must never crash process
+            scm_secrets = tuple(
+                val
+                for val in (
+                    os.getenv("GITHUB_TOKEN", "").strip(),
+                    os.getenv("GITLAB_TOKEN", "").strip(),
+                    os.getenv("ADO_PAT", "").strip(),
+                    os.getenv("ADO_BEARER_TOKEN", "").strip(),
+                )
+                if val
+            )
+            result = empty_code_cicd_result(status="error")
+            result["errors"] = [
+                {
+                    "provider": "scm",
+                    "org": "",
+                    "scope": "code_cicd",
+                    "status": None,
+                    "message": scrub_secrets(f"{type(exc).__name__}: {exc}", scm_secrets),
+                }
+            ]
+
+        result_copy = copy.deepcopy(result)
+        cicd_status = str(result_copy.get("status") or "not_configured")
+        if cicd_status == "scanned":
+            tel_status = "ok"
+        elif cicd_status == "partial":
+            tel_status = "partial"
+        elif cicd_status == "error":
+            tel_status = "error"
+        else:
+            tel_status = "skipped"
+        cicd_summary = result_copy.get("summary") or {}
+        repos_count = int(cicd_summary.get("repositories", len(result_copy.get("repositories") or [])))
+        pipelines_count = int(cicd_summary.get("pipelines", 0))
+        findings_count = len(result_copy.get("findings") or [])
+        result_copy["telemetry"] = {
+            "stage": "code_cicd",
+            "collector": "code_cicd",
+            "api_or_table": "github+gitlab+ado",
+            "status": tel_status,
+            "duration_ms": round(max(0.0, (time.perf_counter() - t0) * 1000.0), 2),
+            "row_count": repos_count,
+            "note": (
+                f"repos={repos_count}, "
+                f"pipelines={pipelines_count}, "
+                f"findings={findings_count}"
+            ),
+        }
+
+        with _code_cicd_cache_lock:
+            _code_cicd_cache = result_copy
+            _code_cicd_cache_loaded = True
+        _persist_code_cicd_cache(result_copy)
+    finally:
+        _code_cicd_run_lock.release()
+
+
+def refresh_code_and_cicd() -> dict[str, str]:
+    """Start a non-blocking background Code & CI/CD scan if configured and not already running."""
+    global _code_cicd_thread
+    if demo_replay.is_demo_mode():
+        return {"status": "demo"}
+    if not is_scm_configured():
+        return {"status": "not_configured"}
+    if not _code_cicd_run_lock.acquire(blocking=False):
+        return {"status": "already_running"}
+    try:
+        thread = threading.Thread(
+            target=_run_code_cicd_refresh_worker,
+            name="code-cicd-refresh",
+            daemon=True,
+        )
+        _code_cicd_thread = thread
+        thread.start()
+    except Exception:
+        _code_cicd_run_lock.release()
+        raise
+    return {"status": "started"}
+
+
+@app.post("/api/cicd-posture/refresh")
+def trigger_cicd_posture_refresh() -> dict[str, str]:
+    """Trigger a background Code & CI/CD scan (non-blocking; never runs two at once)."""
+    return refresh_code_and_cicd()
+
+
 @app.get("/api/cicd-posture")
 def get_cicd_posture(
     rule: str | None = Query(default=None),
     repo: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    """Return cached Code & CI/CD posture (demo-safe; never triggers a live scan)."""
+    """Return cached Code & CI/CD posture (demo-safe; lazy-loads disk cache; never scans)."""
     if demo_replay.is_demo_mode():
         payload = empty_code_cicd_result(status="demo")
         payload["demo"] = True
+        payload["refresh_in_progress"] = False
         return filter_code_and_cicd(payload, rule=rule, repo=repo)
 
-    cached = (
-        _live_posture.code_and_cicd
-        if _live_posture is not None
-        else None
-    )
+    cached = _get_cached_code_cicd()
     if isinstance(cached, dict) and cached:
-        return filter_code_and_cicd(cached, rule=rule, repo=repo)
-
-    return filter_code_and_cicd(empty_code_cicd_result(status="not_configured"), rule=rule, repo=repo)
+        payload = filter_code_and_cicd(cached, rule=rule, repo=repo)
+    else:
+        payload = filter_code_and_cicd(empty_code_cicd_result(status="not_configured"), rule=rule, repo=repo)
+    payload["refresh_in_progress"] = _is_code_cicd_refresh_in_progress()
+    return payload
 
 
 @app.get("/api/gcp-surface")
@@ -1370,8 +1499,9 @@ def _rebuild_aws_posture_from_inputs() -> PostureSummary:
         gcp_data=gcp_data, gcp_identity=inp["gcp_identity"], aws_data=aws_data, aws_identity=inp["aws_identity"],
         repo_scan=inp.get("repo_scan"),
     )
-    if isinstance(inp.get("code_and_cicd"), dict) and inp["code_and_cicd"]:
-        summary.code_and_cicd = copy.deepcopy(inp["code_and_cicd"])
+    cached_cicd = _get_cached_code_cicd()
+    if isinstance(cached_cicd, dict) and cached_cicd:
+        summary.code_and_cicd = cached_cicd
     _live_posture = summary
     return summary
 

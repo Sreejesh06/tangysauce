@@ -121,6 +121,7 @@ def is_aws_configured() -> bool:
 DEFAULT_GITLAB_BASE_URL = "https://gitlab.com"
 DEFAULT_SCM_MAX_REPOS = 200
 DEFAULT_SCM_SCAN_TIMEOUT_SECONDS = 1800
+DEFAULT_SCM_REFRESH_HOURS = 24
 
 
 def validate_scm_org_name(name: str) -> str | None:
@@ -231,6 +232,7 @@ class SCMConfig:
     ado_bearer_token: str = field(default="", repr=False)
     max_repos: int = DEFAULT_SCM_MAX_REPOS
     scan_timeout_seconds: int = DEFAULT_SCM_SCAN_TIMEOUT_SECONDS
+    refresh_hours: int = DEFAULT_SCM_REFRESH_HOURS
     config_errors: tuple[dict[str, Any], ...] = ()
 
     @property
@@ -314,6 +316,9 @@ class SCMConfig:
             max_repos=_parse_positive_int(os.getenv("SCM_MAX_REPOS"), DEFAULT_SCM_MAX_REPOS),
             scan_timeout_seconds=_parse_positive_int(
                 os.getenv("SCM_SCAN_TIMEOUT_SECONDS"), DEFAULT_SCM_SCAN_TIMEOUT_SECONDS
+            ),
+            refresh_hours=_parse_positive_int(
+                os.getenv("SCM_REFRESH_HOURS"), DEFAULT_SCM_REFRESH_HOURS
             ),
             config_errors=tuple(config_errors),
         )
