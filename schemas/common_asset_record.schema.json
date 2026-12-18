@@ -814,14 +814,33 @@
       "type": "string"
     },
     "validation_status": {
-      "default": "SHADOW_AI",
+      "default": "PENDING_REVIEW",
       "enum": [
         "APPROVED_AI",
         "SHADOW_AI",
-        "RETIRED"
+        "RETIRED",
+        "REJECTED_AI",
+        "PENDING_REVIEW"
       ],
       "title": "Validation Status",
       "type": "string"
+    },
+    "governance_state": {
+      "default": "",
+      "title": "Governance State",
+      "type": "string"
+    },
+    "created_by_hint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Created By Hint"
     },
     "risk_score": {
       "default": 0,

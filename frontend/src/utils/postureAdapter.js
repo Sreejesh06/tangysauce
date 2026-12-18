@@ -181,20 +181,177 @@ export function formatRiskTier(tier) {
   return formatEnumLabel(tier);
 }
 
+export const DEFAULT_SLA_HOURS = 72;
+
+export function resolveSlaHours(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.round(num) : DEFAULT_SLA_HOURS;
+}
+
 const VALIDATION_STATUS_LABELS = {
-  SHADOW_AI: 'Shadow AI',
-  APPROVED_AI: 'Approved AI',
+  REGISTERED: 'Registered AI',
+  UNREGISTERED_IN_GRACE: 'Unregistered (<72h)',
+  SHADOW: 'Shadow AI',
+  REJECTED: 'Rejected',
   RETIRED: 'Retired',
+  APPROVED_AI: 'Approved AI',
+  PENDING_REVIEW: 'Pending Review',
+  REJECTED_AI: 'Rejected AI',
+  SHADOW_AI: 'Shadow AI',
   UNDER_REVIEW: 'Under Review',
   UNVALIDATED: 'Unvalidated',
-  REJECTED: 'Rejected',
+  UNKNOWN: 'Unknown',
 };
 
-export function formatValidationStatus(status) {
-  if (!status) return 'Unvalidated';
+export const GOVERNANCE_BADGE_STYLES = {
+  // Canonical governance_state values
+  REGISTERED: 'border-[#4DAB9A]/35 bg-[#1F352E] text-[#4DAB9A]',
+  UNREGISTERED_IN_GRACE: 'border-[#529CCA]/35 bg-[#1E3244] text-[#529CCA]',
+  SHADOW: 'border-[#FFA344]/35 bg-[#3F2A1D] text-[#FFA344]',
+  REJECTED: 'border-[#FF7369]/35 bg-[#3D2222] text-[#FF7369]',
+  RETIRED: 'border-white/[0.12] bg-[#252525] text-[#8A8986]',
+  // Legacy validation_status values
+  APPROVED_AI: 'border-[#4DAB9A]/30 bg-[#1B2F29] text-[#63C2B2]',
+  PENDING_REVIEW: 'border-[#F2C94C]/35 bg-[#3B2E1D] text-[#F2C94C]',
+  REJECTED_AI: 'border-[#FF7369]/30 bg-[#381F20] text-[#FF8A80]',
+  SHADOW_AI: 'border-[#FFA344]/30 bg-[#3B271B] text-[#FFB366]',
+  // Neutral fallback — UNKNOWN never receives the orange SHADOW style
+  UNKNOWN: 'border-white/[0.10] bg-[#262626] text-[#9B9A97]',
+};
+
+const SHADOW_REASON_LABELS = {
+  SLA_EXPIRED_NO_OWNER: 'No owner after 72h',
+  SLA_EXPIRED_UNREGISTERED: 'Unregistered after 72h',
+  MANUALLY_FLAGGED: 'Flagged by a reviewer',
+};
+
+const GRACE_REASON_LABELS = {
+  AWAITING_REGISTRY: 'Owner set, waiting for registry',
+  UNMATCHED_REGISTRY: 'Owner set, waiting for registry',
+  NO_OWNER: 'No owner yet',
+  MISSING_OWNER: 'No owner yet',
+};
+
+export function resolveRawGovernanceStatus(...sources) {
+  for (const src of sources) {
+    const val = src?.governance_state;
+    if (val != null && String(val).trim() !== '') {
+      return String(val).trim().toUpperCase();
+    }
+  }
+  for (const src of sources) {
+    const val = src?.validation_status;
+    if (val != null && String(val).trim() !== '') {
+      return String(val).trim().toUpperCase();
+    }
+  }
+  return 'UNKNOWN';
+}
+
+export function normalizeGovernanceState(state) {
+  const key = String(state || '').trim().toUpperCase();
+  if (key === 'REGISTERED' || key === 'APPROVED_AI') return 'REGISTERED';
+  if (key === 'UNREGISTERED_IN_GRACE' || key === 'PENDING_REVIEW') return 'UNREGISTERED_IN_GRACE';
+  if (key === 'SHADOW' || key === 'SHADOW_AI') return 'SHADOW';
+  if (key === 'REJECTED' || key === 'REJECTED_AI') return 'REJECTED';
+  if (key === 'RETIRED') return 'RETIRED';
+  return 'UNKNOWN';
+}
+
+export function getGovernanceBadgeStyle(state) {
+  const key = String(state || '').trim().toUpperCase();
+  return GOVERNANCE_BADGE_STYLES[key] || GOVERNANCE_BADGE_STYLES.UNKNOWN;
+}
+
+export function formatGovernanceState(state, slaHours) {
+  if (!state) return 'Unknown';
+  const key = String(state).trim().toUpperCase();
+  if (key === 'UNREGISTERED_IN_GRACE') {
+    return `Unregistered (<${resolveSlaHours(slaHours)}h)`;
+  }
+  if (VALIDATION_STATUS_LABELS[key]) return VALIDATION_STATUS_LABELS[key];
+  return formatEnumLabel(state);
+}
+
+export function formatValidationStatus(status, slaHours) {
+  if (!status) return 'Unknown';
   const key = String(status).trim().toUpperCase();
+  if (key === 'UNREGISTERED_IN_GRACE') {
+    return `Unregistered (<${resolveSlaHours(slaHours)}h)`;
+  }
   if (VALIDATION_STATUS_LABELS[key]) return VALIDATION_STATUS_LABELS[key];
   return formatEnumLabel(status);
+}
+
+export function formatShadowReason(reason, slaHours) {
+  if (!reason) return '';
+  const key = String(reason).trim().toUpperCase();
+  if (!key) return '';
+  if (key === 'SLA_EXPIRED_NO_OWNER') {
+    return `No owner after ${resolveSlaHours(slaHours)}h`;
+  }
+  if (key === 'SLA_EXPIRED_UNREGISTERED') {
+    return `Unregistered after ${resolveSlaHours(slaHours)}h`;
+  }
+  return SHADOW_REASON_LABELS[key] || formatEnumLabel(reason);
+}
+
+export function formatGraceReason(reason) {
+  if (!reason) return '';
+  const key = String(reason).trim().toUpperCase();
+  if (!key) return '';
+  return GRACE_REASON_LABELS[key] || formatEnumLabel(reason);
+}
+
+export function formatGovernanceReason(shadowReason, graceReason, slaHours) {
+  return formatShadowReason(shadowReason, slaHours) || formatGraceReason(graceReason) || '';
+}
+
+export function formatGraceTimeRemaining(graceEndsAt, nowMs = Date.now()) {
+  if (!graceEndsAt) return '';
+  const endMs = Date.parse(graceEndsAt);
+  if (!Number.isFinite(endMs)) return '';
+  const diffMs = endMs - nowMs;
+  if (diffMs <= 0) return 'Grace ended';
+  const totalMinutes = Math.max(1, Math.ceil(diffMs / 60000));
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m left`;
+  }
+  const hours = Math.floor(diffMs / 3600000);
+  const minutes = Math.floor((diffMs % 3600000) / 60000);
+  if (hours < 6 && minutes > 0) {
+    return `${hours}h ${minutes}m left`;
+  }
+  return `${Math.ceil(diffMs / 3600000)}h left`;
+}
+
+export function hasGovernanceSummary(posture) {
+  return Boolean(
+    posture &&
+      posture.governance_summary != null &&
+      typeof posture.governance_summary === 'object'
+  );
+}
+
+export function isWorkloadShadow(workload, postureOrHasGovernance) {
+  if (!workload) return false;
+  if (workload.governance_state != null && String(workload.governance_state).trim() !== '') {
+    return normalizeGovernanceState(workload.governance_state) === 'SHADOW';
+  }
+  const hasGovSummary =
+    typeof postureOrHasGovernance === 'boolean'
+      ? postureOrHasGovernance
+      : postureOrHasGovernance != null
+        ? hasGovernanceSummary(postureOrHasGovernance)
+        : Object.prototype.hasOwnProperty.call(workload, 'governance_state') &&
+          workload.governance_state !== undefined;
+  if (hasGovSummary) {
+    return false;
+  }
+  if (workload.validation_status != null && String(workload.validation_status).trim() !== '') {
+    return normalizeGovernanceState(workload.validation_status) === 'SHADOW';
+  }
+  return Boolean(workload.is_shadow_ai);
 }
 
 const MANAGED_HOST_SUFFIXES = [
@@ -304,12 +461,12 @@ function getExternalHosts(workload) {
   return combined.filter((host) => !isManagedCloudHost(host));
 }
 
-function getToneFromWorkload(workload) {
+function getToneFromWorkload(workload, posture) {
   const level = String(workload?.risk_level || '').toUpperCase();
   if (level === 'CRITICAL') return 'rose';
   if (level === 'HIGH') return 'apricot';
   if (level === 'GUARDED' || level === 'MEDIUM') {
-    return workload?.is_shadow_ai ? 'lavender' : 'sky';
+    return isWorkloadShadow(workload, posture) ? 'lavender' : 'sky';
   }
   return 'mint';
 }
@@ -325,7 +482,7 @@ export function isRiskyWorkload(workload) {
 /**
  * Formats an internal workload_kind enum (or workload object) into a clean sentence-case label.
  */
-export function formatKindLabel(kindOrWorkload, maybeWorkload) {
+export function formatKindLabel(kindOrWorkload, maybeWorkload, posture) {
   const workload =
     typeof kindOrWorkload === 'object' && kindOrWorkload !== null
       ? kindOrWorkload
@@ -336,7 +493,9 @@ export function formatKindLabel(kindOrWorkload, maybeWorkload) {
       : kindOrWorkload;
 
   if (kind === 'NON_AGENT_LLM_APP') {
-    return workload?.is_shadow_ai ? 'External shadow LLM app' : 'Non-agent LLM app';
+    const externalHosts = workload ? getExternalHosts(workload) : [];
+    if (externalHosts.length > 0) return 'External LLM app';
+    return isWorkloadShadow(workload, posture) ? 'Shadow LLM app' : 'Non-agent LLM app';
   }
   if (KIND_LABELS[kind]) {
     return KIND_LABELS[kind];
@@ -542,7 +701,7 @@ export function filterPostureByCloud(posture, cloudFilter = 'all') {
     total_workloads: workloads.length,
     risky_count: workloads.filter((w) => isRiskyWorkload(w)).length,
     safe_count: workloads.filter((w) => w.risk_level === 'SAFE').length,
-    shadow_count: workloads.filter((w) => Boolean(w.is_shadow_ai)).length,
+    shadow_count: workloads.filter((w) => isWorkloadShadow(w, posture)).length,
     agent_count: workloads.filter((w) => Boolean(w.is_agent)).length,
     multi_agent_count: workloads.filter((w) => Boolean(w.is_multi_agent)).length,
     total_tokens_24h: workloads.reduce((s, w) => s + (w.tokens_in_24h ?? 0) + (w.tokens_out_24h ?? 0), 0),
@@ -603,7 +762,7 @@ export function formatResourceKind(resourceType, serviceKind = '') {
 /**
  * Dynamically translates a live workload record into concise executive posture copy.
  */
-export function describeWorkloadPlainly(workload) {
+export function describeWorkloadPlainly(workload, posture) {
   if (!workload) {
     return {
       headline: 'Select a discovered workload to inspect posture',
@@ -616,7 +775,7 @@ export function describeWorkloadPlainly(workload) {
   }
 
   const L = cloudLabels(workload);
-  const surfaceTone = getToneFromWorkload(workload);
+  const surfaceTone = getToneFromWorkload(workload, posture);
   const riskLevel = String(workload.risk_level || 'GUARDED').toUpperCase();
   const findings = Array.isArray(workload.findings) ? workload.findings : [];
   const failing = findings.filter((f) => f && f.passed === false);
@@ -636,7 +795,7 @@ export function describeWorkloadPlainly(workload) {
 
   let headline = '';
   if (riskLevel === 'SAFE') {
-    const kindText = formatKindLabel(workload).replace(/\bllm\b/gi, 'LLM');
+    const kindText = formatKindLabel(workload, null, posture).replace(/\bllm\b/gi, 'LLM');
     headline = `Governed ${kindText.charAt(0).toLowerCase() + kindText.slice(1)} using ${L.name === 'Azure' ? '' : 'least-privilege '}${L.safeHeadlineIdentity} and zero external egress`;
   } else if (workload.workload_kind === 'STEALTH_SHADOW_LLM' || workload.app_insights_enabled === false) {
     headline = externalHosts.length
@@ -655,16 +814,16 @@ export function describeWorkloadPlainly(workload) {
     headline = tools.length
       ? `Autonomous agent invoking ${tools.slice(0, 2).join(' and ')} without human approval`
       : 'Autonomous single agent operating with elevated tool-calling risk';
-  } else if (workload.is_shadow_ai) {
+  } else if (isWorkloadShadow(workload, posture)) {
     headline = externalHosts.length
       ? `App routing sensitive prompts externally to ${externalHosts[0]} outside ${L.managedAI}`
-      : `External shadow AI application bypassing governed ${L.name} endpoints`;
+      : `Unregistered shadow AI application outside ${L.name} governance`;
   } else if (workload.workload_kind === 'NATIVE_MODEL_SERVICE' && workload.local_auth_enabled) {
     headline = L.keyAuthSafeHeadline;
   } else if (failing[0]?.title) {
     headline = failing[0].title;
   } else {
-    headline = `${formatKindLabel(workload)} flagged with ${riskLevel.toLowerCase()} risk exposure`;
+    headline = `${formatKindLabel(workload, null, posture)} flagged with ${riskLevel.toLowerCase()} risk exposure`;
   }
 
   const whyParts = [];
@@ -696,7 +855,7 @@ export function describeWorkloadPlainly(workload) {
     }
     if (workload.is_tag_shadow && Array.isArray(workload.missing_governance_tags) && workload.missing_governance_tags.length > 0) {
       whyParts.push(
-        `Missing required governance ${L.tagNoun} (${workload.missing_governance_tags.join(', ')}), flagged as ${L.tagBased} shadow AI.`
+        `Missing required governance ${L.tagNoun} (${workload.missing_governance_tags.join(', ')}).`
       );
     }
     if (workload.diagnostic_settings_enabled === false) {
@@ -739,7 +898,7 @@ export function describeWorkloadPlainly(workload) {
 /**
  * Splits discovered workloads into executive-ready groups sorted by descending risk_score.
  */
-export function splitRiskyAndSafe(workloads = []) {
+export function splitRiskyAndSafe(workloads = [], posture) {
   const sorted = [...(Array.isArray(workloads) ? workloads : [])].sort(
     (a, b) => (b?.risk_score ?? 0) - (a?.risk_score ?? 0)
   );
@@ -751,7 +910,7 @@ export function splitRiskyAndSafe(workloads = []) {
     nonAgents: sorted.filter(
       (w) => !w?.is_agent && w?.workload_kind !== 'NATIVE_MODEL_SERVICE'
     ),
-    shadowApps: sorted.filter((w) => Boolean(w?.is_shadow_ai)),
+    shadowApps: sorted.filter((w) => isWorkloadShadow(w, posture)),
   };
 }
 
@@ -1248,7 +1407,7 @@ function buildGcpFindingCopy(workload, primaryFinding) {
       };
     case 'G2-UNLABELLED-SHADOW-AI':
       return {
-        shortWhy: 'Unlabelled GCP shadow AI resource (missing owner/agent/repo labels)',
+        shortWhy: 'Unlabelled GCP AI resource (missing owner/agent/repo labels)',
         reason: primaryFinding?.evidence || `${name} lacks required governance labels (owner, agent, repo).`,
         remedyExplain: 'Apply owner, agent, and repo labels to the GCP resource and register it in the AI Registry.',
       };
@@ -1470,10 +1629,10 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
     case 'ASI10':
       if (ruleIds.has('R12-UNTAGGED-SHADOW-AI') && !workload?.network_egress_hosts?.length) {
         return {
-          shortWhy: `Untagged shadow AI resource (missing owner/agent/repo ${L.tagNoun})`,
+          shortWhy: `Untagged AI resource (missing owner/agent/repo ${L.tagNoun})`,
           reason:
             primaryFinding?.evidence ||
-            `${name} lacks required governance ${L.tagNoun} (owner, agent, repo), marking it as an untracked shadow AI deployment.`,
+            `${name} lacks required governance ${L.tagNoun} (owner, agent, repo).`,
           remedyExplain: `Apply required owner, agent, and repo ${L.tagNoun} to the ${L.name} resource and register its ownership in the AI Registry.`,
         };
       }
@@ -1774,7 +1933,7 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
     case 'AML.T0040':
       if (ruleIds.has('R12-UNTAGGED-SHADOW-AI') && !workload?.local_auth_enabled && !workload?.network_egress_hosts?.length) {
         return {
-          shortWhy: 'Untagged shadow AI service without ownership metadata',
+          shortWhy: 'Untagged AI service without ownership metadata',
           reason: primaryFinding?.evidence || `${name} lacks owner, agent, and repo ${L.tagNoun}.`,
           remedyExplain: `Apply governance ${L.tagNoun} (owner, agent, repo) and approve or retire the asset in the AI Registry.`,
         };
@@ -1823,7 +1982,7 @@ function buildControlSpecificFailureCopy(workload, controlId, ctrl, matchingFail
 
     case 'AML.T0048':
       return {
-        shortWhy: `${mutatingTools.length ? `Unapproved external action (${mutatingTools.join(', ')})` : `Shadow AI traffic to ${hostList}`} risks external harm`,
+        shortWhy: `${mutatingTools.length ? `Unapproved external action (${mutatingTools.join(', ')})` : `${isWorkloadShadow(workload) ? 'Shadow' : 'External'} AI traffic to ${hostList}`} risks external harm`,
         reason:
           primaryFinding?.evidence ||
           `${name} ${mutatingTools.length ? `triggers external emails or financial actions (${mutatingTools.join(', ')}) with no human approval` : `routes sensitive enterprise prompts externally to ${hostList}`}, creating direct operational and data-exposure harm.`,

@@ -174,6 +174,7 @@ class DiscoveredWorkload(BaseModel):
     actual_cost_30d: float | None = None
     cost_currency: str = "USD"
     cost_source: str = ""
+    governance_state: str = ""
 
 
 class FoundryProjectSummary(BaseModel):
@@ -669,6 +670,7 @@ class PostureSummary(BaseModel):
     aws_identity: dict[str, Any] | None = None
     aws_posture: AWSPosture = Field(default_factory=AWSPosture)
     code_and_cicd: dict[str, Any] = Field(default_factory=dict)
+    governance_summary: dict[str, int] = Field(default_factory=dict)
 
     @field_validator("code_and_cicd", mode="before")
     @classmethod

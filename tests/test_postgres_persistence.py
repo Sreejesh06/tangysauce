@@ -154,11 +154,15 @@ class _FakePostgresConn:
                 "retired_with_active_traffic": params[14],
                 "notes": params[15],
                 "actor": params[16],
+                "grace_started_at": params[17],
+                "owner_source": params[18],
+                "created_by_hint": params[19],
+                "registry_evidence": params[20],
             }
             return _FakePsycopgCursor()
 
         if norm.startswith("update ai_registry set validation_status"):
-            wid = str(params[8])
+            wid = str(params[10])
             rec = self.registry[wid]
             rec["validation_status"] = params[0]
             rec["triage_action"] = params[1]
@@ -168,6 +172,8 @@ class _FakePostgresConn:
             rec["retired_with_active_traffic"] = params[5]
             rec["notes"] = params[6]
             rec["actor"] = params[7]
+            rec["owner_source"] = params[8]
+            rec["registry_evidence"] = params[9]
             return _FakePsycopgCursor()
 
         return _FakePsycopgCursor()

@@ -76,23 +76,27 @@ def test_registry_step2_validation_sla_and_triage_workflow(
     records_early = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=12))
     by_id = {r.workload_id: r for r in records_early}
 
-    # Step 2 rule: APPROVED_AI ONLY when iac_matched=True AND not is_shadow_ai AND app_insights_enabled
+    # Within 72h grace window without an owner -> UNREGISTERED_IN_GRACE (legacy PENDING_REVIEW), never auto-approved or SHADOW at first sight
     assert by_id["ca-hr-policy-chat"].iac_matched is True
-    assert by_id["ca-hr-policy-chat"].validation_status == "APPROVED_AI"
+    assert by_id["ca-hr-policy-chat"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_id["ca-hr-policy-chat"].validation_status == "PENDING_REVIEW"
     assert by_id["ca-hr-policy-chat"].is_sla_overdue is False
 
     assert by_id["aoai-aispm-a1b2c3"].iac_matched is True
-    assert by_id["aoai-aispm-a1b2c3"].validation_status == "APPROVED_AI"
+    assert by_id["aoai-aispm-a1b2c3"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_id["aoai-aispm-a1b2c3"].validation_status == "PENDING_REVIEW"
 
-    # Shadow workloads must default to SHADOW_AI even if declared in Bicep
+    # Unowned workloads stay in grace (<72h) instead of starting as SHADOW_AI
     assert by_id["ca-ops-triage-crew"].iac_matched is True
-    assert by_id["ca-ops-triage-crew"].validation_status == "SHADOW_AI"
-    assert by_id["ca-stealth-shadow-bot"].validation_status == "SHADOW_AI"
-    assert by_id["app-contract-shadow-a1b2c3"].validation_status == "SHADOW_AI"
+    assert by_id["ca-ops-triage-crew"].validation_status == "PENDING_REVIEW"
+    assert by_id["ca-stealth-shadow-bot"].validation_status == "PENDING_REVIEW"
+    assert by_id["app-contract-shadow-a1b2c3"].validation_status == "PENDING_REVIEW"
 
-    # Past 72h SLA -> unassigned workloads become is_sla_overdue=True
-    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=80))
+    # Past 72h SLA -> unassigned workloads expire to SHADOW / SHADOW_AI with is_sla_overdue=True
+    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=86))
     late_by_id = {r.workload_id: r for r in records_late}
+    assert late_by_id["ca-stealth-shadow-bot"].governance_state == "SHADOW"
+    assert late_by_id["ca-stealth-shadow-bot"].validation_status == "SHADOW_AI"
     assert late_by_id["ca-stealth-shadow-bot"].is_sla_overdue is True
     assert late_by_id["ca-stealth-shadow-bot"].hours_unassigned >= 72
 
@@ -101,7 +105,7 @@ def test_registry_step2_validation_sla_and_triage_workflow(
         "ca-stealth-shadow-bot",
         RegistryTriageRequest(action="ASSIGN_OWNER", owner="secops@example.com", team="platform-sec"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert assigned.owner == "secops@example.com"
     assert assigned.team == "platform-sec"
@@ -112,7 +116,7 @@ def test_registry_step2_validation_sla_and_triage_workflow(
         "app-contract-shadow-a1b2c3",
         RegistryTriageRequest(action="APPROVE", owner="legal-ai@example.com", notes="Allowlisted for NDA review"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert approved.validation_status == "APPROVED_AI"
     assert approved.is_sla_overdue is False
@@ -122,7 +126,7 @@ def test_registry_step2_validation_sla_and_triage_workflow(
         "ca-ops-triage-crew",
         RegistryTriageRequest(action="RETIRE", owner="sre@example.com", notes="Decommission pending"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert retired.validation_status == "RETIRED"
     assert retired.retired_with_active_traffic is True
@@ -216,23 +220,27 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
     records_early = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=12))
     by_id = {r.workload_id: r for r in records_early}
 
-    # Step 2 rule: APPROVED_AI ONLY when iac_matched=True AND not is_shadow_ai AND app_insights_enabled
+    # Within 72h grace window without an owner -> UNREGISTERED_IN_GRACE (legacy PENDING_REVIEW), never auto-approved or SHADOW at first sight
     assert by_id["ca-hr-policy-chat"].iac_matched is True
-    assert by_id["ca-hr-policy-chat"].validation_status == "APPROVED_AI"
+    assert by_id["ca-hr-policy-chat"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_id["ca-hr-policy-chat"].validation_status == "PENDING_REVIEW"
     assert by_id["ca-hr-policy-chat"].is_sla_overdue is False
 
     assert by_id["aoai-aispm-a1b2c3"].iac_matched is True
-    assert by_id["aoai-aispm-a1b2c3"].validation_status == "APPROVED_AI"
+    assert by_id["aoai-aispm-a1b2c3"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_id["aoai-aispm-a1b2c3"].validation_status == "PENDING_REVIEW"
 
-    # Shadow workloads must default to SHADOW_AI even if declared in Bicep
+    # Unowned workloads stay in grace (<72h) instead of starting as SHADOW_AI
     assert by_id["ca-ops-triage-crew"].iac_matched is True
-    assert by_id["ca-ops-triage-crew"].validation_status == "SHADOW_AI"
-    assert by_id["ca-stealth-shadow-bot"].validation_status == "SHADOW_AI"
-    assert by_id["app-contract-shadow-a1b2c3"].validation_status == "SHADOW_AI"
+    assert by_id["ca-ops-triage-crew"].validation_status == "PENDING_REVIEW"
+    assert by_id["ca-stealth-shadow-bot"].validation_status == "PENDING_REVIEW"
+    assert by_id["app-contract-shadow-a1b2c3"].validation_status == "PENDING_REVIEW"
 
-    # Past 72h SLA -> unassigned workloads become is_sla_overdue=True
-    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=80))
+    # Past 72h SLA -> unassigned workloads expire to SHADOW / SHADOW_AI with is_sla_overdue=True
+    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=86))
     late_by_id = {r.workload_id: r for r in records_late}
+    assert late_by_id["ca-stealth-shadow-bot"].governance_state == "SHADOW"
+    assert late_by_id["ca-stealth-shadow-bot"].validation_status == "SHADOW_AI"
     assert late_by_id["ca-stealth-shadow-bot"].is_sla_overdue is True
     assert late_by_id["ca-stealth-shadow-bot"].hours_unassigned >= 72
 
@@ -241,7 +249,7 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
         "ca-stealth-shadow-bot",
         RegistryTriageRequest(action="ASSIGN_OWNER", owner="secops@example.com", team="platform-sec"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert assigned.owner == "secops@example.com"
     assert assigned.team == "platform-sec"
@@ -252,7 +260,7 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
         "app-contract-shadow-a1b2c3",
         RegistryTriageRequest(action="APPROVE", owner="legal-ai@example.com", notes="Allowlisted for NDA review"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert approved.validation_status == "APPROVED_AI"
     assert approved.is_sla_overdue is False
@@ -262,7 +270,7 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
         "ca-ops-triage-crew",
         RegistryTriageRequest(action="RETIRE", owner="sre@example.com", notes="Decommission pending"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert retired.validation_status == "RETIRED"
     assert retired.retired_with_active_traffic is True

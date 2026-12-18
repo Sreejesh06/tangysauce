@@ -3,9 +3,9 @@ Step-2 IaC Validation & 72-Hour SLA AI Registry Store (`connector/registry_store
 
 Maintains a registry (local SQLite by default, PostgreSQL when
 `CONNECTOR_DATABASE_URL` / `DATABASE_URL` is a postgres URL) of discovered AI workloads, validates them
-against Bicep/JSON IaC declarations, tracks stakeholder triage actions
-(`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`), and flags unassigned
-workloads breaching the 72-hour ownership SLA.
+against Bicep/Terraform/IaC declarations, evaluates governance state with a 72-hour grace clock,
+tracks stakeholder triage actions (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`, `REJECT`),
+and flags overdue unassigned/unregistered workloads.
 """
 
 from __future__ import annotations
@@ -13,15 +13,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import threading
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import config
 import registry
+from collectors.iac_core import match_declarations
 from config import DEFAULT_DATA_DIR
 from db import StorageBackend, adapt_sql, open_db_connection, resolve_backend
 from models import DiscoveredWorkload, PostureSummary
@@ -114,12 +117,139 @@ _TF_TYPE_ALIASES: dict[str, str] = {
     "azurerm_private_endpoint": "microsoft.network/privateendpoints",
 }
 
-_FALLBACK_OWNER_TAG_KEYS = ("owner", "Owner", "contact", "createdBy", "maintainer")
-_FALLBACK_TEAM_TAG_KEYS = ("team", "Team", "project", "costCenter", "workload")
+GovernanceState = Literal["REGISTERED", "UNREGISTERED_IN_GRACE", "SHADOW", "REJECTED", "RETIRED"]
+ShadowReason = Literal["", "MANUALLY_FLAGGED", "SLA_EXPIRED_UNREGISTERED", "SLA_EXPIRED_NO_OWNER"]
+GraceReason = Literal["", "NO_OWNER", "AWAITING_REGISTRY"]
+OwnerSource = Literal["", "tag", "triage"]
+ValidationStatus = Literal["APPROVED_AI", "SHADOW_AI", "RETIRED", "REJECTED_AI", "PENDING_REVIEW"]
+TriageAction = Literal["APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW", "REJECT"]
+
+VALIDATION_STATUS_FOR_STATE: dict[GovernanceState, ValidationStatus] = {
+    "REGISTERED": "APPROVED_AI",
+    "RETIRED": "RETIRED",
+    "REJECTED": "REJECTED_AI",
+    "SHADOW": "SHADOW_AI",
+    "UNREGISTERED_IN_GRACE": "PENDING_REVIEW",
+}
+
+_MANUAL_TRIAGE_ACTIONS: frozenset[str] = frozenset(
+    {"APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW", "REJECT"}
+)
+_RAW_TAG_SOURCES: tuple[str, ...] = (
+    "gcp_resource",
+    "arm_account",
+    "arm_compute",
+    "arm_ml_workspace",
+    "arm_ml_endpoint",
+    "aws_resource",
+    "power_platform_agent",
+)
+_CREATED_BY_TAG_KEYS: frozenset[str] = frozenset({"created_by", "createdby"})
+_GOVERNANCE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("grace_started_at", "TEXT NOT NULL DEFAULT ''"),
+    ("owner_source", "TEXT NOT NULL DEFAULT ''"),
+    ("created_by_hint", "TEXT"),
+    ("registry_evidence", "TEXT NOT NULL DEFAULT '[]'"),
+)
+
+
+def owner_tag_registers_enabled() -> bool:
+    """Return True when a cloud owner tag alone satisfies registration (default True)."""
+    raw = os.getenv("AISPM_OWNER_TAG_REGISTERS", "true").strip().lower()
+    return raw not in {"false", "0", "no"}
+
+
+class AmbiguousWorkloadError(ValueError):
+    """Raised when an unqualified workload_id matches multiple workloads across clouds or tenants."""
+
+
+@dataclass(frozen=True)
+class GovernanceDecision:
+    governance_state: GovernanceState
+    shadow_reason: ShadowReason
+    grace_reason: GraceReason
+    validation_status: ValidationStatus
+    grace_started_at: str
+    grace_ends_at: str
+    hours_unassigned: float
+    is_sla_overdue: bool
+
+
+def evaluate_governance(
+    *,
+    triage_action: str,
+    owner: str | None,
+    owner_source: OwnerSource,
+    registry_evidence: list[str] | tuple[str, ...],
+    owner_tag_registers: bool,
+    grace_started_at: str,
+    sla_hours: int,
+    reference_now: datetime,
+    iac_matched: bool = False,
+) -> GovernanceDecision:
+    """Deterministically evaluate governance state, reasons, legacy validation_status, and SLA."""
+    ref_now = (
+        reference_now.replace(tzinfo=timezone.utc)
+        if reference_now.tzinfo is None
+        else reference_now.astimezone(timezone.utc)
+    )
+    action = str(triage_action or "").strip().upper()
+    has_owner = bool(owner and str(owner).strip())
+    src: OwnerSource = owner_source if owner_source in {"", "tag", "triage"} else ""
+    has_evidence = bool(iac_matched) or any(str(item or "").strip() for item in (registry_evidence or ()))
+    parsed_grace = _parse_utc(grace_started_at)
+    grace_dt = parsed_grace if parsed_grace is not None else ref_now
+    grace_iso = grace_started_at if parsed_grace is not None else ref_now.isoformat()
+    effective_sla = max(1, int(sla_hours))
+    grace_end_dt = grace_dt + timedelta(hours=effective_sla)
+    elapsed_hours = round(max(0.0, (ref_now - grace_dt).total_seconds() / 3600.0), 2)
+
+    state: GovernanceState
+    shadow_reason: ShadowReason = ""
+    grace_reason: GraceReason = ""
+    grace_ends_at = ""
+    hours_unassigned = 0.0
+    is_sla_overdue = False
+
+    if action == "RETIRE":
+        state = "RETIRED"
+    elif action == "REJECT":
+        state = "REJECTED"
+    elif action == "FLAG_SHADOW":
+        state = "SHADOW"
+        shadow_reason = "MANUALLY_FLAGGED"
+        hours_unassigned = 0.0 if has_owner else elapsed_hours
+    elif (
+        action == "APPROVE"
+        or (has_owner and (has_evidence or (src == "tag" and owner_tag_registers)))
+        or (has_owner and (action == "ASSIGN_OWNER" or src == "triage"))
+    ):
+        state = "REGISTERED"
+    elif ref_now < grace_end_dt:
+        state = "UNREGISTERED_IN_GRACE"
+        grace_reason = "NO_OWNER" if not has_owner else "AWAITING_REGISTRY"
+        grace_ends_at = grace_end_dt.isoformat()
+        hours_unassigned = elapsed_hours
+    else:
+        state = "SHADOW"
+        shadow_reason = "SLA_EXPIRED_NO_OWNER" if not has_owner else "SLA_EXPIRED_UNREGISTERED"
+        hours_unassigned = elapsed_hours
+        is_sla_overdue = True
+
+    return GovernanceDecision(
+        governance_state=state,
+        shadow_reason=shadow_reason,
+        grace_reason=grace_reason,
+        validation_status=VALIDATION_STATUS_FOR_STATE[state],
+        grace_started_at=grace_iso,
+        grace_ends_at=grace_ends_at,
+        hours_unassigned=hours_unassigned,
+        is_sla_overdue=is_sla_overdue,
+    )
 
 
 class RegistryTriageRequest(BaseModel):
-    action: Literal["APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW"]
+    action: TriageAction
     owner: str = ""
     team: str = ""
     notes: str = ""
@@ -134,7 +264,7 @@ class RegistryRecord(BaseModel):
     is_agent: bool
     iac_matched: bool
     iac_source: str
-    validation_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"]
+    validation_status: ValidationStatus
     triage_action: str
     owner: str | None = None
     team: str | None = None
@@ -145,6 +275,14 @@ class RegistryRecord(BaseModel):
     is_sla_overdue: bool = False
     retired_with_active_traffic: bool = False
     notes: str = ""
+    governance_state: GovernanceState = "UNREGISTERED_IN_GRACE"
+    shadow_reason: ShadowReason = ""
+    grace_reason: GraceReason = ""
+    grace_started_at: str = ""
+    grace_ends_at: str = ""
+    owner_source: OwnerSource = ""
+    created_by_hint: str | None = None
+    registry_evidence: list[str] = Field(default_factory=list)
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -635,63 +773,114 @@ def match_iac_declaration(
     return None
 
 
-def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | None]:
+def _iter_workload_tag_maps(w: DiscoveredWorkload) -> list[dict[str, str]]:
+    maps: list[dict[str, str]] = []
+    if w.tags:
+        top = registry.normalize_tags_dict(w.tags)
+        if top:
+            maps.append(top)
     raw = w.raw_evidence or {}
-    arm_meta = (
-        raw.get("gcp_resource")
-        or raw.get("arm_account")
-        or raw.get("arm_compute")
-        or raw.get("arm_ml_workspace")
-        or raw.get("arm_ml_endpoint")
-        or {}
-    )
-    tags = arm_meta.get("labels") or arm_meta.get("tags") or {}
-    if not isinstance(tags, dict):
-        tags = {}
-
-    lower_tags: dict[str, str] = {}
-    for tk, tv in tags.items():
-        if isinstance(tv, str) and tv.strip():
-            lower_tags.setdefault(str(tk).strip().lower(), tv.strip())
-
-    owner_keys = getattr(registry, "OWNER_TAG_KEYS", _FALLBACK_OWNER_TAG_KEYS)
-    team_keys = getattr(registry, "TEAM_TAG_KEYS", _FALLBACK_TEAM_TAG_KEYS)
-
-    owner: str | None = None
-    for k in owner_keys:
-        val = tags.get(k)
-        if not (isinstance(val, str) and val.strip()):
-            val = lower_tags.get(str(k).strip().lower())
-        if isinstance(val, str) and val.strip():
-            owner = val.strip()
-            break
-    if not owner:
-        created_by = arm_meta.get("created_by")
-        if isinstance(created_by, str) and created_by.strip() and "@" in created_by:
-            owner = created_by.strip()
-
-    team: str | None = None
-    for k in team_keys:
-        k_low = str(k).strip().lower()
-        if k_low == "workload":
+    for src_key in _RAW_TAG_SOURCES:
+        meta = raw.get(src_key)
+        if not isinstance(meta, dict):
             continue
-        val = tags.get(k)
-        if not (isinstance(val, str) and val.strip()):
-            val = lower_tags.get(k_low)
-        if isinstance(val, str) and val.strip():
-            team = val.strip()
+        for field in ("labels", "tags", "Tags"):
+            tag_obj = meta.get(field)
+            if tag_obj:
+                norm = registry.normalize_tags_dict(tag_obj)
+                if norm:
+                    maps.append(norm)
+    return maps
+
+
+def _extract_tags_ownership(w: DiscoveredWorkload) -> tuple[str | None, str | None]:
+    owner: str | None = None
+    team: str | None = None
+    for tag_map in _iter_workload_tag_maps(w):
+        cand_owner, cand_team = registry.resolve_owner_team(tag_map)
+        if owner is None and cand_owner:
+            owner = cand_owner
+        if team is None and cand_team:
+            team = cand_team
+        if owner and team:
             break
     return owner, team
 
 
+def _extract_created_by_hint(w: DiscoveredWorkload) -> str | None:
+    raw = w.raw_evidence or {}
+    for src_key in _RAW_TAG_SOURCES:
+        meta = raw.get(src_key)
+        if not isinstance(meta, dict):
+            continue
+        for key in ("created_by", "createdBy"):
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    audit = raw.get("activity_audit")
+    if isinstance(audit, dict):
+        for key in ("created_by", "createdBy"):
+            val = audit.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for tag_map in _iter_workload_tag_maps(w):
+        for tk, tv in tag_map.items():
+            if str(tk).strip().lower() in _CREATED_BY_TAG_KEYS and tv.strip():
+                return tv.strip()
+    return None
+
+
+def _dedupe_evidence(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _parse_evidence_json(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return _dedupe_evidence([str(x) for x in raw])
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if isinstance(parsed, list):
+        return _dedupe_evidence([str(x) for x in parsed])
+    return []
+
+
+def _format_extra_iac_source(decl: dict[str, Any]) -> str:
+    repo_url = str(decl.get("repo_url") or "").strip()
+    commit_sha = str(decl.get("commit_sha") or "").strip()
+    file_path = str(decl.get("file_path") or "").strip()
+    if repo_url and commit_sha:
+        prefix = f"{repo_url}@{commit_sha}"
+    elif repo_url:
+        prefix = repo_url
+    elif commit_sha:
+        prefix = commit_sha
+    else:
+        prefix = ""
+    if prefix and file_path:
+        return f"{prefix}:{file_path}"
+    return prefix or file_path
+
+
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
 def _has_active_traffic(w: DiscoveredWorkload) -> bool:
     return bool(w.call_count_24h > 0 or w.traces or w.network_flows)
-
-
-def _default_validation(w: DiscoveredWorkload, iac_matched: bool) -> tuple[Literal["APPROVED_AI", "SHADOW_AI"], str]:
-    if iac_matched and (not w.is_shadow_ai) and w.app_insights_enabled:
-        return "APPROVED_AI", "AUTO_IAC_VALIDATED"
-    return "SHADOW_AI", "PENDING_TRIAGE"
 
 
 class AIRegistryStore:
@@ -740,12 +929,132 @@ class AIRegistryStore:
                     sla_hours INTEGER NOT NULL,
                     retired_with_active_traffic INTEGER NOT NULL DEFAULT 0,
                     notes TEXT NOT NULL DEFAULT '',
-                    actor TEXT NOT NULL DEFAULT 'system'
+                    actor TEXT NOT NULL DEFAULT 'system',
+                    grace_started_at TEXT NOT NULL DEFAULT '',
+                    owner_source TEXT NOT NULL DEFAULT '',
+                    created_by_hint TEXT,
+                    registry_evidence TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
+            self._migrate_governance_columns(conn)
             self._migrate_legacy_keys(conn)
             conn.commit()
+
+    def _migrate_governance_columns(self, conn: Any) -> None:
+        """Add governance columns to pre-existing SQLite/PostgreSQL tables and run idempotent backfills."""
+        if self.backend == "sqlite":
+            col_rows = conn.execute("PRAGMA table_info(ai_registry)").fetchall()
+            existing_cols = {str(r["name"]).lower() for r in col_rows}
+        else:
+            col_rows = conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'ai_registry' AND table_schema = current_schema()"
+            ).fetchall()
+            existing_cols = {str(r["column_name"]).lower() for r in col_rows}
+
+        for col_name, col_ddl in _GOVERNANCE_COLUMNS:
+            if col_name not in existing_cols:
+                if self.backend == "postgresql":
+                    conn.execute(f"ALTER TABLE ai_registry ADD COLUMN IF NOT EXISTS {col_name} {col_ddl}")
+                else:
+                    try:
+                        conn.execute(f"ALTER TABLE ai_registry ADD COLUMN {col_name} {col_ddl}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
+
+        # Every backfill below is idempotent and runs on every init so an interrupted or
+        # concurrent upgrade (where ALTER TABLE committed before UPDATEs) always finishes cleanly.
+        upgrade_iso = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            self._sql(
+                "UPDATE ai_registry SET grace_started_at = ? "
+                "WHERE grace_started_at IS NULL OR grace_started_at = ''"
+            ),
+            (upgrade_iso,),
+        )
+
+        # Mark pre-existing owners as 'legacy'; first reconcile checks whether they came from created_by.
+        conn.execute(
+            "UPDATE ai_registry SET owner_source = 'legacy' "
+            "WHERE owner IS NOT NULL AND owner != '' "
+            "AND (owner_source IS NULL OR owner_source = '')"
+        )
+
+        conn.execute(
+            "UPDATE ai_registry SET triage_action = 'RETIRE' "
+            "WHERE validation_status = 'RETIRED' AND triage_action != 'RETIRE'"
+        )
+
+        # Rewrite older workflow rejections (stored as FLAG_SHADOW) to REJECT when latest workflow state is REJECTED.
+        if self.backend == "sqlite":
+            has_wf_table = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ai_workflow_events'"
+                ).fetchone()
+                is not None
+            )
+        else:
+            has_wf_table = (
+                conn.execute(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_name = 'ai_workflow_events' AND table_schema = current_schema()"
+                ).fetchone()
+                is not None
+            )
+        if has_wf_table:
+            flagged_rows = conn.execute(
+                "SELECT workload_id, asset_id FROM ai_registry WHERE triage_action = 'FLAG_SHADOW'"
+            ).fetchall()
+            for r in flagged_rows:
+                pk = str(r["workload_id"])
+                aid = str(r["asset_id"] or "")
+                _, bare = _parse_asset_id(aid, pk)
+                keys = [k for k in dict.fromkeys((pk, aid)) if k]
+                if bare and bare not in keys and not self._has_bare_id_collision(conn, bare):
+                    keys.append(bare)
+                if not keys:
+                    continue
+                marks = ", ".join("?" for _ in keys)
+                latest = conn.execute(
+                    self._sql(
+                        f"SELECT to_state FROM ai_workflow_events "
+                        f"WHERE workload_id IN ({marks}) ORDER BY seq DESC LIMIT 1"
+                    ),
+                    tuple(keys),
+                ).fetchone()
+                if latest is not None and str(latest["to_state"] or "").upper() == "REJECTED":
+                    conn.execute(
+                        self._sql(
+                            "UPDATE ai_registry SET triage_action = 'REJECT', validation_status = 'REJECTED_AI' "
+                            "WHERE workload_id = ?"
+                        ),
+                        (pk,),
+                    )
+
+        evidence_rows = conn.execute(
+            "SELECT workload_id, triage_action, iac_matched, iac_source, registry_evidence "
+            "FROM ai_registry "
+            "WHERE (triage_action IN ('APPROVE', 'ASSIGN_OWNER') OR iac_matched != 0) "
+            "AND (registry_evidence IS NULL OR registry_evidence = '' OR registry_evidence = '[]')"
+        ).fetchall()
+        for r in evidence_rows:
+            ev = _parse_evidence_json(_row_get(r, "registry_evidence", "[]"))
+            act = str(_row_get(r, "triage_action", "") or "")
+            if act == "APPROVE":
+                ev.append("triage:APPROVE")
+            elif act == "ASSIGN_OWNER":
+                ev.append("triage:ASSIGN_OWNER")
+            if bool(_row_get(r, "iac_matched", 0)):
+                src = str(_row_get(r, "iac_source", "") or "").strip()
+                ev.append(f"iac:{src}" if src else "iac")
+            ev = _dedupe_evidence(ev)
+            if ev:
+                conn.execute(
+                    self._sql("UPDATE ai_registry SET registry_evidence = ? WHERE workload_id = ?"),
+                    (json.dumps(ev), str(r["workload_id"])),
+                )
 
     def _migrate_legacy_keys(self, conn: Any) -> None:
         """Upgrade legacy bare `workload_id` primary keys to cloud-qualified `asset_id` keys."""
@@ -769,19 +1078,6 @@ class AIRegistryStore:
             )
             existing_pks.add(new_pk)
 
-    @staticmethod
-    def _compute_sla(
-        first_seen_at: str,
-        owner: str | None,
-        sla_hours: int,
-        ref_now: datetime,
-    ) -> tuple[float, bool]:
-        if owner:
-            return 0.0, False
-        first_dt = _parse_utc(first_seen_at) or ref_now
-        hours_unassigned = round(max(0.0, (ref_now - first_dt).total_seconds() / 3600.0), 2)
-        return hours_unassigned, hours_unassigned >= sla_hours
-
     def _row_to_record(
         self,
         row: Any,
@@ -793,7 +1089,36 @@ class AIRegistryStore:
         team = str(row["team"]) if row["team"] else None
         sla_hours = int(row["sla_hours"])
         first_seen_at = str(row["first_seen_at"])
-        hours_unassigned, is_sla_overdue = self._compute_sla(first_seen_at, owner, sla_hours, ref_now)
+        triage_action = str(row["triage_action"])
+        iac_matched = bool(row["iac_matched"])
+        iac_source = str(row["iac_source"])
+        raw_grace = str(_row_get(row, "grace_started_at", "") or "")
+        grace_started_at = raw_grace or first_seen_at
+        raw_owner_src = str(_row_get(row, "owner_source", "") or "")
+        if raw_owner_src in {"", "tag", "triage"}:
+            owner_source: OwnerSource = raw_owner_src  # type: ignore[assignment]
+        elif raw_owner_src == "legacy":
+            owner_source = "triage" if owner else ""
+        else:
+            owner_source = ""
+        if owner and not owner_source:
+            owner_source = "triage" if triage_action in _MANUAL_TRIAGE_ACTIONS else "tag"
+        raw_hint = _row_get(row, "created_by_hint", None)
+        created_by_hint = str(raw_hint) if raw_hint else None
+        registry_evidence = _parse_evidence_json(_row_get(row, "registry_evidence", "[]"))
+
+        decision = evaluate_governance(
+            triage_action=triage_action,
+            owner=owner,
+            owner_source=owner_source,
+            registry_evidence=registry_evidence,
+            owner_tag_registers=owner_tag_registers_enabled(),
+            grace_started_at=grace_started_at,
+            sla_hours=sla_hours,
+            reference_now=ref_now,
+            iac_matched=iac_matched,
+        )
+
         asset_id = str(row["asset_id"])
         db_pk = str(row["workload_id"])
         if public_workload_id is None:
@@ -805,19 +1130,27 @@ class AIRegistryStore:
             name=str(row["name"]),
             workload_kind=str(row["workload_kind"]),
             is_agent=bool(row["is_agent"]),
-            iac_matched=bool(row["iac_matched"]),
-            iac_source=str(row["iac_source"]),
-            validation_status=str(row["validation_status"]),  # type: ignore[arg-type]
-            triage_action=str(row["triage_action"]),
+            iac_matched=iac_matched,
+            iac_source=iac_source,
+            validation_status=decision.validation_status,
+            triage_action=triage_action,
             owner=owner,
             team=team,
             first_seen_at=first_seen_at,
             updated_at=str(row["updated_at"]),
-            hours_unassigned=hours_unassigned,
+            hours_unassigned=decision.hours_unassigned,
             sla_hours=sla_hours,
-            is_sla_overdue=is_sla_overdue,
+            is_sla_overdue=decision.is_sla_overdue,
             retired_with_active_traffic=bool(row["retired_with_active_traffic"]),
             notes=str(row["notes"] or ""),
+            governance_state=decision.governance_state,
+            shadow_reason=decision.shadow_reason,
+            grace_reason=decision.grace_reason,
+            grace_started_at=decision.grace_started_at,
+            grace_ends_at=decision.grace_ends_at,
+            owner_source=owner_source,
+            created_by_hint=created_by_hint,
+            registry_evidence=registry_evidence,
         )
 
     def _has_bare_id_collision(self, conn: Any, bare_id: str) -> bool:
@@ -910,6 +1243,7 @@ class AIRegistryStore:
         *,
         reference_now: datetime | None = None,
         root_dir: Path | None = None,
+        extra_declarations: list[dict[str, Any]] | None = None,
     ) -> list[RegistryRecord]:
         """Reconcile current discovered workloads against IaC declarations and persisted triage state."""
         ref_now = _normalize_ref_now(reference_now)
@@ -917,8 +1251,11 @@ class AIRegistryStore:
         seed_dt = scanned_dt if (scanned_dt is not None and scanned_dt <= ref_now) else ref_now
         seed_iso = seed_dt.isoformat()
         now_iso = ref_now.isoformat()
+        tag_registers = owner_tag_registers_enabled()
 
         declarations = discover_iac_declarations(root_dir=root_dir)
+        has_extra_decls_arg = extra_declarations is not None
+        extra_decls = extra_declarations if isinstance(extra_declarations, list) else []
         records: list[RegistryRecord] = []
         inserts: list[tuple[Any, ...]] = []
         updates: list[tuple[Any, ...]] = []
@@ -983,23 +1320,62 @@ class AIRegistryStore:
             for w, w_asset, _w_cloud in workload_entries:
                 bare_to_assets.setdefault(w.id, set()).add(w_asset)
 
-            for (w, asset_id, _w_cloud), existing in zip(workload_entries, matched_existing):
+            for (w, asset_id, w_cloud), existing in zip(workload_entries, matched_existing):
                 db_key = asset_id
                 public_wid = db_key if len(bare_to_assets.get(w.id, set())) > 1 else w.id
-                decl = match_iac_declaration(w.name, w.resource_type, declarations)
-                iac_matched = decl is not None
-                iac_source = decl["source"] if decl is not None else ""
+
+                extra_iac_evidence: list[str] = []
+                extra_matched = False
+                extra_src = ""
+                if has_extra_decls_arg and extra_decls:
+                    extra_matches = match_declarations(
+                        extra_decls,
+                        cloud=w_cloud,
+                        resource_type=w.resource_type,
+                        name=w.name,
+                    )
+                    if extra_matches:
+                        extra_matched = True
+                        extra_src = _format_extra_iac_source(extra_matches[0])
+                        extra_iac_evidence.append(f"iac:{extra_src}" if extra_src else "iac")
+
+                local_decl = match_iac_declaration(w.name, w.resource_type, declarations)
+                local_src = str(local_decl["source"]) if local_decl is not None else ""
+                local_iac_evidence = [f"iac:{local_src}" if local_src else "iac"] if local_decl is not None else []
+
                 active_traffic = _has_active_traffic(w)
+                tag_owner, tag_team = _extract_tags_ownership(w)
+                created_by_hint = _extract_created_by_hint(w)
+                row_changed = False
 
                 if existing is None:
-                    val_status, triage_action = _default_validation(w, iac_matched)
-                    tag_owner, tag_team = _extract_tags_ownership(w)
-                    retired_traffic = val_status == "RETIRED" and active_traffic
-                    first_seen_at = seed_iso
-                    sla_hours = self.sla_hours
+                    iac_matched = extra_matched or (local_decl is not None)
+                    iac_source = extra_src or local_src
                     owner = tag_owner
+                    owner_source: OwnerSource = "tag" if tag_owner else ""
                     team = tag_team
+                    first_seen_at = seed_iso
+                    # The clock starts when the registry learns of the workload, not when an
+                    # (possibly old, cached) scan observed it: nobody could act before this.
+                    grace_started_at = now_iso
+                    sla_hours = self.sla_hours
                     notes = ""
+                    triage_action = "PENDING_TRIAGE"
+                    registry_evidence = _dedupe_evidence([*extra_iac_evidence, *local_iac_evidence])
+                    decision = evaluate_governance(
+                        triage_action=triage_action,
+                        owner=owner,
+                        owner_source=owner_source,
+                        registry_evidence=registry_evidence,
+                        owner_tag_registers=tag_registers,
+                        grace_started_at=grace_started_at,
+                        sla_hours=sla_hours,
+                        reference_now=ref_now,
+                        iac_matched=iac_matched,
+                    )
+                    val_status = decision.validation_status
+                    retired_traffic = decision.governance_state == "RETIRED" and active_traffic
+                    evidence_json = json.dumps(registry_evidence)
                     inserts.append(
                         (
                             db_key,
@@ -1019,6 +1395,10 @@ class AIRegistryStore:
                             int(retired_traffic),
                             notes,
                             "system",
+                            grace_started_at,
+                            owner_source,
+                            created_by_hint,
+                            evidence_json,
                         )
                     )
                 else:
@@ -1032,27 +1412,115 @@ class AIRegistryStore:
                     existing_status = str(existing["validation_status"])
                     existing_owner = str(existing["owner"]) if existing["owner"] else None
                     existing_team = str(existing["team"]) if existing["team"] else None
+                    raw_osrc = str(_row_get(existing, "owner_source", "") or "")
                     first_seen_at = str(existing["first_seen_at"])
+                    existing_grace_started_at = str(_row_get(existing, "grace_started_at", "") or "") or first_seen_at
+                    existing_hint_raw = _row_get(existing, "created_by_hint", None)
+                    existing_created_by_hint = str(existing_hint_raw) if existing_hint_raw else None
+                    existing_evidence = _parse_evidence_json(_row_get(existing, "registry_evidence", "[]"))
                     sla_hours = int(existing["sla_hours"])
                     notes = str(existing["notes"] or "")
 
-                    if existing_action in {"APPROVE", "RETIRE", "FLAG_SHADOW"}:
-                        val_status = existing_status
-                        triage_action = existing_action
-                    elif existing_action == "ASSIGN_OWNER":
-                        val_status, _ = _default_validation(w, iac_matched)
+                    if existing_action in _MANUAL_TRIAGE_ACTIONS:
                         triage_action = existing_action
                     else:
-                        val_status, triage_action = _default_validation(w, iac_matched)
+                        triage_action = "PENDING_TRIAGE"
 
-                    if not existing_owner or not existing_team:
-                        tag_owner, tag_team = _extract_tags_ownership(w)
-                        existing_owner = existing_owner or tag_owner
-                        existing_team = existing_team or tag_team
+                    grace_started_at = existing_grace_started_at
+                    if raw_osrc == "legacy":
+                        if (
+                            existing_owner
+                            and created_by_hint
+                            and existing_owner.strip().lower() == created_by_hint.strip().lower()
+                        ):
+                            if tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = tag_team or existing_team
+                            else:
+                                owner = None
+                                owner_source = ""
+                                grace_started_at = now_iso
+                                team = existing_team or tag_team
+                        elif existing_owner:
+                            owner = existing_owner
+                            owner_source = "triage"
+                            team = existing_team or tag_team
+                        elif tag_owner:
+                            owner = tag_owner
+                            owner_source = "tag"
+                            team = existing_team or tag_team
+                        else:
+                            owner = None
+                            owner_source = ""
+                            team = existing_team or tag_team
+                    elif raw_osrc == "triage":
+                        owner = existing_owner
+                        owner_source = "triage" if owner else ""
+                        team = existing_team or tag_team
+                    elif raw_osrc == "tag":
+                        if tag_owner:
+                            owner = tag_owner
+                            owner_source = "tag"
+                            team = tag_team or existing_team
+                        else:
+                            owner = None
+                            owner_source = ""
+                            grace_started_at = now_iso
+                            team = existing_team or tag_team
+                    else:
+                        if existing_owner:
+                            owner = existing_owner
+                            owner_source = "triage" if triage_action in _MANUAL_TRIAGE_ACTIONS else "tag"
+                            team = existing_team or tag_team
+                        elif tag_owner:
+                            owner = tag_owner
+                            owner_source = "tag"
+                            team = existing_team or tag_team
+                        else:
+                            owner = None
+                            owner_source = ""
+                            team = existing_team or tag_team
 
-                    owner = existing_owner
-                    team = existing_team
-                    retired_traffic = val_status == "RETIRED" and active_traffic
+                    non_iac_evidence = [e for e in existing_evidence if not e.startswith("iac:") and e != "iac"]
+                    if triage_action == "APPROVE" and "triage:APPROVE" not in non_iac_evidence:
+                        non_iac_evidence.append("triage:APPROVE")
+                    elif triage_action == "ASSIGN_OWNER" and "triage:ASSIGN_OWNER" not in non_iac_evidence:
+                        non_iac_evidence.append("triage:ASSIGN_OWNER")
+
+                    if has_extra_decls_arg:
+                        iac_matched = extra_matched or (local_decl is not None)
+                        iac_source = extra_src or local_src
+                        iac_evidence = _dedupe_evidence([*extra_iac_evidence, *local_iac_evidence])
+                    else:
+                        # Caller did not supply repository declarations; keep stored iac: evidence & match info.
+                        stored_iac_evidence = [e for e in existing_evidence if e.startswith("iac:") or e == "iac"]
+                        iac_evidence = _dedupe_evidence([*stored_iac_evidence, *local_iac_evidence])
+                        iac_matched = (
+                            (local_decl is not None)
+                            or bool(existing["iac_matched"])
+                            or bool(stored_iac_evidence)
+                        )
+                        iac_source = str(existing["iac_source"] or "") or local_src
+
+                    registry_evidence = _dedupe_evidence([*non_iac_evidence, *iac_evidence])
+                    evidence_json = json.dumps(registry_evidence)
+                    existing_evidence_json = json.dumps(existing_evidence)
+
+                    decision = evaluate_governance(
+                        triage_action=triage_action,
+                        owner=owner,
+                        owner_source=owner_source,
+                        registry_evidence=registry_evidence,
+                        owner_tag_registers=tag_registers,
+                        grace_started_at=grace_started_at,
+                        sla_hours=sla_hours,
+                        reference_now=ref_now,
+                        iac_matched=iac_matched,
+                    )
+                    val_status = decision.validation_status
+                    retired_traffic = decision.governance_state == "RETIRED" and active_traffic
+
                     row_changed = (
                         str(existing["asset_id"]) != asset_id
                         or str(existing["name"]) != w.name
@@ -1062,9 +1530,13 @@ class AIRegistryStore:
                         or str(existing["iac_source"]) != iac_source
                         or existing_status != val_status
                         or existing_action != triage_action
-                        or (str(existing["owner"]) if existing["owner"] else None) != owner
-                        or (str(existing["team"]) if existing["team"] else None) != team
+                        or existing_owner != owner
+                        or existing_team != team
                         or bool(existing["retired_with_active_traffic"]) != retired_traffic
+                        or existing_grace_started_at != grace_started_at
+                        or raw_osrc != owner_source
+                        or existing_created_by_hint != created_by_hint
+                        or existing_evidence_json != evidence_json
                     )
                     if row_changed:
                         updates.append(
@@ -1081,11 +1553,14 @@ class AIRegistryStore:
                                 team,
                                 now_iso,
                                 int(retired_traffic),
+                                grace_started_at,
+                                owner_source,
+                                created_by_hint,
+                                evidence_json,
                                 target_pk,
                             )
                         )
 
-                hours_unassigned, is_sla_overdue = self._compute_sla(first_seen_at, owner, sla_hours, ref_now)
                 records.append(
                     RegistryRecord(
                         workload_id=public_wid,
@@ -1095,17 +1570,25 @@ class AIRegistryStore:
                         is_agent=bool(w.is_agent),
                         iac_matched=iac_matched,
                         iac_source=iac_source,
-                        validation_status=val_status,  # type: ignore[arg-type]
+                        validation_status=decision.validation_status,
                         triage_action=triage_action,
                         owner=owner,
                         team=team,
                         first_seen_at=first_seen_at,
                         updated_at=now_iso if (existing is None or row_changed) else str(existing["updated_at"]),
-                        hours_unassigned=hours_unassigned,
+                        hours_unassigned=decision.hours_unassigned,
                         sla_hours=sla_hours,
-                        is_sla_overdue=is_sla_overdue,
+                        is_sla_overdue=decision.is_sla_overdue,
                         retired_with_active_traffic=retired_traffic,
                         notes=notes,
+                        governance_state=decision.governance_state,
+                        shadow_reason=decision.shadow_reason,
+                        grace_reason=decision.grace_reason,
+                        grace_started_at=decision.grace_started_at,
+                        grace_ends_at=decision.grace_ends_at,
+                        owner_source=owner_source,
+                        created_by_hint=created_by_hint,
+                        registry_evidence=registry_evidence,
                     )
                 )
 
@@ -1121,15 +1604,17 @@ class AIRegistryStore:
                     "workload_id, asset_id, name, workload_kind, is_agent, "
                     "iac_matched, iac_source, validation_status, triage_action, "
                     "owner, team, first_seen_at, updated_at, sla_hours, "
-                    "retired_with_active_traffic, notes, actor) VALUES "
+                    "retired_with_active_traffic, notes, actor, "
+                    "grace_started_at, owner_source, created_by_hint, registry_evidence) VALUES "
                 )
-                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 upsert_sql = (
                     " ON CONFLICT(workload_id) DO UPDATE SET "
                     "asset_id = excluded.asset_id, name = excluded.name, "
                     "workload_kind = excluded.workload_kind, is_agent = excluded.is_agent, "
                     "iac_matched = excluded.iac_matched, iac_source = excluded.iac_source, "
-                    "updated_at = excluded.updated_at"
+                    "updated_at = excluded.updated_at, "
+                    "created_by_hint = excluded.created_by_hint"
                 )
                 chunk_size = 50
                 for start in range(0, len(inserts), chunk_size):
@@ -1146,7 +1631,9 @@ class AIRegistryStore:
                     SET asset_id = ?, name = ?, workload_kind = ?, is_agent = ?,
                         iac_matched = ?, iac_source = ?, validation_status = ?,
                         triage_action = ?, owner = ?, team = ?,
-                        updated_at = ?, retired_with_active_traffic = ?
+                        updated_at = ?, retired_with_active_traffic = ?,
+                        grace_started_at = ?, owner_source = ?, created_by_hint = ?,
+                        registry_evidence = ?
                     WHERE workload_id = ?
                     """
                     ),
@@ -1165,12 +1652,13 @@ class AIRegistryStore:
         *,
         reference_now: datetime | None = None,
         root_dir: Path | None = None,
+        extra_declarations: list[dict[str, Any]] | None = None,
     ) -> RegistryRecord:
-        """Apply stakeholder triage decision (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`)."""
+        """Apply stakeholder triage decision (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`, `REJECT`)."""
         ref_now = _normalize_ref_now(reference_now)
         workload, summary_ambiguous = _match_workload_in_summary(summary, workload_id)
         if summary_ambiguous:
-            raise ValueError(
+            raise AmbiguousWorkloadError(
                 f"Ambiguous workload_id '{workload_id}' matches multiple workloads; qualify with cloud or asset_id"
             )
 
@@ -1179,13 +1667,18 @@ class AIRegistryStore:
         with self._lock, self._connect() as conn:
             existing_row, db_ambiguous, colliding = self._find_row_locked(conn, lookup_id)
         if db_ambiguous:
-            raise ValueError(
+            raise AmbiguousWorkloadError(
                 f"Ambiguous workload_id '{workload_id}' matches multiple workloads; qualify with cloud or asset_id"
             )
         if existing_row is None:
             if workload is None:
                 raise KeyError(f"Workload '{workload_id}' not found")
-            self.reconcile_posture(summary, reference_now=ref_now, root_dir=root_dir)
+            self.reconcile_posture(
+                summary,
+                reference_now=ref_now,
+                root_dir=root_dir,
+                extra_declarations=extra_declarations,
+            )
             with self._lock, self._connect() as conn:
                 existing_row, _db_amb, colliding = self._find_row_locked(conn, lookup_id)
             if existing_row is None:
@@ -1207,20 +1700,41 @@ class AIRegistryStore:
             raise ValueError("owner is required when action is ASSIGN_OWNER")
 
         owner = owner_in or existing.owner
+        if req.action == "APPROVE" and not owner:
+            raise ValueError("owner is required when action is APPROVE")
+
+        if req.action in {"APPROVE", "ASSIGN_OWNER"} and owner:
+            owner_source: OwnerSource = "triage"
+        elif owner_in:
+            owner_source = "triage"
+        else:
+            owner_source = existing.owner_source
         team = team_in or existing.team
         notes = notes_in if notes_in else existing.notes
 
+        base_evidence = [e for e in existing.registry_evidence if not e.startswith("triage:")]
         if req.action == "APPROVE":
-            val_status: Literal["APPROVED_AI", "SHADOW_AI", "RETIRED"] = "APPROVED_AI"
-        elif req.action == "RETIRE":
-            val_status = "RETIRED"
-        elif req.action == "FLAG_SHADOW":
-            val_status = "SHADOW_AI"
-        else:  # ASSIGN_OWNER
-            val_status = existing.validation_status
+            registry_evidence = _dedupe_evidence([*base_evidence, "triage:APPROVE"])
+        elif req.action == "ASSIGN_OWNER":
+            registry_evidence = _dedupe_evidence([*base_evidence, "triage:ASSIGN_OWNER"])
+        else:
+            registry_evidence = _dedupe_evidence(base_evidence)
+
+        decision = evaluate_governance(
+            triage_action=req.action,
+            owner=owner,
+            owner_source=owner_source,
+            registry_evidence=registry_evidence,
+            owner_tag_registers=owner_tag_registers_enabled(),
+            grace_started_at=existing.grace_started_at,
+            sla_hours=existing.sla_hours,
+            reference_now=ref_now,
+            iac_matched=existing.iac_matched,
+        )
+        val_status = decision.validation_status
 
         active_traffic = _has_active_traffic(workload) if workload is not None else existing.retired_with_active_traffic
-        retired_traffic = val_status == "RETIRED" and active_traffic
+        retired_traffic = decision.governance_state == "RETIRED" and active_traffic
         now_iso = ref_now.isoformat()
 
         with self._lock, self._connect() as conn:
@@ -1229,7 +1743,8 @@ class AIRegistryStore:
                     """
                 UPDATE ai_registry
                 SET validation_status = ?, triage_action = ?, owner = ?, team = ?,
-                    updated_at = ?, retired_with_active_traffic = ?, notes = ?, actor = ?
+                    updated_at = ?, retired_with_active_traffic = ?, notes = ?, actor = ?,
+                    owner_source = ?, registry_evidence = ?
                 WHERE workload_id = ?
                 """
                 ),
@@ -1242,6 +1757,8 @@ class AIRegistryStore:
                     int(retired_traffic),
                     notes,
                     req.actor.strip() or "security-reviewer",
+                    owner_source,
+                    json.dumps(registry_evidence),
                     db_pk,
                 ),
             )

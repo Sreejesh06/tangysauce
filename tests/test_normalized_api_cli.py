@@ -131,7 +131,8 @@ def test_registry_triage_and_runtime_policy_evaluation_api(isolated_normalized_s
         assert reg_body["summary"]["total"] == 6
         records_by_id = {r["workload_id"]: r for r in reg_body["records"]}
         target_id = "ca-stealth-shadow-bot"
-        assert records_by_id[target_id]["validation_status"] == "SHADOW_AI"
+        # A fresh registry gives every workload its 72h window, even on an old captured scan.
+        assert records_by_id[target_id]["validation_status"] == "PENDING_REVIEW"
         initial_overdue = reg_body["summary"]["sla_overdue_count"]
 
         # ASSIGN_OWNER clears SLA overdue flag and assigns owner/team
@@ -172,7 +173,7 @@ def test_registry_triage_and_runtime_policy_evaluation_api(isolated_normalized_s
         assert retire_res.json()["validation_status"] == "RETIRED"
         assert retire_res.json()["retired_with_active_traffic"] is True
 
-        # Validation/lookup errors map to 404
+        # Lookup errors map to 404; validation errors map to 422
         assert (
             client.post(
                 "/api/registry/unknown-workload/triage",
@@ -185,7 +186,7 @@ def test_registry_triage_and_runtime_policy_evaluation_api(isolated_normalized_s
                 f"/api/registry/{target_id}/triage",
                 json={"action": "ASSIGN_OWNER", "owner": ""},
             ).status_code
-            == 404
+            == 422
         )
 
         # GET /api/policies/evaluate
@@ -414,7 +415,8 @@ def test_registry_triage_and_runtime_policy_evaluation_api_multicloud(isolated_d
         assert reg_body["summary"]["total"] == 6
         records_by_id = {r["workload_id"]: r for r in reg_body["records"]}
         target_id = "ca-stealth-shadow-bot"
-        assert records_by_id[target_id]["validation_status"] == "SHADOW_AI"
+        # A fresh registry gives every workload its 72h window, even on an old captured scan.
+        assert records_by_id[target_id]["validation_status"] == "PENDING_REVIEW"
         initial_overdue = reg_body["summary"]["sla_overdue_count"]
 
         # ASSIGN_OWNER clears SLA overdue flag and assigns owner/team
@@ -455,7 +457,7 @@ def test_registry_triage_and_runtime_policy_evaluation_api_multicloud(isolated_d
         assert retire_res.json()["validation_status"] == "RETIRED"
         assert retire_res.json()["retired_with_active_traffic"] is True
 
-        # Validation/lookup errors map to 404
+        # Lookup errors map to 404; validation errors map to 422
         assert (
             client.post(
                 "/api/registry/unknown-workload/triage",
@@ -468,7 +470,7 @@ def test_registry_triage_and_runtime_policy_evaluation_api_multicloud(isolated_d
                 f"/api/registry/{target_id}/triage",
                 json={"action": "ASSIGN_OWNER", "owner": ""},
             ).status_code
-            == 404
+            == 422
         )
 
         # GET /api/policies/evaluate

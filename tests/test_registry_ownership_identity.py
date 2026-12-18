@@ -103,17 +103,18 @@ def _write_bicep(root: Path, resource_name: str) -> None:
 
 
 def test_assign_owner_does_not_freeze_validation_status(tmp_path: Path) -> None:
-    """ASSIGN_OWNER records owner/team without pinning validation_status on later reconciles."""
+    """Fresh unowned workload starts in grace; ASSIGN_OWNER registers it and sticks across reconciles."""
     store = AIRegistryStore(db_path=tmp_path / "registry.sqlite3")
     iac_root = tmp_path / "repo"
     iac_root.mkdir()
 
-    # 1. Initial discovery: shadow workload without IaC -> SHADOW_AI
+    # 1. Initial discovery: fresh workload without owner/IaC -> UNREGISTERED_IN_GRACE (PENDING_REVIEW)
     shadow_w = _make_azure_workload("ca-remediated-app", is_shadow_ai=True, app_insights_enabled=False)
     initial = store.reconcile_posture(_make_summary([shadow_w]), root_dir=iac_root)
-    assert initial[0].validation_status == "SHADOW_AI"
+    assert initial[0].governance_state == "UNREGISTERED_IN_GRACE"
+    assert initial[0].validation_status == "PENDING_REVIEW"
 
-    # 2. Triage assigns owner/team only (does not approve)
+    # 2. Triage assigns owner/team -> registers via Rule 4c (has owner via triage ASSIGN_OWNER)
     assigned = store.apply_triage(
         "ca-remediated-app",
         RegistryTriageRequest(action="ASSIGN_OWNER", owner="alice@example.com", team="ml-platform"),
@@ -122,22 +123,26 @@ def test_assign_owner_does_not_freeze_validation_status(tmp_path: Path) -> None:
     )
     assert assigned.owner == "alice@example.com"
     assert assigned.team == "ml-platform"
-    assert assigned.validation_status == "SHADOW_AI"
+    assert assigned.owner_source == "triage"
+    assert assigned.governance_state == "REGISTERED"
+    assert assigned.validation_status == "APPROVED_AI"
 
-    # 3. Workload is later added to IaC, instrumented, and no longer shadow -> must promote to APPROVED_AI
+    # 3. Workload is later added to IaC -> iac_matched becomes True while staying REGISTERED with owner/team
     _write_bicep(iac_root, "ca-remediated-app")
     clean_w = _make_azure_workload("ca-remediated-app", is_shadow_ai=False, app_insights_enabled=True)
     promoted = store.reconcile_posture(_make_summary([clean_w]), root_dir=iac_root)
     assert promoted[0].iac_matched is True
+    assert promoted[0].governance_state == "REGISTERED"
     assert promoted[0].validation_status == "APPROVED_AI"
     assert promoted[0].owner == "alice@example.com"
     assert promoted[0].team == "ml-platform"
 
-    # 4. If workload later regresses to shadow, status re-evaluates back to SHADOW_AI while preserving owner/team
-    regressed = store.reconcile_posture(_make_summary([shadow_w]), root_dir=iac_root)
-    assert regressed[0].validation_status == "SHADOW_AI"
-    assert regressed[0].owner == "alice@example.com"
-    assert regressed[0].team == "ml-platform"
+    # 4. Subsequent scan with is_shadow_ai=True keeps triage owner and REGISTERED governance state
+    later = store.reconcile_posture(_make_summary([shadow_w]), root_dir=iac_root)
+    assert later[0].governance_state == "REGISTERED"
+    assert later[0].validation_status == "APPROVED_AI"
+    assert later[0].owner == "alice@example.com"
+    assert later[0].team == "ml-platform"
 
 
 def test_approve_retire_and_flag_shadow_still_stick_across_reconciles(tmp_path: Path) -> None:
@@ -328,7 +333,8 @@ def test_non_colliding_lookup_and_legacy_sqlite_migration(tmp_path: Path) -> Non
     records = {r.asset_id: r for r in store.reconcile_posture(summary, root_dir=tmp_path)}
     assert records["azure:sub-az-1:legacy-app"].validation_status == "APPROVED_AI"
     assert records["azure:sub-az-1:legacy-app"].owner == "legacy-owner@example.com"
-    assert records["gcp:gcp-proj-1:legacy-app"].validation_status == "SHADOW_AI"
+    assert records["gcp:gcp-proj-1:legacy-app"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert records["gcp:gcp-proj-1:legacy-app"].validation_status == "PENDING_REVIEW"
     assert records["gcp:gcp-proj-1:legacy-app"].owner is None
 
     # Non-colliding workload retains bare workload_id and supports bare get_record / apply_triage
@@ -425,7 +431,8 @@ def test_reconcile_posture_does_not_match_product_repo_iac_by_default(
     w = _make_azure_workload("ca-hr-policy-chat", is_shadow_ai=False, app_insights_enabled=True)
     records = store.reconcile_posture(_make_summary([w]))
     assert records[0].iac_matched is False
-    assert records[0].validation_status == "SHADOW_AI"
+    assert records[0].governance_state == "UNREGISTERED_IN_GRACE"
+    assert records[0].validation_status == "PENDING_REVIEW"
 
 
 def test_workflow_store_classified_and_lifecycle_with_colliding_asset_ids(tmp_path: Path) -> None:
@@ -554,7 +561,8 @@ def test_reconcile_carries_over_triage_when_same_cloud_asset_id_changes(tmp_path
     assert moved.notes == "approved in Q4"
 
     cross = records["gcp:proj-real:other-bot"]
-    assert cross.validation_status == "SHADOW_AI"
+    assert cross.governance_state == "UNREGISTERED_IN_GRACE"
+    assert cross.validation_status == "PENDING_REVIEW"
     assert cross.owner is None
 
     # Old 'gcp:123456789:vertex-bot' row must be migrated in-place (not orphaned)
@@ -636,7 +644,8 @@ def test_reconcile_does_not_move_approval_from_an_unscanned_project(tmp_path: Pa
     records = {r.asset_id: r for r in store.reconcile_posture(_make_summary([in_a]), root_dir=tmp_path)}
 
     new_a = records["gcp:proj-a:gcp-chat"]
-    assert new_a.validation_status == "SHADOW_AI"
+    assert new_a.governance_state == "UNREGISTERED_IN_GRACE"
+    assert new_a.validation_status == "PENDING_REVIEW"
     assert new_a.owner in (None, "")
     b = store.get_record("gcp:proj-b:gcp-chat")
     assert b is not None
@@ -687,5 +696,7 @@ def test_reconcile_does_not_split_one_legacy_row_between_two_workloads(tmp_path:
 
     records = store.reconcile_posture(_make_summary([_with_project("p1"), _with_project("p2")]), root_dir=tmp_path)
     by_asset = {r.asset_id: r for r in records}
-    assert by_asset["aws:p1:x"].validation_status == "SHADOW_AI"
-    assert by_asset["aws:p2:x"].validation_status == "SHADOW_AI"
+    assert by_asset["aws:p1:x"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_asset["aws:p1:x"].validation_status == "PENDING_REVIEW"
+    assert by_asset["aws:p2:x"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_asset["aws:p2:x"].validation_status == "PENDING_REVIEW"

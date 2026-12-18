@@ -144,9 +144,15 @@ def build_cyclonedx_aibom(
             root_deps.append(asset.asset_id)
         psp = passport_by_asset.get(asset.asset_id)
         comp_type = "platform" if asset.asset_type == "model_service" else "application"
+        gov_state = str(
+            getattr(asset, "governance_state", "")
+            or (getattr(psp, "governance_state", "") if psp is not None else "")
+            or ""
+        )
         asset_props: list[dict[str, str]] = [
             {"name": "aispm:asset_type", "value": asset.asset_type},
             {"name": "aispm:validation_status", "value": asset.validation_status},
+            {"name": "aispm:governance_state", "value": gov_state},
             {"name": "aispm:risk_level", "value": asset.risk_level},
             {"name": "aispm:risk_tier", "value": asset.risk_tier},
             {"name": "aispm:prompts_ref", "value": asset.prompts_ref},

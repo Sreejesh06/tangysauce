@@ -351,7 +351,7 @@
    "tenant_ref": "123456789012",
    "tools": [],
    "updated_at": "<ts>",
-   "validation_status": "SHADOW_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -757,7 +757,7 @@
     }
    ],
    "updated_at": "<ts>",
-   "validation_status": "SHADOW_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -1160,7 +1160,7 @@
    "tenant_ref": "123456789012",
    "tools": [],
    "updated_at": "<ts>",
-   "validation_status": "SHADOW_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -1539,7 +1539,7 @@
     }
    ],
    "updated_at": "<ts>",
-   "validation_status": "SHADOW_AI"
+   "validation_status": "PENDING_REVIEW"
   },
   {
    "actual_cost_30d": null,
@@ -1898,7 +1898,7 @@
    "tenant_ref": "123456789012",
    "tools": [],
    "updated_at": "<ts>",
-   "validation_status": "SHADOW_AI"
+   "validation_status": "PENDING_REVIEW"
   }
  ],
  "passports": [
@@ -2063,7 +2063,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "SHADOW_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -2249,7 +2249,7 @@
     "O08"
    ],
    "tools_and_mcp": null,
-   "validation_status": "SHADOW_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "aws-lambda-proxy-llm-fn",
    "workload_kind": "STEALTH_SHADOW_LLM"
   },
@@ -2458,7 +2458,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "SHADOW_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -2660,7 +2660,7 @@
      "lookup_policy"
     ]
    },
-   "validation_status": "SHADOW_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "aws-bedrock-claims-triage-agent",
    "workload_kind": "SINGLE_AGENT"
   },
@@ -2839,7 +2839,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "SHADOW_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -3063,7 +3063,7 @@
     "C04"
    ],
    "tools_and_mcp": null,
-   "validation_status": "SHADOW_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "aws-lambda-summarizer-fn",
    "workload_kind": "NON_AGENT_LLM_APP"
   },
@@ -3245,7 +3245,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "SHADOW_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -3438,7 +3438,7 @@
      "lookup_employee"
     ]
    },
-   "validation_status": "SHADOW_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "aws-bedrock-hr-helper-agent",
    "workload_kind": "SINGLE_AGENT"
   },
@@ -3607,7 +3607,7 @@
      "is_sla_overdue": false,
      "sla_hours": 72,
      "triage_action": "",
-     "validation_status": "SHADOW_AI"
+     "validation_status": "PENDING_REVIEW"
     }
    },
    "model": {
@@ -3805,7 +3805,7 @@
     "A05"
    ],
    "tools_and_mcp": null,
-   "validation_status": "SHADOW_AI",
+   "validation_status": "PENDING_REVIEW",
    "workload_id": "aws-sagemaker-fraud-llm-endpoint",
    "workload_kind": "NATIVE_MODEL_SERVICE"
   }

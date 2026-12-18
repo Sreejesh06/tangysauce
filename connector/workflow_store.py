@@ -35,8 +35,14 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     "VERIFIED": ("APPROVED", "REMEDIATING", "RETIRED"),
     "RETIRED": ("DISCOVERED",),  # reopen
 }
-_TRIAGE_FOR = {"APPROVED": "APPROVE", "REJECTED": "FLAG_SHADOW", "RETIRED": "RETIRE", "OWNER_ASSIGNED": "ASSIGN_OWNER"}
-_STATE_FOR_TRIAGE = {"APPROVE": "APPROVED", "FLAG_SHADOW": "REJECTED", "RETIRE": "RETIRED", "ASSIGN_OWNER": "OWNER_ASSIGNED"}
+_TRIAGE_FOR = {"APPROVED": "APPROVE", "REJECTED": "REJECT", "RETIRED": "RETIRE", "OWNER_ASSIGNED": "ASSIGN_OWNER"}
+_STATE_FOR_TRIAGE = {
+    "APPROVE": "APPROVED",
+    "REJECT": "REJECTED",
+    "FLAG_SHADOW": "REJECTED",
+    "RETIRE": "RETIRED",
+    "ASSIGN_OWNER": "OWNER_ASSIGNED",
+}
 
 
 class WorkflowError(ValueError):
@@ -53,11 +59,13 @@ class WorkflowTransitionRequest(BaseModel):
 
 def derive_state(record: RegistryRecord, *, classified: bool = True) -> str:
     """State implied by the registry alone (used when no workflow event exists yet)."""
-    if record.validation_status == "RETIRED":
+    if record.governance_state == "RETIRED" or record.validation_status == "RETIRED":
         return "RETIRED"
-    if record.triage_action == "FLAG_SHADOW":
+    if record.governance_state == "REJECTED" or record.triage_action in {"REJECT", "FLAG_SHADOW"}:
         return "REJECTED"
-    if record.validation_status == "APPROVED_AI":
+    if record.triage_action == "ASSIGN_OWNER" and record.owner:
+        return "OWNER_ASSIGNED"
+    if record.governance_state == "REGISTERED" or record.validation_status == "APPROVED_AI":
         return "APPROVED"
     if record.owner:
         return "OWNER_ASSIGNED"
@@ -153,7 +161,7 @@ class WorkflowStore:
         if not ev:
             return derived
         last = ev[-1]["to_state"]
-        if rec.validation_status == "RETIRED" and last != "RETIRED":
+        if (rec.governance_state == "RETIRED" or rec.validation_status == "RETIRED") and last != "RETIRED":
             return "RETIRED"
         return last
 
@@ -163,6 +171,9 @@ class WorkflowStore:
         return {
             "workload_id": workload_id, "asset_id": rec.asset_id, "name": rec.name, "cloud": cloud_of(rec), "state": state,
             "allowed_transitions": list(ALLOWED[state]), "owner": rec.owner, "team": rec.team,
+            "governance_state": rec.governance_state, "validation_status": rec.validation_status,
+            "shadow_reason": rec.shadow_reason, "grace_reason": rec.grace_reason,
+            "grace_ends_at": rec.grace_ends_at, "created_by_hint": rec.created_by_hint,
             "sla": {"sla_hours": rec.sla_hours, "hours_unassigned": rec.hours_unassigned, "is_overdue": rec.is_sla_overdue},
             "events": self._record_events(rec),
         }
@@ -218,6 +229,9 @@ class WorkflowStore:
             st = self.current_state(summary, rec.workload_id, rec)
             cards[st].append({"workload_id": rec.workload_id, "asset_id": rec.asset_id, "name": rec.name, "cloud": c, "owner": rec.owner,
                               "is_agent": rec.is_agent, "is_sla_overdue": rec.is_sla_overdue, "hours_unassigned": rec.hours_unassigned,
+                              "governance_state": rec.governance_state, "validation_status": rec.validation_status,
+                              "shadow_reason": rec.shadow_reason, "grace_reason": rec.grace_reason,
+                              "grace_ends_at": rec.grace_ends_at, "created_by_hint": rec.created_by_hint,
                               "allowed_transitions": list(ALLOWED[st])})
             counts.setdefault(c, {s: 0 for s in STATES})[st] += 1
         return {
