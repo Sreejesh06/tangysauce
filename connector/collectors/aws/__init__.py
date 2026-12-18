@@ -15,8 +15,39 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:
-    from collectors.aws.auth import AWSSessionManager
+from collectors.aws.auth import AWSSessionManager, cfg_get, record_collector_error
+from collectors.aws.aws_discovery import (
+    _ai_actions_from_policy,
+    build_workload_candidates,
+    collect_config_evidence,
+    discover_control_plane,
+    extend_inventory_skeleton,
+)
+from collectors.aws.confidence import EvidenceItem, EvidenceSource, EvidenceStrength, TelemetryCoverage, classify_workload
+from collectors.aws.cross_service_discovery import collect_cross_service
+from collectors.aws.identity import build_identity_verification, verify_aws_reader_access
+from collectors.aws.logs_miner import (
+    CheckpointStore,
+    mine_application_logs,
+    mine_cloudtrail,
+    mine_cloudtrail_lake,
+    mine_insights,
+    mine_xray_app_signals,
+)
+from collectors.aws.metrics_miner import mine_metrics
+from collectors.aws.network_controls_discovery import collect_network_controls, control_findings
+from collectors.aws.network_miner import annotate_non_aws_destinations, collect_network, load_aws_ip_ranges
+from collectors.aws.organization import discover_enabled_regions, resolve_scan_regions
+
+
+def _looks_like_ip(s: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
 
 __all__ = ["build_identity_verification", "discover_aws", "discover_aws_organization", "reclassify_inventory", "verify_aws_reader_access"]
 
@@ -37,14 +68,14 @@ def _empty(cfg: Any, auth: dict[str, Any], errors: list[dict[str, str]]) -> dict
     regions = [str(r) for r in (cfg_get(cfg, "regions", ()) or ("us-east-1",))]
     return {
         "cloud": "aws", "account_id": str(auth.get("account_id") or ""), "regions": regions, "auth": auth,
-        "inventory": {
+        "inventory": extend_inventory_skeleton({
             "lambda": [], "bedrock": {"foundation_models": [], "provisioned_throughputs": [], "agents": [], "guardrails": [], "knowledge_bases": [], "invocation_logging": {}},
             "sagemaker": {"endpoints": [], "models": [], "notebooks": [], "training_jobs": [], "processing_jobs": [], "pipelines": [], "domains": [],
                           "model_package_groups": [], "model_packages": [], "monitoring_schedules": [], "lineage": []},
             "agentcore": {"runtimes": [], "gateways": [], "memories": [], "workload_identities": [], "policy_engines": []},
             "managed_ai": [], "amazon_q": {"applications": [], "identity_center_instances": []}, "marketplace": [],
             "ec2": [], "ecs": [], "eks": [], "s3": [], "log_groups": [], "cloudtrail": [], "role_policies": {}, "role_ai_actions": {},
-        },
+        }),
         "candidates": [], "classified": {}, "evidence_by_workload": {}, "coverage": {},
         "logs": {"traces_by_workload": {}, "console_ai_hits": {}, "audit_events": [], "uncorrelated_event_count": 0, "cloudtrail_available": False},
         "network": {"vpcs_count": 0, "vpc_cidrs": [], "assets": [], "destinations": [], "anomalies": [], "correlation_edges": [],
@@ -80,9 +111,24 @@ def discover_aws(cfg: Any, *, session_manager: AWSSessionManager | None = None) 
     if not account_id:
         return _empty(cfg, auth, errors)
 
+    # CS-01 / OL-02: resolve the region scope first so enabled opt-in regions are never silently skipped.
+    scope_perms: list[dict[str, str]] = []
+    discovered = discover_enabled_regions(sm, errors, scope_perms)
+    regions, skipped_regions = resolve_scan_regions(regions, discovered, auto=bool(cfg_get(cfg, "auto_regions", False)))
+
     inv = discover_control_plane(sm, regions, account_id)
     errors.extend(inv.pop("collector_errors", []))
-    permission_errors = list(auth.get("permission_errors") or []) + list(inv.pop("permission_errors", []))
+    permission_errors = list(auth.get("permission_errors") or []) + scope_perms + list(inv.pop("permission_errors", []))
+    inv["region_scope"] = {"enabled": list(discovered.get("enabled") or []), "opt_in": list(discovered.get("opt_in") or []),
+                           "scanned": list(regions), "skipped_enabled": skipped_regions, "source": str(discovered.get("source") or "unavailable")}
+    if skipped_regions:
+        record_collector_error(errors, "aws.region_scope", account_id,
+                               f"{len(skipped_regions)} enabled region(s) not in AWS_REGIONS were not scanned: {', '.join(skipped_regions[:12])}. Set AWS_REGIONS=all to include them.")
+
+    # CS-02..CS-07 cross-service catchers (before candidates: they add uncorrelated AI resources and evidence).
+    cs_perms: list[dict[str, str]] = []
+    inv["cross_service"] = collect_cross_service(cfg, sm, regions, account_id, errors, cs_perms, ai_actions_fn=_ai_actions_from_policy)
+    permission_errors += cs_perms
 
     cands = build_workload_candidates(inv, account_id)
     config_evidence, coverage = collect_config_evidence(cands, inv)
@@ -93,9 +139,13 @@ def discover_aws(cfg: Any, *, session_manager: AWSSessionManager | None = None) 
     app = mine_application_logs(sm, cands, account_id=account_id, lookback_hours=lookback, max_events=max_events,
                                 checkpoints=checkpoints, coverage=coverage, errors=errors)
     audit = mine_cloudtrail(sm, cands, regions, lookback_hours=lookback, coverage=coverage, errors=errors)
+    tel_perms: list[dict[str, str]] = []
+    lake = mine_cloudtrail_lake(sm, cands, regions, lookback_hours=lookback, coverage=coverage, errors=errors, perms=tel_perms)
+    traces = mine_xray_app_signals(sm, cands, regions, lookback_hours=lookback, errors=errors, perms=tel_perms)
+    permission_errors += tel_perms
 
     corroborated = {
-        e.workload_id for e in [*app["evidence"], *audit["evidence"]] if e.strength == EvidenceStrength.STRONG
+        e.workload_id for e in [*app["evidence"], *audit["evidence"], *lake["evidence"], *traces["evidence"]] if e.strength == EvidenceStrength.STRONG
     }
     history_path = f"{cfg_get(cfg, 'checkpoint_file', '')}.net_history.json" if cfg_get(cfg, "checkpoint_file", "") else ""
     net = collect_network(
@@ -105,6 +155,13 @@ def discover_aws(cfg: Any, *, session_manager: AWSSessionManager | None = None) 
         trails=inv["cloudtrail"], history_path=history_path, errors=errors,
     )
     checkpoints.save()
+    # OL-01: separate AWS-owned from external IPs among flow-log destinations (fetched once; failures recorded).
+    # Only a real AWSConfig enables the public fetch by default; ad-hoc cfg objects (tests, scripts) must opt in or inject `ip_ranges_fetch`.
+    fetch = cfg_get(cfg, "ip_ranges_fetch", None)
+    if (fetch or cfg_get(cfg, "ip_ranges_enabled", False)) and any(_looks_like_ip(str(d.get("destination") or "")) for d in net.get("destinations") or []):
+        net["non_aws_destinations"] = annotate_non_aws_destinations(net["destinations"], load_aws_ip_ranges(errors, fetch=fetch))
+    else:
+        net["non_aws_destinations"] = []
 
     # Phase B: network control gaps, CloudWatch metrics and Logs Insights summaries (all isolated).
     ctrl_perms: list[dict[str, str]] = []
@@ -141,7 +198,7 @@ def discover_aws(cfg: Any, *, session_manager: AWSSessionManager | None = None) 
         },
     )
 
-    all_evidence: list[EvidenceItem] = [*config_evidence, *app["evidence"], *audit["evidence"], *net.pop("evidence")]
+    all_evidence: list[EvidenceItem] = [*config_evidence, *app["evidence"], *audit["evidence"], *lake["evidence"], *traces["evidence"], *net.pop("evidence")]
     by_wl: dict[str, list[EvidenceItem]] = {}
     for e in all_evidence:
         by_wl.setdefault(e.workload_id, []).append(e)
@@ -161,6 +218,8 @@ def discover_aws(cfg: Any, *, session_manager: AWSSessionManager | None = None) 
             "console_ai_hits": app["console_ai_hits"], "audit_events": audit["audit_events"],
             "uncorrelated_event_count": app["uncorrelated_event_count"], "cloudtrail_available": audit["cloudtrail_available"],
             "insights": insights,
+            "cloudtrail_lake": {"event_data_stores": lake["event_data_stores"], "invocations": lake["invocations"], "available": lake["available"]},
+            "trace_dependencies": {"dependencies": traces["dependencies"], "trace_counts": traces["trace_counts"]},
         },
         "network": net, "metrics": metrics, "collector_errors": errors, "permission_errors": permission_errors,
     }
@@ -175,7 +234,7 @@ def reclassify_inventory(aws_data: dict[str, Any]) -> dict[str, Any]:
     from collectors.aws.aws_discovery import build_workload_candidates, collect_config_evidence
     from collectors.aws.confidence import EvidenceItem, EvidenceSource, TelemetryCoverage, classify_workload
 
-    inv = aws_data.get("inventory") or {}
+    inv = extend_inventory_skeleton(aws_data.get("inventory") or {})
     cands = build_workload_candidates(inv, str(aws_data.get("account_id") or ""))
     config_ev, fresh_cov = collect_config_evidence(cands, inv)
     prior_cov = aws_data.get("coverage") or {}
