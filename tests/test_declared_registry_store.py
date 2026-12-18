@@ -383,10 +383,12 @@ def test_links_uniqueness_and_rollback_preserves_confirmed_and_other_batches(tmp
     assert remaining_auto[0]["entry_id"] == e3
     assert remaining_auto[0]["asset_id"] == "aws:111:a3"
 
-    # Flipping a confirmed pair to rejected updates the unique row cleanly
-    store.reject_link(e1, "azure:sub:a1", actor="rev3", reference_now=T0 + timedelta(minutes=3))
-    assert store.confirmed_links() == {}
-    assert (e1, "azure:sub:a1") in store.rejected_pairs()
+    # Flipping a confirmed pair to rejected on an active entry updates the unique row cleanly
+    store.confirm_link(e3, "aws:111:a3", actor="rev3", reference_now=T0 + timedelta(minutes=3))
+    assert store.confirmed_links()[e3] == "aws:111:a3"
+    store.reject_link(e3, "aws:111:a3", actor="rev3", reference_now=T0 + timedelta(minutes=4))
+    assert e3 not in store.confirmed_links()
+    assert (e3, "aws:111:a3") in store.rejected_pairs()
 
 
 # ---------------------------------------------------------------------------
@@ -1064,8 +1066,9 @@ def test_governance_edge_cases_all_triage_actions_tag_fallback_and_owner_promoti
 
 
 class _FakePgCursor:
-    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+    def __init__(self, rows: list[dict[str, Any]] | None = None, rowcount: int = 0) -> None:
         self._rows = rows or []
+        self.rowcount = rowcount
 
     def fetchone(self) -> dict[str, Any] | None:
         return self._rows[0] if self._rows else None
@@ -1121,7 +1124,7 @@ class _FakePgDeclaredConn:
         sqlite_sql = sql.replace("%s", "?")
         cur = self._inner.execute(sqlite_sql, () if params is None else params)
         rows = [dict(r) for r in cur.fetchall()]
-        return _FakePgCursor(rows)
+        return _FakePgCursor(rows, rowcount=cur.rowcount)
 
 
 def test_postgres_declared_registry_store_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1190,3 +1193,425 @@ def test_postgres_declared_registry_store_round_trip(monkeypatch: pytest.MonkeyP
     # Confirm every statement sent to PostgreSQL had zero '?' placeholders
     assert len(fake_pg.executed) > 10
     assert all("?" not in sql for sql, _ in fake_pg.executed)
+
+
+# ---------------------------------------------------------------------------
+# 10. Evidence gating, atomic batch updates, parser envelopes, stale preview cleanup, active link guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tag_registers_env", ["false", "true"])
+def test_only_approved_status_adds_registry_evidence_in_strict_and_lenient_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag_registers_env: str
+) -> None:
+    """Only declared_status='approved' adds registry:<source> evidence; other statuses apply owner only."""
+    monkeypatch.setenv("AISPM_OWNER_TAG_REGISTERS", tag_registers_env)
+    reg = AIRegistryStore(db_path=tmp_path / f"status_mode_{tag_registers_env}.sqlite3")
+
+    non_approved = ("under_review", "planned", "active", "")
+    workloads = [_make_workload(f"wl-{st or 'blank'}", tags={}) for st in non_approved]
+    workloads.append(_make_workload("wl-approved", tags={}))
+    workloads.append(_make_workload("wl-tag-and-review", tags={"Owner": "tag@acme.com"}))
+    summary = _make_summary(workloads, scanned_at=T0)
+
+    declared: dict[str, dict[str, Any]] = {
+        f"azure:sub-reg-001:wl-{st or 'blank'}": {
+            "source": "csv:r.csv",
+            "owner": "o@x",
+            "declared_status": st,
+        }
+        for st in non_approved
+    }
+    declared["azure:sub-reg-001:wl-approved"] = {
+        "source": "csv:r.csv",
+        "owner": "o@x",
+        "declared_status": "approved",
+    }
+    declared["azure:sub-reg-001:wl-tag-and-review"] = {
+        "source": "csv:r.csv",
+        "owner": "o@x",
+        "declared_status": "under_review",
+    }
+
+    early = {
+        r.workload_id: r
+        for r in reg.reconcile_posture(
+            summary,
+            reference_now=T0,
+            root_dir=tmp_path,
+            declared_by_asset=declared,
+        )
+    }
+
+    for st in non_approved:
+        wid = f"wl-{st or 'blank'}"
+        rec = early[wid]
+        assert rec.owner == "o@x", st
+        assert rec.owner_source == "registry", st
+        assert rec.registry_evidence == [], st
+        assert rec.governance_state == "UNREGISTERED_IN_GRACE", st
+        assert rec.grace_reason == "AWAITING_REGISTRY", st
+        assert rec.validation_status == "PENDING_REVIEW", st
+        assert rec.is_sla_overdue is False, st
+
+    # Even in lenient mode, a registry owner does NOT count like a cloud tag owner: needs evidence
+    rec_tag_rev = early["wl-tag-and-review"]
+    assert rec_tag_rev.owner == "o@x"
+    assert rec_tag_rev.owner_source == "registry"
+    assert rec_tag_rev.registry_evidence == []
+    assert rec_tag_rev.governance_state == "UNREGISTERED_IN_GRACE"
+    assert rec_tag_rev.grace_reason == "AWAITING_REGISTRY"
+
+    # Only declared_status == "approved" adds registry:<source> evidence and registers with owner
+    rec_app = early["wl-approved"]
+    assert rec_app.owner == "o@x"
+    assert rec_app.owner_source == "registry"
+    assert rec_app.registry_evidence == ["registry:csv:r.csv"]
+    assert rec_app.governance_state == "REGISTERED"
+    assert rec_app.validation_status == "APPROVED_AI"
+    assert rec_app.is_sla_overdue is False
+
+    # Past 72h grace, non-approved registry-owned records without evidence expire to SHADOW
+    late = {
+        r.workload_id: r
+        for r in reg.reconcile_posture(
+            summary,
+            reference_now=T0 + timedelta(hours=73),
+            root_dir=tmp_path,
+            declared_by_asset=declared,
+        )
+    }
+    for st in non_approved:
+        wid = f"wl-{st or 'blank'}"
+        rec = late[wid]
+        assert rec.governance_state == "SHADOW", st
+        assert rec.shadow_reason == "SLA_EXPIRED_UNREGISTERED", st
+        assert rec.validation_status == "SHADOW_AI", st
+        assert rec.is_sla_overdue is True, st
+    assert late["wl-approved"].governance_state == "REGISTERED"
+
+
+def test_concurrent_commit_and_rollback_atomic_update_prevents_duplicate_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Conditional UPDATE (... AND status = 'preview'|'committed') must reject concurrent races without audit."""
+    db_path = tmp_path / "concurrent_batch.sqlite3"
+    reg = AIRegistryStore(db_path=db_path)
+    store = DeclaredRegistryStore(reg)
+
+    b_commit = store.create_preview_batch(
+        source="csv:c.csv",
+        filename="c.csv",
+        fmt="csv",
+        rows=[{"name": "Concurrent Commit App", "cloud": "azure"}],
+        actor="importer",
+        reference_now=T0,
+    )
+    b_rollback = store.create_preview_batch(
+        source="csv:r.csv",
+        filename="r.csv",
+        fmt="csv",
+        rows=[{"name": "Concurrent Rollback App", "cloud": "azure"}],
+        actor="importer",
+        reference_now=T0,
+    )
+    store.commit_batch(b_rollback["batch_id"], actor="admin-init", reference_now=T0)
+    audit_count_before_commit_race = len(store.list_audit())
+
+    real_open = registry_store.open_db_connection
+    race_cfg = {"active": True, "target_batch": b_commit["batch_id"], "flip_to": "committed", "fired": False}
+    seen_update_sql: list[str] = []
+
+    class _ConcurrentBatchConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def commit(self) -> None:
+            self._inner.commit()
+
+        def execute(self, sql: str, params=()):
+            norm = " ".join(sql.split()).lower()
+            if norm.startswith("update registry_import_batches"):
+                seen_update_sql.append(norm)
+            if (
+                race_cfg["active"]
+                and not race_cfg["fired"]
+                and "select * from registry_import_batches where batch_id =" in norm
+            ):
+                res = self._inner.execute(sql, params)
+                rows = res.fetchall()
+                race_cfg["fired"] = True
+                # Simulate another worker committing/rolling back the batch before our UPDATE runs
+                with sqlite3.connect(db_path) as other:
+                    other.execute(
+                        "UPDATE registry_import_batches SET status = ? WHERE batch_id = ?",
+                        (race_cfg["flip_to"], race_cfg["target_batch"]),
+                    )
+                    other.commit()
+
+                class _StaticCur:
+                    def fetchone(self):
+                        return rows[0] if rows else None
+
+                return _StaticCur()
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(
+        registry_store,
+        "open_db_connection",
+        lambda backend, **kw: _ConcurrentBatchConn(real_open(backend, **kw)),
+    )
+
+    # Race 1: concurrent commit -> raises StateConflictError, writes NO duplicate audit row, leaves entries untouched
+    with pytest.raises(StateConflictError):
+        store.commit_batch(b_commit["batch_id"], actor="raced-admin", reference_now=T0 + timedelta(minutes=1))
+    assert race_cfg["fired"] is True
+    assert any("and status = 'preview'" in s for s in seen_update_sql)
+
+    race_cfg["active"] = False
+    assert len(store.list_audit()) == audit_count_before_commit_race
+    assert store.list_entries(active_only=True, batch_id=b_commit["batch_id"]) == []
+
+    # Race 2: concurrent rollback -> raises StateConflictError, writes NO duplicate audit row, leaves entries intact
+    seen_update_sql.clear()
+    audit_count_before_rb_race = len(store.list_audit())
+    race_cfg.update(
+        {"active": True, "target_batch": b_rollback["batch_id"], "flip_to": "rolled_back", "fired": False}
+    )
+    with pytest.raises(StateConflictError):
+        store.rollback_batch(b_rollback["batch_id"], actor="raced-admin-2", reference_now=T0 + timedelta(minutes=2))
+    assert race_cfg["fired"] is True
+    assert any("and status = 'committed'" in s for s in seen_update_sql)
+
+    race_cfg["active"] = False
+    assert len(store.list_audit()) == audit_count_before_rb_race
+    assert len(store.list_entries(active_only=True, batch_id=b_rollback["batch_id"])) == 1
+
+
+def test_create_preview_batch_accepts_parser_envelopes_and_skips_error_rows(tmp_path: Path) -> None:
+    """create_preview_batch must accept parser {row, entry, errors, warnings} rows and store only error-free rows."""
+    reg, store = _make_stores(tmp_path, "parser_envelopes.sqlite3")
+
+    parser_rows = [
+        {
+            "row": 1,
+            "entry": {
+                "external_id": "AI-001",
+                "name": "Support Copilot",
+                "cloud": "azure",
+                "owner": "alice@acme.com",
+                "declared_status": "approved",
+            },
+            "errors": [],
+            "warnings": [],
+        },
+        {
+            "row": 2,
+            "entry": {
+                "external_id": "AI-002",
+                "name": "Warned App",
+                "cloud": "aws",
+                "declared_status": "",
+            },
+            "errors": [],
+            "warnings": ["unrecognized declared_status 'experimental'"],
+        },
+        {
+            "row": 3,
+            "entry": {
+                "external_id": "AI-001",
+                "name": "Support Copilot",
+                "cloud": "azure",
+                "owner": "dup@acme.com",
+            },
+            "errors": ["duplicate external_id 'AI-001'"],
+            "warnings": [],
+        },
+        {
+            "row": 4,
+            "entry": {"name": "", "cloud": "gcp"},
+            "errors": ["missing required name"],
+            "warnings": [],
+        },
+        {
+            "row": 5,
+            "entry": {
+                "name": "Sanitized Bot",
+                "cloud": "gcp",
+                "system_prompt": "SECRET_PROMPT_ENVELOPE",
+            },
+            "errors": [],
+            "warnings": [],
+        },
+    ]
+
+    batch = store.create_preview_batch(
+        source="csv:parsed.csv",
+        filename="parsed.csv",
+        fmt="csv",
+        rows=parser_rows,
+        actor="importer",
+        reference_now=T0,
+    )
+    assert batch["row_count"] == 5
+    assert batch["accepted_count"] == 3
+    assert batch["rejected_count"] == 2
+    assert [e["name"] for e in batch["entries"]] == ["Support Copilot", "Warned App", "Sanitized Bot"]
+
+    stored = store.list_entries(active_only=False, batch_id=batch["batch_id"])
+    assert len(stored) == 3
+    assert {e["name"] for e in stored} == {"Support Copilot", "Warned App", "Sanitized Bot"}
+    assert all(e["owner"] != "dup@acme.com" for e in stored)
+
+    # Passing explicit row_count/rejected_count alongside full parser envelopes must not double-count
+    batch_explicit = store.create_preview_batch(
+        source="csv:parsed2.csv",
+        filename="parsed2.csv",
+        fmt="csv",
+        rows=parser_rows,
+        actor="importer",
+        row_count=5,
+        rejected_count=2,
+        reference_now=T0,
+    )
+    assert batch_explicit["row_count"] == 5
+    assert batch_explicit["accepted_count"] == 3
+    assert batch_explicit["rejected_count"] == 2
+
+    # Unknown keys inside parser envelopes must never be persisted in any table
+    with sqlite3.connect(reg.db_path) as conn:
+        for (tbl,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+            for row in conn.execute(f"SELECT * FROM {tbl}").fetchall():
+                assert "SECRET_PROMPT_ENVELOPE" not in str(row)
+                assert "system_prompt" not in str(row)
+
+
+def test_purge_stale_previews_direct_and_on_new_preview(tmp_path: Path) -> None:
+    """Abandoned previews > 24h old are purged along with inactive entries; audit and committed data stay."""
+    _reg, store = _make_stores(tmp_path, "purge_previews.sqlite3")
+
+    old_preview = store.create_preview_batch(
+        source="csv:abandoned.csv",
+        filename="abandoned.csv",
+        fmt="csv",
+        rows=[{"name": "Abandoned App", "cloud": "azure"}],
+        actor="user1",
+        reference_now=T0,
+    )
+    committed = store.create_preview_batch(
+        source="csv:committed.csv",
+        filename="committed.csv",
+        fmt="csv",
+        rows=[{"name": "Committed App", "cloud": "azure"}],
+        actor="user1",
+        reference_now=T0,
+    )
+    store.commit_batch(committed["batch_id"], actor="admin", reference_now=T0)
+
+    rolled = store.create_preview_batch(
+        source="csv:rolled.csv",
+        filename="rolled.csv",
+        fmt="csv",
+        rows=[{"name": "Rolled App", "cloud": "azure"}],
+        actor="user1",
+        reference_now=T0,
+    )
+    store.commit_batch(rolled["batch_id"], actor="admin", reference_now=T0)
+    store.rollback_batch(rolled["batch_id"], actor="admin", reference_now=T0)
+
+    manual = store.add_manual_entry({"name": "Manual App", "platform": "OpenAI"}, actor="admin", reference_now=T0)
+
+    recent_preview = store.create_preview_batch(
+        source="csv:recent.csv",
+        filename="recent.csv",
+        fmt="csv",
+        rows=[{"name": "Recent Preview App", "cloud": "aws"}],
+        actor="user2",
+        reference_now=T0 + timedelta(hours=20),
+    )
+
+    # At exactly 24h, old_preview is not yet strictly older than 24h
+    assert store.purge_stale_previews(T0 + timedelta(hours=24)) == 0
+    assert store.get_batch(old_preview["batch_id"]) is not None
+    assert len(store.list_entries(active_only=False, batch_id=old_preview["batch_id"])) == 1
+
+    # At 25h, old_preview is purged; recent_preview (5h old), committed, rolled, manual, and audit rows survive
+    purged = store.purge_stale_previews(T0 + timedelta(hours=25))
+    assert purged == 1
+    assert store.get_batch(old_preview["batch_id"]) is None
+    assert store.list_entries(active_only=False, batch_id=old_preview["batch_id"]) == []
+    assert store.get_batch(recent_preview["batch_id"]) is not None
+    assert len(store.list_entries(active_only=False, batch_id=recent_preview["batch_id"])) == 1
+    assert store.get_batch(committed["batch_id"]) is not None
+    assert len(store.list_entries(active_only=True, batch_id=committed["batch_id"])) == 1
+    assert store.get_batch(rolled["batch_id"]) is not None
+    assert store.get_entry(manual["entry_id"]) is not None
+    assert any(
+        r["batch_id"] == old_preview["batch_id"] and r["event_type"] == "import_preview"
+        for r in store.list_audit()
+    )
+
+    # Creating a new preview at T0 + 50h automatically purges recent_preview (30h old > 24h)
+    fresh = store.create_preview_batch(
+        source="csv:fresh.csv",
+        filename="fresh.csv",
+        fmt="csv",
+        rows=[{"name": "Fresh Preview App", "cloud": "gcp"}],
+        actor="user3",
+        reference_now=T0 + timedelta(hours=50),
+    )
+    assert store.get_batch(recent_preview["batch_id"]) is None
+    assert store.list_entries(active_only=False, batch_id=recent_preview["batch_id"]) == []
+    assert store.get_batch(fresh["batch_id"]) is not None
+    assert len(store.list_entries(active_only=False, batch_id=fresh["batch_id"])) == 1
+    assert store.get_batch(committed["batch_id"]) is not None
+
+
+def test_confirm_and_reject_link_require_active_entry(tmp_path: Path) -> None:
+    """confirm_link and reject_link must reject inactive (preview or rolled-back) entries with KeyError."""
+    _reg, store = _make_stores(tmp_path, "active_links_only.sqlite3")
+
+    preview = store.create_preview_batch(
+        source="csv:linkcheck.csv",
+        filename="linkcheck.csv",
+        fmt="csv",
+        rows=[{"name": "Link Guard App", "cloud": "azure"}],
+        actor="importer",
+        reference_now=T0,
+    )
+    eid = preview["entries"][0]["entry_id"]
+
+    # Preview entry (active=0) must raise KeyError on both confirm_link and reject_link
+    with pytest.raises(KeyError):
+        store.confirm_link(eid, "azure:sub-reg-001:wl-1", actor="rev", reference_now=T0)
+    with pytest.raises(KeyError):
+        store.reject_link(eid, "azure:sub-reg-001:wl-1", actor="rev", reference_now=T0)
+    assert store.confirmed_links() == {}
+    assert store.rejected_pairs() == set()
+
+    # Once committed (active=1), linking succeeds
+    store.commit_batch(preview["batch_id"], actor="admin", reference_now=T0)
+    store.confirm_link(eid, "azure:sub-reg-001:wl-1", actor="rev", reference_now=T0)
+    assert store.confirmed_links() == {eid: "azure:sub-reg-001:wl-1"}
+
+    # After rollback (active=0 again), new confirm_link / reject_link must raise KeyError
+    store.rollback_batch(preview["batch_id"], actor="admin", reference_now=T0 + timedelta(minutes=1))
+    audit_before = len(store.list_audit())
+    with pytest.raises(KeyError):
+        store.confirm_link(eid, "azure:sub-reg-001:wl-2", actor="rev", reference_now=T0 + timedelta(minutes=2))
+    with pytest.raises(KeyError):
+        store.reject_link(eid, "azure:sub-reg-001:wl-2", actor="rev", reference_now=T0 + timedelta(minutes=2))
+    assert len(store.list_audit()) == audit_before
+    # Prior confirmed link from before rollback remains preserved
+    assert store.confirmed_links() == {eid: "azure:sub-reg-001:wl-1"}
+    assert store.rejected_pairs() == set()

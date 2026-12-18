@@ -15,7 +15,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from registry_store import AIRegistryStore
 
 ENTRY_MAX_LENGTH = 512
 BUSINESS_PURPOSE_MAX_LENGTH = 2000
+STALE_PREVIEW_TTL_HOURS = 24
 _AUDIT_SEQ_MAX_RETRIES = 8
 
 # User-supplied entry fields from the contract (strict allowlist; nothing else is ever stored).
@@ -86,6 +87,21 @@ def _normalize_ref_now(reference_now: datetime | None) -> datetime:
     if reference_now.tzinfo is None:
         return reference_now.replace(tzinfo=timezone.utc)
     return reference_now.astimezone(timezone.utc)
+
+
+def _parse_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    raw = str(ts).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _sanitize_str(value: Any, *, max_len: int = ENTRY_MAX_LENGTH) -> str:
@@ -453,6 +469,63 @@ class DeclaredRegistryStore:
 
     # ------------------------------------------------------------------ import batches
 
+    def _purge_stale_previews_locked(
+        self,
+        conn: Any,
+        ref_now: datetime,
+        *,
+        max_age_hours: int = STALE_PREVIEW_TTL_HOURS,
+    ) -> int:
+        """Delete abandoned preview batches and their inactive entries strictly older than `max_age_hours`."""
+        cutoff = ref_now - timedelta(hours=max(1, int(max_age_hours)))
+        rows = conn.execute(
+            self._sql("SELECT batch_id, created_at FROM registry_import_batches WHERE status = 'preview'")
+        ).fetchall()
+        stale_ids: list[str] = []
+        for r in rows:
+            created_dt = _parse_utc(str(r["created_at"]))
+            if created_dt is not None and created_dt < cutoff:
+                stale_ids.append(str(r["batch_id"]))
+        if not stale_ids:
+            return 0
+
+        chunk_size = 200
+        for start in range(0, len(stale_ids), chunk_size):
+            chunk = stale_ids[start : start + chunk_size]
+            marks = ", ".join("?" for _ in chunk)
+            params = tuple(chunk)
+            conn.execute(
+                self._sql(
+                    f"DELETE FROM registry_links WHERE link_type = 'auto' "
+                    f"AND (batch_id IN ({marks}) "
+                    f"OR entry_id IN (SELECT entry_id FROM registry_entries WHERE batch_id IN ({marks}) AND active = 0))"
+                ),
+                params + params,
+            )
+            conn.execute(
+                self._sql(f"DELETE FROM registry_entries WHERE batch_id IN ({marks}) AND active = 0"),
+                params,
+            )
+            conn.execute(
+                self._sql(f"DELETE FROM registry_import_batches WHERE batch_id IN ({marks}) AND status = 'preview'"),
+                params,
+            )
+        return len(stale_ids)
+
+    def purge_stale_previews(
+        self,
+        now: datetime | None = None,
+        *,
+        max_age_hours: int = STALE_PREVIEW_TTL_HOURS,
+    ) -> int:
+        """Purge abandoned preview batches (and their inactive entries) older than `max_age_hours`."""
+        ref_now = _normalize_ref_now(now)
+        with self._lock, self._connect() as conn:
+            purged = self._purge_stale_previews_locked(conn, ref_now, max_age_hours=max_age_hours)
+            if purged:
+                conn.commit()
+        return purged
+
     def create_preview_batch(
         self,
         source: str,
@@ -465,8 +538,13 @@ class DeclaredRegistryStore:
         rejected_count: int | None = None,
         reference_now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Store an import preview batch and its inactive candidate entries so commit needs no re-upload."""
-        now_iso = _normalize_ref_now(reference_now).isoformat()
+        """Store an import preview batch and its inactive candidate entries so commit needs no re-upload.
+
+        Accepts either parser row envelopes (`{row, entry, errors, warnings}` — storing only
+        error-free rows) or plain entry dicts. Also purges abandoned previews older than 24 hours.
+        """
+        ref_now = _normalize_ref_now(reference_now)
+        now_iso = ref_now.isoformat()
         clean_filename = _sanitize_str(filename)
         clean_fmt = _sanitize_str(fmt, max_len=32).lower()
         clean_source = _sanitize_str(source) or (
@@ -476,29 +554,43 @@ class DeclaredRegistryStore:
         batch_id = uuid.uuid4().hex
 
         prepared: list[tuple[str, dict[str, str]]] = []
-        skipped_empty = 0
+        skipped_rejected = 0
         for raw_row in rows:
             if not isinstance(raw_row, Mapping):
-                skipped_empty += 1
+                skipped_rejected += 1
                 continue
-            fields, _present = _sanitize_entry_fields(raw_row)
+            if "entry" in raw_row and (isinstance(raw_row.get("entry"), Mapping) or "errors" in raw_row):
+                row_errors = raw_row.get("errors")
+                if row_errors:
+                    skipped_rejected += 1
+                    continue
+                candidate = raw_row.get("entry")
+                if not isinstance(candidate, Mapping):
+                    skipped_rejected += 1
+                    continue
+            else:
+                candidate = raw_row
+
+            fields, _present = _sanitize_entry_fields(candidate)
             if not fields["name"]:
-                skipped_empty += 1
+                skipped_rejected += 1
                 continue
             prepared.append((uuid.uuid4().hex, fields))
 
         accepted_count = len(prepared)
         if rejected_count is not None:
-            effective_rejected = max(0, int(rejected_count)) + skipped_empty
+            effective_rejected = max(max(0, int(rejected_count)), skipped_rejected)
         else:
-            effective_rejected = skipped_empty
+            effective_rejected = skipped_rejected
         if row_count is not None:
-            effective_row_count = max(accepted_count + effective_rejected, int(row_count))
+            effective_row_count = max(int(row_count), accepted_count + effective_rejected)
+            effective_rejected = max(effective_rejected, effective_row_count - accepted_count)
         else:
             effective_row_count = accepted_count + effective_rejected
 
         stored_entries: list[dict[str, Any]] = []
         with self._lock, self._connect() as conn:
+            self._purge_stale_previews_locked(conn, ref_now)
             conn.execute(
                 self._sql(
                     """
@@ -593,18 +685,23 @@ class DeclaredRegistryStore:
             ).fetchone()
             activated_count = int(cnt_row["cnt"]) if cnt_row is not None else batch["accepted_count"]
 
-            conn.execute(
-                self._sql("UPDATE registry_entries SET active = 1, updated_at = ? WHERE batch_id = ?"),
-                (now_iso, batch_id),
-            )
             final_actor = clean_actor or batch["actor"]
-            conn.execute(
+            upd_cur = conn.execute(
                 self._sql(
                     "UPDATE registry_import_batches "
                     "SET status = 'committed', committed_at = ?, accepted_count = ?, actor = ? "
-                    "WHERE batch_id = ?"
+                    "WHERE batch_id = ? AND status = 'preview'"
                 ),
                 (now_iso, activated_count, final_actor, batch_id),
+            )
+            if upd_cur.rowcount == 0:
+                raise StateConflictError(
+                    f"Cannot commit batch '{batch_id}'; status is no longer 'preview'"
+                )
+
+            conn.execute(
+                self._sql("UPDATE registry_entries SET active = 1, updated_at = ? WHERE batch_id = ?"),
+                (now_iso, batch_id),
             )
             self._append_audit_locked(
                 conn,
@@ -649,6 +746,19 @@ class DeclaredRegistryStore:
                     f"Cannot roll back batch '{batch_id}' in status '{batch['status']}'; expected 'committed'"
                 )
 
+            upd_cur = conn.execute(
+                self._sql(
+                    "UPDATE registry_import_batches "
+                    "SET status = 'rolled_back', rolled_back_at = ? "
+                    "WHERE batch_id = ? AND status = 'committed'"
+                ),
+                (now_iso, batch_id),
+            )
+            if upd_cur.rowcount == 0:
+                raise StateConflictError(
+                    f"Cannot roll back batch '{batch_id}'; status is no longer 'committed'"
+                )
+
             deact_row = conn.execute(
                 self._sql("SELECT COUNT(*) AS cnt FROM registry_entries WHERE batch_id = ? AND active = 1"),
                 (batch_id,),
@@ -677,14 +787,6 @@ class DeclaredRegistryStore:
                     "AND (batch_id = ? OR entry_id IN (SELECT entry_id FROM registry_entries WHERE batch_id = ?))"
                 ),
                 (batch_id, batch_id),
-            )
-            conn.execute(
-                self._sql(
-                    "UPDATE registry_import_batches "
-                    "SET status = 'rolled_back', rolled_back_at = ? "
-                    "WHERE batch_id = ?"
-                ),
-                (now_iso, batch_id),
             )
             self._append_audit_locked(
                 conn,
@@ -788,13 +890,13 @@ class DeclaredRegistryStore:
 
     # ------------------------------------------------------------------ links
 
-    def _require_entry_locked(self, conn: Any, entry_id: str) -> Any:
+    def _require_active_entry_locked(self, conn: Any, entry_id: str) -> Any:
         row = conn.execute(
-            self._sql("SELECT entry_id, batch_id FROM registry_entries WHERE entry_id = ?"),
+            self._sql("SELECT entry_id, batch_id FROM registry_entries WHERE entry_id = ? AND active = 1"),
             (entry_id,),
         ).fetchone()
         if row is None:
-            raise KeyError(f"Entry '{entry_id}' not found")
+            raise KeyError(f"Active entry '{entry_id}' not found")
         return row
 
     def confirm_link(
@@ -813,7 +915,7 @@ class DeclaredRegistryStore:
         now_iso = _normalize_ref_now(reference_now).isoformat()
 
         with self._lock, self._connect() as conn:
-            self._require_entry_locked(conn, entry_id)
+            self._require_active_entry_locked(conn, entry_id)
             # Keep confirmed/auto links 1:1 per entry while preserving rejected pairs.
             conn.execute(
                 self._sql(
@@ -874,7 +976,7 @@ class DeclaredRegistryStore:
         now_iso = _normalize_ref_now(reference_now).isoformat()
 
         with self._lock, self._connect() as conn:
-            self._require_entry_locked(conn, entry_id)
+            self._require_active_entry_locked(conn, entry_id)
             conn.execute(
                 self._sql(
                     """
