@@ -663,3 +663,29 @@ def test_workflow_history_survives_a_later_cross_cloud_id_collision(tmp_path: Pa
     az_desc = wf.describe(both, "azure:sub-az-1:helper-bot")
     assert [e["to_state"] for e in az_desc["events"]] == ["OWNER_ASSIGNED"]
     assert wf.describe(both, "gcp:gcp-proj-1:helper-bot")["events"] == []
+
+
+def test_reconcile_does_not_split_one_legacy_row_between_two_workloads(tmp_path: Path) -> None:
+    """If two scanned workloads map to the same earlier key, neither inherits that row's approval."""
+    store = AIRegistryStore(db_path=tmp_path / "shared_legacy.sqlite3")
+    old = DiscoveredWorkload(
+        id="x", name="x", resource_id="arn:aws:lambda:us-east-1:111122223333:function:x",
+        resource_type="AWS::Lambda::Function", location="us-east-1", workload_kind="NON_AGENT_LLM_APP",
+        cloud="aws", is_shadow_ai=True, raw_evidence={"account_id": "111122223333"},
+    )
+    store.reconcile_posture(_make_summary([old]), root_dir=tmp_path)
+    store.apply_triage(
+        "aws:111122223333:x",
+        RegistryTriageRequest(action="APPROVE", owner="o@example.com", actor="admin"),
+        _make_summary([old]),
+    )
+
+    def _with_project(project: str) -> DiscoveredWorkload:
+        w = old.model_copy(deep=True)
+        w.raw_evidence = {"account_id": "111122223333", "project_id": project}
+        return w
+
+    records = store.reconcile_posture(_make_summary([_with_project("p1"), _with_project("p2")]), root_dir=tmp_path)
+    by_asset = {r.asset_id: r for r in records}
+    assert by_asset["aws:p1:x"].validation_status == "SHADOW_AI"
+    assert by_asset["aws:p2:x"].validation_status == "SHADOW_AI"

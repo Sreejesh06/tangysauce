@@ -934,6 +934,10 @@ class AIRegistryStore:
                 for w in summary.workloads
             ]
             current_assets = {aid for _, aid, _ in workload_entries}
+            legacy_key_counts: dict[str, int] = {}
+            for w, _aid, _cloud in workload_entries:
+                lk = _legacy_asset_id(w, summary.subscription_id)
+                legacy_key_counts[lk] = legacy_key_counts.get(lk, 0) + 1
 
             matched_existing: list[Any | None] = []
             claimed_pks: set[str] = set()
@@ -957,6 +961,7 @@ class AIRegistryStore:
                     if (
                         cand is not None
                         and legacy not in current_assets
+                        and legacy_key_counts.get(legacy, 0) == 1
                         and str(cand["workload_id"]) not in claimed_pks
                     ):
                         existing = cand
