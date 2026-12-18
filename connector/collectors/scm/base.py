@@ -302,7 +302,7 @@ def borrow_client(client: httpx.Client | None, *, timeout: float = DEFAULT_TIMEO
     if client is not None:
         yield client
         return
-    with httpx.Client(timeout=timeout) as owned:
+    with httpx.Client(timeout=timeout, follow_redirects=False) as owned:
         yield owned
 
 
@@ -442,7 +442,7 @@ def safe_get(
         if wait_budget.should_stop():
             return None
         try:
-            resp = client.get(url, headers=headers, params=params)
+            resp = client.get(url, headers=headers, params=params, follow_redirects=False)
         except httpx.TimeoutException as exc:
             errors.append(make_error(scope, None, f"timeout: {exc}", secrets=secrets))
             return None
@@ -473,6 +473,12 @@ def safe_get(
 
         if resp.status_code in return_on_status:
             return resp
+
+        if 300 <= resp.status_code < 400:
+            errors.append(
+                make_error(scope, resp.status_code, f"redirect_not_followed: HTTP {resp.status_code}", secrets=secrets)
+            )
+            return None
 
         if resp.status_code >= 400:
             errors.append(make_error(scope, resp.status_code, f"HTTP {resp.status_code}", secrets=secrets))

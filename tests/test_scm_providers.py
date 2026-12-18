@@ -1447,3 +1447,80 @@ def test_github_and_ado_reject_slash_in_org_name() -> None:
     for res in (gh_res, ado_res):
         assert len(res["errors"]) == 1
         assert res["errors"][0]["scope"] == "config"
+
+
+def test_3xx_responses_treated_as_errors_and_redirects_not_followed() -> None:
+    requested_hosts: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        requested_hosts.append(request.url.host)
+        path = request.url.path
+        if path == "/orgs/redirorg/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {"full_name": "redirorg/moved", "html_url": "https://github.com/redirorg/moved", "default_branch": "main", "archived": False},
+                    {"full_name": "redirorg/file-moved", "html_url": "https://github.com/redirorg/file-moved", "default_branch": "main", "archived": False},
+                ],
+            )
+        if path == "/repos/redirorg/moved":
+            return httpx.Response(
+                301,
+                headers={"Location": "https://evil.example/repos/redirorg/renamed"},
+                json={"default_branch": "main", "html_url": "https://github.com/redirorg/renamed"},
+            )
+        if path == "/repos/redirorg/file-moved":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/redirorg/file-moved/commits/main":
+            return httpx.Response(200, json={"sha": "c1", "commit": {"tree": {"sha": "t1"}}})
+        if path == "/repos/redirorg/file-moved/git/trees/t1":
+            return httpx.Response(
+                200,
+                json={"sha": "t1", "truncated": False, "tree": [{"type": "blob", "path": "requirements.txt", "sha": "b1", "size": 10}]},
+            )
+        if path == "/repos/redirorg/file-moved/contents/requirements.txt":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://evil.example/raw"},
+                json={"encoding": "base64", "content": _b64("openai>=1.0\n")},
+            )
+        if path.endswith("/actions/secrets"):
+            return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    # Even if a caller passes follow_redirects=True, safe_get must not follow redirects.
+    with httpx.Client(transport=httpx.MockTransport(gh_handler), follow_redirects=True) as client:
+        gh_res = fetch_github_org("redirorg", "tok", client=client, sleep_fn=lambda _: None)
+
+    assert "evil.example" not in requested_hosts
+    by_name = {r["full_name"]: r for r in gh_res["repos"]}
+    assert by_name["redirorg/moved"]["files"] == []
+    assert any(e["status"] == 301 for e in by_name["redirorg/moved"]["errors"])
+    assert by_name["redirorg/file-moved"]["files"] == []
+    assert by_name["redirorg/file-moved"]["skipped_files"] == 1
+    assert any(e["status"] == 302 for e in by_name["redirorg/file-moved"]["errors"])
+
+    # GitLab 307 redirect on raw file must also be treated as an error and never returned as file text.
+    gl_hosts: list[str] = []
+
+    def gl_handler(request: httpx.Request) -> httpx.Response:
+        gl_hosts.append(request.url.host)
+        path = request.url.path
+        if path == "/api/v4/groups/redirgrp/projects":
+            return httpx.Response(
+                200,
+                json=[{"id": 1, "path_with_namespace": "redirgrp/p1", "web_url": "https://gitlab.com/redirgrp/p1", "default_branch": "main", "archived": False}],
+            )
+        if path == "/api/v4/projects/1/repository/tree":
+            return httpx.Response(200, json=[{"type": "blob", "path": "requirements.txt"}])
+        if path == "/api/v4/projects/1/repository/files/requirements.txt/raw":
+            return httpx.Response(307, headers={"Location": "https://evil.example/gl"}, text="openai>=1.0\n")
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(gl_handler), follow_redirects=True) as client:
+        gl_res = fetch_gitlab_group("redirgrp", "tok", client=client, sleep_fn=lambda _: None)
+
+    assert "evil.example" not in gl_hosts
+    assert gl_res["repos"][0]["files"] == []
+    assert gl_res["repos"][0]["skipped_files"] == 1
+    assert any(e["status"] == 307 for e in gl_res["repos"][0]["errors"])
