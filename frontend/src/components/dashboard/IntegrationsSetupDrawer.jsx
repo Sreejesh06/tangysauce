@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -18,6 +19,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -31,12 +33,18 @@ import {
 import { StatusPill } from '../shared/ui'
 
 const TOKEN_STORAGE_KEY = 'aispm_integration_token'
+const BOOTSTRAP_CLI_COMMAND = './.venv/bin/python scripts/bootstrap_integrations.py'
 
 const SCM_PROVIDERS = [
   {
     id: 'github',
     label: 'GitHub',
     scopeLabel: 'Organizations',
+    inputLabel: 'GitHub Organizations',
+    inputPlaceholder: 'Add org slug (e.g. acme-ai) and press Enter',
+    inputAriaLabel: 'GitHub organizations',
+    allowSlash: false,
+    discoverLabel: 'Auto-Discover Orgs',
     placeholder: 'e.g. acme-ai-org',
     tokenLabel: 'Fine-Grained Personal Access Token',
     tokenUrl: 'https://github.com/settings/tokens?type=beta',
@@ -48,10 +56,15 @@ const SCM_PROVIDERS = [
     id: 'gitlab',
     label: 'GitLab',
     scopeLabel: 'Groups / Subgroups',
+    inputLabel: 'GitLab Groups / Subgroups',
+    inputPlaceholder: 'Add group path (e.g. ai-platform/agents)',
+    inputAriaLabel: 'GitLab groups',
+    allowSlash: true,
+    discoverLabel: 'Auto-Discover Groups',
     placeholder: 'e.g. platform-ai or org/ml-team',
     tokenLabel: 'Personal or Group Access Token',
     tokenUrlForBase: (base) =>
-      `${(base || 'https://gitlab.com').replace(/\/+$/, '')}/-/user_settings/personal_access_tokens`,
+      `${(base || 'https://gitlab.com').replace(/\/+$/, '')}/-/user_settings/personal_access_tokens?name=truvanai-readonly&scopes=read_api,read_repository`,
     tokenLinkLabel: 'Create read-only GitLab token',
     permissions: ['read_api', 'read_repository'],
     accent: 'border-[#FFA344]/35 bg-[#3F2A1D] text-[#FFA344]',
@@ -60,6 +73,11 @@ const SCM_PROVIDERS = [
     id: 'bitbucket',
     label: 'Bitbucket',
     scopeLabel: 'Workspaces',
+    inputLabel: 'Bitbucket Workspaces',
+    inputPlaceholder: 'Add workspace slug (e.g. acme-ws)',
+    inputAriaLabel: 'Bitbucket workspaces',
+    allowSlash: false,
+    discoverLabel: 'Auto-Discover Workspaces',
     placeholder: 'e.g. acme-workspace',
     tokenLabel: 'Workspace / Repository Access Token',
     tokenUrl: 'https://bitbucket.org/account/settings/app-passwords/',
@@ -516,6 +534,129 @@ function SecretField({
   )
 }
 
+function ScmDiscoverPanel({
+  buttonLabel,
+  values,
+  onChange,
+  discovering,
+  result,
+  onDiscover,
+  disabled = false,
+}) {
+  const items = Array.isArray(result?.items) ? result.items : []
+  const allSelected = items.length > 0 && items.every((item) => values.includes(item))
+
+  const toggleItem = (item) => {
+    if (disabled) return
+    if (values.includes(item)) {
+      onChange(values.filter((v) => v !== item))
+    } else {
+      onChange([...values, item])
+    }
+  }
+
+  const handleSelectAll = () => {
+    if (disabled || items.length === 0) return
+    const next = [...values]
+    for (const item of items) {
+      if (!next.includes(item)) next.push(item)
+    }
+    onChange(next)
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          disabled={disabled || discovering}
+          onClick={onDiscover}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-2.5 py-1 text-[11px] font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-45"
+        >
+          {discovering ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <Search className="h-3 w-3" />
+          )}
+          <span>{discovering ? 'Discovering…' : buttonLabel}</span>
+        </button>
+        <span className="text-[10.5px] text-[#6E6D6A]">
+          Uses draft or saved credentials (if base URL unchanged)
+        </span>
+      </div>
+
+      {result && !result.ok && (
+        <div className="flex items-start gap-2 rounded-lg border border-[#FF7369]/30 bg-[#2A1D1E] px-2.5 py-2 text-[11px] text-[#FF7369]">
+          <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>{result.message || 'Auto-discovery failed.'}</span>
+        </div>
+      )}
+
+      {result && result.ok && (
+        <div
+          className={`rounded-lg border p-2.5 space-y-2 ${
+            items.length > 0
+              ? 'border-[#4DAB9A]/25 bg-[#161E1C]'
+              : 'border-white/[0.08] bg-[#161616]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#E6E6E5]">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#4DAB9A]" />
+              <span>
+                {result.message ||
+                  (items.length > 0
+                    ? `Discovered ${items.length} accessible entries`
+                    : 'No entries discovered for this credential.')}
+              </span>
+            </div>
+            {items.length > 0 && (
+              <button
+                type="button"
+                disabled={disabled || allSelected}
+                onClick={handleSelectAll}
+                className="inline-flex items-center gap-1 rounded-md border border-white/[0.12] bg-[#252525] px-2 py-0.5 text-[10.5px] font-semibold text-[#E6E6E5] transition hover:bg-[#2F2F2F] disabled:opacity-45"
+              >
+                <Check className="h-3 w-3 text-[#4DAB9A]" />
+                <span>Select All</span>
+              </button>
+            )}
+          </div>
+
+          {items.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {items.map((item) => {
+                const selected = values.includes(item)
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    disabled={disabled}
+                    aria-pressed={selected}
+                    onClick={() => toggleItem(item)}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition disabled:opacity-50 ${
+                      selected
+                        ? 'border-[#4DAB9A]/45 bg-[#1F352E] text-[#4DAB9A]'
+                        : 'border-white/[0.12] bg-[#202020] text-[#E6E6E5] hover:border-[#529CCA]/50 hover:bg-[#1E3244]'
+                    }`}
+                  >
+                    {selected ? (
+                      <Check className="h-3 w-3" />
+                    ) : (
+                      <Plus className="h-3 w-3 text-[#9B9A97]" />
+                    )}
+                    <span>{item}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function IntegrationsSetupDrawer({
   open,
   onClose,
@@ -558,9 +699,12 @@ export default function IntegrationsSetupDrawer({
   const [clearTokens, setClearTokens] = useState([])
   const [scmTesting, setScmTesting] = useState({})
   const [scmTestResults, setScmTestResults] = useState({})
+  const [scmDiscovering, setScmDiscovering] = useState({})
+  const [scmDiscoverResults, setScmDiscoverResults] = useState({})
   const [scmSaving, setScmSaving] = useState(false)
   const [scmScanning, setScmScanning] = useState(false)
   const [scmFeedback, setScmFeedback] = useState(null)
+  const [bootstrapCopied, setBootstrapCopied] = useState(false)
 
   // Tab 2: AI Alert Pull state
   const [alertToggles, setAlertToggles] = useState({
@@ -604,8 +748,15 @@ export default function IntegrationsSetupDrawer({
   const [siemFeedback, setSiemFeedback] = useState(null)
 
   const abortRef = useRef(null)
+  const copyTimeoutRef = useRef(null)
   const storedTokenRef = useRef(storedToken)
   storedTokenRef.current = storedToken
+
+  useEffect(() => {
+    return () => {
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current)
+    }
+  }, [])
 
   useEffect(() => {
     if (open && initialTab) {
@@ -758,6 +909,7 @@ export default function IntegrationsSetupDrawer({
     setAlertsFeedback(null)
     setSiemFeedback(null)
     setScmTestResults({})
+    setScmDiscoverResults({})
     fetchOverview(storedTokenRef.current)
     fetchAlertsPreview()
     return () => {
@@ -911,6 +1063,93 @@ export default function IntegrationsSetupDrawer({
       }))
     } finally {
       setScmTesting((prev) => ({ ...prev, [providerId]: false }))
+    }
+  }
+
+  const handleDiscoverScmProvider = async (providerId) => {
+    setScmDiscovering((prev) => ({ ...prev, [providerId]: true }))
+    setScmFeedback(null)
+    try {
+      let body = { provider: providerId }
+      if (providerId === 'github') {
+        body = {
+          provider: 'github',
+          ...(githubToken.trim() ? { token: githubToken.trim() } : {}),
+        }
+      } else if (providerId === 'gitlab') {
+        const urlErr = validateHttpsBaseUrl(gitlabBaseUrl)
+        if (urlErr) throw new Error(urlErr)
+        body = {
+          provider: 'gitlab',
+          ...(gitlabBaseUrl.trim() ? { base_url: gitlabBaseUrl.trim() } : {}),
+          ...(gitlabToken.trim() ? { token: gitlabToken.trim() } : {}),
+        }
+      } else if (providerId === 'bitbucket') {
+        const urlErr = validateHttpsBaseUrl(bitbucketBaseUrl)
+        if (urlErr) throw new Error(urlErr)
+        body = {
+          provider: 'bitbucket',
+          ...(bitbucketBaseUrl.trim() ? { base_url: bitbucketBaseUrl.trim() } : {}),
+          ...(bitbucketAuthMode === 'token' && bitbucketToken.trim()
+            ? { token: bitbucketToken.trim() }
+            : {}),
+          ...(bitbucketAuthMode === 'app_password' && bitbucketUsername.trim()
+            ? { username: bitbucketUsername.trim() }
+            : {}),
+          ...(bitbucketAuthMode === 'app_password' && bitbucketAppPassword.trim()
+            ? { app_password: bitbucketAppPassword.trim() }
+            : {}),
+        }
+      }
+
+      const res = await fetch('/api/setup/scm/discover', {
+        method: 'POST',
+        headers: buildHeaders(storedToken, true),
+        body: JSON.stringify(body),
+      })
+      if (res.status === 401) {
+        setUnlockError('Admin token required or expired. Please unlock above.')
+        fetchOverview('')
+        return
+      }
+      if (!res.ok) {
+        throw new Error(await parseErrorMessage(res))
+      }
+      const data = await res.json()
+      setScmDiscoverResults((prev) => ({
+        ...prev,
+        [providerId]: {
+          ok: Boolean(data?.ok),
+          provider: data?.provider || providerId,
+          items: Array.isArray(data?.items) ? data.items : [],
+          message: data?.message || '',
+        },
+      }))
+    } catch (err) {
+      setScmDiscoverResults((prev) => ({
+        ...prev,
+        [providerId]: {
+          ok: false,
+          provider: providerId,
+          items: [],
+          message: err?.message || 'Auto-discovery failed.',
+        },
+      }))
+    } finally {
+      setScmDiscovering((prev) => ({ ...prev, [providerId]: false }))
+    }
+  }
+
+  const handleCopyBootstrapCmd = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(BOOTSTRAP_CLI_COMMAND)
+      }
+      setBootstrapCopied(true)
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current)
+      copyTimeoutRef.current = setTimeout(() => setBootstrapCopied(false), 2000)
+    } catch {
+      // Ignore clipboard permission errors
     }
   }
 
@@ -1198,6 +1437,12 @@ export default function IntegrationsSetupDrawer({
   if (!open) return null
 
   const activeProviderMeta = SCM_PROVIDERS.find((p) => p.id === activeProvider) || SCM_PROVIDERS[0]
+  const activeScopeState =
+    activeProvider === 'github'
+      ? { values: githubOrgs, onChange: setGithubOrgs }
+      : activeProvider === 'gitlab'
+        ? { values: gitlabGroups, onChange: setGitlabGroups }
+        : { values: bitbucketWorkspaces, onChange: setBitbucketWorkspaces }
 
   return (
     <div
@@ -1464,21 +1709,32 @@ export default function IntegrationsSetupDrawer({
                   </a>
                 </div>
 
-                {activeProvider === 'github' && (
-                  <div className="space-y-3">
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-semibold text-[#E6E6E5]">
-                        GitHub Organizations
-                      </label>
-                      <ChipTagInput
-                        values={githubOrgs}
-                        onChange={setGithubOrgs}
-                        placeholder="Add org slug (e.g. acme-ai) and press Enter"
-                        disabled={mutationsBlocked}
-                        validate={(v) => validateSlug(v, { allowSlash: false })}
-                        ariaLabel="GitHub organizations"
-                      />
-                    </div>
+                <div className="space-y-3">
+                  <div className="space-y-2">
+                    <label className="text-[11px] font-semibold text-[#E6E6E5]">
+                      {activeProviderMeta.inputLabel}
+                    </label>
+                    <ChipTagInput
+                      key={activeProvider}
+                      values={activeScopeState.values}
+                      onChange={activeScopeState.onChange}
+                      placeholder={activeProviderMeta.inputPlaceholder}
+                      disabled={mutationsBlocked}
+                      validate={(v) => validateSlug(v, { allowSlash: activeProviderMeta.allowSlash })}
+                      ariaLabel={activeProviderMeta.inputAriaLabel}
+                    />
+                    <ScmDiscoverPanel
+                      buttonLabel={activeProviderMeta.discoverLabel}
+                      values={activeScopeState.values}
+                      onChange={activeScopeState.onChange}
+                      discovering={Boolean(scmDiscovering[activeProvider])}
+                      result={scmDiscoverResults[activeProvider]}
+                      onDiscover={() => handleDiscoverScmProvider(activeProvider)}
+                      disabled={mutationsBlocked}
+                    />
+                  </div>
+
+                  {activeProvider === 'github' && (
                     <SecretField
                       label="GitHub Read-Only Token"
                       value={githubToken}
@@ -1489,149 +1745,122 @@ export default function IntegrationsSetupDrawer({
                       disabled={mutationsBlocked}
                       placeholder="github_pat_... or ghp_..."
                     />
-                  </div>
-                )}
+                  )}
 
-                {activeProvider === 'gitlab' && (
-                  <div className="space-y-3">
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-semibold text-[#E6E6E5]">
-                        GitLab Groups / Subgroups
-                      </label>
-                      <ChipTagInput
-                        values={gitlabGroups}
-                        onChange={setGitlabGroups}
-                        placeholder="Add group path (e.g. ai-platform/agents)"
-                        disabled={mutationsBlocked}
-                        validate={(v) => validateSlug(v, { allowSlash: true })}
-                        ariaLabel="GitLab groups"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-semibold text-[#E6E6E5]">
-                        GitLab Base URL (optional self-hosted HTTPS)
-                      </label>
-                      <input
-                        type="url"
-                        value={gitlabBaseUrl}
-                        disabled={mutationsBlocked}
-                        onChange={(e) => setGitlabBaseUrl(e.target.value)}
-                        placeholder="https://gitlab.com"
-                        className="w-full rounded-lg border border-white/[0.10] bg-[#161616] px-3 py-1.5 font-mono text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/50 focus:outline-none disabled:opacity-50"
-                      />
-                    </div>
-                    <SecretField
-                      label="GitLab Access Token"
-                      value={gitlabToken}
-                      onChange={setGitlabToken}
-                      hasSaved={Boolean(overview?.scm?.gitlab?.hasToken)}
-                      markedClear={clearTokens.includes('gitlab_token')}
-                      onToggleClear={() => toggleClearToken('gitlab_token')}
-                      disabled={mutationsBlocked}
-                      placeholder="glpat-..."
-                    />
-                  </div>
-                )}
-
-                {activeProvider === 'bitbucket' && (
-                  <div className="space-y-3">
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-semibold text-[#E6E6E5]">
-                        Bitbucket Workspaces
-                      </label>
-                      <ChipTagInput
-                        values={bitbucketWorkspaces}
-                        onChange={setBitbucketWorkspaces}
-                        placeholder="Add workspace slug (e.g. acme-ws)"
-                        disabled={mutationsBlocked}
-                        validate={(v) => validateSlug(v, { allowSlash: false })}
-                        ariaLabel="Bitbucket workspaces"
-                      />
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-semibold text-[#E6E6E5]">
-                        Bitbucket Base URL (optional HTTPS override)
-                      </label>
-                      <input
-                        type="url"
-                        value={bitbucketBaseUrl}
-                        disabled={mutationsBlocked}
-                        onChange={(e) => setBitbucketBaseUrl(e.target.value)}
-                        placeholder="https://api.bitbucket.org/2.0"
-                        className="w-full rounded-lg border border-white/[0.10] bg-[#161616] px-3 py-1.5 font-mono text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/50 focus:outline-none disabled:opacity-50"
-                      />
-                    </div>
-
-                    {/* Bitbucket Auth Mode Toggle */}
-                    <div className="space-y-1.5">
-                      <span className="text-[11px] font-semibold text-[#E6E6E5]">Auth Mode</span>
-                      <div className="studio-well inline-flex items-center gap-1 rounded-lg p-1">
-                        <button
-                          type="button"
-                          onClick={() => setBitbucketAuthMode('token')}
-                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
-                            bitbucketAuthMode === 'token'
-                              ? 'bg-[#343433] text-[#F0F0EF]'
-                              : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                          }`}
-                        >
-                          Access Token
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setBitbucketAuthMode('app_password')}
-                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
-                            bitbucketAuthMode === 'app_password'
-                              ? 'bg-[#343433] text-[#F0F0EF]'
-                              : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                          }`}
-                        >
-                          Username + App Password
-                        </button>
-                      </div>
-                    </div>
-
-                    {bitbucketAuthMode === 'token' ? (
-                      <SecretField
-                        label="Bitbucket Access Token"
-                        value={bitbucketToken}
-                        onChange={setBitbucketToken}
-                        hasSaved={Boolean(overview?.scm?.bitbucket?.hasToken)}
-                        markedClear={clearTokens.includes('bitbucket_token')}
-                        onToggleClear={() => toggleClearToken('bitbucket_token')}
-                        disabled={mutationsBlocked}
-                        placeholder="Workspace / repo access token"
-                      />
-                    ) : (
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <div className="space-y-1.5">
-                          <label className="text-[11px] font-semibold text-[#E6E6E5]">
-                            Bitbucket Username
-                          </label>
-                          <input
-                            type="text"
-                            value={bitbucketUsername}
-                            disabled={mutationsBlocked}
-                            onChange={(e) => setBitbucketUsername(e.target.value)}
-                            placeholder="atlassian-username"
-                            className="w-full rounded-lg border border-white/[0.10] bg-[#161616] px-3 py-1.5 font-mono text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/50 focus:outline-none disabled:opacity-50"
-                          />
-                        </div>
-                        <SecretField
-                          label="Bitbucket App Password"
-                          value={bitbucketAppPassword}
-                          onChange={setBitbucketAppPassword}
-                          hasSaved={Boolean(overview?.scm?.bitbucket?.hasAppPassword)}
-                          markedClear={clearTokens.includes('bitbucket_app_password')}
-                          onToggleClear={() => toggleClearToken('bitbucket_app_password')}
+                  {activeProvider === 'gitlab' && (
+                    <>
+                      <div className="space-y-1.5">
+                        <label className="text-[11px] font-semibold text-[#E6E6E5]">
+                          GitLab Base URL (optional self-hosted HTTPS)
+                        </label>
+                        <input
+                          type="url"
+                          value={gitlabBaseUrl}
                           disabled={mutationsBlocked}
-                          placeholder="ATBB..."
+                          onChange={(e) => setGitlabBaseUrl(e.target.value)}
+                          placeholder="https://gitlab.com"
+                          className="w-full rounded-lg border border-white/[0.10] bg-[#161616] px-3 py-1.5 font-mono text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/50 focus:outline-none disabled:opacity-50"
                         />
                       </div>
-                    )}
-                  </div>
-                )}
+                      <SecretField
+                        label="GitLab Access Token"
+                        value={gitlabToken}
+                        onChange={setGitlabToken}
+                        hasSaved={Boolean(overview?.scm?.gitlab?.hasToken)}
+                        markedClear={clearTokens.includes('gitlab_token')}
+                        onToggleClear={() => toggleClearToken('gitlab_token')}
+                        disabled={mutationsBlocked}
+                        placeholder="glpat-..."
+                      />
+                    </>
+                  )}
+
+                  {activeProvider === 'bitbucket' && (
+                    <>
+                      <div className="space-y-1.5">
+                        <label className="text-[11px] font-semibold text-[#E6E6E5]">
+                          Bitbucket Base URL (optional HTTPS override)
+                        </label>
+                        <input
+                          type="url"
+                          value={bitbucketBaseUrl}
+                          disabled={mutationsBlocked}
+                          onChange={(e) => setBitbucketBaseUrl(e.target.value)}
+                          placeholder="https://api.bitbucket.org/2.0"
+                          className="w-full rounded-lg border border-white/[0.10] bg-[#161616] px-3 py-1.5 font-mono text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/50 focus:outline-none disabled:opacity-50"
+                        />
+                      </div>
+
+                      {/* Bitbucket Auth Mode Toggle */}
+                      <div className="space-y-1.5">
+                        <span className="text-[11px] font-semibold text-[#E6E6E5]">Auth Mode</span>
+                        <div className="studio-well inline-flex items-center gap-1 rounded-lg p-1">
+                          <button
+                            type="button"
+                            onClick={() => setBitbucketAuthMode('token')}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                              bitbucketAuthMode === 'token'
+                                ? 'bg-[#343433] text-[#F0F0EF]'
+                                : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                            }`}
+                          >
+                            Access Token
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBitbucketAuthMode('app_password')}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                              bitbucketAuthMode === 'app_password'
+                                ? 'bg-[#343433] text-[#F0F0EF]'
+                                : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                            }`}
+                          >
+                            Username + App Password
+                          </button>
+                        </div>
+                      </div>
+
+                      {bitbucketAuthMode === 'token' ? (
+                        <SecretField
+                          label="Bitbucket Access Token"
+                          value={bitbucketToken}
+                          onChange={setBitbucketToken}
+                          hasSaved={Boolean(overview?.scm?.bitbucket?.hasToken)}
+                          markedClear={clearTokens.includes('bitbucket_token')}
+                          onToggleClear={() => toggleClearToken('bitbucket_token')}
+                          disabled={mutationsBlocked}
+                          placeholder="Workspace / repo access token"
+                        />
+                      ) : (
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1.5">
+                            <label className="text-[11px] font-semibold text-[#E6E6E5]">
+                              Bitbucket Username
+                            </label>
+                            <input
+                              type="text"
+                              value={bitbucketUsername}
+                              disabled={mutationsBlocked}
+                              onChange={(e) => setBitbucketUsername(e.target.value)}
+                              placeholder="atlassian-username"
+                              className="w-full rounded-lg border border-white/[0.10] bg-[#161616] px-3 py-1.5 font-mono text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/50 focus:outline-none disabled:opacity-50"
+                            />
+                          </div>
+                          <SecretField
+                            label="Bitbucket App Password"
+                            value={bitbucketAppPassword}
+                            onChange={setBitbucketAppPassword}
+                            hasSaved={Boolean(overview?.scm?.bitbucket?.hasAppPassword)}
+                            markedClear={clearTokens.includes('bitbucket_app_password')}
+                            onToggleClear={() => toggleClearToken('bitbucket_app_password')}
+                            disabled={mutationsBlocked}
+                            placeholder="ATBB..."
+                          />
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
 
                 {/* Per-Provider Test Connection Action + Results */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
@@ -2332,6 +2561,37 @@ export default function IntegrationsSetupDrawer({
               </div>
             </>
           )}
+        </div>
+
+        {/* Bottom CLI Bootstrap Helper Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#202020] px-5 py-2.5 text-[11px]">
+          <span className="text-[#9B9A97]">
+            Prefer auto-login via <code className="font-mono text-[#E6E6E5]">gh</code> /{' '}
+            <code className="font-mono text-[#E6E6E5]">az</code> CLI?
+          </span>
+          <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-white/[0.10] bg-[#161616] px-2.5 py-1">
+            <code className="truncate font-mono text-[11px] text-[#E6E6E5]">
+              {BOOTSTRAP_CLI_COMMAND}
+            </code>
+            <button
+              type="button"
+              onClick={handleCopyBootstrapCmd}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-white/[0.10] bg-[#252525] px-1.5 py-0.5 text-[10px] font-semibold text-[#E6E6E5] transition hover:bg-[#2F2F2F]"
+              aria-label="Copy bootstrap command"
+            >
+              {bootstrapCopied ? (
+                <>
+                  <Check className="h-2.5 w-2.5 text-[#4DAB9A]" />
+                  <span className="text-[#4DAB9A]">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-2.5 w-2.5 text-[#9B9A97]" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>
