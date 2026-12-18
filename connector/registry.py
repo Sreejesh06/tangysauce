@@ -14,7 +14,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 # ---------------------------------------------------------------------------
 # 1. External & Native AI Endpoint Registry
@@ -373,8 +373,6 @@ OWNER_TAG_KEYS: tuple[str, ...] = (
     "owner_email",
     "maintainer",
     "contact",
-    "created_by",
-    "createdby",
 )
 TEAM_TAG_KEYS: tuple[str, ...] = (
     "team",
@@ -385,6 +383,57 @@ TEAM_TAG_KEYS: tuple[str, ...] = (
     "bu",
     "service",
 )
+
+
+def resolve_owner_team(
+    tags: dict[str, Any] | list[dict[str, Any]] | None,
+) -> tuple[str | None, str | None]:
+    """Resolve `(owner, team)` case-insensitively from a tag/label dict or AWS Key/Value list.
+
+    `created_by` / `createdby` are excluded from `OWNER_TAG_KEYS` and are never treated as an owner.
+    """
+    tag_map: dict[str, Any]
+    if isinstance(tags, list):
+        tag_map = {}
+        for item in tags:
+            if not isinstance(item, dict):
+                continue
+            k = item.get("Key") if item.get("Key") is not None else item.get("key")
+            v = item.get("Value") if item.get("Value") is not None else item.get("value")
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+                tag_map[k.strip()] = v.strip()
+    elif isinstance(tags, dict):
+        tag_map = tags
+    else:
+        return None, None
+
+    lower_tags: dict[str, str] = {}
+    for tk, tv in tag_map.items():
+        if isinstance(tv, str) and tv.strip():
+            lower_tags.setdefault(str(tk).strip().lower(), tv.strip())
+
+    owner: str | None = None
+    for k in OWNER_TAG_KEYS:
+        val = tag_map.get(k)
+        if not (isinstance(val, str) and val.strip()):
+            val = lower_tags.get(str(k).strip().lower())
+        if isinstance(val, str) and val.strip():
+            owner = val.strip()
+            break
+
+    team: str | None = None
+    for k in TEAM_TAG_KEYS:
+        k_low = str(k).strip().lower()
+        if k_low == "workload":
+            continue
+        val = tag_map.get(k)
+        if not (isinstance(val, str) and val.strip()):
+            val = lower_tags.get(k_low)
+        if isinstance(val, str) and val.strip():
+            team = val.strip()
+            break
+
+    return owner, team
 AGENT_TAG_KEYS: tuple[str, ...] = (
     "agent_id",
     "agentid",

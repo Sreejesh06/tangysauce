@@ -35,8 +35,14 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     "VERIFIED": ("APPROVED", "REMEDIATING", "RETIRED"),
     "RETIRED": ("DISCOVERED",),  # reopen
 }
-_TRIAGE_FOR = {"APPROVED": "APPROVE", "REJECTED": "FLAG_SHADOW", "RETIRED": "RETIRE", "OWNER_ASSIGNED": "ASSIGN_OWNER"}
-_STATE_FOR_TRIAGE = {"APPROVE": "APPROVED", "FLAG_SHADOW": "REJECTED", "RETIRE": "RETIRED", "ASSIGN_OWNER": "OWNER_ASSIGNED"}
+_TRIAGE_FOR = {"APPROVED": "APPROVE", "REJECTED": "REJECT", "RETIRED": "RETIRE", "OWNER_ASSIGNED": "ASSIGN_OWNER"}
+_STATE_FOR_TRIAGE = {
+    "APPROVE": "APPROVED",
+    "REJECT": "REJECTED",
+    "FLAG_SHADOW": "REJECTED",
+    "RETIRE": "RETIRED",
+    "ASSIGN_OWNER": "OWNER_ASSIGNED",
+}
 
 
 class WorkflowError(ValueError):
@@ -53,11 +59,13 @@ class WorkflowTransitionRequest(BaseModel):
 
 def derive_state(record: RegistryRecord, *, classified: bool = True) -> str:
     """State implied by the registry alone (used when no workflow event exists yet)."""
-    if record.validation_status == "RETIRED":
+    if record.governance_state == "RETIRED" or record.validation_status == "RETIRED":
         return "RETIRED"
-    if record.triage_action == "FLAG_SHADOW":
+    if record.governance_state == "REJECTED" or record.triage_action in {"REJECT", "FLAG_SHADOW"}:
         return "REJECTED"
-    if record.validation_status == "APPROVED_AI":
+    if record.triage_action == "ASSIGN_OWNER" and record.owner:
+        return "OWNER_ASSIGNED"
+    if record.governance_state == "REGISTERED" or record.validation_status == "APPROVED_AI":
         return "APPROVED"
     if record.owner:
         return "OWNER_ASSIGNED"
@@ -153,7 +161,7 @@ class WorkflowStore:
         if not ev:
             return derived
         last = ev[-1]["to_state"]
-        if rec.validation_status == "RETIRED" and last != "RETIRED":
+        if (rec.governance_state == "RETIRED" or rec.validation_status == "RETIRED") and last != "RETIRED":
             return "RETIRED"
         return last
 
