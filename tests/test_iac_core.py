@@ -925,3 +925,14 @@ Resources:
     serialized = json.dumps(decls)
     for secret in secrets:
         assert secret not in serialized
+
+
+def test_module_source_drops_credentials_even_when_url_parsing_fails() -> None:
+    from collectors.iac_core import _sanitize_module_source
+
+    for src in (
+        "https://u:tok123@host:abc/x",
+        "git::https://u:tok123@host:abc/repo.git?ref=v1",
+        "https://u:tok123@example.com/mod.zip",
+    ):
+        assert "tok123" not in _sanitize_module_source(src)

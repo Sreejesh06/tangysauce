@@ -329,7 +329,10 @@ def _sanitize_module_source(source: str) -> str:
             sanitized = urlunsplit((parts.scheme, host, parts.path, "", ""))
             return f"{prefix}{sanitized}"
         except ValueError:
-            pass
+            # Unparseable URL (e.g. a non-numeric port): never fall back to the raw string,
+            # which may carry `user:token@`. Keep only what follows the last `@`.
+            url_part = url_part.rsplit("@", 1)[-1] if "@" in url_part else url_part
+            return f"{prefix}{url_part.split('?', 1)[0].split('#', 1)[0]}"
     # Strip any query/fragment parameters on non-URL module sources (e.g., git::...?ref=...)
     return cleaned.split("?", 1)[0].split("#", 1)[0]
 
