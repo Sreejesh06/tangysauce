@@ -1178,4 +1178,74 @@ def test_ai_action_matching_excludes_aws_copilot_and_non_segment_llm() -> None:
         assert slug in evidences
 
 
+def test_cicd7_missing_permissions_block_emits_medium_and_explicit_risks_stay_high() -> None:
+    no_perms_pinned = {
+        "path": ".github/workflows/no-perms-pinned.yml",
+        "text": (
+            "name: No Perms Pinned\n"
+            "on: [pull_request_target]\n"
+            "jobs:\n"
+            "  review:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            f"      - uses: anthropics/claude-code-action@{PINNED_40_SHA}\n"
+        ),
+    }
+    no_perms_unpinned = {
+        "path": ".github/workflows/no-perms-unpinned.yml",
+        "text": (
+            "name: No Perms Unpinned\n"
+            "on: [issue_comment]\n"
+            "jobs:\n"
+            "  review:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: anthropics/claude-code-action@v1\n"
+        ),
+    }
+    job_empty_perms_pinned = {
+        "path": ".github/workflows/job-empty-perms.yml",
+        "text": (
+            "name: Explicit Empty Job Perms\n"
+            "on: [issues]\n"
+            "jobs:\n"
+            "  classify:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions: {}\n"
+            "    steps:\n"
+            f"      - uses: acme/llm-classifier@{PINNED_40_SHA}\n"
+        ),
+    }
+
+    result = scan_pipelines([no_perms_pinned, no_perms_unpinned, job_empty_perms_pinned])
+
+    c7_med = [
+        f
+        for f in result["findings"]
+        if f["path"] == ".github/workflows/no-perms-pinned.yml"
+        and f["rule_id"] == "CICD7-UNTRUSTED-AI-ACTION-TRIGGER"
+    ]
+    assert len(c7_med) == 1
+    assert c7_med[0]["severity"] == "medium"
+    assert c7_med[0]["evidence"] == "workflow sets no permissions; default token may have write access"
+
+    c7_high = [
+        f
+        for f in result["findings"]
+        if f["path"] == ".github/workflows/no-perms-unpinned.yml"
+        and f["rule_id"] == "CICD7-UNTRUSTED-AI-ACTION-TRIGGER"
+    ]
+    assert len(c7_high) == 1
+    assert c7_high[0]["severity"] == "high"
+
+    c7_safe = [
+        f
+        for f in result["findings"]
+        if f["path"] == ".github/workflows/job-empty-perms.yml"
+        and f["rule_id"] == "CICD7-UNTRUSTED-AI-ACTION-TRIGGER"
+    ]
+    assert c7_safe == []
+
+
+
 

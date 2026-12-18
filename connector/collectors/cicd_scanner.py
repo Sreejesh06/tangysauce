@@ -1556,7 +1556,9 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
     )
 
     wf_has_secrets = _scan_env_mapping(state, root_map.get("env"), None)
-    wf_id_token_write, wf_risky_write, wf_id_token_line = _parse_gha_permissions(root_map.get("permissions"))
+    wf_perm_node = root_map.get("permissions")
+    has_wf_permissions = wf_perm_node is not None and wf_perm_node.value is not None
+    wf_id_token_write, wf_risky_write, wf_id_token_line = _parse_gha_permissions(wf_perm_node)
     has_pr_target = "pull_request_target" in triggers
     untrusted_triggers = sorted(t for t in triggers if t in _UNTRUSTED_GHA_TRIGGERS)
 
@@ -1578,8 +1580,11 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
         job_has_secrets = _scan_env_mapping(state, jmap.get("env"), job_id)
 
         # Effective permissions: job-level `permissions:` replaces workflow-level when present.
+        job_perm_node = jmap.get("permissions")
+        has_job_permissions = job_perm_node is not None and job_perm_node.value is not None
+        no_permissions_block = not (has_wf_permissions or has_job_permissions)
         if "permissions" in jmap:
-            eff_id_token_write, eff_risky_write, job_id_token_line = _parse_gha_permissions(jmap.get("permissions"))
+            eff_id_token_write, eff_risky_write, job_id_token_line = _parse_gha_permissions(job_perm_node)
             if has_pr_target and eff_id_token_write:
                 state.add_finding(
                     rule_id="CICD6-OIDC-MISCONFIG",
@@ -1625,6 +1630,7 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
                 job=job_id,
                 eff_id_token_write=eff_id_token_write,
                 eff_risky_write=eff_risky_write,
+                no_permissions_block=no_permissions_block,
                 untrusted_triggers=untrusted_triggers,
                 has_secrets=wf_has_secrets or job_has_secrets or job_passes_secrets,
                 is_bypassed=job_bypassed,
@@ -1651,6 +1657,7 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
                     job=job_id,
                     eff_id_token_write=eff_id_token_write,
                     eff_risky_write=eff_risky_write,
+                    no_permissions_block=no_permissions_block,
                     untrusted_triggers=untrusted_triggers,
                     has_secrets=wf_has_secrets or job_has_secrets or step_env_secrets or step_with_secrets,
                     is_bypassed=step_bypassed,
@@ -1671,6 +1678,7 @@ def _scan_gha_uses(
     job: str,
     eff_id_token_write: bool,
     eff_risky_write: bool,
+    no_permissions_block: bool,
     untrusted_triggers: list[str],
     has_secrets: bool,
     is_bypassed: bool,
@@ -1714,6 +1722,15 @@ def _scan_gha_uses(
                         f"Untrusted trigger ({trig_str}) invokes AI action {slug} "
                         f"with {reason_str}"
                     ),
+                    dedup_key=("CICD7", job, uses_node.line, slug),
+                )
+            elif no_permissions_block:
+                state.add_finding(
+                    rule_id="CICD7-UNTRUSTED-AI-ACTION-TRIGGER",
+                    severity="medium",
+                    line=uses_node.line,
+                    job=job,
+                    evidence="workflow sets no permissions; default token may have write access",
                     dedup_key=("CICD7", job, uses_node.line, slug),
                 )
 
