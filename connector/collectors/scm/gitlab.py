@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import Any, Callable
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import httpx
 
@@ -21,6 +21,7 @@ from .base import (
     is_in_skipped_dir,
     is_relevant_path,
     is_secret_env_file,
+    is_valid_scm_base_url,
     make_error,
     make_provider_result,
     make_repo_snapshot,
@@ -30,34 +31,6 @@ from .base import (
 )
 
 DEFAULT_GITLAB_BASE_URL = "https://gitlab.com"
-
-
-def _is_valid_gitlab_base_url(
-    url: str,
-    *,
-    allow_insecure_local_for_tests: bool = False,
-) -> bool:
-    """Return True iff `url` is HTTPS with a valid host, or local HTTP when allowed for tests."""
-    cleaned = (url or "").strip()
-    if not cleaned:
-        return False
-    try:
-        parts = urlsplit(cleaned)
-    except ValueError:
-        return False
-    if parts.username is not None or parts.password is not None:
-        return False
-    if parts.query or parts.fragment:
-        return False
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    if not host:
-        return False
-    if scheme == "https":
-        return True
-    if allow_insecure_local_for_tests and scheme == "http" and host in ("127.0.0.1", "localhost"):
-        return True
-    return False
 
 
 def _gitlab_headers(token: str) -> dict[str, str]:
@@ -299,7 +272,7 @@ def fetch_gitlab_group(
             truncated=False,
         )
 
-    if not _is_valid_gitlab_base_url(
+    if not is_valid_scm_base_url(
         base_url,
         allow_insecure_local_for_tests=allow_insecure_local_for_tests,
     ):

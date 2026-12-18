@@ -21,14 +21,12 @@ import inspect
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import yaml
 
 from config import (
     SCMConfig,
-    is_valid_bitbucket_base_url,
-    is_valid_gitlab_base_url,
     parse_ado_org_entry,
     validate_bitbucket_workspace,
     validate_scm_org_name,
@@ -47,7 +45,7 @@ from .repo_scanner import (
     _py_token,
 )
 from .scm import fetch_ado_org, fetch_bitbucket_workspace, fetch_github_org, fetch_gitlab_group
-from .scm.base import normalize_repo_path, sanitize_web_url, scrub_secrets
+from .scm.base import is_valid_scm_base_url, normalize_repo_path, sanitize_web_url, scrub_secrets
 
 _AI_PIPELINE_RULE_PREFIXES: tuple[str, ...] = ("CICD1", "CICD2", "CICD3", "CICD4", "CICD7")
 _PIPFILE_KEY_RE = re.compile(r"^\s*['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?\s*=")
@@ -419,6 +417,7 @@ def scan_code_and_cicd(
     *,
     fetchers: dict[str, Callable[..., dict[str, Any]]] | None = None,
     allow_insecure_local_for_tests: bool = False,
+    extra_secrets: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Scan configured GitHub, GitLab, Azure DevOps, and Bitbucket orgs for AI SDKs, IaC, and CI/CD posture.
 
@@ -442,19 +441,18 @@ def scan_code_and_cicd(
     bb_user = getattr(resolved_cfg, "bitbucket_username", "") or ""
     bb_pw = getattr(resolved_cfg, "bitbucket_app_password", "") or ""
     bb_pair = f"{bb_user}:{bb_pw}" if (bb_user and bb_pw) else ""
-    secret_values = tuple(
-        s
-        for s in (
-            resolved_cfg.github_token,
-            resolved_cfg.gitlab_token,
-            resolved_cfg.ado_pat,
-            resolved_cfg.ado_bearer_token,
-            getattr(resolved_cfg, "bitbucket_token", ""),
-            bb_pw,
-            bb_pair,
-        )
-        if s
-    )
+    raw_secrets = [
+        resolved_cfg.github_token,
+        resolved_cfg.gitlab_token,
+        resolved_cfg.ado_pat,
+        resolved_cfg.ado_bearer_token,
+        getattr(resolved_cfg, "bitbucket_token", ""),
+        bb_pw,
+        bb_pair,
+    ]
+    if extra_secrets:
+        raw_secrets.extend(str(s or "") for s in extra_secrets)
+    secret_values = tuple(s for s in raw_secrets if s)
 
     repositories: list[dict[str, Any]] = []
     all_findings: list[dict[str, Any]] = []
@@ -596,10 +594,9 @@ def scan_code_and_cicd(
             )
         )
     if resolved_cfg.gitlab_groups:
-        gl_valid = (
-            is_valid_bitbucket_base_url(resolved_cfg.gitlab_base_url, allow_insecure_local_for_tests=True)
-            if allow_insecure_local_for_tests
-            else is_valid_gitlab_base_url(resolved_cfg.gitlab_base_url)
+        gl_valid = is_valid_scm_base_url(
+            resolved_cfg.gitlab_base_url,
+            allow_insecure_local_for_tests=allow_insecure_local_for_tests,
         )
         if not gl_valid:
             _add_top_error(
@@ -657,7 +654,7 @@ def scan_code_and_cicd(
     bb_workspaces = getattr(resolved_cfg, "bitbucket_workspaces", ()) or ()
     if bb_workspaces:
         bb_base_url = str(getattr(resolved_cfg, "bitbucket_base_url", "") or "")
-        if not is_valid_bitbucket_base_url(
+        if not is_valid_scm_base_url(
             bb_base_url,
             allow_insecure_local_for_tests=allow_insecure_local_for_tests,
         ):

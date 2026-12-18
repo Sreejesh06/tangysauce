@@ -25,6 +25,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
+from redactor import redact_sensitive_text
+
 # ---------------------------------------------------------------------------
 # Canonical AI resource catalog
 # ---------------------------------------------------------------------------
@@ -263,12 +265,13 @@ def _make_declaration(
     tags: dict[str, str] | None = None,
     is_dynamic_collection: bool = False,
 ) -> dict[str, Any]:
+    clean_name, _ = redact_sensitive_text(name) if isinstance(name, str) else (name, 0)
     decl: dict[str, Any] = {
         "cloud": cloud,
         "canonical_resource_type": canonical_resource_type,
         "iac_format": iac_format,
         "source_type": source_type,
-        "name": name,
+        "name": clean_name,
         "name_pattern": name_pattern,
         "resolved": resolved,
         "logical_id": logical_id,
@@ -279,9 +282,13 @@ def _make_declaration(
         "commit_sha": commit_sha,
     }
     if tags:
-        decl["tags"] = dict(tags)
-        decl["owner_hint"] = tags.get("owner", "")
-        decl["team_hint"] = tags.get("team", "")
+        clean_tags = {
+            k: (redact_sensitive_text(v)[0] if isinstance(v, str) else v)
+            for k, v in tags.items()
+        }
+        decl["tags"] = clean_tags
+        decl["owner_hint"] = redact_sensitive_text(clean_tags.get("owner", ""))[0]
+        decl["team_hint"] = redact_sensitive_text(clean_tags.get("team", ""))[0]
     if is_dynamic_collection:
         decl["is_dynamic_collection"] = True
     return decl
@@ -420,6 +427,29 @@ def _strip_hcl_line_comment(text: str) -> str:
                 return text[:i].rstrip()
         i += 1
     return text.rstrip()
+
+
+def _hcl_paren_delta(line: str) -> int:
+    """Compute parenthesis depth delta for an HCL line (after comment stripping), ignoring strings."""
+    delta = 0
+    in_str = False
+    esc = False
+    for ch in line:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            delta += 1
+        elif ch == ")":
+            delta -= 1
+    return delta
 
 
 def _hcl_brace_delta(line: str, in_block_comment: bool) -> tuple[int, bool]:
@@ -750,28 +780,33 @@ def _extract_safe_tags_from_hcl(
             if ok and val:
                 safe[k_norm] = val
 
+    def _apply_tag_expr(raw_tag_expr: str) -> None:
+        expr_s = raw_tag_expr.strip()
+        if not expr_s:
+            return
+        if expr_s.startswith("merge("):
+            inner_m = re.fullmatch(r"merge\((.+)\)", expr_s, re.DOTALL)
+            if inner_m:
+                for arg in _split_hcl_delimited(inner_m.group(1), ","):
+                    _apply_tag_expr(arg)
+            return
+        if expr_s.startswith("tomap(") and expr_s.endswith(")"):
+            _apply_tag_expr(expr_s[6:-1])
+            return
+        lm = _TF_LOCAL_REF_RE.match(expr_s)
+        if lm:
+            lmap = ctx_local_maps.get(lm.group(1))
+            if lmap:
+                safe.update(lmap)
+            return
+        if expr_s.startswith("{") and expr_s.endswith("}"):
+            _apply_hcl_map(_parse_hcl_inline_map(expr_s))
+
     for attr_key in ("tags", "labels"):
         raw_expr = attrs.get(attr_key, "")
         cleaned = _strip_hcl_line_comment(raw_expr).strip()
-        if cleaned.startswith("merge("):
-            for lm in re.finditer(r"\blocal\.([A-Za-z_][A-Za-z0-9_]*)\b", cleaned):
-                lmap = ctx_local_maps.get(lm.group(1))
-                if lmap:
-                    safe.update(lmap)
-            inner_m = re.fullmatch(r"merge\((.+)\)", cleaned, re.DOTALL)
-            if inner_m:
-                for arg in _split_hcl_delimited(inner_m.group(1), ","):
-                    arg_s = arg.strip()
-                    if arg_s.startswith("{") and arg_s.endswith("}"):
-                        _apply_hcl_map(_parse_hcl_inline_map(arg_s))
-        elif cleaned:
-            lm = _TF_LOCAL_REF_RE.match(cleaned)
-            if lm:
-                lmap = ctx_local_maps.get(lm.group(1))
-                if lmap:
-                    safe.update(lmap)
-            elif cleaned.startswith("{") and cleaned.endswith("}"):
-                _apply_hcl_map(_parse_hcl_inline_map(cleaned))
+        if cleaned:
+            _apply_tag_expr(cleaned)
 
     if inline_tag_attrs:
         _apply_hcl_map(inline_tag_attrs)
@@ -850,6 +885,7 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
             collecting_tag_merge = False
             tag_merge_key = ""
             tag_merge_parts: list[str] = []
+            tag_merge_paren_depth = 0
             i += 1
             while i < n and depth > 0:
                 cur = lines[i]
@@ -863,41 +899,43 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
                 next_depth = depth + delta
 
                 if not in_block_comment:
-                    if depth == 1:
-                        if collecting_tag_merge:
-                            stripped_cur = _strip_hcl_line_comment(cur).strip()
-                            if stripped_cur:
-                                tag_merge_parts.append(stripped_cur)
-                            if delta > 0 and "{" in stripped_cur:
-                                active_tag_block = True
-                            if next_depth == 1 and stripped_cur.endswith(")"):
-                                attrs[tag_merge_key] = " ".join(tag_merge_parts)
-                                collecting_tag_merge = False
-                        else:
-                            am = _TF_ATTR_ASSIGN_RE.match(cur)
-                            if am:
-                                key, rhs = am.group(1), am.group(2)
-                                cleaned_rhs = _strip_hcl_line_comment(rhs).strip()
-                                hm = _TF_HEREDOC_RE.search(cleaned_rhs)
-                                if hm:
-                                    heredoc_delim = hm.group(1)
-                                elif key not in attrs:
-                                    attrs[key] = rhs
-                                    if rm and key in ("tags", "labels"):
-                                        if delta > 0:
-                                            active_tag_block = True
-                                        elif cleaned_rhs.startswith("merge(") and not cleaned_rhs.endswith(")"):
+                    if collecting_tag_merge:
+                        stripped_cur = _strip_hcl_line_comment(cur).strip()
+                        if stripped_cur:
+                            tag_merge_parts.append(stripped_cur)
+                            tag_merge_paren_depth += _hcl_paren_delta(stripped_cur)
+                        if tag_merge_paren_depth <= 0:
+                            attrs[tag_merge_key] = "\n".join(tag_merge_parts)
+                            collecting_tag_merge = False
+                            tag_merge_paren_depth = 0
+                    elif depth == 1:
+                        am = _TF_ATTR_ASSIGN_RE.match(cur)
+                        if am:
+                            key, rhs = am.group(1), am.group(2)
+                            cleaned_rhs = _strip_hcl_line_comment(rhs).strip()
+                            hm = _TF_HEREDOC_RE.search(cleaned_rhs)
+                            if hm:
+                                heredoc_delim = hm.group(1)
+                            elif key not in attrs:
+                                attrs[key] = rhs
+                                if rm and key in ("tags", "labels"):
+                                    if cleaned_rhs.startswith("merge("):
+                                        p_delta = _hcl_paren_delta(cleaned_rhs)
+                                        if p_delta > 0:
                                             collecting_tag_merge = True
                                             tag_merge_key = key
                                             tag_merge_parts = [cleaned_rhs]
-                                    elif lm:
-                                        if delta > 0 and cleaned_rhs.startswith("{"):
-                                            active_local_map_key = key
-                                            local_map_entries.setdefault(key, {})
-                                        elif cleaned_rhs.startswith("{") and cleaned_rhs.endswith("}"):
-                                            parsed_m = _parse_hcl_inline_map(cleaned_rhs)
-                                            if parsed_m:
-                                                local_map_entries[key] = parsed_m
+                                            tag_merge_paren_depth = p_delta
+                                    elif delta > 0:
+                                        active_tag_block = True
+                                elif lm:
+                                    if delta > 0 and cleaned_rhs.startswith("{"):
+                                        active_local_map_key = key
+                                        local_map_entries.setdefault(key, {})
+                                    elif cleaned_rhs.startswith("{") and cleaned_rhs.endswith("}"):
+                                        parsed_m = _parse_hcl_inline_map(cleaned_rhs)
+                                        if parsed_m:
+                                            local_map_entries[key] = parsed_m
                     elif depth == 2:
                         if active_tag_block and rm:
                             mm_tag = _TF_MAP_ENTRY_RE.match(_strip_hcl_line_comment(cur))
@@ -913,9 +951,6 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
                 if next_depth <= 1:
                     active_tag_block = False
                     active_local_map_key = None
-                    if collecting_tag_merge and next_depth == 1 and _strip_hcl_line_comment(cur).strip().endswith(")"):
-                        attrs[tag_merge_key] = " ".join(tag_merge_parts)
-                        collecting_tag_merge = False
 
                 depth = next_depth
                 i += 1
@@ -1108,6 +1143,30 @@ def _resolve_module_contexts(
     ctx_locals: dict[str, str] = {}
     ctx_partial_locals: dict[str, str] = {}
 
+    local_deps: dict[str, set[str]] = {}
+    for lname, raw_expr in raw_locals.items():
+        if isinstance(raw_expr, str):
+            local_deps[lname] = {
+                m.group(1)
+                for m in re.finditer(r"\blocal\.([A-Za-z_][A-Za-z0-9_]*)\b", raw_expr)
+                if m.group(1) in raw_locals
+            }
+        else:
+            local_deps[lname] = set()
+
+    cyclic_locals: set[str] = set()
+    for start in raw_locals:
+        stack_dfs = list(local_deps.get(start, ()))
+        seen_dfs: set[str] = set()
+        while stack_dfs:
+            cur = stack_dfs.pop()
+            if cur == start:
+                cyclic_locals.add(start)
+                break
+            if cur not in seen_dfs:
+                seen_dfs.add(cur)
+                stack_dfs.extend(local_deps.get(cur, ()))
+
     def _sub_partial(raw_val: str) -> str:
         def _sub(rm: re.Match[str]) -> str:
             kind, ident = rm.group(1), rm.group(2)
@@ -1125,7 +1184,7 @@ def _resolve_module_contexts(
     for _ in range(8):
         changed = False
         for lname, raw_expr in raw_locals.items():
-            if _is_sensitive_tf_ident(lname):
+            if lname in cyclic_locals or _is_sensitive_tf_ident(lname):
                 continue
             if isinstance(raw_expr, str):
                 stripped_raw = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")

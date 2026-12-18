@@ -20,22 +20,24 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import hmac
-import inspect
-import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import re
-import socket
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
 from config import DEFAULT_DATA_DIR
 from db import StorageBackend, adapt_sql, open_db_connection, resolve_backend
+from net_guard import (
+    OutboundUrlValidationError,
+    _is_blocked_ip,
+    validate_outbound_url as _net_guard_validate_outbound_url,
+)
 from redactor import REDACTED_TOKEN, sanitize_evidence_payload
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,7 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BACKOFF_BASE_SECONDS = 0.5
 DEFAULT_SENTINEL_STREAM_NAME = "Custom-TruvanAIFindings_CL"
+DEFAULT_SENTINEL_MAX_BATCH_BYTES = 950_000
 DEFAULT_SPLUNK_SOURCE = "truvanai:aispm"
 DEFAULT_SPLUNK_SOURCETYPE = "ocsf:security_finding"
 SENTINEL_DCE_SUFFIXES: tuple[str, ...] = (".ingest.monitor.azure.com",)
@@ -109,10 +112,7 @@ _SEVERITY_MAP: dict[str, tuple[int, str]] = {
     "INFORMATIONAL": (1, "Informational"),
 }
 
-_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
-_ULA_NETWORK = ipaddress.ip_network("fc00::/7")
-_LINK_LOCAL_V6_NETWORK = ipaddress.ip_network("fe80::/10")
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._-]+$")
 _SUBSCRIPTION_ID_RE = re.compile(r"/subscriptions/([^/]+)", re.IGNORECASE)
 _AWS_ARN_ACCOUNT_RE = re.compile(r"^arn:[^:]+:[^:]*:[^:]*:(\d{12}):")
 _GCP_PROJECT_RE = re.compile(r"(?:^|/)projects/([^/]+)")
@@ -122,7 +122,7 @@ class SiemPushError(RuntimeError):
     """Raised when an outbound SIEM push fails."""
 
 
-class SiemPushValidationError(SiemPushError, ValueError):
+class SiemPushValidationError(SiemPushError, OutboundUrlValidationError):
     """Raised when an outbound URL, identity constraint, or sink config is invalid."""
 
 
@@ -139,7 +139,7 @@ def _as_dict(obj: Any) -> dict[str, Any]:
     return {}
 
 
-def _collect_configured_secrets(extra_secrets: Sequence[str] = ()) -> tuple[str, ...]:
+def _collect_configured_secrets(extra_secrets: Iterable[str] | None = None) -> tuple[str, ...]:
     values: list[str] = []
     for var in _EXPLICIT_SECRET_ENV_VARS:
         val = os.getenv(var, "").strip()
@@ -150,7 +150,7 @@ def _collect_configured_secrets(extra_secrets: Sequence[str] = ()) -> tuple[str,
             val = raw_val.strip()
             if val:
                 values.append(val)
-    for secret in extra_secrets:
+    for secret in extra_secrets or ():
         s = str(secret or "").strip()
         if s:
             values.append(s)
@@ -207,7 +207,11 @@ def _scrub_secrets_recursive(payload: Any, secrets: Sequence[str]) -> Any:
     return payload
 
 
-def sanitize_ocsf_event(event: dict[str, Any], *, extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
+def sanitize_ocsf_event(
+    event: dict[str, Any],
+    *,
+    extra_secrets: Iterable[str] | None = None,
+) -> dict[str, Any]:
     """Strip prompt/message/extendedProperties keys, run redactor, and scrub configured env secrets."""
     stripped = _strip_prompt_keys(event)
     redacted, _ = sanitize_evidence_payload(stripped)
@@ -293,6 +297,7 @@ def build_ocsf_finding(
     workload: dict[str, Any] | Any | None = None,
     *,
     is_test: bool = False,
+    extra_secrets: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Map a Truvan AI finding (+ optional workload) into an OCSF 1.3.0 Security Finding."""
     f = _strip_prompt_keys(_as_dict(finding))
@@ -408,7 +413,7 @@ def build_ocsf_finding(
             "suppression_key": str(f.get("suppression_key") or ""),
         },
     }
-    return sanitize_ocsf_event(event)
+    return sanitize_ocsf_event(event, extra_secrets=extra_secrets)
 
 
 def _is_pushable_finding(finding: dict[str, Any]) -> bool:
@@ -422,7 +427,11 @@ def _is_pushable_finding(finding: dict[str, Any]) -> bool:
     return True
 
 
-def extract_pushable_findings(summary: Any) -> list[dict[str, Any]]:
+def extract_pushable_findings(
+    summary: Any,
+    *,
+    extra_secrets: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
     """Extract failing non-echo-loop findings from a `PostureSummary` (or dict) as OCSF 1.3.0 events."""
     s = _as_dict(summary)
     if not s:
@@ -452,7 +461,7 @@ def extract_pushable_findings(summary: Any) -> list[dict[str, Any]]:
             f = _as_dict(raw_f)
             if not _is_pushable_finding(f):
                 continue
-            events.append(build_ocsf_finding(f, wl))
+            events.append(build_ocsf_finding(f, wl, extra_secrets=extra_secrets))
 
     for raw_f in aws_posture.get("enforcement_findings") or []:
         f = _as_dict(raw_f)
@@ -468,7 +477,7 @@ def extract_pushable_findings(summary: Any) -> list[dict[str, Any]]:
             "account_id": aws_acct,
             "location": res if re.fullmatch(r"[a-z]{2}-[a-z]+-\d", res) else "",
         }
-        events.append(build_ocsf_finding(f, ctx))
+        events.append(build_ocsf_finding(f, ctx, extra_secrets=extra_secrets))
 
     for raw_f in gcp_posture.get("enforcement_findings") or []:
         f = _as_dict(raw_f)
@@ -484,13 +493,13 @@ def extract_pushable_findings(summary: Any) -> list[dict[str, Any]]:
             "account_id": default_gcp_project,
             "location": "",
         }
-        events.append(build_ocsf_finding(f, ctx))
+        events.append(build_ocsf_finding(f, ctx, extra_secrets=extra_secrets))
 
     for raw_f in s.get("findings") or []:
         f = _as_dict(raw_f)
         if not _is_pushable_finding(f):
             continue
-        events.append(build_ocsf_finding(f))
+        events.append(build_ocsf_finding(f, extra_secrets=extra_secrets))
 
     return events
 
@@ -510,92 +519,6 @@ def compute_payload_hash(ocsf_event: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------- #
 # SSRF Validation & Hardened HTTP Transport
 # --------------------------------------------------------------------------- #
-def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
-    if (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_unspecified
-        or ip_obj.is_reserved
-        or not ip_obj.is_global
-    ):
-        return True
-    if isinstance(ip_obj, ipaddress.IPv4Address):
-        return ip_obj in _CGNAT_NETWORK
-    return ip_obj in _ULA_NETWORK or ip_obj in _LINK_LOCAL_V6_NETWORK
-
-
-def _extract_resolved_ips(raw_records: Any) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    if not raw_records:
-        return []
-    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
-    for item in raw_records:
-        ip_str: str | None = None
-        if isinstance(item, str):
-            ip_str = item
-        elif isinstance(item, (tuple, list)) and len(item) >= 5:
-            sockaddr = item[4]
-            if isinstance(sockaddr, (tuple, list)) and sockaddr:
-                ip_str = str(sockaddr[0])
-        elif isinstance(item, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
-            ips.append(item)
-            continue
-        if not ip_str:
-            continue
-        clean = ip_str.strip().split("%", 1)[0]
-        try:
-            ips.append(ipaddress.ip_address(clean))
-        except ValueError as exc:
-            raise SiemPushValidationError("DNS resolver returned invalid IP address") from exc
-    return ips
-
-
-def _invoke_dns_resolver(
-    dns_resolver: Callable[..., Any] | None,
-    host: str,
-    port: int,
-) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    if dns_resolver is None:
-        try:
-            records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise SiemPushValidationError("Failed to resolve outbound host") from exc
-        ips = _extract_resolved_ips(records)
-    else:
-        try:
-            sig = inspect.signature(dns_resolver)
-            positional = [
-                p
-                for p in sig.parameters.values()
-                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            ]
-            if len(positional) == 1:
-                records = dns_resolver(host)
-            else:
-                records = dns_resolver(host, port)
-        except TypeError:
-            records = dns_resolver(host)
-        except OSError as exc:
-            raise SiemPushValidationError("Failed to resolve outbound host") from exc
-        ips = _extract_resolved_ips(records)
-    if not ips:
-        raise SiemPushValidationError("Outbound host resolved to zero IP addresses")
-    return ips
-
-
-def _matches_host_suffix(host: str, allowed_host_suffixes: Sequence[str]) -> bool:
-    for suffix in allowed_host_suffixes:
-        clean = suffix.strip().lower().lstrip(".")
-        if not clean:
-            continue
-        if host == clean or host.endswith(f".{clean}"):
-            return True
-    return False
-
-
 def validate_outbound_url(
     url: str,
     allowed_host_suffixes: Sequence[str] | None = None,
@@ -604,58 +527,15 @@ def validate_outbound_url(
     allow_insecure_local_for_tests: bool = False,
 ) -> str:
     """Validate an outbound SIEM target URL against SSRF, credential smuggling, and plaintext HTTP."""
-    if not isinstance(url, str) or not url or any(ch.isspace() for ch in url):
-        raise SiemPushValidationError("Outbound URL must be a non-empty string without whitespace")
-
     try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError as exc:
-        raise SiemPushValidationError("Malformed outbound URL") from exc
-
-    if parts.username is not None or parts.password is not None:
-        raise SiemPushValidationError("Outbound URL must not contain embedded credentials")
-
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    if not host:
-        raise SiemPushValidationError("Outbound URL must include a hostname")
-
-    is_local_test_host = allow_insecure_local_for_tests and host in ("127.0.0.1", "localhost")
-    if is_local_test_host:
-        if scheme not in ("http", "https"):
-            raise SiemPushValidationError("Local test URL must use http or https")
-    elif scheme != "https":
-        raise SiemPushValidationError("Outbound URL must use https")
-
-    if allowed_host_suffixes and not is_local_test_host:
-        if not _matches_host_suffix(host, allowed_host_suffixes):
-            raise SiemPushValidationError("Outbound URL host is not in allowed suffixes")
-
-    effective_port = port or (80 if scheme == "http" else 443)
-
-    if is_local_test_host:
-        if dns_resolver is not None:
-            for ip_obj in _invoke_dns_resolver(dns_resolver, host, effective_port):
-                if not ip_obj.is_loopback and _is_blocked_ip(ip_obj):
-                    raise SiemPushValidationError("Local test host resolved to disallowed non-loopback IP")
-        return url
-
-    try:
-        literal_ip = ipaddress.ip_address(host.split("%", 1)[0])
-    except ValueError:
-        literal_ip = None
-
-    if literal_ip is not None:
-        if _is_blocked_ip(literal_ip):
-            raise SiemPushValidationError("Outbound IP address is blocked by SSRF policy")
-        return url
-
-    for ip_obj in _invoke_dns_resolver(dns_resolver, host, effective_port):
-        if _is_blocked_ip(ip_obj):
-            raise SiemPushValidationError("Outbound hostname resolved to a blocked IP address")
-
-    return url
+        return _net_guard_validate_outbound_url(
+            url,
+            allowed_host_suffixes=allowed_host_suffixes,
+            dns_resolver=dns_resolver,
+            allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        )
+    except OutboundUrlValidationError as exc:
+        raise SiemPushValidationError(str(exc)) from exc
 
 
 def _safe_retry_delay(resp: httpx.Response | None, attempt: int, backoff_base: float) -> float:
@@ -1144,20 +1024,6 @@ class SentinelDcrSink:
                 allow_insecure_local_for_tests=self.allow_insecure_local_for_tests,
             )
             token = self._acquire_access_token()
-            body_bytes = json.dumps([item[0] for item in pending], ensure_ascii=False).encode("utf-8")
-            code = _post_with_retry(
-                ingest_url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-                content=body_bytes,
-                secrets=(self.client_secret, token),
-                timeout=self.timeout,
-                backoff_base=self.backoff_base,
-                sleep_fn=self.sleep_fn,
-                transport=self.transport,
-            )
         except SiemPushError as exc:
             msg = _scrub_secret_values_in_text(str(exc), (self.client_secret, token))
             return {
@@ -1169,18 +1035,63 @@ class SentinelDcrSink:
                 "errors": [msg],
             }
 
-        for ev, dedup_key, p_hash in pending:
-            is_test = bool((ev.get("metadata") or {}).get("is_test", False))
-            if not is_test and watermark_store is not None and dedup_key:
-                watermark_store.record_push(self.sink_name, dedup_key, p_hash)
+        chunks: list[list[tuple[dict[str, Any], str, str]]] = []
+        current_chunk: list[tuple[dict[str, Any], str, str]] = []
+        current_bytes = 2  # "[]"
+        for item in pending:
+            item_bytes = len(json.dumps(item[0], ensure_ascii=False).encode("utf-8"))
+            added = item_bytes + (2 if current_chunk else 0)
+            if current_chunk and current_bytes + added > DEFAULT_SENTINEL_MAX_BATCH_BYTES:
+                chunks.append(current_chunk)
+                current_chunk = [item]
+                current_bytes = 2 + item_bytes
+            else:
+                current_chunk.append(item)
+                current_bytes += added
+        if current_chunk:
+            chunks.append(current_chunk)
+
+        pushed = 0
+        failed = 0
+        status_codes: list[int] = []
+        errors: list[str] = []
+
+        for idx, chunk in enumerate(chunks):
+            try:
+                body_bytes = json.dumps([item[0] for item in chunk], ensure_ascii=False).encode("utf-8")
+                code = _post_with_retry(
+                    ingest_url,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    },
+                    content=body_bytes,
+                    secrets=(self.client_secret, token),
+                    timeout=self.timeout,
+                    backoff_base=self.backoff_base,
+                    sleep_fn=self.sleep_fn,
+                    transport=self.transport,
+                )
+            except SiemPushError as exc:
+                msg = _scrub_secret_values_in_text(str(exc), (self.client_secret, token))
+                errors.append(msg)
+                failed += sum(len(c) for c in chunks[idx:])
+                break
+
+            status_codes.append(code)
+            pushed += len(chunk)
+            for ev, dedup_key, p_hash in chunk:
+                is_test = bool((ev.get("metadata") or {}).get("is_test", False))
+                if not is_test and watermark_store is not None and dedup_key:
+                    watermark_store.record_push(self.sink_name, dedup_key, p_hash)
 
         return {
             "sink": self.sink_name,
-            "pushed": len(pending),
+            "pushed": pushed,
             "skipped": skipped,
-            "failed": 0,
-            "status_codes": [code],
-            "errors": [],
+            "failed": failed,
+            "status_codes": status_codes,
+            "errors": errors,
         }
 
 
@@ -1322,7 +1233,7 @@ class SplunkHecSink:
 # --------------------------------------------------------------------------- #
 # Orchestration Helpers for API / Post-Scan Dispatch
 # --------------------------------------------------------------------------- #
-def build_test_ocsf_finding() -> dict[str, Any]:
+def build_test_ocsf_finding(*, extra_secrets: Iterable[str] | None = None) -> dict[str, Any]:
     """Construct a redacted synthetic OCSF 1.3.0 Security Finding (`is_test=True`)."""
     synthetic_finding = {
         "rule_id": "AISPM-SIEM-TEST",
@@ -1342,7 +1253,7 @@ def build_test_ocsf_finding() -> dict[str, Any]:
         "workload_kind": "CONTROL_PLANE_TEST",
         "is_agent": False,
     }
-    return build_ocsf_finding(synthetic_finding, synthetic_workload, is_test=True)
+    return build_ocsf_finding(synthetic_finding, synthetic_workload, is_test=True, extra_secrets=extra_secrets)
 
 
 def get_siem_sink_configuration() -> dict[str, dict[str, Any]]:
@@ -1412,16 +1323,26 @@ def push_events_to_sinks(
     enabled_sinks: dict[str, bool] | None = None,
     watermark_store: SiemPushWatermarkStore | None = None,
     allow_insecure_local_for_tests: bool = False,
+    extra_secrets: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch OCSF 1.3.0 events to all enabled, configured sinks."""
+    extra_tuple = tuple(str(s or "").strip() for s in (extra_secrets or ()) if str(s or "").strip())
+    clean_events = (
+        [sanitize_ocsf_event(ev, extra_secrets=extra_tuple) for ev in events]
+        if extra_tuple
+        else list(events)
+    )
     sinks, results = _instantiate_enabled_sinks(
         enabled_sinks=enabled_sinks,
         allow_insecure_local_for_tests=allow_insecure_local_for_tests,
     )
     for sink in sinks:
-        results.append(sink.push(events, watermark_store=watermark_store))
+        res = sink.push(clean_events, watermark_store=watermark_store)
+        if extra_tuple and isinstance(res, dict) and res.get("errors"):
+            res["errors"] = [_scrub_secret_values_in_text(str(e), extra_tuple) for e in res["errors"]]
+        results.append(res)
     return {
-        "events_count": len(events),
+        "events_count": len(clean_events),
         "results": results,
     }
 
@@ -1432,15 +1353,17 @@ def push_summary_to_siem(
     enabled_sinks: dict[str, bool] | None = None,
     watermark_store: SiemPushWatermarkStore | None = None,
     allow_insecure_local_for_tests: bool = False,
+    extra_secrets: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Extract pushable OCSF 1.3.0 findings from `summary` and push to configured sinks."""
-    events = extract_pushable_findings(summary)
+    events = extract_pushable_findings(summary, extra_secrets=extra_secrets)
     store = watermark_store if watermark_store is not None else SiemPushWatermarkStore()
     return push_events_to_sinks(
         events,
         enabled_sinks=enabled_sinks,
         watermark_store=store,
         allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        extra_secrets=extra_secrets,
     )
 
 
@@ -1448,12 +1371,14 @@ def dispatch_test_finding(
     *,
     enabled_sinks: dict[str, bool] | None = None,
     allow_insecure_local_for_tests: bool = False,
+    extra_secrets: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch a single synthetic redacted OCSF 1.3.0 test finding (`is_test=True`)."""
-    event = build_test_ocsf_finding()
+    event = build_test_ocsf_finding(extra_secrets=extra_secrets)
     return push_events_to_sinks(
         [event],
         enabled_sinks=enabled_sinks,
         watermark_store=None,
         allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        extra_secrets=extra_secrets,
     )

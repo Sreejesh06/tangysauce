@@ -37,9 +37,9 @@ except ImportError:  # pragma: no cover
     )
 
 try:
-    from redactor import sanitize_evidence_payload
+    from redactor import redact_sensitive_text, sanitize_evidence_payload
 except ImportError:  # pragma: no cover
-    from ..redactor import sanitize_evidence_payload
+    from ..redactor import redact_sensitive_text, sanitize_evidence_payload
 
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 EVENT_SOURCE = "aispm.connector"
@@ -89,7 +89,8 @@ def parse_alert(payload: dict[str, Any]) -> dict[str, Any]:
     role = str(res.get("role_name") or "")
     if role and not re.match(r"^[A-Za-z0-9+=,.@_-]{1,64}$", role):
         raise ValueError("Invalid role_name.")
-    return {"id": str(payload.get("id") or ""), "source": str(payload.get("source") or "unknown")[:64], "severity": sev, "title": str(payload.get("title") or "")[:200],
+    clean_title, _ = redact_sensitive_text(str(payload.get("title") or ""))
+    return {"id": str(payload.get("id") or ""), "source": str(payload.get("source") or "unknown")[:64], "severity": sev, "title": clean_title[:200],
             "kind": kind, "name": name, "region": region, "account_id": acct, "role_name": role}
 
 
@@ -100,6 +101,7 @@ def handle_alert(payload: dict[str, Any], aws_data: dict[str, Any] | None, *, se
         return {"accepted": False, "reason": "duplicate alert id", "action": "none"}
     if key:
         _SEEN.add(key)
+    a["title"] = redact_sensitive_text(a.get("title") or "")[0]
     record = {k: a[k] for k in ("id", "source", "severity", "title", "kind", "name", "region", "account_id")} | {"received_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "action": "recorded"}
     _ALERTS.append(record)
     m, threshold = mode(), SEVERITY_RANK.get(os.getenv("AWS_ALERT_MIN_SEVERITY", "high").lower(), 3)
@@ -208,11 +210,12 @@ def parse_gcp_alert(payload: dict[str, Any]) -> dict[str, Any]:
     project_id = str(res.get("project_id") or "")
     if not kind or sev not in SEVERITY_RANK or not _NAME.match(name) or not re.match(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$", project_id):
         raise ValueError("GCP alert must carry severity (low|medium|high|critical) and resource {kind,name,project_id}.")
+    clean_title, _ = redact_sensitive_text(str(payload.get("title") or ""))
     return {
         "id": str(payload.get("id") or ""),
         "source": str(payload.get("source") or "unknown")[:64],
         "severity": sev,
-        "title": str(payload.get("title") or "")[:200],
+        "title": clean_title[:200],
         "kind": kind,
         "name": name,
         "location": location,
@@ -228,6 +231,7 @@ def handle_gcp_alert(payload: dict[str, Any], gcp_data: dict[str, Any] | None, *
         return {"accepted": False, "reason": "duplicate alert id", "action": "none"}
     if key:
         _GCP_SEEN.add(key)
+    a["title"] = redact_sensitive_text(a.get("title") or "")[0]
     record = {k: a[k] for k in ("id", "source", "severity", "title", "kind", "name", "location", "project_id")} | {
         "received_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "action": "recorded",

@@ -2036,9 +2036,12 @@ def _scan_gitlab_ci(
         _scan_gitlab_script_block(state, root_map.get(sk), None, templates=merged_templates)
 
     for job_id, job_node in job_entries:
-        raw_jmap: dict[str, _YamlNode] = job_node.value
         is_hidden = job_id.startswith(".")
-        jmap = raw_jmap if is_hidden else _resolve_gitlab_extends(job_id, raw_jmap, merged_templates)
+        if is_hidden:
+            continue
+
+        raw_jmap: dict[str, _YamlNode] = job_node.value
+        jmap = _resolve_gitlab_extends(job_id, raw_jmap, merged_templates)
 
         _scan_env_mapping(state, jmap.get("variables"), job_id, allow_empty_gitlab_decl=True)
 
@@ -2047,9 +2050,6 @@ def _scan_gitlab_ci(
             for rule_item in rules_node.value:
                 if isinstance(rule_item.value, dict):
                     _scan_env_mapping(state, rule_item.value.get("variables"), job_id, allow_empty_gitlab_decl=True)
-
-        if is_hidden:
-            continue
 
         allow_fail = jmap.get("allow_failure")
         job_bypassed = _is_truthy_bool(allow_fail) or (

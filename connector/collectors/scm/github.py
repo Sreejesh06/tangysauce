@@ -6,7 +6,7 @@ import base64
 import binascii
 import time
 from typing import Any, Callable
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import httpx
 
@@ -21,6 +21,7 @@ from .base import (
     decode_json,
     finalize_repo_snapshot,
     is_relevant_path,
+    is_valid_scm_base_url,
     make_error,
     make_provider_result,
     make_repo_snapshot,
@@ -33,34 +34,6 @@ from .base import (
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 SECRET_NAMES_UNAVAILABLE_NOTE = "secret_names_unavailable: token cannot read Actions secret names"
-
-
-def _is_valid_github_base_url(
-    url: str,
-    *,
-    allow_insecure_local_for_tests: bool = False,
-) -> bool:
-    """Return True iff `url` is HTTPS with a valid host, or local HTTP when allowed for tests."""
-    cleaned = (url or "").strip()
-    if not cleaned:
-        return False
-    try:
-        parts = urlsplit(cleaned)
-    except ValueError:
-        return False
-    if parts.username is not None or parts.password is not None:
-        return False
-    if parts.query or parts.fragment:
-        return False
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    if not host:
-        return False
-    if scheme == "https":
-        return True
-    if allow_insecure_local_for_tests and scheme == "http" and host in ("127.0.0.1", "localhost"):
-        return True
-    return False
 
 
 def _github_headers(token: str) -> dict[str, str]:
@@ -400,7 +373,7 @@ def fetch_github_org(
             truncated=False,
         )
 
-    if not _is_valid_github_base_url(
+    if not is_valid_scm_base_url(
         base_url,
         allow_insecure_local_for_tests=allow_insecure_local_for_tests,
     ):

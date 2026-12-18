@@ -751,17 +751,33 @@ def _canonical_id_from_alert(alert: dict[str, Any]) -> str:
     return ""
 
 
+def _strip_sensitive_alert_keys(payload: Any) -> Any:
+    if isinstance(payload, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in payload.items():
+            key_str = str(k)
+            if key_str.lower() in _STRIPPED_ALERT_KEYS:
+                continue
+            cleaned[key_str] = _strip_sensitive_alert_keys(v)
+        return cleaned
+    if isinstance(payload, list):
+        return [_strip_sensitive_alert_keys(item) for item in payload]
+    if isinstance(payload, tuple):
+        return [_strip_sensitive_alert_keys(item) for item in payload]
+    return payload
+
+
 def _sanitize_alert_record(raw: dict[str, Any], *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     app_name, deployment_name = _extract_safe_scalar_context(raw)
     entities = normalize_defender_entities(raw.get("entities") or raw.get("Entities"))
     resource_ids = _extract_alert_resource_ids(raw)
-    cleaned: dict[str, Any] = {
-        k: v for k, v in raw.items() if str(k).lower() not in _STRIPPED_ALERT_KEYS
-    }
+    stripped = _strip_sensitive_alert_keys(raw)
+    cleaned: dict[str, Any] = stripped if isinstance(stripped, dict) else {}
+    for k in list(cleaned):
+        if k.lower() == "entities":
+            cleaned.pop(k, None)
     if entities:
         cleaned["entities"] = entities
-    elif "Entities" in cleaned:
-        cleaned.pop("Entities", None)
     if resource_ids:
         cleaned["resource_ids"] = resource_ids
     if app_name:

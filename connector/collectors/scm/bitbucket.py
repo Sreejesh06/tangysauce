@@ -19,6 +19,7 @@ from .base import (
     decode_json,
     finalize_repo_snapshot,
     is_relevant_path,
+    is_valid_scm_base_url,
     make_error,
     make_provider_result,
     make_repo_snapshot,
@@ -31,34 +32,6 @@ from .base import (
 
 DEFAULT_BITBUCKET_BASE_URL = "https://api.bitbucket.org/2.0"
 BITBUCKET_MAX_FILE_BYTES: int = 1024 * 1024
-
-
-def _is_valid_bitbucket_base_url(
-    url: str,
-    *,
-    allow_insecure_local_for_tests: bool = False,
-) -> bool:
-    """Return True iff `url` is HTTPS with a host, or local HTTP when explicitly allowed for tests."""
-    cleaned = (url or "").strip()
-    if not cleaned:
-        return False
-    try:
-        parts = urlsplit(cleaned)
-    except ValueError:
-        return False
-    if parts.username is not None or parts.password is not None:
-        return False
-    if parts.query or parts.fragment:
-        return False
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    if not host:
-        return False
-    if scheme == "https":
-        return True
-    if allow_insecure_local_for_tests and scheme == "http" and host in ("127.0.0.1", "localhost"):
-        return True
-    return False
 
 
 def _bitbucket_headers(*, token: str, username: str, app_password: str) -> dict[str, str]:
@@ -157,6 +130,7 @@ def _list_workspace_repos(
         seen_urls.add(next_url)
         pages += 1
 
+        err_start = len(errors)
         resp = safe_get(
             client,
             next_url,
@@ -168,6 +142,8 @@ def _list_workspace_repos(
             now_fn=now_fn,
         )
         if resp is None:
+            if wait_budget.should_stop() or any(e.get("status") == 429 for e in errors[err_start:]):
+                truncated = True
             break
 
         data = decode_json(resp, scope=scope, errors=errors, secrets=secrets)
@@ -373,7 +349,7 @@ def fetch_bitbucket_workspace(
             truncated=False,
         )
 
-    if not _is_valid_bitbucket_base_url(
+    if not is_valid_scm_base_url(
         base_url,
         allow_insecure_local_for_tests=allow_insecure_local_for_tests,
     ):
@@ -468,12 +444,7 @@ def fetch_bitbucket_workspace(
             files: list[dict[str, str]] = []
             skipped_files = 0
 
-            if (
-                not default_branch
-                and "mainbranch" not in item
-                and "default_branch" not in item
-                and not wait_budget.should_stop()
-            ):
+            if not default_branch and not wait_budget.should_stop():
                 meta_resp = safe_get(
                     http,
                     f"{api_base}/repositories/{ws_enc}/{slug_enc}",
