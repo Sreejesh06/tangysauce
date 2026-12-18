@@ -63,6 +63,7 @@ def empty_code_cicd_result(
             "high_findings": 0,
         },
         "errors": [],
+        "notes": [],
     }
 
 
@@ -399,7 +400,17 @@ def scan_code_and_cicd(
     all_findings: list[dict[str, Any]] = []
     top_errors: list[dict[str, Any]] = []
     seen_top_errors: set[tuple[str, str, str, int | None, str]] = set()
+    all_notes: list[str] = []
+    seen_notes: set[str] = set()
     succeeded_targets = 0
+
+    def _add_note(raw_note: Any) -> None:
+        if not isinstance(raw_note, str):
+            return
+        cleaned = scrub_secrets(raw_note.strip(), secret_values)
+        if cleaned and cleaned not in seen_notes:
+            seen_notes.add(cleaned)
+            all_notes.append(cleaned)
 
     def _add_top_error(provider: str, org: str, scope: str, status: int | None, message: str) -> None:
         rec = _normalize_error_record(
@@ -515,6 +526,10 @@ def scan_code_and_cicd(
                     str(err.get("message") or ""),
                 )
 
+        provider_notes = provider_res.get("notes") if isinstance(provider_res.get("notes"), list) else []
+        for note in provider_notes:
+            _add_note(note)
+
         raw_repos = provider_res.get("repos") if isinstance(provider_res.get("repos"), list) else []
         if raw_repos or not provider_errors:
             succeeded_targets += 1
@@ -531,6 +546,9 @@ def scan_code_and_cicd(
             secret_names = [str(s) for s in (snap.get("secret_names") or []) if isinstance(s, str)]
             skipped_files = int(snap.get("skipped_files") or 0)
             truncated = bool(snap.get("truncated", False))
+
+            for note in snap.get("notes") or []:
+                _add_note(note)
 
             iac_declarations = parse_iac_files(files, repo_url=clean_url, commit_sha=commit_sha)
             cicd_res = scan_pipelines(files, secret_names=secret_names, repo_url=clean_url)
@@ -609,4 +627,5 @@ def scan_code_and_cicd(
         "findings": all_findings,
         "summary": summarize_code_and_cicd(repositories, all_findings),
         "errors": top_errors,
+        "notes": all_notes,
     }

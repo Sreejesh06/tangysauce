@@ -1116,4 +1116,63 @@ def test_ai_repositories_excludes_cicd5_cicd6_and_non_finding_pipeline_signals()
     assert summary["ai_repositories"] == 7
 
 
+# ---------------------------------------------------------------------------
+# Review Item 4: Fetcher notes surfaced without triggering "partial" status
+# ---------------------------------------------------------------------------
+
+
+def test_scan_code_and_cicd_surfaces_notes_without_triggering_partial_status() -> None:
+    from collectors.code_cicd import empty_code_cicd_result, scan_code_and_cicd
+
+    assert empty_code_cicd_result()["notes"] == []
+
+    planted_token = "ghp_PLANTED_NOTE_TOKEN_444"
+
+    def fake_gh_with_notes(org: str, token: str, *, max_repos: int = 200) -> dict[str, Any]:
+        return {
+            "provider": "github",
+            "org": org,
+            "repos": [
+                {
+                    "full_name": f"{org}/svc",
+                    "url": f"https://github.com/{org}/svc",
+                    "default_branch": "main",
+                    "commit_sha": "aaa111",
+                    "archived": False,
+                    "files": [{"path": "requirements.txt", "text": "openai>=1.0\n"}],
+                    "secret_names": [],
+                    "skipped_files": 0,
+                    "truncated": False,
+                    "errors": [],
+                }
+            ],
+            "errors": [],
+            "notes": [
+                "secret names unavailable (HTTP 403)",
+                f"diagnostics ref {token}",
+            ],
+            "truncated": False,
+        }
+
+    cfg = connector_config.SCMConfig(github_orgs=("acme",), github_token=planted_token)
+    res = scan_code_and_cicd(cfg, fetchers={"github": fake_gh_with_notes})
+    assert res["status"] == "scanned"
+    assert res["errors"] == []
+    assert "secret names unavailable (HTTP 403)" in res["notes"]
+    assert any("[REDACTED]" in n for n in res["notes"])
+    assert planted_token not in json.dumps(res)
+
+    # When an actual error also exists, status becomes "partial" while notes are still surfaced.
+    def fake_gh_notes_and_error(org: str, token: str, *, max_repos: int = 200) -> dict[str, Any]:
+        payload = fake_gh_with_notes(org, token, max_repos=max_repos)
+        payload["errors"] = [{"scope": "repo:acme/svc:tree", "status": 500, "message": "HTTP 500"}]
+        return payload
+
+    res_partial = scan_code_and_cicd(cfg, fetchers={"github": fake_gh_notes_and_error})
+    assert res_partial["status"] == "partial"
+    assert "secret names unavailable (HTTP 403)" in res_partial["notes"]
+    assert len(res_partial["errors"]) == 1
+
+
+
 
