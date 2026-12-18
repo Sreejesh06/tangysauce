@@ -1372,7 +1372,7 @@ class AIRegistryStore:
                     decl_team_in = str(decl_entry.get("team") or "").strip() or None
                     decl_evidence_in = (
                         [f"registry:{decl_source_in}" if decl_source_in else "registry"]
-                        if decl_status_in not in {"rejected", "retired"}
+                        if decl_status_in == "approved"
                         else []
                     )
                 else:
