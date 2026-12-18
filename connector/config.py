@@ -11,7 +11,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from azure.identity import ClientSecretCredential
 
@@ -121,13 +122,65 @@ DEFAULT_GITLAB_BASE_URL = "https://gitlab.com"
 DEFAULT_SCM_MAX_REPOS = 200
 
 
-def _parse_csv_unique(raw: str) -> tuple[str, ...]:
-    """Split a comma-separated env var into stripped, order-preserving unique entries."""
+def validate_scm_org_name(name: str) -> str | None:
+    """Validate an SCM org/group entry; return an error message if invalid, else `None`."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return "org/group name must not be empty"
+    if cleaned.startswith("/"):
+        return "org/group name must not start with '/'"
+    if cleaned in (".", ".."):
+        return "org/group name must not be '.' or '..'"
+    raw_segments = cleaned.split("/")
+    if any(seg.strip() in (".", "..") for seg in raw_segments):
+        return "org/group name must not contain '.' or '..' segments"
+    body = cleaned.rstrip("/")
+    if not body or any(not seg.strip() for seg in body.split("/")):
+        return "org/group name contains an empty path segment"
+    return None
+
+
+def is_valid_gitlab_base_url(url: str) -> bool:
+    """Return True iff `url` uses `https` and has a non-empty host."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return False
+    return parts.scheme.lower() == "https" and bool(parts.hostname)
+
+
+def _make_scm_config_error(provider: str, org: str, scope: str, message: str) -> dict[str, Any]:
+    return {
+        "provider": provider,
+        "org": org,
+        "scope": scope,
+        "status": None,
+        "message": message,
+    }
+
+
+def _parse_validated_csv(
+    raw: str,
+    *,
+    provider: str,
+    scope: str,
+    errors: list[dict[str, Any]],
+) -> tuple[str, ...]:
+    """Split and validate a comma-separated SCM org/group env var, recording config errors."""
+    if not (raw or "").strip():
+        return ()
     seen: set[str] = set()
     items: list[str] = []
     for part in raw.split(","):
-        cleaned = part.strip()
-        if cleaned and cleaned not in seen:
+        reason = validate_scm_org_name(part)
+        if reason is not None:
+            errors.append(_make_scm_config_error(provider, part.strip(), scope, reason))
+            continue
+        cleaned = part.strip().rstrip("/")
+        if cleaned not in seen:
             seen.add(cleaned)
             items.append(cleaned)
     return tuple(items)
@@ -135,14 +188,14 @@ def _parse_csv_unique(raw: str) -> tuple[str, ...]:
 
 def parse_ado_org_entry(entry: str) -> tuple[str, str] | None:
     """Parse an Azure DevOps org specification (`org` or `org/project`) into `(org, project)`."""
-    cleaned = (entry or "").strip().strip("/")
-    if not cleaned:
+    if validate_scm_org_name(entry) is not None:
         return None
+    cleaned = entry.strip().rstrip("/")
     if "/" in cleaned:
         org, project = cleaned.split("/", 1)
         org = org.strip()
-        project = project.strip().strip("/")
-        if not org:
+        project = project.strip()
+        if not org or "/" in project:
             return None
         return (org, project)
     return (cleaned, "")
@@ -176,6 +229,7 @@ class SCMConfig:
     ado_pat: str = field(default="", repr=False)
     ado_bearer_token: str = field(default="", repr=False)
     max_repos: int = DEFAULT_SCM_MAX_REPOS
+    config_errors: tuple[dict[str, Any], ...] = ()
 
     @property
     def is_configured(self) -> bool:
@@ -186,19 +240,65 @@ class SCMConfig:
     def from_env(cls) -> "SCMConfig":
         """Load SCM configuration from environment variables (loading `.env` first if present)."""
         load_env()
-        github_orgs = _parse_csv_unique(os.getenv("CONNECTOR_GITHUB_ORGS", ""))
-        gitlab_groups = _parse_csv_unique(os.getenv("CONNECTOR_GITLAB_GROUPS", ""))
+        config_errors: list[dict[str, Any]] = []
+
+        github_orgs = _parse_validated_csv(
+            os.getenv("CONNECTOR_GITHUB_ORGS", ""),
+            provider="github",
+            scope="config:github_orgs",
+            errors=config_errors,
+        )
+        gitlab_groups = _parse_validated_csv(
+            os.getenv("CONNECTOR_GITLAB_GROUPS", ""),
+            provider="gitlab",
+            scope="config:gitlab_groups",
+            errors=config_errors,
+        )
 
         ado_seen: set[tuple[str, str]] = set()
         ado_list: list[tuple[str, str]] = []
-        for raw_entry in os.getenv("CONNECTOR_ADO_ORGS", "").split(","):
-            parsed = parse_ado_org_entry(raw_entry)
-            if parsed is not None and parsed not in ado_seen:
-                ado_seen.add(parsed)
-                ado_list.append(parsed)
+        raw_ado = os.getenv("CONNECTOR_ADO_ORGS", "")
+        if raw_ado.strip():
+            for raw_entry in raw_ado.split(","):
+                reason = validate_scm_org_name(raw_entry)
+                if reason is not None:
+                    config_errors.append(
+                        _make_scm_config_error("azure_devops", raw_entry.strip(), "config:ado_orgs", reason)
+                    )
+                    continue
+                parsed = parse_ado_org_entry(raw_entry)
+                if parsed is None:
+                    config_errors.append(
+                        _make_scm_config_error(
+                            "azure_devops",
+                            raw_entry.strip(),
+                            "config:ado_orgs",
+                            "ADO entry must be 'org' or 'org/project'",
+                        )
+                    )
+                    continue
+                if parsed not in ado_seen:
+                    ado_seen.add(parsed)
+                    ado_list.append(parsed)
 
-        raw_gitlab_url = os.getenv("GITLAB_BASE_URL", "").strip().rstrip("/")
-        gitlab_base_url = raw_gitlab_url or DEFAULT_GITLAB_BASE_URL
+        raw_gitlab_url = os.getenv("GITLAB_BASE_URL", "").strip()
+        if raw_gitlab_url:
+            if not is_valid_gitlab_base_url(raw_gitlab_url):
+                # Never echo raw URL in error messages in case credentials were embedded in userinfo.
+                config_errors.append(
+                    _make_scm_config_error(
+                        "gitlab",
+                        "",
+                        "config:gitlab_base_url",
+                        "GITLAB_BASE_URL must use https with a valid host; GitLab scanning disabled",
+                    )
+                )
+                gitlab_groups = ()
+                gitlab_base_url = ""
+            else:
+                gitlab_base_url = raw_gitlab_url.rstrip("/")
+        else:
+            gitlab_base_url = DEFAULT_GITLAB_BASE_URL
 
         return cls(
             github_orgs=github_orgs,
@@ -210,6 +310,7 @@ class SCMConfig:
             ado_pat=os.getenv("ADO_PAT", "").strip(),
             ado_bearer_token=os.getenv("ADO_BEARER_TOKEN", "").strip(),
             max_repos=_parse_scm_max_repos(os.getenv("SCM_MAX_REPOS"), DEFAULT_SCM_MAX_REPOS),
+            config_errors=tuple(config_errors),
         )
 
 

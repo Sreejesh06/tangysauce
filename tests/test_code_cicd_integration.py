@@ -925,3 +925,108 @@ def test_scan_code_and_cicd_end_to_end_with_real_github_fetcher_mock_transport()
     assert planted_token not in serialized
     assert planted_rhs not in serialized
 
+
+# ---------------------------------------------------------------------------
+# Review Item 6: Config validation (GITLAB_BASE_URL & org/group names)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://gitlab.example.com",
+        "https://",
+        "https:///group",
+        "ftp://gitlab.example.com",
+        "gitlab.example.com",
+        "http://user:PLANTED_URL_PASS@gitlab.example.com",
+    ],
+)
+def test_scm_config_rejects_invalid_gitlab_base_url_and_ignores_gitlab(
+    monkeypatch: pytest.MonkeyPatch, bad_url: str
+) -> None:
+    from collectors.code_cicd import scan_code_and_cicd
+
+    monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "acme")
+    monkeypatch.setenv("CONNECTOR_GITLAB_GROUPS", "ml-team")
+    monkeypatch.setenv("GITLAB_BASE_URL", bad_url)
+
+    cfg = connector_config.SCMConfig.from_env()
+    assert cfg.github_orgs == ("acme",)
+    assert cfg.gitlab_groups == ()
+    assert any(e["provider"] == "gitlab" for e in cfg.config_errors)
+    assert "PLANTED_URL_PASS" not in json.dumps(list(cfg.config_errors))
+
+    def fake_gh(org: str, token: str, *, max_repos: int = 200) -> dict[str, Any]:
+        return {"provider": "github", "org": org, "repos": [], "errors": [], "truncated": False}
+
+    def forbid_gl(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("GitLab fetcher must not be called when GITLAB_BASE_URL is invalid")
+
+    res = scan_code_and_cicd(cfg, fetchers={"github": fake_gh, "gitlab": forbid_gl})
+    assert res["status"] == "partial"
+    assert any(e["provider"] == "gitlab" for e in res["errors"])
+    assert "PLANTED_URL_PASS" not in json.dumps(res)
+
+
+def test_scm_config_rejects_invalid_org_and_group_names_and_scans_valid_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collectors.code_cicd import scan_code_and_cicd
+
+    monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "valid-gh, , ., .., org/../other, /leading-slash")
+    monkeypatch.setenv("CONNECTOR_GITLAB_GROUPS", "valid/sub, ., .., a/../b, /abs-group")
+    monkeypatch.setenv("CONNECTOR_ADO_ORGS", "valid-ado, valid-org/valid-proj, ., .., org/.., ../proj, /bad-org, /")
+
+    cfg = connector_config.SCMConfig.from_env()
+    assert cfg.github_orgs == ("valid-gh",)
+    assert cfg.gitlab_groups == ("valid/sub",)
+    assert cfg.ado_orgs == (("valid-ado", ""), ("valid-org", "valid-proj"))
+
+    err_providers = {e["provider"] for e in cfg.config_errors}
+    assert err_providers == {"github", "gitlab", "azure_devops"}
+    assert len(cfg.config_errors) >= 15
+
+    seen_gh: list[str] = []
+    seen_gl: list[str] = []
+    seen_ado: list[tuple[str, str]] = []
+
+    def fake_gh(org: str, token: str, *, max_repos: int = 200) -> dict[str, Any]:
+        seen_gh.append(org)
+        return {"provider": "github", "org": org, "repos": [], "errors": [], "truncated": False}
+
+    def fake_gl(
+        group: str, token: str, *, base_url: str = "https://gitlab.com", max_repos: int = 200
+    ) -> dict[str, Any]:
+        seen_gl.append(group)
+        return {"provider": "gitlab", "org": group, "repos": [], "errors": [], "truncated": False}
+
+    def fake_ado(
+        org: str, *, pat: str = "", bearer: str = "", project: str = "", max_repos: int = 200
+    ) -> dict[str, Any]:
+        seen_ado.append((org, project))
+        return {"provider": "azure_devops", "org": org, "repos": [], "errors": [], "truncated": False}
+
+    res = scan_code_and_cicd(cfg, fetchers={"github": fake_gh, "gitlab": fake_gl, "azure_devops": fake_ado})
+    assert seen_gh == ["valid-gh"]
+    assert seen_gl == ["valid/sub"]
+    assert seen_ado == [("valid-ado", ""), ("valid-org", "valid-proj")]
+    assert res["status"] == "partial"
+    assert len(res["errors"]) >= 15
+
+    # Direct SCMConfig construction also validates invalid names and records config errors.
+    direct_seen: list[str] = []
+    direct_cfg = connector_config.SCMConfig(github_orgs=("good-org", "", ".", "..", "x/../y", "/root"))
+    direct_res = scan_code_and_cicd(
+        direct_cfg,
+        fetchers={
+            "github": lambda org, tok, *, max_repos=200: (
+                direct_seen.append(org) or {"provider": "github", "org": org, "repos": [], "errors": [], "truncated": False}
+            )
+        },
+    )
+    assert direct_seen == ["good-org"]
+    assert direct_res["status"] == "partial"
+    assert len(direct_res["errors"]) == 5
+
+

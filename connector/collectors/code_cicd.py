@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 import yaml
 
-from config import SCMConfig, parse_ado_org_entry
+from config import SCMConfig, is_valid_gitlab_base_url, parse_ado_org_entry, validate_scm_org_name
 
 from .cicd_scanner import scan_pipelines
 from .iac_core import parse_iac_files
@@ -337,18 +337,34 @@ def filter_code_and_cicd(
     return out
 
 
-def _iter_ado_targets(ado_orgs: tuple[Any, ...]) -> list[tuple[str, str]]:
+def _iter_ado_targets(
+    ado_orgs: tuple[Any, ...],
+    on_error: Callable[[str, str], None] | None = None,
+) -> list[tuple[str, str]]:
     targets: list[tuple[str, str]] = []
     for entry in ado_orgs:
         if isinstance(entry, str):
+            reason = validate_scm_org_name(entry)
+            if reason is not None:
+                if on_error is not None:
+                    on_error(entry.strip(), reason)
+                continue
             parsed = parse_ado_org_entry(entry)
-            if parsed is not None:
-                targets.append(parsed)
+            if parsed is None:
+                if on_error is not None:
+                    on_error(entry.strip(), "ADO entry must be 'org' or 'org/project'")
+                continue
+            targets.append(parsed)
         elif isinstance(entry, (tuple, list)) and len(entry) >= 1:
             org = str(entry[0] or "").strip()
             project = str(entry[1] or "").strip() if len(entry) >= 2 else ""
-            if org:
-                targets.append((org, project))
+            combined = f"{org}/{project}" if project else org
+            reason = validate_scm_org_name(combined)
+            if reason is not None:
+                if on_error is not None:
+                    on_error(combined, reason)
+                continue
+            targets.append((org, project))
     return targets
 
 
@@ -364,7 +380,7 @@ def scan_code_and_cicd(
     """
     resolved_cfg = cfg if cfg is not None else SCMConfig.from_env()
     scanned_at = datetime.now(timezone.utc).isoformat()
-    if not resolved_cfg.is_configured:
+    if not resolved_cfg.is_configured and not resolved_cfg.config_errors:
         return empty_code_cicd_result(status="not_configured", scanned_at=scanned_at)
 
     active_fetchers: dict[str, Callable[..., dict[str, Any]]] = {
@@ -406,33 +422,66 @@ def scan_code_and_cicd(
             seen_top_errors.add(key)
             top_errors.append(rec)
 
+    for cfg_err in resolved_cfg.config_errors:
+        if isinstance(cfg_err, dict):
+            _add_top_error(
+                str(cfg_err.get("provider") or "scm"),
+                str(cfg_err.get("org") or ""),
+                str(cfg_err.get("scope") or "config"),
+                cfg_err.get("status"),
+                str(cfg_err.get("message") or ""),
+            )
+
     targets: list[tuple[str, str, str, Callable[[], dict[str, Any]]]] = []
     for gh_org in resolved_cfg.github_orgs:
+        reason = validate_scm_org_name(gh_org)
+        if reason is not None:
+            _add_top_error("github", str(gh_org).strip(), "config:github_orgs", None, reason)
+            continue
+        clean_org = gh_org.strip().rstrip("/")
         fn = active_fetchers["github"]
         targets.append(
             (
                 "github",
-                gh_org,
-                f"fetch:github:{gh_org}",
-                lambda _fn=fn, _org=gh_org: _fn(_org, resolved_cfg.github_token, max_repos=resolved_cfg.max_repos),
+                clean_org,
+                f"fetch:github:{clean_org}",
+                lambda _fn=fn, _org=clean_org: _fn(_org, resolved_cfg.github_token, max_repos=resolved_cfg.max_repos),
             )
         )
-    for gl_group in resolved_cfg.gitlab_groups:
-        fn = active_fetchers["gitlab"]
-        targets.append(
-            (
+    if resolved_cfg.gitlab_groups:
+        if not is_valid_gitlab_base_url(resolved_cfg.gitlab_base_url):
+            _add_top_error(
                 "gitlab",
-                gl_group,
-                f"fetch:gitlab:{gl_group}",
-                lambda _fn=fn, _grp=gl_group: _fn(
-                    _grp,
-                    resolved_cfg.gitlab_token,
-                    base_url=resolved_cfg.gitlab_base_url,
-                    max_repos=resolved_cfg.max_repos,
-                ),
+                "",
+                "config:gitlab_base_url",
+                None,
+                "GITLAB_BASE_URL must use https with a valid host; GitLab scanning disabled",
             )
-        )
-    for ado_org, ado_project in _iter_ado_targets(resolved_cfg.ado_orgs):
+        else:
+            for gl_group in resolved_cfg.gitlab_groups:
+                reason = validate_scm_org_name(gl_group)
+                if reason is not None:
+                    _add_top_error("gitlab", str(gl_group).strip(), "config:gitlab_groups", None, reason)
+                    continue
+                clean_grp = gl_group.strip().rstrip("/")
+                fn = active_fetchers["gitlab"]
+                targets.append(
+                    (
+                        "gitlab",
+                        clean_grp,
+                        f"fetch:gitlab:{clean_grp}",
+                        lambda _fn=fn, _grp=clean_grp: _fn(
+                            _grp,
+                            resolved_cfg.gitlab_token,
+                            base_url=resolved_cfg.gitlab_base_url,
+                            max_repos=resolved_cfg.max_repos,
+                        ),
+                    )
+                )
+    for ado_org, ado_project in _iter_ado_targets(
+        resolved_cfg.ado_orgs,
+        on_error=lambda bad_entry, reason: _add_top_error("azure_devops", bad_entry, "config:ado_orgs", None, reason),
+    ):
         fn = active_fetchers["azure_devops"]
         scope_label = f"{ado_org}/{ado_project}" if ado_project else ado_org
         targets.append(
