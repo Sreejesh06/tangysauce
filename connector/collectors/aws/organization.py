@@ -41,6 +41,50 @@ def list_org_accounts(sm: AWSSessionManager, errors: list[dict[str, str]]) -> li
     return [{"id": str(a.get("Id")), "name": str(a.get("Name") or ""), "status": str(a.get("Status") or "")} for a in rows if a.get("Status") == "ACTIVE"]
 
 
+SSM_REGIONS_PATH = "/aws/service/global-infrastructure/regions"
+
+
+def discover_enabled_regions(sm: AWSSessionManager, errors: list[dict[str, str]], perms: list[dict[str, str]]) -> dict[str, Any]:
+    """CS-01 / OL-02 scope prerequisite: every region this account can actually use, including enabled opt-in regions.
+
+    1. `account:ListRegions` (ENABLED + ENABLED_BY_DEFAULT) - authoritative for this account.
+    2. Fallback `ssm:GetParametersByPath('/aws/service/global-infrastructure/regions')` - public AWS parameters; the region
+       code is read from the parameter NAME, so no parameter value is read at all.
+    Returns {"enabled": [...], "opt_in": [...], "source": "account"|"ssm"|"unavailable"}.
+    """
+    from collectors.aws.common import list_op  # local: avoids a cycle at import time
+
+    home = sm.default_region
+    acct = sm.get_client("account", home)
+    rows = list_op(acct, "account", "list_regions", "Regions", home, errors, perms, token="NextToken", max_pages=5,
+                   RegionOptStatusContains=["ENABLED", "ENABLED_BY_DEFAULT"], MaxResults=50)
+    if rows:
+        enabled = sorted({str(r.get("RegionName")) for r in rows if r.get("RegionName")})
+        opt_in = sorted({str(r.get("RegionName")) for r in rows if r.get("RegionOptStatus") == "ENABLED" and r.get("RegionName")})
+        return {"enabled": enabled, "opt_in": opt_in, "source": "account"}
+    ssm = sm.get_client("ssm", home)
+    params = list_op(ssm, "ssm", "get_parameters_by_path", "Parameters", home, errors, perms, token="NextToken", max_pages=10,
+                     Path=SSM_REGIONS_PATH, Recursive=False, MaxResults=10)
+    names = sorted({str(p.get("Name") or "").rsplit("/", 1)[-1] for p in params if str(p.get("Name") or "").count("/") >= 5})
+    if names:
+        # SSM lists every public region, not only those enabled for this account: callers treat it as best effort.
+        return {"enabled": names, "opt_in": [], "source": "ssm"}
+    return {"enabled": [], "opt_in": [], "source": "unavailable"}
+
+
+def resolve_scan_regions(configured: list[str], discovered: dict[str, Any], *, auto: bool) -> tuple[list[str], list[str]]:
+    """Return (regions to scan, enabled regions NOT scanned). Configured regions are never dropped."""
+    enabled = list(discovered.get("enabled") or [])
+    if auto and discovered.get("source") == "account":
+        scan = list(dict.fromkeys([*configured, *enabled]))
+    elif auto and discovered.get("source") == "ssm":
+        scan = list(configured)  # SSM cannot tell which opt-in regions are enabled: never fan out to disabled regions
+    else:
+        scan = list(configured)
+    skipped = [r for r in enabled if r not in scan] if discovered.get("source") == "account" else []
+    return scan, skipped
+
+
 def select_accounts(accounts: list[dict[str, str]], *, include: tuple[str, ...], exclude: tuple[str, ...], limit: int) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Apply include/exclude lists and the cap. Returns (selected, skipped-with-reason)."""
     chosen: list[dict[str, str]] = []
@@ -108,13 +152,21 @@ def merge_account_results(results: list[dict[str, Any]], accounts_meta: list[dic
         merged["logs"]["cloudtrail_available"] = merged["logs"]["cloudtrail_available"] or bool(lg.get("cloudtrail_available"))
         for kind, rows in (lg.get("insights") or {}).items():
             merged["logs"]["insights"].setdefault(kind, []).extend([{**row, "account_id": acct} for row in rows])
+        for key in ("cloudtrail_lake", "trace_dependencies"):  # dict-of-lists telemetry sections (playbook TL-01 / TL-05)
+            tgt = merged["logs"].setdefault(key, {})
+            for sk, sv in (lg.get(key) or {}).items():
+                if isinstance(sv, list):
+                    tgt.setdefault(sk, []).extend([{**x, "account_id": acct} if isinstance(x, dict) else x for x in sv])
+                elif isinstance(sv, bool):
+                    tgt[sk] = bool(tgt.get(sk)) or sv
         mt = r.get("metrics") or {}
         merged["metrics"]["by_workload"].update(mt.get("by_workload") or {})
         merged["metrics"]["namespaces_seen"] = sorted(set(merged["metrics"]["namespaces_seen"]) | set(mt.get("namespaces_seen") or []))
         net, mn = r.get("network") or {}, merged["network"]
         mn["vpcs_count"] += int(net.get("vpcs_count") or 0)
         mn["vpc_cidrs"] = sorted(set(mn["vpc_cidrs"]) | set(net.get("vpc_cidrs") or []))
-        for k in ("assets", "destinations", "anomalies", "correlation_edges", "control_findings"):
+        for k in ("assets", "destinations", "anomalies", "correlation_edges", "control_findings", "non_aws_destinations"):
+            mn.setdefault(k, [])
             mn[k] += [{**x, "account_id": acct} if isinstance(x, dict) else x for x in net.get(k) or []]
         mn["egress_by_workload"].update(net.get("egress_by_workload") or {})
         mn["missing_sources"] = sorted(set(mn["missing_sources"]) | set(net.get("missing_sources") or []))
