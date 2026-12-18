@@ -492,12 +492,28 @@ class AWSConfig:
     org_max_accounts: int = 50
     # Optional local IaC paths (Terraform / plan JSON / CloudFormation / CDK synth output) for the shadow-asset cross-check.
     iac_paths: tuple[str, ...] = ()
+    # CS-01: add every region enabled for the account (account:ListRegions, incl. opt-in regions) to the scan.
+    # Turned on by AWS_REGIONS=all|auto or AWS_AUTO_REGIONS=true. When off, enabled-but-unscanned regions are reported.
+    auto_regions: bool = False
+    # CS-04: Inspector SBOM export is opt-in (it starts an export job into the operator's own bucket; never read back).
+    sbom_export_enabled: bool = False
+    sbom_export_bucket: str = ""
+    sbom_export_prefix: str = "aispm-sbom/"
+    sbom_export_kms_key: str = ""
+    # CS-07: Cost Explorer requests are billed (~USD 0.01 each); at most 2 calls per scanned account.
+    cost_explorer_enabled: bool = True
+    # OL-01: fetch the public https://ip-ranges.amazonaws.com/ip-ranges.json once per process (no account data is sent).
+    ip_ranges_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> "AWSConfig":
         load_env()
         raw_regions = os.getenv("AWS_REGIONS", "").strip() or os.getenv("AWS_DEFAULT_REGION", "").strip()
-        regions = tuple(r.strip() for r in raw_regions.split(",") if r.strip()) or ("us-east-1",)
+        tokens = [r.strip() for r in raw_regions.split(",") if r.strip()]
+        auto = any(t.lower() in ("all", "auto") for t in tokens) or _env_flag("AWS_AUTO_REGIONS", default=False)
+        regions = tuple(t for t in tokens if t.lower() not in ("all", "auto")) or (
+            (os.getenv("AWS_DEFAULT_REGION", "").strip() or "us-east-1",) if auto else ("us-east-1",)
+        )
 
         def _int(name: str, default: int) -> int:
             try:
@@ -522,6 +538,13 @@ class AWSConfig:
             org_exclude_account_ids=tuple(a.strip() for a in os.getenv("AWS_ORG_EXCLUDE_ACCOUNT_IDS", "").split(",") if a.strip()),
             org_max_accounts=_int("AWS_ORG_MAX_ACCOUNTS", 50),
             iac_paths=tuple(p.strip() for p in os.getenv("AWS_IAC_PATHS", "").split(",") if p.strip()),
+            auto_regions=auto,
+            sbom_export_enabled=_env_flag("AWS_SBOM_EXPORT_ENABLED", default=False),
+            sbom_export_bucket=os.getenv("AWS_SBOM_EXPORT_BUCKET", "").strip(),
+            sbom_export_prefix=os.getenv("AWS_SBOM_EXPORT_PREFIX", "aispm-sbom/").strip() or "aispm-sbom/",
+            sbom_export_kms_key=os.getenv("AWS_SBOM_EXPORT_KMS_KEY", "").strip(),
+            cost_explorer_enabled=_env_flag("AWS_COST_EXPLORER_ENABLED", default=True),
+            ip_ranges_enabled=_env_flag("AWS_IP_RANGES_ENABLED", default=True),
         )
         cfg.validate()
         return cfg
@@ -654,8 +677,15 @@ class ConnectorConfig:
 RESCAN_INTERVAL_ENV = "AISPM_RESCAN_INTERVAL_MINUTES"
 RESCAN_CLOUD_ENV = "AISPM_RESCAN_CLOUD"
 LOCAL_REPO_PATH_ENV = "CONNECTOR_LOCAL_REPO_PATH"
+REGISTRY_ADMIN_TOKEN_ENV = "REGISTRY_ADMIN_TOKEN"
 MIN_RESCAN_INTERVAL_MINUTES = 5
 RescanCloud = Literal["azure", "aws", "gcp", "all"]
+
+
+def get_registry_admin_token() -> str:
+    """Return configured REGISTRY_ADMIN_TOKEN, or empty string when disabled/unset."""
+    load_env()
+    return os.getenv(REGISTRY_ADMIN_TOKEN_ENV, "").strip()
 
 
 def get_local_repo_path() -> Path | None:
@@ -1044,3 +1074,144 @@ def get_integration_toggles(
     """Return effective integration toggles (env defaults merged with persisted overrides)."""
     active_store = store if store is not None else IntegrationSettingsStore()
     return active_store.get_toggles()
+
+
+DEFAULT_NOTIFY_COOLDOWN_HOURS = 24
+MIN_NOTIFY_COOLDOWN_HOURS = 1
+MAX_NOTIFY_COOLDOWN_HOURS = 720
+DEFAULT_SMTP_PORT = 587
+NOTIFICATION_CHANNELS: tuple[str, ...] = ("slack", "teams", "webhook", "email")
+
+
+def _parse_clamped_int(raw: str | None, default: int, *, minimum: int, maximum: int) -> int:
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
+
+
+def _parse_smtp_port(raw: str | None) -> int:
+    text = (raw or "").strip()
+    if not text:
+        return DEFAULT_SMTP_PORT
+    try:
+        port = int(text)
+    except ValueError:
+        return DEFAULT_SMTP_PORT
+    if 1 <= port <= 65535:
+        return port
+    return DEFAULT_SMTP_PORT
+
+
+def _sanitize_studio_base_url(raw: str | None) -> str:
+    text = (raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return ""
+    return text
+
+
+@dataclass(frozen=True)
+class NotificationConfig:
+    """Environment-only stakeholder notification settings.
+
+    Channel URLs, webhook secrets, SMTP credentials, and recipient lists are marked
+    `repr=False` and are never persisted in the database or returned by API endpoints.
+    """
+
+    enabled: bool = False
+    cooldown_hours: int = DEFAULT_NOTIFY_COOLDOWN_HOURS
+    slack_webhook_url: str = field(default="", repr=False)
+    teams_webhook_url: str = field(default="", repr=False)
+    webhook_url: str = field(default="", repr=False)
+    webhook_secret: str = field(default="", repr=False)
+    smtp_host: str = field(default="", repr=False)
+    smtp_port: int = DEFAULT_SMTP_PORT
+    smtp_username: str = field(default="", repr=False)
+    smtp_password: str = field(default="", repr=False)
+    smtp_from: str = field(default="", repr=False)
+    smtp_to: tuple[str, ...] = field(default=(), repr=False)
+    smtp_allow_plaintext: bool = False
+    email_owners: bool = False
+    allow_private_hosts: bool = False
+    studio_base_url: str = ""
+
+    @classmethod
+    def from_env(cls) -> "NotificationConfig":
+        """Load notification settings strictly from environment variables (loading `.env` first if present)."""
+        load_env()
+        raw_to = os.getenv("AISPM_NOTIFY_SMTP_TO", "")
+        smtp_to = tuple(addr.strip() for addr in raw_to.split(",") if addr.strip())
+        return cls(
+            enabled=_env_flag("AISPM_NOTIFICATIONS_ENABLED", default=False),
+            cooldown_hours=_parse_clamped_int(
+                os.getenv("AISPM_NOTIFY_COOLDOWN_HOURS"),
+                DEFAULT_NOTIFY_COOLDOWN_HOURS,
+                minimum=MIN_NOTIFY_COOLDOWN_HOURS,
+                maximum=MAX_NOTIFY_COOLDOWN_HOURS,
+            ),
+            slack_webhook_url=os.getenv("AISPM_NOTIFY_SLACK_WEBHOOK_URL", "").strip(),
+            teams_webhook_url=os.getenv("AISPM_NOTIFY_TEAMS_WEBHOOK_URL", "").strip(),
+            webhook_url=os.getenv("AISPM_NOTIFY_WEBHOOK_URL", "").strip(),
+            webhook_secret=os.getenv("AISPM_NOTIFY_WEBHOOK_SECRET", "").strip(),
+            smtp_host=os.getenv("AISPM_NOTIFY_SMTP_HOST", "").strip(),
+            smtp_port=_parse_smtp_port(os.getenv("AISPM_NOTIFY_SMTP_PORT")),
+            smtp_username=os.getenv("AISPM_NOTIFY_SMTP_USERNAME", "").strip(),
+            smtp_password=os.getenv("AISPM_NOTIFY_SMTP_PASSWORD", "").strip(),
+            smtp_from=os.getenv("AISPM_NOTIFY_SMTP_FROM", "").strip(),
+            smtp_to=smtp_to,
+            smtp_allow_plaintext=_env_flag("AISPM_NOTIFY_SMTP_ALLOW_PLAINTEXT", default=False),
+            email_owners=_env_flag("AISPM_NOTIFY_EMAIL_OWNERS", default=False),
+            allow_private_hosts=_env_flag("AISPM_NOTIFY_ALLOW_PRIVATE_HOSTS", default=False),
+            studio_base_url=_sanitize_studio_base_url(os.getenv("AISPM_STUDIO_BASE_URL")),
+        )
+
+    def is_channel_configured(self, channel: str) -> bool:
+        ch = str(channel or "").strip().lower()
+        if ch == "slack":
+            return bool(self.slack_webhook_url)
+        if ch == "teams":
+            return bool(self.teams_webhook_url)
+        if ch == "webhook":
+            return bool(self.webhook_url and self.webhook_secret)
+        if ch == "email":
+            return bool(self.smtp_host and self.smtp_from and (self.smtp_to or self.email_owners))
+        return False
+
+    def configured_channel_names(self) -> list[str]:
+        return [ch for ch in NOTIFICATION_CHANNELS if self.is_channel_configured(ch)]
+
+    def channel_status(self) -> list[dict[str, Any]]:
+        return [{"name": ch, "configured": self.is_channel_configured(ch)} for ch in NOTIFICATION_CHANNELS]
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Return sensitive configuration strings for defense-in-depth scrubbing of errors and logs."""
+        values: list[str] = []
+        for val in (
+            self.slack_webhook_url,
+            self.teams_webhook_url,
+            self.webhook_url,
+            self.webhook_secret,
+            self.smtp_password,
+            self.smtp_username,
+            self.smtp_host,
+            self.smtp_from,
+            *self.smtp_to,
+        ):
+            if val and val not in values:
+                values.append(val)
+        return tuple(values)
+
+
+def get_notification_config() -> NotificationConfig:
+    """Return current environment-backed notification configuration."""
+    return NotificationConfig.from_env()

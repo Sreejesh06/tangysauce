@@ -14,13 +14,15 @@ import copy
 import hmac
 import inspect
 import json
+import logging
 import os
 import re
 import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
@@ -28,7 +30,7 @@ from fastapi import BackgroundTasks, Body, Depends, FastAPI, Header, HTTPExcepti
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from aibom import build_cyclonedx_aibom
 from compliance_crosswalk import build_compliance_summary
@@ -64,15 +66,26 @@ from config import (
     DEFAULT_DATA_DIR,
     GCPConfig,
     IntegrationSettingsStore,
+    NotificationConfig,
     ROOT_DIR,
     SCMConfig,
     SiemPushConfig,
     get_local_repo_path,
+    get_registry_admin_token,
     get_rescan_cloud,
     get_rescan_interval_minutes,
     is_aws_configured,
     is_gcp_configured,
     is_scm_configured,
+)
+from notifications import (
+    NotificationDispatcher,
+    NotificationStore,
+)
+from declared_registry_store import (
+    DeclaredRegistryStore,
+    ENTRY_FIELDS as DECLARED_ENTRY_FIELDS,
+    StateConflictError,
 )
 import demo_replay
 from eventgrid_handler import (
@@ -88,6 +101,7 @@ from gcp_config import GCPConnectorConfig
 from history_store import ScanHistoryStore
 from models import (
     AssistedRemediationRequest,
+    DiscoveredWorkload,
     IdentityVerification,
     ModeSwitchRequest,
     PostureDriftReport,
@@ -101,16 +115,35 @@ from normalizer import (
     normalize_posture,
 )
 from provider_contract import GCPProviderAdapter
+from reconciliation import (
+    RETIREMENT_MIN_DAYS,
+    RETIREMENT_MIN_MISSED_SCANS,
+    absence_update,
+    build_scan_scope,
+    entry_in_scope,
+    reconcile,
+)
 from redactor import install_access_log_redaction, sanitize_evidence_payload
 from registry import WORKLOAD_ENV_HINTS
+from registry_import import (
+    ImportFormatError,
+    ImportTooLarge,
+    MAX_IMPORT_BYTES,
+    build_final_registry_rows,
+    export_final_registry,
+    normalize_entry,
+    parse_registry_import,
+)
 from registry_store import (
     AIRegistryStore,
     AmbiguousWorkloadError,
     RegistryRecord,
     RegistryTriageRequest,
     _extract_asset_id,
+    _extract_tags_ownership,
     _format_extra_iac_source,
     _parse_utc,
+    _workload_cloud,
 )
 from rescan_scheduler import RescanScheduler
 from routers.setup_router import (
@@ -134,6 +167,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         _stop_rescan_scheduler()
+        _stop_notification_dispatchers()
 
 
 app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0", lifespan=_lifespan)
@@ -173,10 +207,12 @@ _context_cache_key: tuple[Any, ...] | None = None
 
 
 _context_cache_val: tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]] | None = None
+_context_cache_reconciliation: dict[str, Any] | None = None
 _context_cache_next_expiry: datetime | None = None
 
 
 _registry_revision: int = 0
+_declared_revision: int = 0
 
 
 def _utc_now() -> datetime:
@@ -184,10 +220,11 @@ def _utc_now() -> datetime:
 
 
 def _invalidate_normalized_cache() -> None:
-    global _context_cache_key, _context_cache_val, _context_cache_next_expiry
+    global _context_cache_key, _context_cache_val, _context_cache_reconciliation, _context_cache_next_expiry
     with _context_cache_lock:
         _context_cache_key = None
         _context_cache_val = None
+        _context_cache_reconciliation = None
         _context_cache_next_expiry = None
 _demo_registry_store: AIRegistryStore | None = None
 _eventgrid_store: EventGridEventStore | None = None
@@ -1080,12 +1117,13 @@ def _apply_posture_governance_overlay(
 
 @app.get("/api/posture")
 def get_posture(cloud: CloudTarget | None = None) -> dict:
-    if demo_replay.is_demo_mode():
+    demo = demo_replay.is_demo_mode()
+    if demo:
         if cloud == "aws":
             if not demo_replay.aws_demo_available():
                 raise HTTPException(status_code=404, detail="AWS demo replay data is not bundled.")
-            summary = demo_replay.get_demo_aws_posture(refresh_timestamp=True)
-            _, records, _, _ = _build_normalized_context(summary)
+            summary = demo_replay.get_demo_aws_posture()
+            _, records, _, _ = _build_normalized_context(summary, demo=True)
             return _apply_posture_governance_overlay(summary, records)
         if cloud == "gcp":
             summary = demo_replay.get_demo_gcp_empty_posture(load_or_scan())
@@ -1094,13 +1132,13 @@ def get_posture(cloud: CloudTarget | None = None) -> dict:
             return data
         if cloud == "azure":
             summary = demo_replay.get_demo_azure_only_posture()
-            _, records, _, _ = _build_normalized_context(summary)
+            _, records, _, _ = _build_normalized_context(summary, demo=True)
             return _apply_posture_governance_overlay(summary, records)
         summary = load_or_scan(cloud=cloud)
-        _, records, _, _ = _build_normalized_context(summary)
+        _, records, _, _ = _build_normalized_context(summary, demo=True)
         return _apply_posture_governance_overlay(summary, records)
     summary = load_or_scan(cloud=cloud)
-    _, records, _, _ = _build_normalized_context(summary)
+    _, records, _, _ = _build_normalized_context(summary, demo=False)
     data = _apply_posture_governance_overlay(summary, records)
     data["code_and_cicd"] = slim_code_cicd_posture(
         _get_slim_cached_code_cicd() or data.get("code_and_cicd"),
@@ -1200,8 +1238,8 @@ def get_posture_drift(
     ).model_dump()
 
 
-def _resolve_drift_for_summary(summary: PostureSummary) -> PostureDriftReport:
-    store = get_history_store()
+def _resolve_drift_for_summary(summary: PostureSummary, *, demo: bool | None = None) -> PostureDriftReport:
+    store = get_history_store(demo=demo)
     latest = store.get_latest_two()
     total_recorded = store.count_scans()
     if not latest:
@@ -1228,20 +1266,218 @@ def _resolve_drift_for_summary(summary: PostureSummary) -> PostureDriftReport:
     )
 
 
-def _build_normalized_context(
+_REGISTRY_ACTOR_DEFAULT = "security-reviewer"
+_REGISTRY_ACTOR_MAX_LEN = 128
+_REGISTRY_FILENAME_MAX_LEN = 255
+MAX_IMPORT_REQUEST_BYTES = 6 * 1024 * 1024
+_AZURE_SUB_PATH_RE = re.compile(r"/subscriptions/([^/]+)", re.IGNORECASE)
+_GCP_PROJECT_SEG_RE = re.compile(r"projects/([^/]+)", re.IGNORECASE)
+
+
+class RegistryImportPreviewRequest(BaseModel):
+    format: str = Field(..., max_length=32)
+    filename: str = Field(default="", max_length=_REGISTRY_FILENAME_MAX_LEN)
+    content: str = Field(..., max_length=MAX_IMPORT_BYTES)
+    actor: str = Field(default=_REGISTRY_ACTOR_DEFAULT, max_length=_REGISTRY_ACTOR_MAX_LEN)
+
+
+class RegistryActorRequest(BaseModel):
+    actor: str = Field(default=_REGISTRY_ACTOR_DEFAULT, max_length=_REGISTRY_ACTOR_MAX_LEN)
+
+
+class RegistryLinkRequest(BaseModel):
+    asset_id: str = Field(..., max_length=512)
+    actor: str = Field(default=_REGISTRY_ACTOR_DEFAULT, max_length=_REGISTRY_ACTOR_MAX_LEN)
+
+
+def _normalize_registry_actor(raw: Any) -> str:
+    if raw is None:
+        return _REGISTRY_ACTOR_DEFAULT
+    cleaned = "".join(ch for ch in str(raw) if unicodedata.category(ch) != "Cc").strip()
+    if not cleaned:
+        return _REGISTRY_ACTOR_DEFAULT
+    return cleaned[:_REGISTRY_ACTOR_MAX_LEN]
+
+
+def _require_registry_admin_token(x_registry_admin_token: str | None, *, demo: bool) -> None:
+    """Enforce X-Registry-Admin-Token via constant-time compare (bypassed when caller's `demo` is True)."""
+    if demo:
+        return
+    expected = get_registry_admin_token()
+    if not expected:
+        raise HTTPException(
+            status_code=403,
+            detail="registry import is disabled: set REGISTRY_ADMIN_TOKEN",
+        )
+    if not x_registry_admin_token or not hmac.compare_digest(x_registry_admin_token, expected):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid or missing X-Registry-Admin-Token.",
+        )
+
+
+async def _read_bounded_import_body(
+    request: Request,
+    *,
+    max_bytes: int = MAX_IMPORT_REQUEST_BYTES,
+) -> bytes:
+    """Read request body up to `max_bytes`, rejecting oversized payloads with 413 before JSON parsing."""
+    raw_cl = request.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            content_length = int(raw_cl.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+        if content_length < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        if content_length > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Import request body exceeds maximum size of {max_bytes} bytes.",
+            )
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Import request body exceeds maximum size of {max_bytes} bytes.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _workload_account_ref(w: DiscoveredWorkload, summary: PostureSummary, cloud: str) -> str:
+    raw = w.raw_evidence if isinstance(w.raw_evidence, dict) else {}
+    rid = str(w.resource_id or "").strip()
+    if cloud == "azure":
+        m = _AZURE_SUB_PATH_RE.search(rid)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+        sub_id = str(getattr(summary, "subscription_id", "") or "").strip()
+        if sub_id and "," not in sub_id:
+            return sub_id
+    elif cloud == "aws":
+        aws_res = raw.get("aws_resource") if isinstance(raw.get("aws_resource"), dict) else {}
+        acct = str(raw.get("account_id") or aws_res.get("account_id") or "").strip()
+        if acct:
+            return acct
+        if rid.startswith("arn:"):
+            arn_parts = rid.split(":")
+            if len(arn_parts) >= 5 and arn_parts[4].strip():
+                return arn_parts[4].strip()
+        aws_posture = getattr(summary, "aws_posture", None)
+        if aws_posture is not None:
+            p_acct = str(getattr(aws_posture, "account_id", "") or "").strip()
+            if p_acct:
+                return p_acct
+        aws_id = getattr(summary, "aws_identity", None)
+        if isinstance(aws_id, dict):
+            id_acct = str(aws_id.get("account_id") or "").strip()
+            if id_acct:
+                return id_acct
+    elif cloud == "gcp":
+        gcp_res = raw.get("gcp_resource") if isinstance(raw.get("gcp_resource"), dict) else {}
+        pid = str(raw.get("project_id") or gcp_res.get("project_id") or "").strip()
+        if pid:
+            return pid
+        m = _GCP_PROJECT_SEG_RE.search(rid)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+        gcp_posture = getattr(summary, "gcp_posture", None)
+        if gcp_posture is not None:
+            pids = getattr(gcp_posture, "project_ids", None) or []
+            if pids and str(pids[0]).strip():
+                return str(pids[0]).strip()
+    aid = _extract_asset_id(w, summary.subscription_id)
+    parts = aid.split(":", 2)
+    return parts[1].strip() if len(parts) == 3 else ""
+
+
+def _workload_region(w: DiscoveredWorkload, cloud: str) -> str:
+    loc = str(w.location or "").strip()
+    if loc:
+        return loc
+    rid = str(w.resource_id or "").strip()
+    if cloud == "aws" and rid.startswith("arn:"):
+        arn_parts = rid.split(":")
+        if len(arn_parts) >= 4:
+            return arn_parts[3].strip()
+    return ""
+
+
+def _load_stored_registry_owners(reg_store: AIRegistryStore) -> dict[str, tuple[str, str]]:
+    """Fetch `{asset_id: (owner, owner_source)}` from `ai_registry` in a single query."""
+    connect = getattr(reg_store, "_connect", None)
+    lock = getattr(reg_store, "_lock", None)
+    if connect is None or lock is None:
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    with lock, connect() as conn:
+        rows = conn.execute("SELECT asset_id, owner, owner_source FROM ai_registry").fetchall()
+    for row in rows:
+        aid = str(row["asset_id"] or "").strip()
+        if aid:
+            owner_val = str(row["owner"] or "").strip()
+            owner_src = str(row["owner_source"] or "").strip()
+            out[aid] = (owner_val, owner_src)
+    return out
+
+
+def _build_match_records(
     summary: PostureSummary,
-) -> tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]]:
-    """Resolve drift, Step-2 registry records, 34-field Common Assets, and 11-section AI Passports."""
-    global _context_cache_key, _context_cache_val, _context_cache_next_expiry
-    hist_store = get_history_store()
-    reg_store = get_registry_store()
+    reg_store: AIRegistryStore,
+) -> list[dict[str, Any]]:
+    stored_owners = _load_stored_registry_owners(reg_store)
+    records: list[dict[str, Any]] = []
+    for w in summary.workloads:
+        asset_id = _extract_asset_id(w, summary.subscription_id)
+        cloud = _workload_cloud(w)
+        stored_owner, stored_source = stored_owners.get(asset_id, ("", ""))
+        tag_owner, _tag_team = _extract_tags_ownership(w)
+        # Compare declared owner against observed cloud/triage ownership (not a previously imported registry owner).
+        obs_owner = stored_owner if (stored_owner and stored_source != "registry") else (tag_owner or "")
+        records.append(
+            {
+                "asset_id": asset_id,
+                "name": str(w.name or ""),
+                "cloud": cloud,
+                "account_ref": _workload_account_ref(w, summary, cloud),
+                "resource_id": str(w.resource_id or ""),
+                "resource_type": str(w.resource_type or ""),
+                "region": _workload_region(w, cloud),
+                "owner": obs_owner,
+                "models": list(w.models or []),
+                "has_active_traffic": bool(w.call_count_24h > 0 or w.traces or w.network_flows),
+            }
+        )
+    return records
+
+
+def _build_normalized_context_with_reconciliation(
+    summary: PostureSummary,
+    *,
+    demo: bool | None = None,
+) -> tuple[
+    tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]],
+    dict[str, Any],
+]:
+    """Resolve drift, declared reconciliation, Step-2 registry records, Common Assets, and AI Passports."""
+    global _context_cache_key, _context_cache_val, _context_cache_reconciliation, _context_cache_next_expiry
+    use_demo = demo_replay.is_demo_mode() if demo is None else demo
+    hist_store = get_history_store(demo=use_demo)
+    reg_store = get_registry_store(demo=use_demo)
+    declared_store = get_declared_registry_store(demo=use_demo)
     active_plat = _active_platform()
-    demo = demo_replay.is_demo_mode()
-    arm_data = None if demo else _last_arm_data
+    arm_data = None if use_demo else _last_arm_data
     explicit_plat = "gcp" if active_plat == "gcp" else None
     now = _utc_now()
     hour_bucket = int(now.timestamp() // 3600)
-    cicd_stamp = None if demo else _get_cached_code_cicd_stamp()
+    cicd_stamp = None if use_demo else _get_cached_code_cicd_stamp()
     cache_key = (
         id(summary),
         summary.scanned_at,
@@ -1250,9 +1486,11 @@ def _build_normalized_context(
         hist_store.count_scans(),
         id(reg_store),
         _registry_revision,
+        id(declared_store),
+        _declared_revision,
         id(arm_data),
         active_plat,
-        demo,
+        use_demo,
         cicd_stamp,
         hour_bucket,
     )
@@ -1260,17 +1498,150 @@ def _build_normalized_context(
         if (
             _context_cache_key == cache_key
             and _context_cache_val is not None
+            and _context_cache_reconciliation is not None
             and (_context_cache_next_expiry is None or now < _context_cache_next_expiry)
         ):
-            return _context_cache_val
+            return _context_cache_val, _context_cache_reconciliation
 
-    extra_declarations = None if demo else _cached_code_cicd_iac_declarations()
-    drift = _resolve_drift_for_summary(summary)
+    active_entries = declared_store.list_entries(active_only=True)
+    has_imports = len(active_entries) > 0
+    match_records = _build_match_records(summary, reg_store)
+    scope = build_scan_scope(summary)
+    confirmed_links = declared_store.confirmed_links() if has_imports else {}
+    rejected_pairs = declared_store.rejected_pairs() if has_imports else set()
+    stored_absence = declared_store.absence(active_only=True) if has_imports else {}
+
+    recon = reconcile(
+        active_entries,
+        match_records,
+        scope=scope,
+        confirmed_links=confirmed_links,
+        rejected_pairs=rejected_pairs,
+        absence=stored_absence,
+        now=now,
+    )
+
+    if has_imports:
+        matched_eids = set(recon["matches"].keys())
+        present_eids = matched_eids | {
+            str(it.get("entry_id") or "")
+            for it in recon["items"]
+            if it.get("kind") == "entry"
+            and it.get("reconciliation_status") == "DUPLICATE_CONFLICT"
+            and it.get("entry_id")
+        }
+        scanned_at = str(summary.scanned_at or "").strip()
+        absence_updates: dict[str, dict[str, Any]] = {}
+        updated_absence_by_eid: dict[str, dict[str, Any]] = {}
+        for entry in active_entries:
+            eid = str(entry.get("entry_id") or "")
+            if not eid:
+                continue
+            prev_state = stored_absence.get(eid) or {}
+            is_matched = eid in present_eids
+            decl_status = str(entry.get("declared_status") or "").strip().lower()
+            in_scope = False if decl_status == "planned" else entry_in_scope(entry, scope)
+            prev_for_engine = {
+                "missed_scans": int(prev_state.get("missed_scans") or 0),
+                "first_missed_at": str(prev_state.get("first_missed_at") or ""),
+                "last_counted_scan_at": str(prev_state.get("last_counted_scan_at") or ""),
+            }
+            upd = absence_update(
+                prev_for_engine,
+                entry_in_scope=in_scope,
+                matched=is_matched,
+                scanned_at=scanned_at,
+            )
+            updated_absence_by_eid[eid] = upd
+            new_last_counted = str(upd.get("last_counted_scan_at") or "")
+            new_last_matched = scanned_at if is_matched else str(prev_state.get("last_matched_at") or "")
+            if (
+                int(upd["missed_scans"]) != int(prev_state.get("missed_scans") or 0)
+                or str(upd["first_missed_at"]) != str(prev_state.get("first_missed_at") or "")
+                or new_last_counted != str(prev_state.get("last_counted_scan_at") or "")
+                or new_last_matched != str(prev_state.get("last_matched_at") or "")
+            ):
+                absence_updates[eid] = {
+                    "last_matched_at": new_last_matched,
+                    "missed_scans": int(upd["missed_scans"]),
+                    "first_missed_at": str(upd["first_missed_at"]),
+                    "last_counted_scan_at": new_last_counted,
+                }
+        if absence_updates:
+            declared_store.save_absence(absence_updates)
+
+        for item in recon["items"]:
+            if item.get("kind") != "entry":
+                continue
+            eid = str(item.get("entry_id") or "")
+            upd = updated_absence_by_eid.get(eid)
+            if not upd:
+                continue
+            st = item.get("reconciliation_status")
+            if st in {"THEIRS_ONLY", "POSSIBLY_RETIRED", "COVERAGE_GAP", "DECLARED_EXTERNAL", "PLANNED"}:
+                ms = int(upd["missed_scans"])
+                fma = str(upd["first_missed_at"])
+                item["missed_scans"] = ms
+                item["first_missed_at"] = fma
+                if st == "THEIRS_ONLY":
+                    first_dt = _parse_utc(fma)
+                    if (
+                        ms >= RETIREMENT_MIN_MISSED_SCANS
+                        and first_dt is not None
+                        and (now - first_dt) >= timedelta(days=RETIREMENT_MIN_DAYS)
+                    ):
+                        item["reconciliation_status"] = "POSSIBLY_RETIRED"
+                        recon["summary"]["THEIRS_ONLY"] = max(0, int(recon["summary"].get("THEIRS_ONLY", 0)) - 1)
+                        recon["summary"]["POSSIBLY_RETIRED"] = int(recon["summary"].get("POSSIBLY_RETIRED", 0)) + 1
+
+        if recon["matches"]:
+            declared_store.save_auto_links(recon["matches"], reference_now=now)
+
+    entries_by_id = {str(e["entry_id"]): e for e in active_entries if e.get("entry_id")}
+    if has_imports:
+        declared_by_asset: dict[str, dict[str, Any]] | None = {
+            str(info["asset_id"]): entries_by_id[eid]
+            for eid, info in recon["matches"].items()
+            if info.get("asset_id") and eid in entries_by_id
+        }
+    else:
+        has_rolled_back = any(
+            b.get("status") == "rolled_back" for b in declared_store.list_batches()
+        )
+        declared_by_asset = {} if has_rolled_back else None
+
+    extra_declarations = None if use_demo else _cached_code_cicd_iac_declarations(demo=use_demo)
+    drift = _resolve_drift_for_summary(summary, demo=use_demo)
     registry_records = reg_store.reconcile_posture(
         summary,
         reference_now=now,
         extra_declarations=extra_declarations,
+        declared_by_asset=declared_by_asset,
     )
+
+    gov_by_asset = {r.asset_id: r.governance_state for r in registry_records}
+    for item in recon["items"]:
+        aid = str(item.get("asset_id") or "")
+        if aid and aid in gov_by_asset:
+            item["governance_state"] = gov_by_asset[aid]
+
+    reconciliation_payload: dict[str, Any] = {
+        "summary": recon["summary"],
+        "has_imports": has_imports,
+        "items": recon["items"],
+    }
+
+    _evaluate_notifications_for_scan(
+        summary=summary,
+        registry_records=registry_records,
+        reconciliation_items=recon["items"],
+        match_records=match_records,
+        active_entries=active_entries,
+        scope=scope,
+        demo=use_demo,
+        now=now,
+    )
+
     assets = normalize_posture(
         summary,
         drift=drift,
@@ -1289,8 +1660,19 @@ def _build_normalized_context(
     with _context_cache_lock:
         _context_cache_key = cache_key
         _context_cache_val = result
+        _context_cache_reconciliation = reconciliation_payload
         _context_cache_next_expiry = next_expiry
-    return result
+    return result, reconciliation_payload
+
+
+def _build_normalized_context(
+    summary: PostureSummary,
+    *,
+    demo: bool | None = None,
+) -> tuple[PostureDriftReport, list[RegistryRecord], list[CommonAssetRecord], list[AIPassport]]:
+    """Resolve drift, Step-2 registry records, 34-field Common Assets, and 11-section AI Passports."""
+    ctx, _ = _build_normalized_context_with_reconciliation(summary, demo=demo)
+    return ctx
 
 
 def _summarize_registry_records(records: list[RegistryRecord]) -> dict[str, int]:
@@ -1333,11 +1715,7 @@ def _evaluate_policies_for_posture(
     client_policy: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary = load_or_scan()
-    registry_records = get_registry_store().reconcile_posture(
-        summary,
-        reference_now=_utc_now(),
-        extra_declarations=_cached_code_cicd_iac_declarations(),
-    )
+    _, registry_records, _, _ = _build_normalized_context(summary)
     history_scans = _load_recent_history_scans(limit=10)
     return evaluate_runtime_policies(
         summary,
@@ -1442,28 +1820,605 @@ def get_cross_cloud_observability(cloud: str | None = None) -> dict:
     return cloud_observability(assets, summary)
 
 
+def get_declared_registry_store(demo: bool | None = None) -> DeclaredRegistryStore:
+    """Declared AI register store lives in the same database as the (demo or live) registry."""
+    reg = get_registry_store(demo=demo)
+    store = getattr(reg, "_declared_registry_store", None)
+    if store is None:
+        with _store_lock:
+            store = getattr(reg, "_declared_registry_store", None)
+            if store is None:
+                store = DeclaredRegistryStore(reg)
+                reg._declared_registry_store = store  # type: ignore[attr-defined]
+    return store
+
+
+_notification_dispatchers: list[NotificationDispatcher] = []
+
+
+def get_notification_store(demo: bool | None = None) -> NotificationStore:
+    """Notification event/settings store lives in the same database as the (demo or live) registry."""
+    reg = get_registry_store(demo=demo)
+    store = getattr(reg, "_notification_store", None)
+    if store is None:
+        with _store_lock:
+            store = getattr(reg, "_notification_store", None)
+            if store is None:
+                store = NotificationStore(reg)
+                reg._notification_store = store  # type: ignore[attr-defined]
+    return store
+
+
+def get_notification_dispatcher(demo: bool | None = None) -> NotificationDispatcher:
+    """Background notification worker scoped to the active (demo or live) registry store."""
+    reg = get_registry_store(demo=demo)
+    disp = getattr(reg, "_notification_dispatcher", None)
+    if disp is None:
+        store = get_notification_store(demo=demo)
+        with _store_lock:
+            disp = getattr(reg, "_notification_dispatcher", None)
+            if disp is None:
+                disp = NotificationDispatcher(store, clock=lambda: _utc_now())
+                reg._notification_dispatcher = disp  # type: ignore[attr-defined]
+                _notification_dispatchers.append(disp)
+    return disp
+
+
+def _stop_notification_dispatchers() -> None:
+    with _store_lock:
+        active = list(_notification_dispatchers)
+        _notification_dispatchers.clear()
+    for disp in active:
+        try:
+            disp.stop(timeout=2.0)
+        except Exception:  # noqa: BLE001 — shutdown cleanup must not fail
+            pass
+
+
+def _evaluate_notifications_for_scan(
+    *,
+    summary: PostureSummary,
+    registry_records: list[RegistryRecord],
+    reconciliation_items: list[dict[str, Any]],
+    match_records: list[dict[str, Any]],
+    active_entries: list[dict[str, Any]],
+    scope: dict[str, Any] | None = None,
+    demo: bool,
+    now: datetime,
+) -> None:
+    """Evaluate stakeholder notification triggers at most once per distinct `(scope, summary.scanned_at)`."""
+    scanned_at = str(summary.scanned_at or "").strip()
+    if not scanned_at:
+        return
+    workloads_meta = {
+        str(r["asset_id"]): {
+            "cloud": str(r.get("cloud") or ""),
+            "account_ref": str(r.get("account_ref") or ""),
+            "region": str(r.get("region") or ""),
+            "has_active_traffic": bool(r.get("has_active_traffic", False)),
+        }
+        for r in match_records
+        if r.get("asset_id")
+    }
+    entries_by_id = {
+        str(e["entry_id"]): e
+        for e in active_entries
+        if e.get("entry_id")
+    }
+    try:
+        get_notification_dispatcher(demo=demo).evaluate_scan(
+            registry_records,
+            reconciliation_items,
+            scanned_at=scanned_at,
+            demo=demo,
+            scope=scope,
+            workloads_meta=workloads_meta,
+            declared_entries_by_id=entries_by_id,
+            now=now,
+        )
+    except Exception as exc:  # noqa: BLE001 — notification evaluation must never break posture/registry APIs
+        logging.getLogger("notifications").warning(
+            "notification scan evaluation failed error_type=%s",
+            type(exc).__name__,
+        )
+
+
+class NotificationTriggersUpdateRequest(BaseModel):
+    triggers: dict[str, bool]
+    actor: str = Field(default=_REGISTRY_ACTOR_DEFAULT, max_length=_REGISTRY_ACTOR_MAX_LEN)
+
+
+class NotificationTestRequest(BaseModel):
+    channel: str = Field(..., max_length=32)
+    actor: str = Field(default=_REGISTRY_ACTOR_DEFAULT, max_length=_REGISTRY_ACTOR_MAX_LEN)
+
+
+def _build_notification_status(demo: bool) -> dict[str, Any]:
+    cfg = NotificationConfig.from_env()
+    store = get_notification_store(demo=demo)
+    dispatcher = get_notification_dispatcher(demo=demo)
+    return {
+        "enabled": cfg.enabled,
+        "demo": demo,
+        "channels": cfg.channel_status(),
+        "triggers": store.get_trigger_settings(),
+        "cooldown_hours": cfg.cooldown_hours,
+        "queue": dispatcher.queue_stats(),
+    }
+
+
+@app.get("/api/notifications/status")
+def get_notifications_status() -> dict[str, Any]:
+    """Return opt-in notification configuration status (never any URL, address list, or secret)."""
+    demo = demo_replay.is_demo_mode()
+    return _build_notification_status(demo)
+
+
+@app.put("/api/notifications/triggers")
+def update_notification_triggers(
+    req: NotificationTriggersUpdateRequest,
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Enable or disable individual notification triggers in the registry database."""
+    demo = demo_replay.is_demo_mode()
+    _require_registry_admin_token(x_registry_admin_token, demo=demo)
+    actor = _normalize_registry_actor(req.actor)
+    try:
+        get_notification_store(demo=demo).set_trigger_settings(
+            req.triggers,
+            actor=actor,
+            now=_utc_now(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _build_notification_status(demo)
+
+
+@app.get("/api/notifications/events")
+def list_notification_events(limit: int = 100) -> dict[str, Any]:
+    """Return recent notification delivery/suppression history ordered newest first."""
+    demo = demo_replay.is_demo_mode()
+    bounded = max(1, min(int(limit), 500))
+    return {
+        "events": get_notification_store(demo=demo).list_events(limit=bounded),
+    }
+
+
+@app.post("/api/notifications/test")
+def test_notification_channel(
+    req: NotificationTestRequest,
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Send a fixed sample notification to one configured channel.
+
+    Intentionally permitted while `AISPM_NOTIFICATIONS_ENABLED=false` so admins can verify
+    a channel before enabling automatic notifications; enforces `X-Registry-Admin-Token` in
+    live mode and returns `suppressed_demo` without sending in demo mode.
+    """
+    demo = demo_replay.is_demo_mode()
+    _require_registry_admin_token(x_registry_admin_token, demo=demo)
+    actor = _normalize_registry_actor(req.actor)
+    try:
+        return get_notification_dispatcher(demo=demo).send_test(
+            req.channel,
+            demo=demo,
+            actor=actor,
+            now=_utc_now(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.get("/api/registry")
 def get_ai_registry() -> dict:
+    demo = demo_replay.is_demo_mode()
     summary = load_or_scan()
-    records = get_registry_store().reconcile_posture(
-        summary,
-        reference_now=_utc_now(),
-        extra_declarations=_cached_code_cicd_iac_declarations(),
-    )
+    _, records, _, _ = _build_normalized_context(summary, demo=demo)
     return _format_registry_response(records)
+
+
+@app.post("/api/registry/import/preview")
+async def preview_registry_import(request: Request) -> dict[str, Any]:
+    """Parse, validate, and preview-reconcile a CSV or JSON AI register without activating entries."""
+    demo = demo_replay.is_demo_mode()
+    raw_body = await _read_bounded_import_body(request, max_bytes=MAX_IMPORT_REQUEST_BYTES)
+    if not raw_body:
+        raise HTTPException(status_code=422, detail="Import request body is empty.")
+    try:
+        raw_obj = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid JSON request body.") from exc
+    if not isinstance(raw_obj, dict):
+        raise HTTPException(status_code=422, detail="Import request body must be a JSON object.")
+    try:
+        req = RegistryImportPreviewRequest.model_validate(raw_obj)
+    except ValidationError as exc:
+        if any(
+            err.get("loc") == ("content",) and err.get("type") == "string_too_long"
+            for err in exc.errors()
+        ):
+            raise HTTPException(
+                status_code=413,
+                detail=f"Import content exceeds maximum size of {MAX_IMPORT_BYTES} bytes.",
+            ) from exc
+        detail = [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": str(err.get("msg", "")),
+                "type": str(err.get("type", "")),
+            }
+            for err in exc.errors()
+        ]
+        raise HTTPException(status_code=422, detail=detail) from exc
+
+    try:
+        parsed = parse_registry_import(req.format, req.content, filename=req.filename)
+    except ImportTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except ImportFormatError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    now = _utc_now()
+    actor = _normalize_registry_actor(req.actor)
+    fmt_clean = str(req.format or "").strip().lower()
+    clean_filename = str(req.filename or "").strip()
+    source = f"{fmt_clean}:{clean_filename}" if clean_filename else f"{fmt_clean}:import"
+
+    summary = load_or_scan()
+    reg_store = get_registry_store(demo=demo)
+    declared_store = get_declared_registry_store(demo=demo)
+    match_records = _build_match_records(summary, reg_store)
+    scope = build_scan_scope(summary)
+
+    accepted_rows = [r for r in parsed.rows if not r.get("errors")]
+    batch = declared_store.create_preview_batch(
+        source=source,
+        filename=clean_filename,
+        fmt=fmt_clean,
+        rows=[r["entry"] for r in accepted_rows],
+        actor=actor,
+        row_count=parsed.row_count,
+        rejected_count=parsed.rejected_count,
+        reference_now=now,
+    )
+
+    stored_preview_entries = list(batch.get("entries") or [])
+    superseding = declared_store.superseding_map(batch["batch_id"])
+    superseded_old_ids = {
+        str(old_id)
+        for old_ids in superseding.values()
+        for old_id in (old_ids or ())
+        if old_id
+    }
+    remaining_active_entries = [
+        e
+        for e in declared_store.list_entries(active_only=True)
+        if str(e.get("entry_id") or "") not in superseded_old_ids
+    ]
+    preview_recon_entries = [*remaining_active_entries, *stored_preview_entries]
+    preview_recon = reconcile(
+        preview_recon_entries,
+        match_records,
+        scope=scope,
+        confirmed_links=declared_store.confirmed_links(),
+        rejected_pairs=declared_store.rejected_pairs(),
+        absence=declared_store.absence(active_only=True) if remaining_active_entries else {},
+        now=now,
+    )
+    entry_item_by_id = {
+        str(it.get("entry_id") or ""): it
+        for it in preview_recon["items"]
+        if it.get("kind") == "entry" and it.get("entry_id")
+    }
+
+    rows_out: list[dict[str, Any]] = []
+    accepted_idx = 0
+    for row in parsed.rows:
+        if row.get("errors"):
+            rows_out.append(
+                {
+                    "row": row["row"],
+                    "entry": row["entry"],
+                    "errors": row["errors"],
+                    "warnings": row["warnings"],
+                    "reconciliation_status": "",
+                    "matched_asset_id": "",
+                    "match_tier": None,
+                }
+            )
+        else:
+            stored_entry = (
+                stored_preview_entries[accepted_idx]
+                if accepted_idx < len(stored_preview_entries)
+                else {}
+            )
+            accepted_idx += 1
+            stored_eid = str(stored_entry.get("entry_id") or "")
+            item = entry_item_by_id.get(stored_eid, {})
+            row_warnings = list(row["warnings"])
+            if superseding.get(stored_eid):
+                row_warnings.append("replaces an existing register entry")
+            rows_out.append(
+                {
+                    "row": row["row"],
+                    "entry": row["entry"],
+                    "errors": row["errors"],
+                    "warnings": row_warnings,
+                    "reconciliation_status": str(item.get("reconciliation_status") or ""),
+                    "matched_asset_id": str(item.get("asset_id") or ""),
+                    "match_tier": item.get("match_tier"),
+                }
+            )
+
+    return {
+        "batch_id": batch["batch_id"],
+        "status": "preview",
+        "filename": batch["filename"],
+        "row_count": batch["row_count"],
+        "accepted_count": batch["accepted_count"],
+        "rejected_count": batch["rejected_count"],
+        "unknown_columns": parsed.unknown_columns,
+        "column_mapping": parsed.column_mapping,
+        "rows": rows_out,
+        "summary": preview_recon["summary"],
+    }
+
+
+@app.post("/api/registry/import/{batch_id}/commit")
+def commit_registry_import(
+    batch_id: str,
+    req: RegistryActorRequest | None = Body(default=None),
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    global _declared_revision
+    demo = demo_replay.is_demo_mode()
+    _require_registry_admin_token(x_registry_admin_token, demo=demo)
+    actor = _normalize_registry_actor(req.actor if req is not None else None)
+    try:
+        batch = get_declared_registry_store(demo=demo).commit_batch(
+            batch_id,
+            actor=actor,
+            reference_now=_utc_now(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _declared_revision += 1
+    _invalidate_normalized_cache()
+    return {
+        "batch_id": batch["batch_id"],
+        "status": "committed",
+        "accepted_count": batch["accepted_count"],
+    }
+
+
+@app.post("/api/registry/import/{batch_id}/rollback")
+def rollback_registry_import(
+    batch_id: str,
+    req: RegistryActorRequest | None = Body(default=None),
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    global _declared_revision
+    demo = demo_replay.is_demo_mode()
+    _require_registry_admin_token(x_registry_admin_token, demo=demo)
+    actor = _normalize_registry_actor(req.actor if req is not None else None)
+    try:
+        batch = get_declared_registry_store(demo=demo).rollback_batch(
+            batch_id,
+            actor=actor,
+            reference_now=_utc_now(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _declared_revision += 1
+    _invalidate_normalized_cache()
+    return {
+        "batch_id": batch["batch_id"],
+        "status": "rolled_back",
+        "deactivated_count": batch["deactivated_count"],
+    }
+
+
+@app.get("/api/registry/import/batches")
+def list_registry_import_batches() -> dict[str, Any]:
+    demo = demo_replay.is_demo_mode()
+    batches = get_declared_registry_store(demo=demo).list_batches()
+    return {
+        "batches": [
+            {
+                "batch_id": b["batch_id"],
+                "filename": b["filename"],
+                "source": b["source"],
+                "status": b["status"],
+                "row_count": b["row_count"],
+                "accepted_count": b["accepted_count"],
+                "rejected_count": b["rejected_count"],
+                "created_at": b["created_at"],
+                "actor": b["actor"],
+            }
+            for b in batches
+        ]
+    }
+
+
+@app.post("/api/registry/entries", status_code=201)
+def add_registry_entry(
+    payload: dict[str, Any] = Body(...),
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    global _declared_revision
+    demo = demo_replay.is_demo_mode()
+    _require_registry_admin_token(x_registry_admin_token, demo=demo)
+    actor = _normalize_registry_actor(payload.get("actor"))
+    entry, errors, _warnings = normalize_entry(payload)
+    if errors:
+        raise HTTPException(status_code=422, detail="; ".join(errors))
+    try:
+        created = get_declared_registry_store(demo=demo).add_manual_entry(
+            entry,
+            actor=actor,
+            reference_now=_utc_now(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _declared_revision += 1
+    _invalidate_normalized_cache()
+    return {field: created[field] for field in DECLARED_ENTRY_FIELDS}
+
+
+@app.get("/api/registry/reconciliation")
+def get_registry_reconciliation() -> dict[str, Any]:
+    demo = demo_replay.is_demo_mode()
+    summary = load_or_scan()
+    _, recon = _build_normalized_context_with_reconciliation(summary, demo=demo)
+    return copy.deepcopy(recon)
+
+
+def _ensure_known_entry_and_asset(
+    declared_store: DeclaredRegistryStore,
+    reg_store: AIRegistryStore,
+    summary: PostureSummary,
+    entry_id: str,
+    asset_id: str,
+) -> str:
+    entry = declared_store.get_entry(entry_id)
+    if entry is None or not entry.get("active"):
+        raise HTTPException(status_code=404, detail=f"Entry '{entry_id}' not found")
+    clean_asset = str(asset_id or "").strip()
+    if not clean_asset:
+        raise HTTPException(status_code=422, detail="asset_id is required")
+    known_assets = {_extract_asset_id(w, summary.subscription_id) for w in summary.workloads}
+    if clean_asset not in known_assets:
+        existing_rec = reg_store.get_record(clean_asset)
+        if existing_rec is None or existing_rec.asset_id != clean_asset:
+            raise HTTPException(status_code=404, detail=f"Asset '{clean_asset}' not found")
+    return clean_asset
+
+
+def _apply_reconciliation_link_decision(
+    entry_id: str,
+    req: RegistryLinkRequest,
+    x_registry_admin_token: str | None,
+    *,
+    decision: Literal["link", "not_same"],
+) -> dict[str, Any]:
+    global _declared_revision
+    demo = demo_replay.is_demo_mode()
+    _require_registry_admin_token(x_registry_admin_token, demo=demo)
+    declared_store = get_declared_registry_store(demo=demo)
+    reg_store = get_registry_store(demo=demo)
+    summary = load_or_scan()
+    clean_asset = _ensure_known_entry_and_asset(declared_store, reg_store, summary, entry_id, req.asset_id)
+    actor = _normalize_registry_actor(req.actor)
+    try:
+        if decision == "link":
+            declared_store.confirm_link(
+                entry_id,
+                clean_asset,
+                actor=actor,
+                reference_now=_utc_now(),
+            )
+        else:
+            declared_store.reject_link(
+                entry_id,
+                clean_asset,
+                actor=actor,
+                reference_now=_utc_now(),
+            )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _declared_revision += 1
+    _invalidate_normalized_cache()
+    _, recon = _build_normalized_context_with_reconciliation(summary, demo=demo)
+    for item in recon["items"]:
+        if item.get("kind") == "entry" and item.get("entry_id") == entry_id:
+            return copy.deepcopy(item)
+    raise HTTPException(status_code=404, detail=f"Entry '{entry_id}' not found")
+
+
+@app.post("/api/registry/reconciliation/{entry_id}/link")
+def link_registry_reconciliation_entry(
+    entry_id: str,
+    req: RegistryLinkRequest,
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    return _apply_reconciliation_link_decision(entry_id, req, x_registry_admin_token, decision="link")
+
+
+@app.post("/api/registry/reconciliation/{entry_id}/not-same")
+def reject_registry_reconciliation_candidate(
+    entry_id: str,
+    req: RegistryLinkRequest,
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    return _apply_reconciliation_link_decision(entry_id, req, x_registry_admin_token, decision="not_same")
+
+
+@app.get("/api/registry/export")
+def export_ai_registry(format: str = Query(default="csv")) -> Response:
+    demo = demo_replay.is_demo_mode()
+    fmt = str(format or "").strip().lower()
+    if fmt not in {"csv", "json"}:
+        raise HTTPException(status_code=422, detail="format must be 'csv' or 'json'")
+    summary = load_or_scan()
+    (_, registry_records, _, _), recon = _build_normalized_context_with_reconciliation(summary, demo=demo)
+    reg_by_asset = {r.asset_id: r for r in registry_records}
+    export_records: list[dict[str, Any]] = []
+    for w in summary.workloads:
+        aid = _extract_asset_id(w, summary.subscription_id)
+        cloud = _workload_cloud(w)
+        reg_rec = reg_by_asset.get(aid)
+        export_records.append(
+            {
+                "asset_id": aid,
+                "name": reg_rec.name if reg_rec is not None else str(w.name or ""),
+                "cloud": cloud,
+                "account_ref": _workload_account_ref(w, summary, cloud),
+                "resource_id": str(w.resource_id or ""),
+                "resource_type": str(w.resource_type or ""),
+                "region": _workload_region(w, cloud),
+                "owner": (reg_rec.owner or "") if reg_rec is not None else "",
+                "team": (reg_rec.team or "") if reg_rec is not None else "",
+                "governance_state": reg_rec.governance_state if reg_rec is not None else "",
+                "models": list(w.models or []),
+                "first_seen_at": reg_rec.first_seen_at if reg_rec is not None else "",
+                "last_seen_at": str(summary.scanned_at or "") or (reg_rec.updated_at if reg_rec is not None else ""),
+            }
+        )
+    active_entries = get_declared_registry_store(demo=demo).list_entries(active_only=True)
+    rows = build_final_registry_rows(export_records, active_entries, recon["items"])
+    if fmt == "csv":
+        body_text = export_final_registry(rows, "csv")
+        date_stamp = _utc_now().strftime("%Y%m%d")
+        return Response(
+            content=body_text,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="ai-registry-{date_stamp}.csv"'
+            },
+        )
+    body_text = export_final_registry(rows, "json")
+    return Response(content=body_text, media_type="application/json")
 
 
 @app.post("/api/registry/{workload_id}/triage")
 def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) -> dict:
     global _registry_revision
+    demo = demo_replay.is_demo_mode()
     summary = load_or_scan()
+    _build_normalized_context(summary, demo=demo)
     try:
-        record = get_registry_store().apply_triage(
+        record = get_registry_store(demo=demo).apply_triage(
             workload_id,
             req,
             summary,
             reference_now=_utc_now(),
-            extra_declarations=_cached_code_cicd_iac_declarations(),
+            extra_declarations=_cached_code_cicd_iac_declarations(demo=demo),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1471,15 +2426,15 @@ def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) ->
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    get_workflow_store().record_triage(summary, workload_id, req.action, req.actor, req.notes)
+    get_workflow_store(demo=demo).record_triage(summary, workload_id, req.action, req.actor, req.notes)
     _registry_revision += 1
     _invalidate_normalized_cache()
     return record.model_dump()
 
 
-def get_workflow_store() -> WorkflowStore:
+def get_workflow_store(demo: bool | None = None) -> WorkflowStore:
     """Workflow event log lives in the same database as the (demo or live) registry it belongs to."""
-    reg = get_registry_store()
+    reg = get_registry_store(demo=demo)
     store = getattr(reg, "_workflow_store", None)
     if store is None:
         store = WorkflowStore(reg)
@@ -1774,9 +2729,10 @@ def _extract_code_cicd_iac_declarations(cached: dict[str, Any] | None) -> list[d
     return declarations
 
 
-def _cached_code_cicd_iac_declarations() -> list[dict[str, Any]] | None:
+def _cached_code_cicd_iac_declarations(*, demo: bool | None = None) -> list[dict[str, Any]] | None:
     """Return flattened IaC declarations from cached Code & CI/CD repos (None unless status == 'scanned'; never scans)."""
-    if demo_replay.is_demo_mode():
+    use_demo = demo_replay.is_demo_mode() if demo is None else demo
+    if use_demo:
         return None
     with _code_cicd_cache_lock:
         raw = _get_cached_code_cicd_unlocked()
@@ -2146,6 +3102,26 @@ def aws_quarantine(req: QuarantineRequest, x_aispm_token: str | None = Header(de
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.post("/api/azure/alerts")
+async def ingest_azure_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """CNAPP / Defender / SIEM alert webhook for Azure. Fail-closed (AZURE_ALERT_TOKEN). Defaults to dry_run."""
+    from integrations.alerts import handle_azure_alert
+
+    expected = os.getenv("AZURE_ALERT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Azure alert webhook is disabled (set AZURE_ALERT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid alert token.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Alert must be a JSON object.")
+    inputs = _live_inputs
+    try:
+        return handle_azure_alert(payload, (inputs or {}).get("arm_data"), cfg=(inputs or {}).get("cfg"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.get("/api/gcp/controls/plan")
 def gcp_control_plan() -> dict:
     """Advisory GCP control plan (Org Policy, VPC-SC, Model Armor, egress blocks, identities). Read-only: executes nothing."""
@@ -2257,9 +3233,16 @@ async def ingest_integration_alert(request: Request, x_aispm_token: str | None =
 
 @app.get("/api/integrations/alerts")
 def list_integration_alerts() -> dict:
-    from integrations.alerts import gcp_mode, mode, recent_alerts, recent_gcp_alerts
+    from integrations.alerts import azure_mode, gcp_mode, mode, recent_alerts, recent_azure_alerts, recent_gcp_alerts
 
-    return {"quarantine_mode": mode(), "alerts": recent_alerts(), "gcp_quarantine_mode": gcp_mode(), "gcp_alerts": recent_gcp_alerts()}
+    return {
+        "quarantine_mode": mode(),
+        "alerts": recent_alerts(),
+        "gcp_quarantine_mode": gcp_mode(),
+        "gcp_alerts": recent_gcp_alerts(),
+        "azure_quarantine_mode": azure_mode(),
+        "azure_alerts": recent_azure_alerts(),
+    }
 
 
 def _build_integration_settings_response() -> dict[str, Any]:

@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CloudBadge, ConfidenceBar, CoverageMeter, StatusPill } from '../shared/ui'
+import RegistryImportDrawer from './RegistryImportDrawer'
+import NotificationsDrawer from './NotificationsDrawer'
+import RegistryReconcilePanel from './RegistryReconcilePanel'
 import {
   formatAssetType,
   formatEnumLabel,
@@ -22,6 +25,7 @@ import {
   AlertTriangle,
   Archive,
   Ban,
+  Bell,
   Bot,
   Check,
   CheckCircle2,
@@ -41,12 +45,14 @@ import {
   Loader2,
   Lock,
   Network,
+  Plus,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Sliders,
   Sparkles,
+  Upload,
   UserCheck,
   Wrench,
   X,
@@ -374,6 +380,28 @@ function renderValueNode(value, fieldKey = '', cloud = 'azure') {
   return <span className="break-all font-mono text-[11.5px] text-[#E6E6E5]">{formatScalarValue(value, fieldKey)}</span>
 }
 
+const REGISTRY_TOKEN_SESSION_KEY = 'truvan.registryAdminToken'
+
+function readSessionAdminToken() {
+  try {
+    return window.sessionStorage.getItem(REGISTRY_TOKEN_SESSION_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+function writeSessionAdminToken(value) {
+  try {
+    if (value) {
+      window.sessionStorage.setItem(REGISTRY_TOKEN_SESSION_KEY, value)
+    } else {
+      window.sessionStorage.removeItem(REGISTRY_TOKEN_SESSION_KEY)
+    }
+  } catch {
+    // Ignore storage failures in restricted browser modes
+  }
+}
+
 function downloadJsonBlob(filename, data) {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
@@ -696,8 +724,19 @@ export default function RegistryPassportsView({
   const [assets, setAssets] = useState([])
   const [passports, setPassports] = useState([])
   const [registryData, setRegistryData] = useState({ summary: {}, records: [] })
+  const [reconciliation, setReconciliation] = useState(null)
+  const [reconciliationError, setReconciliationError] = useState('')
   const [capabilities, setCapabilities] = useState(null)
   const [policyReport, setPolicyReport] = useState(null)
+
+  // Register import / manual entry / export UI state
+  const [adminToken, setAdminToken] = useState(() => readSessionAdminToken())
+  const [importDrawerOpen, setImportDrawerOpen] = useState(false)
+  const [importDrawerTab, setImportDrawerTab] = useState('import')
+  const [notificationsDrawerOpen, setNotificationsDrawerOpen] = useState(false)
+  const [exportMenuOpen, setExportMenuOpen] = useState(false)
+  const [exportBusyFormat, setExportBusyFormat] = useState('')
+  const exportMenuRef = useRef(null)
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -740,6 +779,29 @@ export default function RegistryPassportsView({
     }
   }, [])
 
+  useEffect(() => {
+    if (!exportMenuOpen) return
+    const onPointerDown = (e) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target)) {
+        setExportMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setExportMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [exportMenuOpen])
+
+  const handleAdminTokenChange = useCallback((nextToken) => {
+    setAdminToken(nextToken)
+    writeSessionAdminToken(nextToken)
+  }, [])
+
   const fetchAll = useCallback(async () => {
     if (fetchAbortRef.current) {
       fetchAbortRef.current.abort()
@@ -777,6 +839,12 @@ export default function RegistryPassportsView({
           label: 'Runtime Policy Engine',
           url: `/api/policies/evaluate?mode=${encodeURIComponent(policyMode)}`,
         },
+        {
+          key: 'reconciliation',
+          label: 'Register Reconciliation',
+          url: '/api/registry/reconciliation',
+          optional: true,
+        },
       ]
 
       const settled = await Promise.allSettled(
@@ -791,9 +859,22 @@ export default function RegistryPassportsView({
         if (outcome.status === 'fulfilled') {
           results[sp.key] = outcome.value
         } else if (outcome.reason?.name !== 'AbortError') {
-          failures.push(outcome.reason?.message || `${sp.label} unavailable`)
+          if (sp.optional) {
+            setReconciliationError(outcome.reason?.message || '')
+          } else {
+            failures.push(outcome.reason?.message || `${sp.label} unavailable`)
+          }
         }
       })
+
+      if (results.reconciliation !== undefined) {
+        setReconciliation(
+          results.reconciliation && typeof results.reconciliation === 'object'
+            ? results.reconciliation
+            : null
+        )
+        setReconciliationError('')
+      }
 
       if (results.assets !== undefined) {
         setAssets(Array.isArray(results.assets) ? results.assets : [])
@@ -1164,6 +1245,34 @@ export default function RegistryPassportsView({
       downloadJsonBlob('common-asset-records.json', data)
     } catch (err) {
       setError(`Common Assets export failed: ${err?.message || 'unknown error'}`)
+    }
+  }
+
+  const handleExportRegistry = async (fmt) => {
+    setExportMenuOpen(false)
+    setExportBusyFormat(fmt)
+    try {
+      const res = await fetch(`/api/registry/export?format=${encodeURIComponent(fmt)}`)
+      if (!res.ok) {
+        const msg = await extractApiErrorMessage(res)
+        throw new Error(msg)
+      }
+      const blob = await res.blob()
+      const disposition = res.headers.get('content-disposition') || ''
+      const match = disposition.match(/filename="?([^";]+)"?/i)
+      const downloadName = match?.[1] || `ai-registry-export.${fmt}`
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = downloadName
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      setError(`Registry export (${fmt.toUpperCase()}) failed: ${err?.message || 'unknown error'}`)
+    } finally {
+      setExportBusyFormat('')
     }
   }
 
@@ -1570,6 +1679,84 @@ export default function RegistryPassportsView({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => {
+                setImportDrawerTab('import')
+                setImportDrawerOpen(true)
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#E6E6E5] px-3 py-1.5 text-[11.5px] font-semibold text-[#191919] transition hover:bg-[#F2F2F0]"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>Import register</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setImportDrawerTab('manual')
+                setImportDrawerOpen(true)
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-[11.5px] font-semibold text-[#4DAB9A] transition hover:bg-[#254038]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Add AI tool</span>
+            </button>
+
+            <div className="relative" ref={exportMenuRef}>
+              <button
+                type="button"
+                onClick={() => setExportMenuOpen((v) => !v)}
+                disabled={Boolean(exportBusyFormat)}
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F] disabled:opacity-50"
+              >
+                {exportBusyFormat ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#529CCA]" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 text-[#529CCA]" />
+                )}
+                <span>Export</span>
+                <ChevronDown className="h-3 w-3 text-[#9B9A97]" />
+              </button>
+
+              {exportMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 z-30 mt-1.5 w-44 rounded-xl border border-white/[0.12] bg-[#202020] p-1 shadow-xl"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleExportRegistry('csv')}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#E6E6E5] hover:bg-[#2F2F2F]"
+                  >
+                    <span>Registry CSV</span>
+                    <span className="font-mono text-[10px] text-[#9B9A97]">.csv</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleExportRegistry('json')}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#E6E6E5] hover:bg-[#2F2F2F]"
+                  >
+                    <span>Registry JSON</span>
+                    <span className="font-mono text-[10px] text-[#9B9A97]">.json</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setNotificationsDrawerOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F]"
+            >
+              <Bell className="h-3.5 w-3.5 text-[#529CCA]" />
+              <span>Notifications</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleDownloadBom}
               disabled={downloadingBom}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-[11.5px] font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-50"
@@ -1593,6 +1780,23 @@ export default function RegistryPassportsView({
           </div>
         </div>
       </div>
+
+      {reconciliation?.has_imports && (
+        <RegistryReconcilePanel
+          reconciliation={reconciliation}
+          loading={loading}
+          error={reconciliationError}
+          adminToken={adminToken}
+          onAdminTokenChange={handleAdminTokenChange}
+          onMutated={fetchAll}
+          onSelectAsset={(assetId) => setLocalSelectedId(assetId)}
+          onOpenImport={(tab) => {
+            setImportDrawerTab(tab || 'import')
+            setImportDrawerOpen(true)
+          }}
+          cloudFilter={cloudFilter}
+        />
+      )}
 
       {/* Main Split Workspace: Left Asset Rail + Right Detail Studio */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -2716,6 +2920,24 @@ export default function RegistryPassportsView({
           )}
         </section>
       </div>
+
+      <RegistryImportDrawer
+        open={importDrawerOpen}
+        initialTab={importDrawerTab}
+        onClose={() => setImportDrawerOpen(false)}
+        adminToken={adminToken}
+        onAdminTokenChange={handleAdminTokenChange}
+        onMutated={fetchAll}
+        runtimeMode={runtimeMode}
+      />
+
+      <NotificationsDrawer
+        open={notificationsDrawerOpen}
+        onClose={() => setNotificationsDrawerOpen(false)}
+        adminToken={adminToken}
+        onAdminTokenChange={handleAdminTokenChange}
+        runtimeMode={runtimeMode}
+      />
     </div>
   )
 }

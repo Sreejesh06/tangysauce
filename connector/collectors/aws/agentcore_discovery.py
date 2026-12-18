@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from collectors.aws.auth import AWSSessionManager, as_dict, call_with_retry, paginate_manual
-from collectors.aws.common import _isolated, iso, sha256_ref, tags_to_dict
+from collectors.aws.common import _isolated, has_op, iso, list_op, sha256_ref, tags_to_dict
 
 SERVICE = "bedrock-agentcore-control"
 
@@ -71,8 +71,64 @@ def collect_agentcore(sm: AWSSessionManager, region: str, acct: str, E: list, P:
 
     for m in _list(c, "list_memories", "memories", region, E, P):
         out["memories"].append({"id": m.get("id"), "arn": m.get("arn"), "region": region, "status": m.get("status"), "created_at": iso(m.get("createdAt"))})
-    for w in _list(c, "list_workload_identities", "workloadIdentities", region, E, P):
+    # ListWorkloadIdentities is absent from some botocore builds: guard instead of failing the whole collector.
+    wis = _list(c, "list_workload_identities", "workloadIdentities", region, E, P) if has_op(c, "list_workload_identities") else []
+    for w in wis:
         out["workload_identities"].append({"name": w.get("name"), "arn": w.get("workloadIdentityArn"), "region": region})
     for pe in _list(c, "list_policy_engines", "policyEngines", region, E, P):
         out["policy_engines"].append({"id": pe.get("policyEngineId") or pe.get("id"), "name": pe.get("name"), "arn": pe.get("policyEngineArn") or pe.get("arn"), "region": region, "status": pe.get("status")})
+    return out
+
+
+CUSTOM_EVALUATOR_TYPES = frozenset({"Custom", "CustomCode", "CustomDerived", "CUSTOM"})
+AGENTCORE_DELTA_KEYS: tuple[str, ...] = (
+    "browsers", "code_interpreters", "evaluators", "harnesses", "registries", "registry_records", "data_automation_projects",
+)
+
+
+def collect_agentcore_delta(sm: AWSSessionManager, region: str, acct: str, E: list, P: list) -> dict[str, list[dict[str, Any]]]:
+    """Playbook delta: AgentCore built-in tools, custom evaluators, harnesses, agent registry records and BDA projects.
+
+    Summary metadata only (ids, names, status, timestamps). Descriptions are free text written by users, so they
+    are hashed into `description_ref` instead of being stored.
+    """
+    c = sm.get_client(SERVICE, region)
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in AGENTCORE_DELTA_KEYS}
+
+    def ref(text: Any) -> str:
+        return sha256_ref(str(text)) if text else ""
+
+    for b in list_op(c, SERVICE, "list_browsers", "browserSummaries", region, E, P, type="CUSTOM"):
+        out["browsers"].append({"id": b.get("browserId"), "name": b.get("name") or b.get("browserId"), "arn": b.get("browserArn") or "", "region": region,
+                                "status": b.get("status"), "description_ref": ref(b.get("description")), "created_at": iso(b.get("createdAt"))})
+    for ci in list_op(c, SERVICE, "list_code_interpreters", "codeInterpreterSummaries", region, E, P, type="CUSTOM"):
+        out["code_interpreters"].append({"id": ci.get("codeInterpreterId"), "name": ci.get("name") or ci.get("codeInterpreterId"), "arn": ci.get("codeInterpreterArn") or "",
+                                         "region": region, "status": ci.get("status"), "description_ref": ref(ci.get("description")), "created_at": iso(ci.get("createdAt"))})
+    # ListEvaluators has no server-side type filter: keep only customer-authored (CUSTOM*) evaluators.
+    for ev in list_op(c, SERVICE, "list_evaluators", "evaluators", region, E, P):
+        if str(ev.get("evaluatorType") or "") not in CUSTOM_EVALUATOR_TYPES:
+            continue
+        out["evaluators"].append({"id": ev.get("evaluatorId"), "name": ev.get("evaluatorName") or ev.get("evaluatorId"), "arn": ev.get("evaluatorArn") or "", "region": region,
+                                  "evaluator_type": ev.get("evaluatorType"), "level": ev.get("level"), "status": ev.get("status")})
+    for h in list_op(c, SERVICE, "list_harnesses", "harnesses", region, E, P):
+        out["harnesses"].append({"id": h.get("harnessId"), "name": h.get("harnessName") or h.get("harnessId"), "arn": h.get("arn") or "", "region": region,
+                                 "status": h.get("status"), "version": h.get("harnessVersion"), "created_at": iso(h.get("createdAt"))})
+
+    # Agent registry: registries come from the control plane, discoverable records from `agent-registry`.
+    reg_client = sm.get_client("agent-registry", region)
+    for r in list_op(c, SERVICE, "list_registries", "registries", region, E, P):
+        rid = str(r.get("registryId") or "")
+        out["registries"].append({"id": rid, "name": r.get("name") or rid, "arn": r.get("registryArn") or "", "region": region, "status": r.get("status"),
+                                  "authorizer_type": r.get("authorizerType") or ""})
+        if not rid:
+            continue
+        for rec in list_op(reg_client, "agent-registry", "list_discoverable_registry_records", "registryRecords", region, E, P, registryId=rid):
+            out["registry_records"].append({"id": rec.get("recordId"), "name": rec.get("displayName") or rec.get("name") or rec.get("recordId"), "arn": rec.get("recordArn") or "",
+                                            "registry_id": rid, "region": region, "record_type": rec.get("recordType"), "status": rec.get("status"),
+                                            "version": rec.get("recordVersion")})
+
+    bda = sm.get_client("bedrock-data-automation", region)
+    for p in list_op(bda, "bedrock-data-automation", "list_data_automation_projects", "projects", region, E, P):
+        out["data_automation_projects"].append({"name": p.get("projectName"), "arn": p.get("projectArn") or "", "region": region, "stage": p.get("projectStage"),
+                                                "project_type": p.get("projectType"), "created_at": iso(p.get("creationTime"))})
     return out

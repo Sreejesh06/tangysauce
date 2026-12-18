@@ -78,7 +78,39 @@ def _in_inventory(aws_data: dict[str, Any], kind: str, name: str, acct: str) -> 
     return None
 
 
+def _normalize_crowdstrike_alert(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize CrowdStrike Falcon Fusion SOAR / Cloud Security webhook payloads into canonical alert shape."""
+    if isinstance(payload.get("resource"), dict):
+        return payload
+    ev = payload.get("event") if isinstance(payload.get("event"), dict) else payload
+    res_list = payload.get("resources") if isinstance(payload.get("resources"), list) else []
+    first = res_list[0] if res_list and isinstance(res_list[0], dict) else ev
+    raw_sev = ev.get("severity") or payload.get("severity") or ev.get("SeverityName") or ""
+    sev_map = {"1": "low", "2": "medium", "3": "high", "4": "critical", "informational": "low", "info": "low"}
+    sev = sev_map.get(str(raw_sev).strip().lower(), str(raw_sev).strip().lower())
+    raw_kind = str(first.get("resource_type") or first.get("type") or payload.get("resource_type") or "")
+    norm_kind = KIND_ALIASES.get(raw_kind.lower().replace("-", "_").replace("aws::", ""), raw_kind.lower())
+    return {
+        "id": str(payload.get("id") or ev.get("finding_id") or ev.get("detection_id") or ""),
+        "source": str(payload.get("source") or "crowdstrike"),
+        "severity": sev,
+        "title": str(payload.get("title") or ev.get("policy_statement") or ev.get("name") or ""),
+        "resource": {
+            "kind": norm_kind,
+            "name": str(first.get("resource_name") or first.get("name") or payload.get("resource_name") or ""),
+            "region": str(first.get("region") or payload.get("region") or ""),
+            "location": str(first.get("location") or first.get("region") or payload.get("region") or ""),
+            "account_id": str(first.get("account_id") or payload.get("account_id") or ""),
+            "subscription_id": str(first.get("subscription_id") or first.get("account_id") or payload.get("subscription_id") or ""),
+            "project_id": str(first.get("project_id") or first.get("account_id") or payload.get("project_id") or ""),
+            "resource_group": str(first.get("resource_group") or payload.get("resource_group") or ""),
+            "role_name": str(first.get("role_name") or payload.get("role_name") or ""),
+        },
+    }
+
+
 def parse_alert(payload: dict[str, Any]) -> dict[str, Any]:
+    payload = _normalize_crowdstrike_alert(payload)
     res = payload.get("resource") or {}
     kind = KIND_ALIASES.get(str(res.get("kind") or "").lower()) or ("iam_role" if str(res.get("kind")).lower() == "iam_role" else
                                                                      "sagemaker_training_job" if str(res.get("kind")).lower() == "sagemaker_training_job" else "")
@@ -202,6 +234,7 @@ def _gcp_in_inventory(gcp_data: dict[str, Any], kind: str, name: str, project_id
 
 
 def parse_gcp_alert(payload: dict[str, Any]) -> dict[str, Any]:
+    payload = _normalize_crowdstrike_alert(payload)
     res = payload.get("resource") or {}
     kind = _GCP_KINDS.get(str(res.get("kind") or "").lower(), "")
     sev = str(payload.get("severity") or "").lower()
@@ -1068,3 +1101,126 @@ def dedupe_and_correlate_alerts(
             "unique_alert_groups": unique_alert_groups,
         },
     }
+
+
+# --------------------------------------------------------------------------- Azure CNAPP / Defender / SIEM alerts
+_AZURE_ALERTS: deque[dict[str, Any]] = deque(maxlen=200)
+_AZURE_SEEN: set[str] = set()
+_AZURE_SENT: deque[float] = deque(maxlen=1000)
+_AZURE_KINDS = {
+    "cognitive_services_account": "cognitive_services_account",
+    "cognitive_services": "cognitive_services_account",
+    "web_app": "web_app",
+    "function_app": "web_app",
+    "container_app": "container_app",
+    "ml_online_endpoint": "ml_online_endpoint",
+}
+
+
+def reset_azure_state() -> None:
+    _AZURE_ALERTS.clear()
+    _AZURE_SEEN.clear()
+    _AZURE_SENT.clear()
+
+
+def recent_azure_alerts() -> list[dict[str, Any]]:
+    return list(_AZURE_ALERTS)
+
+
+def azure_mode() -> str:
+    m = os.getenv("AZURE_ALERT_QUARANTINE_MODE", "dry_run").strip().lower()
+    return m if m in {"off", "dry_run", "enforce"} else "dry_run"
+
+
+def _azure_in_inventory(arm_data: dict[str, Any], kind: str, name: str, sub_id: str) -> dict[str, Any] | None:
+    if kind == "cognitive_services_account":
+        pool = arm_data.get("ai_accounts") or []
+    elif kind == "ml_online_endpoint":
+        pool = arm_data.get("ml_endpoints") or []
+    else:
+        pool = arm_data.get("compute_apps") or []
+    for r in pool:
+        if r.get("name") == name and (not sub_id or str(r.get("subscription_id") or arm_data.get("subscription_id") or "") == sub_id):
+            return r
+    return None
+
+
+def parse_azure_alert(payload: dict[str, Any]) -> dict[str, Any]:
+    payload = _normalize_crowdstrike_alert(payload)
+    res = payload.get("resource") or {}
+    kind = _AZURE_KINDS.get(str(res.get("kind") or "").lower(), "")
+    sev = str(payload.get("severity") or "").lower()
+    name = str(res.get("name") or "")
+    rg = str(res.get("resource_group") or "")
+    sub_id = str(res.get("subscription_id") or "")
+    ws = str(res.get("workspace_name") or "")
+    if not kind or sev not in SEVERITY_RANK or not _NAME.match(name) or not re.match(r"^[0-9a-fA-F-]{36}$", sub_id) or not _NAME.match(rg):
+        raise ValueError("Azure alert must carry severity (low|medium|high|critical) and resource {kind,name,resource_group,subscription_id}.")
+    return {
+        "id": str(payload.get("id") or ""),
+        "source": str(payload.get("source") or "unknown")[:64],
+        "severity": sev,
+        "title": str(payload.get("title") or "")[:200],
+        "kind": kind,
+        "name": name,
+        "resource_group": rg,
+        "subscription_id": sub_id,
+        "workspace_name": ws,
+    }
+
+
+def handle_azure_alert(payload: dict[str, Any], arm_data: dict[str, Any] | None, *, cfg: Any = None, executor: Any = None) -> dict[str, Any]:
+    """Process an inbound CNAPP/Defender/SIEM alert for Azure with dry_run default, inventory, protected-tag, rate-limit, and dedupe gates."""
+    a = parse_azure_alert(payload)
+    key = f"{a['source']}:{a['id']}" if a["id"] else ""
+    if key and key in _AZURE_SEEN:
+        return {"accepted": False, "reason": "duplicate alert id", "action": "none"}
+    if key:
+        _AZURE_SEEN.add(key)
+    record = {k: a[k] for k in ("id", "source", "severity", "title", "kind", "name", "resource_group", "subscription_id")} | {
+        "received_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "action": "recorded",
+    }
+    _AZURE_ALERTS.append(record)
+    m = azure_mode()
+    threshold = SEVERITY_RANK.get(os.getenv("AZURE_ALERT_MIN_SEVERITY", "high").lower(), 3)
+    if m == "off" or SEVERITY_RANK[a["severity"]] < threshold:
+        record["action"] = "recorded_only"
+        return {"accepted": True, "action": "recorded_only", "reason": "quarantine mode is off" if m == "off" else "below AZURE_ALERT_MIN_SEVERITY"}
+    res = _azure_in_inventory(arm_data or {}, a["kind"], a["name"], a["subscription_id"])
+    if res is None:
+        record["action"] = "rejected_unknown_resource"
+        return {"accepted": True, "action": "rejected_unknown_resource", "reason": "resource is not in the connector's Azure inventory"}
+    tags = res.get("tags") or {}
+    if str(tags.get("aispm:protected", "")).lower() == "true":
+        record["action"] = "rejected_protected"
+        return {"accepted": True, "action": "rejected_protected", "reason": "resource is tagged aispm:protected=true"}
+    now = time.time()
+    while _AZURE_SENT and now - _AZURE_SENT[0] > 3600:
+        _AZURE_SENT.popleft()
+    if len(_AZURE_SENT) >= int(os.getenv("AZURE_ALERT_MAX_QUARANTINES_PER_HOUR", "5") or 5):
+        record["action"] = "rate_limited"
+        return {"accepted": True, "action": "rate_limited", "reason": "hourly quarantine limit reached"}
+    from controls.azure import ControlRefused, execute_quarantine, plan_quarantine
+
+    plan = plan_quarantine(
+        kind=a["kind"],
+        subscription_id=a["subscription_id"],
+        resource_group=a["resource_group"],
+        name=a["name"],
+        workspace_name=a["workspace_name"],
+    )
+    if m == "dry_run":
+        record["action"] = "would_quarantine"
+        return {"accepted": True, "action": "would_quarantine", "plan": plan}
+    try:
+        out = executor(plan) if executor is not None else execute_quarantine(cfg, plan, confirm_token=plan["fingerprint"], dry_run=False)
+    except ControlRefused as exc:
+        record["action"] = "refused"
+        return {"accepted": True, "action": "refused", "reason": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        record["action"] = "failed"
+        return {"accepted": True, "action": "failed", "reason": type(exc).__name__}
+    _AZURE_SENT.append(now)
+    record["action"] = "quarantine_requested"
+    return {"accepted": True, "action": "quarantine_requested", "result": out}

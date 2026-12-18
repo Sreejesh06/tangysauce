@@ -43,6 +43,15 @@ KIND_ALIASES = {
     "vertex_reasoning_engine": "vertex_reasoning_engine", "reasoning_engine": "vertex_reasoning_engine",
     "discovery_engine": "discovery_engine", "discovery_agent": "discovery_agent",
     "discovery_data_store": "discovery_data_store",
+    "cognitive_services_account": "cognitive_services_account", "cognitive_services": "cognitive_services_account",
+    "microsoft.cognitiveservices/accounts": "cognitive_services_account",
+    "web_app": "web_app", "function_app": "web_app", "microsoft.web/sites": "web_app",
+    "container_app": "container_app", "microsoft.app/containerapps": "container_app",
+    "ml_online_endpoint": "ml_online_endpoint", "azure_ml_endpoint": "ml_online_endpoint",
+    "azure_ml_workspace": "azure_ml_workspace", "ml_workspace": "azure_ml_workspace",
+    "microsoft.machinelearningservices/workspaces": "azure_ml_workspace",
+    "azure_search_service": "azure_search_service", "search_service": "azure_search_service",
+    "microsoft.search/searchservices": "azure_search_service",
 }
 # Whitelisted SIEM fields per category. Anything else (notably prompt / completion text) is discarded.
 SIEM_FIELDS: dict[str, tuple[str, ...]] = {
@@ -112,6 +121,34 @@ class FileAdapter:
         return [r for r in rows if isinstance(r, dict)][:MAX_RECORDS] if isinstance(rows, list) else []
 
 
+def _https_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    params: dict[str, str] | None = None,
+    json_body: dict[str, Any] | None = None,
+    form_data: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> Any:
+    """Shared HTTPS-only, no-redirect, size-capped JSON requester (never echoes response body or tokens)."""
+    u = urlparse(url)
+    if u.scheme != "https" or not u.hostname:
+        raise AdapterError("adapter URL must be https")
+    with httpx.Client(timeout=timeout, follow_redirects=False) as c:
+        if method == "GET":
+            r = c.get(url, headers=headers or {}, params=params)
+        elif form_data is not None:
+            r = c.post(url, headers=headers or {}, data=form_data)
+        else:
+            r = c.post(url, headers=headers or {}, json=json_body)
+    if r.status_code not in (200, 201):
+        raise AdapterError(f"HTTP {r.status_code}")  # body is never echoed
+    if len(r.content) > MAX_BYTES:
+        raise AdapterError("response too large")
+    return r.json()
+
+
 @dataclass
 class HttpJsonAdapter:
     url: str
@@ -121,17 +158,8 @@ class HttpJsonAdapter:
     timeout: float = 15.0
 
     def _get(self, params: dict[str, str] | None = None) -> Any:
-        u = urlparse(self.url)
-        if u.scheme != "https" or not u.hostname:
-            raise AdapterError("adapter URL must be https")
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-        with httpx.Client(timeout=self.timeout, follow_redirects=False) as c:
-            r = c.get(self.url, headers=headers, params=params)
-        if r.status_code != 200:
-            raise AdapterError(f"HTTP {r.status_code}")  # body is never echoed
-        if len(r.content) > MAX_BYTES:
-            raise AdapterError("response too large")
-        return r.json()
+        return _https_request("GET", self.url, headers=headers, params=params, timeout=self.timeout)
 
     def fetch_inventory(self) -> list[dict[str, Any]]:
         rows = _dig(self._get(), self.items_path) if self.items_path else self._get()
@@ -145,19 +173,228 @@ class HttpJsonAdapter:
         return [r for r in rows if isinstance(r, dict)][:MAX_RECORDS] if isinstance(rows, list) else []
 
 
+def _extract_rows(doc: Any, *candidate_paths: str) -> list[dict[str, Any]]:
+    for path in candidate_paths:
+        if not path:
+            continue
+        rows = _dig(doc, path)
+        if isinstance(rows, list):
+            return [r for r in rows[:MAX_RECORDS] if isinstance(r, dict)]
+    if isinstance(doc, list):
+        return [r for r in doc[:MAX_RECORDS] if isinstance(r, dict)]
+    raise AdapterError("items path did not resolve to a list")
+
+
+def _coerce_tags(raw_tags: Any) -> dict[str, str]:
+    if isinstance(raw_tags, dict):
+        return {str(k): str(v) for k, v in raw_tags.items()}
+    if isinstance(raw_tags, list):
+        out: dict[str, str] = {}
+        for item in raw_tags:
+            if isinstance(item, dict) and item.get("key"):
+                out[str(item["key"])] = str(item.get("value") or "")
+        return out
+    return {}
+
+
+def _normalize_vendor_cnapp_row(raw: dict[str, Any], vendor: str) -> dict[str, Any] | None:
+    """Map Wiz / Prisma Cloud / CrowdStrike asset shapes to normalize_inventory_item."""
+    if vendor == "wiz":
+        mapped = {
+            "id": raw.get("id") or raw.get("providerUniqueId"),
+            "name": raw.get("name"),
+            "type": raw.get("nativeType") or raw.get("type"),
+            "region": raw.get("region"),
+            "account_id": raw.get("subscriptionExternalId") or raw.get("accountId") or raw.get("projectId"),
+            "tags": _coerce_tags(raw.get("tags")),
+        }
+    elif vendor == "prisma_cloud":
+        mapped = {
+            "id": raw.get("assetId") or raw.get("id") or raw.get("rrn"),
+            "name": raw.get("name") or raw.get("resourceName"),
+            "type": raw.get("resourceType") or raw.get("type"),
+            "region": raw.get("regionId") or raw.get("region"),
+            "account_id": raw.get("accountId") or raw.get("account_id"),
+            "tags": _coerce_tags(raw.get("tags")),
+        }
+    else:  # crowdstrike
+        mapped = {
+            "id": raw.get("resource_id") or raw.get("id") or raw.get("arn"),
+            "name": raw.get("resource_name") or raw.get("name"),
+            "type": raw.get("resource_type") or raw.get("type"),
+            "region": raw.get("region"),
+            "account_id": raw.get("account_id") or raw.get("subscription_id") or raw.get("project_id"),
+            "tags": _coerce_tags(raw.get("tags")),
+        }
+    return normalize_inventory_item(mapped)
+
+
+@dataclass
+class CrowdStrikeAdapter:
+    """CrowdStrike Falcon Cloud Security (CNAPP) + Next-Gen SIEM (LogScale) adapter with OAuth2 client-credentials support."""
+    url: str = ""
+    token: str = ""
+    items_path: str = ""
+    base_url: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    cloud_provider: str = ""
+    timeout: float = 15.0
+
+    def _base(self) -> str:
+        if self.base_url:
+            return self.base_url.rstrip("/")
+        if self.url:
+            u = urlparse(self.url)
+            if u.scheme != "https" or not u.hostname:
+                raise AdapterError("adapter URL must be https")
+            return f"{u.scheme}://{u.netloc}"
+        return "https://api.crowdstrike.com"
+
+    def _bearer_token(self) -> str:
+        if self.token:
+            return self.token
+        if self.client_id and self.client_secret:
+            doc = _https_request(
+                "POST",
+                f"{self._base()}/oauth2/token",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                form_data={"client_id": self.client_id, "client_secret": self.client_secret},
+                timeout=self.timeout,
+            )
+            tok = str((doc or {}).get("access_token") or "") if isinstance(doc, dict) else ""
+            if not tok:
+                raise AdapterError("CrowdStrike OAuth2 response missing access_token")
+            return tok
+        return ""
+
+    def fetch_inventory(self) -> list[dict[str, Any]]:
+        tok = self._bearer_token()
+        headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+        endpoint = self.url or f"{self._base()}/cloud-security-assets/combined/resources/v1"
+        params: dict[str, str] = {}
+        if self.cloud_provider:
+            params["filter"] = f"cloud_provider:'{self.cloud_provider}'"
+        all_items: list[dict[str, Any]] = []
+        offset = ""
+        for _ in range(20):
+            req_params = {**params, **({"offset": offset} if offset else {})} or None
+            doc = _https_request("GET", endpoint, headers=headers, params=req_params, timeout=self.timeout)
+            rows = _extract_rows(doc, self.items_path, "resources", "data.resources", "items")
+            for r in rows:
+                if n := _normalize_vendor_cnapp_row(r, "crowdstrike"):
+                    all_items.append(n)
+            if len(all_items) >= MAX_RECORDS:
+                break
+            pag = _dig(doc, "meta.pagination") if isinstance(doc, dict) else None
+            nxt = str(pag.get("offset") or pag.get("next_token") or "") if isinstance(pag, dict) else ""
+            if not nxt or nxt == offset or not rows:
+                break
+            offset = nxt
+        return all_items[:MAX_RECORDS]
+
+    def fetch_events(self, category: str) -> list[dict[str, Any]]:
+        tok = self._bearer_token()
+        headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"} if tok else {"Content-Type": "application/json"}
+        endpoint = self.url or f"{self._base()}/loggingapi/entities/saved-searches/execute/v1"
+        doc = _https_request(
+            "POST",
+            endpoint,
+            headers=headers,
+            json_body={"queryString": f"#event_simpleName=*{category}*", "category": category},
+            timeout=self.timeout,
+        )
+        return _extract_rows(doc, self.items_path, "events", "resources", "results", "items")
+
+
+@dataclass
+class VendorCnappAdapter:
+    """Read-only adapter for Top 3 CNAPP providers: wiz, prisma_cloud, crowdstrike."""
+    vendor: str
+    url: str
+    token: str = ""
+    items_path: str = ""
+    timeout: float = 15.0
+
+    def fetch_inventory(self) -> list[dict[str, Any]]:
+        if self.vendor == "wiz":
+            headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"} if self.token else {"Content-Type": "application/json"}
+            query = "query CloudResources { cloudResources(first: 500) { nodes { id name type nativeType region subscriptionExternalId tags } } }"
+            doc = _https_request("POST", self.url, headers=headers, json_body={"query": query}, timeout=self.timeout)
+            rows = _extract_rows(doc, self.items_path, "data.cloudResources.nodes", "nodes", "items")
+        else:  # prisma_cloud
+            headers = {"x-redlock-auth": self.token} if self.token else {}
+            doc = _https_request("GET", self.url, headers=headers, timeout=self.timeout)
+            rows = _extract_rows(doc, self.items_path, "items", "data.items")
+        return [n for r in rows if (n := _normalize_vendor_cnapp_row(r, self.vendor))]
+
+
+@dataclass
+class VendorSiemAdapter:
+    """Read-only event adapter for Top 3 CNUM/SIEM providers: sentinel, splunk, datadog."""
+    vendor: str
+    url: str
+    token: str = ""
+    items_path: str = ""
+    api_key: str = ""
+    timeout: float = 15.0
+
+    def fetch_events(self, category: str) -> list[dict[str, Any]]:
+        if self.vendor == "sentinel":
+            headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"} if self.token else {"Content-Type": "application/json"}
+            doc = _https_request("POST", self.url, headers=headers, json_body={"query": f"// category={category}"}, timeout=self.timeout)
+            if isinstance(doc, dict) and isinstance(doc.get("tables"), list) and doc["tables"]:
+                tbl = doc["tables"][0]
+                cols = [c.get("name", "") for c in (tbl.get("columns") or []) if isinstance(c, dict)]
+                return [dict(zip(cols, row)) for row in (tbl.get("rows") or [])[:MAX_RECORDS] if isinstance(row, list)]
+            return _extract_rows(doc, self.items_path, "value", "rows", "items")
+        if self.vendor == "splunk":
+            headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+            doc = _https_request("GET", self.url, headers=headers, params={"output_mode": "json", "category": category}, timeout=self.timeout)
+            return _extract_rows(doc, self.items_path, "results", "items")
+        # datadog
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        if self.api_key:
+            headers["DD-API-KEY"] = self.api_key
+        if self.token:
+            headers["DD-APPLICATION-KEY"] = self.token
+        doc = _https_request("POST", self.url, headers=headers, json_body={"filter": {"query": f"service:{category}"}}, timeout=self.timeout)
+        rows = _extract_rows(doc, self.items_path, "data", "events", "items")
+        return [r["attributes"] if isinstance(r.get("attributes"), dict) else r for r in rows]
+
+
 register_adapter("file", lambda c: FileAdapter(c["path"], c.get("items_path", "")))
 register_adapter("http", lambda c: HttpJsonAdapter(c["url"], c.get("token", ""), c.get("items_path", "")))
+for _cnapp_vendor in ("wiz", "prisma_cloud"):
+    register_adapter(_cnapp_vendor, lambda c, v=_cnapp_vendor: VendorCnappAdapter(v, c["url"], c.get("token", ""), c.get("items_path", "")))
+for _cs_alias in ("crowdstrike", "crowdstrike_siem", "falcon_logscale"):
+    register_adapter(_cs_alias, lambda c: CrowdStrikeAdapter(
+        url=c.get("url", ""), token=c.get("token", ""), items_path=c.get("items_path", ""),
+        base_url=c.get("base_url", ""), client_id=c.get("client_id", ""),
+        client_secret=c.get("client_secret", ""), cloud_provider=c.get("cloud_provider", ""),
+    ))
+for _siem_vendor in ("sentinel", "splunk", "datadog"):
+    register_adapter(_siem_vendor, lambda c, v=_siem_vendor: VendorSiemAdapter(v, c["url"], c.get("token", ""), c.get("items_path", ""), c.get("api_key", "")))
 
 
 def adapter_from_env(prefix: str) -> Any | None:
-    """`prefix` is AWS_CNAPP or AWS_SIEM. e.g. AWS_CNAPP_ADAPTER=file, AWS_CNAPP_FILE=..., AWS_CNAPP_ITEMS_PATH=data.items"""
+    """`prefix` is AWS_CNAPP, AWS_SIEM, AZURE_CNAPP, AZURE_SIEM, GCP_CNAPP, or GCP_SIEM."""
     name = os.getenv(f"{prefix}_ADAPTER", "").strip().lower()
     if not name:
         return None
     if name not in _REGISTRY:
         raise AdapterError(f"unknown adapter '{name}'. Registered: {sorted(_REGISTRY)}")
-    return _REGISTRY[name]({"path": os.getenv(f"{prefix}_FILE", ""), "url": os.getenv(f"{prefix}_URL", ""),
-                            "token": os.getenv(f"{prefix}_TOKEN", ""), "items_path": os.getenv(f"{prefix}_ITEMS_PATH", "")})
+    return _REGISTRY[name]({
+        "path": os.getenv(f"{prefix}_FILE", ""),
+        "url": os.getenv(f"{prefix}_URL", ""),
+        "token": os.getenv(f"{prefix}_TOKEN", ""),
+        "items_path": os.getenv(f"{prefix}_ITEMS_PATH", ""),
+        "api_key": os.getenv(f"{prefix}_API_KEY", ""),
+        "base_url": os.getenv(f"{prefix}_BASE_URL", ""),
+        "client_id": os.getenv(f"{prefix}_CLIENT_ID", ""),
+        "client_secret": os.getenv(f"{prefix}_CLIENT_SECRET", ""),
+        "cloud_provider": os.getenv(f"{prefix}_CLOUD_PROVIDER", ""),
+    })
 
 
 # --------------------------------------------------------------------------- CNAPP cross-check
@@ -937,3 +1174,93 @@ def filter_ai_security_alerts(
         "filtered_out_count": dropped_alerts + dropped_incidents,
         "drop_reasons": drop_reasons,
     }
+
+
+# --------------------------------------------------------------------------- Azure CNAPP / SIEM
+def azure_live_resources(arm_data: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract comparable Azure AI resource tuples for CNAPP cross-checking."""
+    out: list[dict[str, str]] = []
+    default_sub = str(arm_data.get("subscription_id") or "")
+    for key, kind in (
+        ("ai_accounts", "cognitive_services_account"),
+        ("ml_workspaces", "azure_ml_workspace"),
+        ("ml_endpoints", "ml_online_endpoint"),
+        ("search_services", "azure_search_service"),
+    ):
+        for r in arm_data.get(key) or []:
+            out.append({"kind": kind, "name": str(r.get("name") or ""), "account_id": str(r.get("subscription_id") or default_sub)})
+    for app in arm_data.get("compute_apps") or []:
+        t = str(app.get("type") or app.get("kind") or "").lower()
+        kind = "container_app" if "containerapp" in t else "web_app"
+        out.append({"kind": kind, "name": str(app.get("name") or ""), "account_id": str(app.get("subscription_id") or default_sub)})
+    return [r for r in out if r["name"]]
+
+
+def cross_check_azure_cnapp(arm_data: dict[str, Any], cnapp: list[dict[str, Any]]) -> dict[str, Any]:
+    """Cross-check live Azure AI resources against CNAPP inventory."""
+    live = azure_live_resources(arm_data)
+    default_sub = str(arm_data.get("subscription_id") or "")
+    live_keys = {(r["kind"], r["name"], r["account_id"] or default_sub) for r in live}
+    cnapp_keys = {(c["kind"], c["name"], c["account_id"] or default_sub) for c in cnapp}
+    return {
+        "cnapp_count": len(cnapp),
+        "live_count": len(live),
+        "matched": sum(1 for k in live_keys if k in cnapp_keys),
+        "in_live_only": [{"kind": k[0], "name": k[1], "subscription_id": k[2]} for k in sorted(live_keys - cnapp_keys)],
+        "in_cnapp_only": [{"kind": k[0], "name": k[1], "subscription_id": k[2]} for k in sorted(cnapp_keys - live_keys)],
+        "items": cnapp,
+    }
+
+
+def verify_azure_telemetry_controls(arm_data: dict[str, Any], siem: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """Verify Azure AI diagnostic settings, Defender for AI, App Insights tracing, and SIEM event flow."""
+    out: list[dict[str, str]] = []
+    accounts = arm_data.get("ai_accounts") or []
+    if accounts:
+        unlogged = [str(a.get("name") or "") for a in accounts if not a.get("diagnostic_settings") and not a.get("diagnostics_enabled")]
+        out.append({
+            "control": "azure_ai_diagnostic_settings",
+            "state": "off" if unlogged else "on",
+            "scope": ", ".join(unlogged) if unlogged else "all ai_accounts",
+            "evidence": f"{len(unlogged)}/{len(accounts)} AI accounts lack diagnostic settings" if unlogged else "All AI accounts have diagnostic settings",
+        })
+    pricings = arm_data.get("defender_pricings") or []
+    ai_plan = next((p for p in pricings if str(p.get("name") or "").lower() == "ai"), None)
+    if pricings:
+        on = bool(ai_plan and str(ai_plan.get("pricing_tier") or "").lower() == "standard")
+        out.append({
+            "control": "defender_for_ai",
+            "state": "on" if on else "off",
+            "scope": "subscription",
+            "evidence": "Defender for AI plan is Standard" if on else "Defender for AI plan is not Standard",
+        })
+    if siem is not None:
+        counts = siem.get("counts") or {}
+        if not sum(counts.values()):
+            out.append({"control": "azure_siem_event_flow", "state": "silent", "scope": "siem", "evidence": "Configured SIEM adapter returned 0 Azure AI/audit events"})
+        else:
+            out.append({"control": "azure_siem_event_flow", "state": "on", "scope": "siem", "evidence": f"SIEM received {sum(counts.values())} event(s)"})
+    return out
+
+
+def run_azure_integrations(arm_data: dict[str, Any]) -> dict[str, Any] | None:
+    """Run configured Azure CNAPP/SIEM adapters (`AZURE_CNAPP_*`, `AZURE_SIEM_*`)."""
+    errors: list[dict[str, str]] = []
+    result: dict[str, Any] = {"cnapp": None, "siem": None, "errors": errors}
+    try:
+        cn = adapter_from_env("AZURE_CNAPP")
+        if cn is not None:
+            result["cnapp"] = cross_check_azure_cnapp(arm_data, cn.fetch_inventory())
+    except Exception as exc:  # noqa: BLE001
+        errors.append({"integration": "azure_cnapp", "error": type(exc).__name__ + ": " + str(exc)[:120]})
+    try:
+        si = adapter_from_env("AZURE_SIEM")
+        if si is not None:
+            result["siem"] = ingest_siem({cat: si.fetch_events(cat) for cat in SIEM_FIELDS})
+    except Exception as exc:  # noqa: BLE001
+        errors.append({"integration": "azure_siem", "error": type(exc).__name__ + ": " + str(exc)[:120]})
+    if result["cnapp"] is None and result["siem"] is None and not errors:
+        return None
+    result["telemetry_assurance"] = verify_azure_telemetry_controls(arm_data, result["siem"])
+    result["telemetry_findings"] = telemetry_findings(result["telemetry_assurance"])
+    return result
