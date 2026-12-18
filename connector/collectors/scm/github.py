@@ -6,7 +6,7 @@ import base64
 import binascii
 import time
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -33,6 +33,34 @@ from .base import (
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 SECRET_NAMES_UNAVAILABLE_NOTE = "secret_names_unavailable: token cannot read Actions secret names"
+
+
+def _is_valid_github_base_url(
+    url: str,
+    *,
+    allow_insecure_local_for_tests: bool = False,
+) -> bool:
+    """Return True iff `url` is HTTPS with a valid host, or local HTTP when allowed for tests."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.query or parts.fragment:
+        return False
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if not host:
+        return False
+    if scheme == "https":
+        return True
+    if allow_insecure_local_for_tests and scheme == "http" and host in ("127.0.0.1", "localhost"):
+        return True
+    return False
 
 
 def _github_headers(token: str) -> dict[str, str]:
@@ -78,6 +106,7 @@ def _list_org_repos(
     client: httpx.Client,
     org: str,
     *,
+    api_base: str = GITHUB_API_BASE,
     max_repos: int,
     headers: dict[str, str],
     wait_budget: WaitBudget,
@@ -90,7 +119,7 @@ def _list_org_repos(
     if max_repos <= 0:
         return repos, False
 
-    next_url: str | None = f"{GITHUB_API_BASE}/orgs/{quote(org, safe='')}/repos?type=all&per_page=100"
+    next_url: str | None = f"{api_base}/orgs/{quote(org, safe='')}/repos?type=all&per_page=100"
     seen_urls: set[str] = set()
     pages = 0
 
@@ -126,7 +155,7 @@ def _list_org_repos(
                 )
             break
 
-        link_next = parse_link_next(resp.headers.get("Link"), allowed_origin=GITHUB_API_BASE)
+        link_next = parse_link_next(resp.headers.get("Link"), allowed_origin=api_base)
         for item in data:
             if not isinstance(item, dict):
                 continue
@@ -148,6 +177,7 @@ def _fetch_secret_names(
     repo_path: str,
     full_name: str,
     *,
+    api_base: str = GITHUB_API_BASE,
     headers: dict[str, str],
     wait_budget: WaitBudget,
     repo_errors: list[dict[str, Any]],
@@ -160,7 +190,7 @@ def _fetch_secret_names(
     can emit a single note and skip `/actions/secrets` for remaining repos without recording an error.
     """
     names: list[str] = []
-    next_url: str | None = f"{GITHUB_API_BASE}/repos/{repo_path}/actions/secrets?per_page=100"
+    next_url: str | None = f"{api_base}/repos/{repo_path}/actions/secrets?per_page=100"
     seen_urls: set[str] = set()
     pages = 0
 
@@ -191,7 +221,7 @@ def _fetch_secret_names(
         for entry in data.get("secrets") or []:
             if isinstance(entry, dict) and entry.get("name"):
                 names.append(str(entry["name"]))
-        next_url = parse_link_next(resp.headers.get("Link"), allowed_origin=GITHUB_API_BASE)
+        next_url = parse_link_next(resp.headers.get("Link"), allowed_origin=api_base)
 
     return sorted(set(names)), False
 
@@ -202,6 +232,7 @@ def _fetch_file_bytes(
     full_name: str,
     norm_path: str,
     *,
+    api_base: str = GITHUB_API_BASE,
     ref: str,
     blob_sha: str,
     headers: dict[str, str],
@@ -219,7 +250,7 @@ def _fetch_file_bytes(
     params = {"ref": ref} if ref else None
     resp = safe_get(
         client,
-        f"{GITHUB_API_BASE}/repos/{repo_path}/contents/{encoded_path}",
+        f"{api_base}/repos/{repo_path}/contents/{encoded_path}",
         scope=scope,
         errors=repo_errors,
         headers=headers,
@@ -268,7 +299,7 @@ def _fetch_file_bytes(
 
     blob_resp = safe_get(
         client,
-        f"{GITHUB_API_BASE}/repos/{repo_path}/git/blobs/{quote(effective_blob_sha, safe='')}",
+        f"{api_base}/repos/{repo_path}/git/blobs/{quote(effective_blob_sha, safe='')}",
         scope=f"{scope}:blob",
         errors=repo_errors,
         headers=headers,
@@ -303,6 +334,7 @@ def _resolve_branch_commit(
     full_name: str,
     default_branch: str,
     *,
+    api_base: str = GITHUB_API_BASE,
     headers: dict[str, str],
     wait_budget: WaitBudget,
     repo_errors: list[dict[str, Any]],
@@ -316,7 +348,7 @@ def _resolve_branch_commit(
     """
     resp = safe_get(
         client,
-        f"{GITHUB_API_BASE}/repos/{repo_path}/commits/{quote(default_branch, safe='')}",
+        f"{api_base}/repos/{repo_path}/commits/{quote(default_branch, safe='')}",
         scope=f"repo:{full_name}:commit",
         errors=repo_errors,
         headers=headers,
@@ -342,12 +374,14 @@ def fetch_github_org(
     org: str,
     token: str,
     *,
+    base_url: str = GITHUB_API_BASE,
     max_repos: int = DEFAULT_MAX_REPOS,
     client: httpx.Client | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     now_fn: Callable[[], float] | None = None,
     on_repo: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     deadline: float | None = None,
+    allow_insecure_local_for_tests: bool = False,
 ) -> dict[str, Any]:
     """Enumerate repositories in a GitHub org and fetch AI-relevant files and Actions secret names.
 
@@ -366,6 +400,20 @@ def fetch_github_org(
             truncated=False,
         )
 
+    if not _is_valid_github_base_url(
+        base_url,
+        allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+    ):
+        return make_provider_result(
+            provider="github",
+            org=org_clean,
+            repos=[],
+            errors=[make_error("config", None, "base_url must use https with a valid host", secrets=secrets)],
+            notes=[],
+            truncated=False,
+        )
+
+    api_base = base_url.strip().rstrip("/")
     headers = _github_headers(token)
     clock = now_fn or time.time
     wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep, deadline=deadline)
@@ -380,6 +428,7 @@ def fetch_github_org(
         raw_repos, org_truncated = _list_org_repos(
             http,
             org_clean,
+            api_base=api_base,
             max_repos=max_repos,
             headers=headers,
             wait_budget=wait_budget,
@@ -434,6 +483,7 @@ def fetch_github_org(
                     repo_path,
                     full_name,
                     default_branch,
+                    api_base=api_base,
                     headers=headers,
                     wait_budget=wait_budget,
                     repo_errors=repo_errors,
@@ -445,7 +495,7 @@ def fetch_github_org(
                 else:
                     tree_resp = safe_get(
                         http,
-                        f"{GITHUB_API_BASE}/repos/{repo_path}/git/trees/{quote(tree_ref, safe='')}",
+                        f"{api_base}/repos/{repo_path}/git/trees/{quote(tree_ref, safe='')}",
                         scope=f"repo:{full_name}:tree",
                         errors=repo_errors,
                         headers=headers,
@@ -497,6 +547,7 @@ def fetch_github_org(
                                     repo_path,
                                     full_name,
                                     norm_path,
+                                    api_base=api_base,
                                     ref=ref,
                                     blob_sha=blob_sha,
                                     headers=headers,
@@ -523,6 +574,7 @@ def fetch_github_org(
                         http,
                         repo_path,
                         full_name,
+                        api_base=api_base,
                         headers=headers,
                         wait_budget=wait_budget,
                         repo_errors=repo_errors,

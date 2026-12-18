@@ -596,7 +596,12 @@ def scan_code_and_cicd(
             )
         )
     if resolved_cfg.gitlab_groups:
-        if not is_valid_gitlab_base_url(resolved_cfg.gitlab_base_url):
+        gl_valid = (
+            is_valid_bitbucket_base_url(resolved_cfg.gitlab_base_url, allow_insecure_local_for_tests=True)
+            if allow_insecure_local_for_tests
+            else is_valid_gitlab_base_url(resolved_cfg.gitlab_base_url)
+        )
+        if not gl_valid:
             _add_top_error(
                 "gitlab",
                 "",

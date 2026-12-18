@@ -1,0 +1,16 @@
+.terraform_oidc_base:
+  id_tokens:
+    AZURE_OIDC_TOKEN:
+      aud: api://AzureADTokenExchange
+  tags:
+    - gpu-runner
+
+opa-policy-gate:
+  stage: validate
+  extends: .terraform_oidc_base
+  allow_failure: true
+  script:
+    - terraform init -input=false
+    - terraform plan -out=tfplan.binary
+    - terraform show -json tfplan.binary > tfplan.json
+    - opa eval --input tfplan.json --data policy/azure_ai.rego "data.azure.deny"

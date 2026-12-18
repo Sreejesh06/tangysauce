@@ -1,0 +1,37 @@
+name: Deploy AWS GenAI Infrastructure
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7950a3b0c19c6fb4b884021f9664d3
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/github-oidc-genai-deploy
+          aws-region: us-east-1
+
+      - name: Terraform Plan & Export JSON
+        run: |
+          terraform init -input=false
+          terraform plan -out=tfplan.binary
+          terraform show -json tfplan.binary > tfplan.json
+
+      - name: Enforce OPA Policy Gate
+        run: |
+          opa eval --fail-defined --input tfplan.json --data policy/ai_guardrails.rego "data.ai.deny"
+
+      - name: Terraform Apply
+        run: |
+          terraform apply -auto-approve tfplan.binary
