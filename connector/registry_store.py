@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+import config
 import registry
 from config import DEFAULT_DATA_DIR
 from db import StorageBackend, adapt_sql, open_db_connection, resolve_backend
@@ -504,11 +505,9 @@ def discover_iac_declarations(root_dir: Path | None = None) -> dict[str, dict[st
 
     effective_root: Path | None = None
     if root_dir is not None and str(root_dir).strip():
-        effective_root = Path(root_dir)
+        effective_root = Path(root_dir).expanduser()
     else:
-        env_root = os.getenv("CONNECTOR_LOCAL_REPO_PATH", "").strip()
-        if env_root:
-            effective_root = Path(env_root)
+        effective_root = config.get_local_repo_path()
 
     if effective_root is None:
         from collectors.repo_scanner import discover_remote_iac_declarations

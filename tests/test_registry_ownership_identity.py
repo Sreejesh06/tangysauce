@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -560,6 +561,35 @@ def test_reconcile_carries_over_triage_when_same_cloud_asset_id_changes(tmp_path
     assert "gcp:proj-real:vertex-bot" in pks
     assert "azure:sub-az-1:other-bot" in pks
     assert "gcp:proj-real:other-bot" in pks
+
+
+def test_discover_iac_declarations_uses_config_local_repo_path_with_tilde_and_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """discover_iac_declarations must use config.get_local_repo_path() (expanduser + load_env)."""
+    monkeypatch.delenv("AISPM_IAC_MANIFEST", raising=False)
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+
+    fake_home = tmp_path / "fake_home"
+    repo = fake_home / "my-iac-repo"
+    _write_bicep(repo, "ca-tilde-repo")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    # 1. Tilde path in CONNECTOR_LOCAL_REPO_PATH must expand via Path.expanduser()
+    monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", "~/my-iac-repo")
+    decls_tilde = discover_iac_declarations()
+    assert "ca-tilde-repo" in decls_tilde
+
+    # 2. Value defined only in .env (AISPM_ENV_FILE) must be loaded via config.load_env()
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+    env_file = tmp_path / ".custom.env"
+    env_file.write_text("CONNECTOR_LOCAL_REPO_PATH=~/my-iac-repo\n", encoding="utf-8")
+    monkeypatch.setenv("AISPM_ENV_FILE", str(env_file))
+    try:
+        decls_dotenv = discover_iac_declarations()
+        assert "ca-tilde-repo" in decls_dotenv
+    finally:
+        os.environ.pop("CONNECTOR_LOCAL_REPO_PATH", None)
 
 
 
