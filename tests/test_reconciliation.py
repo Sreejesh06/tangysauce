@@ -1,0 +1,838 @@
+"""Unit tests for registry reconciliation, matching tiers, drift detection, absence tracking, and scan scope."""
+
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+CONNECTOR_DIR = Path(__file__).resolve().parent.parent / "connector"
+if str(CONNECTOR_DIR) not in sys.path:
+    sys.path.insert(0, str(CONNECTOR_DIR))
+
+from models import (  # noqa: E402
+    AWSPosture,
+    DiscoveredWorkload,
+    GCPPosture,
+    IdentityVerification,
+    PostureSummary,
+)
+from reconciliation import (  # noqa: E402
+    absence_update,
+    build_scan_scope,
+    normalize_name,
+    reconcile,
+)
+
+T0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _make_scope(
+    *,
+    clouds: list[str] | None = None,
+    azure_subs: list[str] | None = None,
+    aws_accounts: list[str] | None = None,
+    aws_regions: list[str] | None = None,
+    gcp_projects: list[str] | None = None,
+    gcp_project_numbers: dict[str, str] | None = None,
+    errored_clouds: list[str] | None = None,
+    scanned_at: str = "",
+) -> dict[str, Any]:
+    gcp_block: dict[str, Any] = {"project_ids": list(gcp_projects if gcp_projects is not None else ["proj-1"])}
+    if gcp_project_numbers:
+        gcp_block["project_numbers"] = dict(gcp_project_numbers)
+    return {
+        "clouds": list(clouds if clouds is not None else ["azure", "aws", "gcp"]),
+        "azure": {"subscription_ids": list(azure_subs if azure_subs is not None else ["sub-1"])},
+        "aws": {
+            "account_ids": list(aws_accounts if aws_accounts is not None else ["111122223333"]),
+            "regions": list(aws_regions if aws_regions is not None else ["us-east-1"]),
+        },
+        "gcp": gcp_block,
+        "errored_clouds": list(errored_clouds or []),
+        "scanned_at": scanned_at or T0.isoformat(),
+    }
+
+
+def _make_record(
+    asset_id: str,
+    *,
+    name: str = "billing-bot",
+    cloud: str = "azure",
+    account_ref: str = "sub-1",
+    resource_id: str = "",
+    resource_type: str = "Microsoft.CognitiveServices/accounts",
+    region: str = "eastus",
+    owner: str = "alice@acme.com",
+    models: list[str] | None = None,
+    has_active_traffic: bool = False,
+    governance_state: str = "REGISTERED",
+) -> dict[str, Any]:
+    rid = resource_id or f"/subscriptions/{account_ref}/resourceGroups/rg/providers/{resource_type}/{name}"
+    return {
+        "asset_id": asset_id,
+        "name": name,
+        "cloud": cloud,
+        "account_ref": account_ref,
+        "resource_id": rid,
+        "resource_type": resource_type,
+        "region": region,
+        "owner": owner,
+        "models": list(models if models is not None else ["gpt-4o"]),
+        "has_active_traffic": has_active_traffic,
+        "governance_state": governance_state,
+    }
+
+
+def _make_entry(
+    entry_id: str,
+    *,
+    name: str = "billing-bot",
+    cloud: str = "azure",
+    account_ref: str = "sub-1",
+    resource_id: str = "",
+    resource_type: str = "",
+    region: str = "eastus",
+    owner: str = "alice@acme.com",
+    declared_status: str = "approved",
+    model: str = "gpt-4o",
+    platform: str = "",
+) -> dict[str, Any]:
+    return {
+        "entry_id": entry_id,
+        "name": name,
+        "cloud": cloud,
+        "account_ref": account_ref,
+        "resource_id": resource_id,
+        "resource_type": resource_type,
+        "region": region,
+        "owner": owner,
+        "declared_status": declared_status,
+        "model": model,
+        "platform": platform,
+    }
+
+
+def _item_by_entry(result: dict[str, Any], entry_id: str) -> dict[str, Any]:
+    found = [i for i in result["items"] if i["kind"] == "entry" and i["entry_id"] == entry_id]
+    assert len(found) == 1
+    return found[0]
+
+
+def _item_by_record(result: dict[str, Any], asset_id: str) -> dict[str, Any]:
+    found = [i for i in result["items"] if i["kind"] == "record" and i["asset_id"] == asset_id]
+    assert len(found) == 1
+    return found[0]
+
+
+def _make_summary(
+    workloads: list[DiscoveredWorkload],
+    *,
+    subscription_id: str = "sub-gov-001",
+    scanned_at: datetime = T0,
+    aws_posture: AWSPosture | None = None,
+    gcp_posture: GCPPosture | None = None,
+    collector_errors: list[dict[str, str]] | None = None,
+) -> PostureSummary:
+    identity = IdentityVerification(
+        client_id="client-gov",
+        principal_object_id="obj-gov",
+        subscription_id=subscription_id,
+        assigned_roles=[],
+        actions=["*/read"],
+        data_actions=[],
+        is_least_privilege_reader=True,
+        control_vs_data_plane_note="Reader only",
+    )
+    kwargs: dict[str, Any] = {
+        "scanned_at": scanned_at.isoformat(),
+        "subscription_id": subscription_id,
+        "resource_group": "rg-gov",
+        "location": "eastus",
+        "identity": identity,
+        "org_risk_score": 15,
+        "total_workloads": len(workloads),
+        "native_count": 0,
+        "shadow_count": sum(1 for w in workloads if w.is_shadow_ai),
+        "agent_count": sum(1 for w in workloads if w.is_agent),
+        "multi_agent_count": 0,
+        "safe_count": sum(1 for w in workloads if not w.is_shadow_ai),
+        "risky_count": sum(1 for w in workloads if w.is_shadow_ai),
+        "total_tokens_24h": 0,
+        "external_egress_bytes_24h": 0,
+        "workloads": workloads,
+    }
+    if aws_posture is not None:
+        kwargs["aws_posture"] = aws_posture
+    if gcp_posture is not None:
+        kwargs["gcp_posture"] = gcp_posture
+    if collector_errors is not None:
+        kwargs["collector_errors"] = collector_errors
+    return PostureSummary(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# 1. Name normalization
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_name_collapses_separators_and_keeps_env_tokens() -> None:
+    assert normalize_name("HR-Policy_Chat") == normalize_name("hr policy chat")
+    assert normalize_name("  Billing.Agent--01 ") == "billing agent 01"
+    assert normalize_name("billing-bot-prod") != normalize_name("billing-bot-dev")
+    assert normalize_name("") == ""
+
+
+# ---------------------------------------------------------------------------
+# 2. All 10 reconciliation statuses & matching tiers 1-4
+# ---------------------------------------------------------------------------
+
+
+def test_status_matched_tier1_exact_resource_id() -> None:
+    rid = "/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/billing-bot"
+    rec = _make_record("azure:sub-1:billing-bot", resource_id=rid)
+    entry = _make_entry("e1", resource_id=rid.upper() + "/")
+
+    res = reconcile(
+        [entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {"e1": {"asset_id": "azure:sub-1:billing-bot", "tier": 1}}
+    assert res["summary"]["MATCHED"] == 1
+    assert _item_by_entry(res, "e1")["reconciliation_status"] == "MATCHED"
+    assert _item_by_entry(res, "e1")["match_tier"] == 1
+    assert _item_by_record(res, "azure:sub-1:billing-bot")["reconciliation_status"] == "MATCHED"
+
+
+def test_tier1_gcp_project_id_to_project_number_mapping() -> None:
+    rec = _make_record(
+        "gcp:my-gcp-proj:ep-1",
+        name="vertex-endpoint",
+        cloud="gcp",
+        account_ref="my-gcp-proj",
+        resource_id="projects/987654321/locations/us-central1/endpoints/42",
+        resource_type="aiplatform.googleapis.com/Endpoint",
+        region="us-central1",
+    )
+    entry = _make_entry(
+        "e-gcp",
+        name="vertex-endpoint",
+        cloud="gcp",
+        account_ref="my-gcp-proj",
+        resource_id="projects/my-gcp-proj/locations/us-central1/endpoints/42",
+        region="us-central1",
+    )
+    scope = _make_scope(
+        gcp_projects=["my-gcp-proj"],
+        gcp_project_numbers={"my-gcp-proj": "987654321"},
+    )
+    res = reconcile(
+        [entry],
+        [rec],
+        scope=scope,
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {"e-gcp": {"asset_id": "gcp:my-gcp-proj:ep-1", "tier": 1}}
+    assert _item_by_entry(res, "e-gcp")["reconciliation_status"] == "MATCHED"
+
+
+def test_tier1_confirmed_link_wins() -> None:
+    rec = _make_record(
+        "aws:111122223333:agent-xyz",
+        name="totally-different-cloud-name",
+        cloud="aws",
+        account_ref="111122223333",
+        resource_id="arn:aws:bedrock:us-east-1:111122223333:agent/xyz",
+        resource_type="AWS::Bedrock::Agent",
+        region="us-east-1",
+    )
+    entry = _make_entry(
+        "e-link",
+        name="Customer Portal Assistant",
+        cloud="aws",
+        account_ref="111122223333",
+        resource_id="",
+        region="us-east-1",
+    )
+    res = reconcile(
+        [entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={"e-link": "aws:111122223333:agent-xyz"},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {"e-link": {"asset_id": "aws:111122223333:agent-xyz", "tier": 1}}
+    item = _item_by_entry(res, "e-link")
+    assert item["match_tier"] == 1
+    # Tier-1 match with a different name also surfaces informational "name" drift
+    assert item["reconciliation_status"] == "MATCHED_WITH_DRIFT"
+    assert any(c["field"] == "name" for c in item["attribute_conflicts"])
+
+
+def test_tier2_same_cloud_account_name_and_compatible_type() -> None:
+    rec = _make_record(
+        "aws:111122223333:support-agent",
+        name="Support-Agent",
+        cloud="aws",
+        account_ref="111122223333",
+        resource_id="arn:aws:bedrock:us-east-1:111122223333:agent/sup",
+        resource_type="AWS::Bedrock::Agent",
+        region="us-east-1",
+    )
+    entry_ok = _make_entry(
+        "e-t2-ok",
+        name="support_agent",
+        cloud="aws",
+        account_ref="111122223333",
+        resource_type="aws_bedrockagent_agent",
+        region="us-east-1",
+    )
+    res_ok = reconcile(
+        [entry_ok],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res_ok["matches"] == {"e-t2-ok": {"asset_id": "aws:111122223333:support-agent", "tier": 2}}
+    assert _item_by_entry(res_ok, "e-t2-ok")["reconciliation_status"] == "MATCHED"
+
+    # Incompatible resource_type blocks Tier 2 auto-match
+    entry_wrong_type = _make_entry(
+        "e-t2-bad-type",
+        name="support_agent",
+        cloud="aws",
+        account_ref="111122223333",
+        resource_type="AWS::Bedrock::KnowledgeBase",
+        region="us-east-1",
+    )
+    res_bad = reconcile(
+        [entry_wrong_type],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert "e-t2-bad-type" not in res_bad["matches"]
+
+
+def test_tier3_empty_account_ref_exact_single_candidate() -> None:
+    rec = _make_record(
+        "azure:sub-1:legal-copilot",
+        name="Legal-Copilot",
+        cloud="azure",
+        account_ref="sub-1",
+    )
+    entry = _make_entry(
+        "e-t3",
+        name="legal copilot",
+        cloud="azure",
+        account_ref="",
+    )
+    res = reconcile(
+        [entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {"e-t3": {"asset_id": "azure:sub-1:legal-copilot", "tier": 3}}
+    assert _item_by_entry(res, "e-t3")["reconciliation_status"] == "MATCHED"
+    assert _item_by_entry(res, "e-t3")["match_tier"] == 3
+
+
+def test_tier4_fuzzy_never_auto_matches() -> None:
+    rec = _make_record(
+        "azure:sub-1:claims-bot-prod",
+        name="claims-bot-prod",
+        cloud="azure",
+        account_ref="sub-1",
+    )
+    entry = _make_entry(
+        "e-t4",
+        name="claims_bot_staging",
+        cloud="azure",
+        account_ref="sub-1",
+    )
+    res = reconcile(
+        [entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {}
+    item = _item_by_entry(res, "e-t4")
+    assert item["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert item["match_tier"] == 4
+    assert len(item["candidates"]) == 1
+    assert item["candidates"][0]["asset_id"] == "azure:sub-1:claims-bot-prod"
+    assert item["candidates"][0]["score"] >= 0.85
+    assert res["summary"]["MATCH_CANDIDATE"] == 1
+    assert _item_by_record(res, "azure:sub-1:claims-bot-prod")["reconciliation_status"] == "OURS_ONLY"
+
+
+def test_status_matched_with_drift_owner_model_name_and_status_contradiction() -> None:
+    rid = "/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/new-bot"
+    rec = _make_record(
+        "azure:sub-1:new-bot",
+        name="new-bot",
+        resource_id=rid,
+        owner="bob@acme.com",
+        models=["gpt-4.1", "text-embedding-3-large"],
+        has_active_traffic=True,
+    )
+    entry = _make_entry(
+        "e-drift",
+        name="old-bot",
+        resource_id=rid,
+        owner="alice@acme.com",
+        model="gpt-4o",
+        declared_status="retired",
+    )
+    res = reconcile(
+        [entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["summary"]["MATCHED_WITH_DRIFT"] == 1
+    item = _item_by_entry(res, "e-drift")
+    assert item["reconciliation_status"] == "MATCHED_WITH_DRIFT"
+    fields = {c["field"] for c in item["attribute_conflicts"]}
+    assert fields == {"owner", "model", "name", "status_contradiction"}
+
+    # Rejected with NO active traffic does NOT produce status_contradiction
+    rec_quiet = _make_record(
+        "azure:sub-1:quiet-bot",
+        name="quiet-bot",
+        resource_id=rid + "-quiet",
+        owner="alice@acme.com",
+        models=["gpt-4o"],
+        has_active_traffic=False,
+    )
+    entry_quiet = _make_entry(
+        "e-quiet",
+        name="quiet-bot",
+        resource_id=rid + "-quiet",
+        owner="ALICE@acme.com",  # case-insensitive equal -> no owner drift
+        model="gpt-4o",
+        declared_status="rejected",
+    )
+    res_quiet = reconcile(
+        [entry_quiet],
+        [rec_quiet],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert _item_by_entry(res_quiet, "e-quiet")["reconciliation_status"] == "MATCHED"
+    assert _item_by_entry(res_quiet, "e-quiet")["attribute_conflicts"] == []
+
+
+def test_status_ours_only_and_no_entries_gives_blank_status() -> None:
+    rec = _make_record("azure:sub-1:unregistered-bot", name="unregistered-bot")
+
+    # With no entries imported yet: status is "" (not OURS_ONLY)
+    res_empty = reconcile(
+        [],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert _item_by_record(res_empty, "azure:sub-1:unregistered-bot")["reconciliation_status"] == ""
+    assert res_empty["summary"]["OURS_ONLY"] == 0
+
+    # Once any entry exists: unmatched record becomes OURS_ONLY
+    other_entry = _make_entry("e-ext", name="ChatGPT Enterprise", cloud="", platform="ChatGPT Enterprise")
+    res_nonempty = reconcile(
+        [other_entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert _item_by_record(res_nonempty, "azure:sub-1:unregistered-bot")["reconciliation_status"] == "OURS_ONLY"
+    assert res_nonempty["summary"]["OURS_ONLY"] == 1
+
+
+def test_status_theirs_only_and_possibly_retired_requires_2_scans_and_7_days() -> None:
+    entry = _make_entry("e-missing", name="missing-bot", cloud="azure", account_ref="sub-1")
+    scope = _make_scope()
+
+    # 1 missed scan, 10 days ago -> still THEIRS_ONLY
+    res_1scan = reconcile(
+        [entry],
+        [],
+        scope=scope,
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={"e-missing": {"missed_scans": 1, "first_missed_at": (T0 - timedelta(days=10)).isoformat()}},
+        now=T0,
+    )
+    assert _item_by_entry(res_1scan, "e-missing")["reconciliation_status"] == "THEIRS_ONLY"
+    assert res_1scan["summary"]["THEIRS_ONLY"] == 1
+
+    # 2 missed scans, only 6 days ago -> still THEIRS_ONLY
+    res_6days = reconcile(
+        [entry],
+        [],
+        scope=scope,
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={"e-missing": {"missed_scans": 2, "first_missed_at": (T0 - timedelta(days=6)).isoformat()}},
+        now=T0,
+    )
+    assert _item_by_entry(res_6days, "e-missing")["reconciliation_status"] == "THEIRS_ONLY"
+
+    # 2 distinct missed scans AND >= 7 days -> POSSIBLY_RETIRED
+    res_retired = reconcile(
+        [entry],
+        [],
+        scope=scope,
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={"e-missing": {"missed_scans": 2, "first_missed_at": (T0 - timedelta(days=7)).isoformat()}},
+        now=T0,
+    )
+    assert _item_by_entry(res_retired, "e-missing")["reconciliation_status"] == "POSSIBLY_RETIRED"
+    assert res_retired["summary"]["POSSIBLY_RETIRED"] == 1
+
+
+def test_status_coverage_gap_for_out_of_scope_and_errored_cloud() -> None:
+    old_absence = {"missed_scans": 5, "first_missed_at": (T0 - timedelta(days=30)).isoformat()}
+
+    # 1. Out-of-scope account
+    e_acct = _make_entry("e-acct", name="other-sub-bot", cloud="azure", account_ref="sub-unscanned")
+    # 2. Out-of-scope AWS region
+    e_region = _make_entry("e-reg", name="eu-bot", cloud="aws", account_ref="111122223333", region="eu-west-1")
+    # 3. Cloud not scanned at all
+    e_cloud = _make_entry("e-gcp", name="gcp-bot", cloud="gcp", account_ref="proj-1")
+    # 4. In-scope cloud that had collector errors (must be COVERAGE_GAP, never POSSIBLY_RETIRED)
+    e_err = _make_entry("e-err", name="azure-bot", cloud="azure", account_ref="sub-1")
+
+    scope = _make_scope(
+        clouds=["azure", "aws"],
+        azure_subs=["sub-1"],
+        aws_accounts=["111122223333"],
+        aws_regions=["us-east-1"],
+        gcp_projects=[],
+        errored_clouds=["azure"],
+    )
+    res = reconcile(
+        [e_acct, e_region, e_cloud, e_err],
+        [],
+        scope=scope,
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={eid: old_absence for eid in ("e-acct", "e-reg", "e-gcp", "e-err")},
+        now=T0,
+    )
+    for eid in ("e-acct", "e-reg", "e-gcp", "e-err"):
+        assert _item_by_entry(res, eid)["reconciliation_status"] == "COVERAGE_GAP"
+    assert res["summary"]["COVERAGE_GAP"] == 4
+    assert res["summary"]["POSSIBLY_RETIRED"] == 0
+
+
+def test_status_declared_external_off_cloud_never_retired() -> None:
+    entry = _make_entry(
+        "e-saas",
+        name="ChatGPT Enterprise",
+        cloud="",
+        account_ref="",
+        platform="ChatGPT Enterprise",
+        declared_status="approved",
+    )
+    res = reconcile(
+        [entry],
+        [],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={"e-saas": {"missed_scans": 10, "first_missed_at": (T0 - timedelta(days=60)).isoformat()}},
+        now=T0,
+    )
+    assert _item_by_entry(res, "e-saas")["reconciliation_status"] == "DECLARED_EXTERNAL"
+    assert res["summary"]["DECLARED_EXTERNAL"] == 1
+
+
+def test_status_planned_when_not_observed_live() -> None:
+    entry = _make_entry(
+        "e-plan",
+        name="upcoming-rag",
+        cloud="azure",
+        account_ref="sub-1",
+        declared_status="planned",
+    )
+    res = reconcile(
+        [entry],
+        [],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert _item_by_entry(res, "e-plan")["reconciliation_status"] == "PLANNED"
+    assert res["summary"]["PLANNED"] == 1
+
+
+def test_ambiguous_one_to_many_becomes_match_candidate() -> None:
+    rec1 = _make_record("azure:sub-1:shared-bot", name="shared-bot", account_ref="sub-1")
+    rec2 = _make_record("azure:sub-2:shared-bot", name="shared-bot", account_ref="sub-2")
+    entry = _make_entry("e-ambig", name="shared-bot", cloud="azure", account_ref="")
+
+    res = reconcile(
+        [entry],
+        [rec1, rec2],
+        scope=_make_scope(azure_subs=["sub-1", "sub-2"]),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {}
+    item = _item_by_entry(res, "e-ambig")
+    assert item["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert {c["asset_id"] for c in item["candidates"]} == {
+        "azure:sub-1:shared-bot",
+        "azure:sub-2:shared-bot",
+    }
+
+
+def test_duplicate_conflict_two_entries_to_one_record() -> None:
+    rid = "/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/hr-chat"
+    rec = _make_record("azure:sub-1:hr-chat", name="hr-chat", resource_id=rid)
+    e1 = _make_entry("e1", name="HR Chat", resource_id=rid)
+    e2 = _make_entry("e2", name="hr-chat", cloud="azure", account_ref="sub-1")
+
+    res = reconcile(
+        [e1, e2],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {}
+    assert _item_by_entry(res, "e1")["reconciliation_status"] == "DUPLICATE_CONFLICT"
+    assert _item_by_entry(res, "e2")["reconciliation_status"] == "DUPLICATE_CONFLICT"
+    assert _item_by_record(res, "azure:sub-1:hr-chat")["reconciliation_status"] == "DUPLICATE_CONFLICT"
+    assert res["summary"]["DUPLICATE_CONFLICT"] == 2
+
+
+def test_rejected_pair_is_suppressed() -> None:
+    rec = _make_record("azure:sub-1:claims-bot-prod", name="claims-bot-prod")
+    entry = _make_entry("e-rej", name="claims-bot-dev", cloud="azure", account_ref="sub-1")
+
+    res = reconcile(
+        [entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs={("e-rej", "azure:sub-1:claims-bot-prod")},
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {}
+    item = _item_by_entry(res, "e-rej")
+    assert item["reconciliation_status"] == "THEIRS_ONLY"
+    assert item["candidates"] == []
+
+
+# ---------------------------------------------------------------------------
+# 3. Absence tracking (`absence_update`)
+# ---------------------------------------------------------------------------
+
+
+def test_absence_update_counts_distinct_scans_only_and_resets_on_match() -> None:
+    s1 = T0.isoformat()
+    s1_z = T0.strftime("%Y-%m-%dT%H:%M:%SZ")
+    s2 = (T0 + timedelta(days=3)).isoformat()
+    s3 = (T0 + timedelta(days=8)).isoformat()
+
+    # First miss in scope
+    st = absence_update({}, entry_in_scope=True, matched=False, scanned_at=s1)
+    assert st["missed_scans"] == 1
+    assert st["first_missed_at"] == s1
+
+    # Same scan called twice (even with Z vs +00:00 formatting) must NOT double count
+    st_dup = absence_update(st, entry_in_scope=True, matched=False, scanned_at=s1_z)
+    assert st_dup["missed_scans"] == 1
+    assert st_dup["first_missed_at"] == s1
+
+    # Out-of-scope scan must NOT increment
+    st_oos = absence_update(st_dup, entry_in_scope=False, matched=False, scanned_at=s2)
+    assert st_oos["missed_scans"] == 1
+    assert st_oos["first_missed_at"] == s1
+
+    # Second distinct in-scope scan increments to 2 and keeps original first_missed_at
+    st_2 = absence_update(st_oos, entry_in_scope=True, matched=False, scanned_at=s2)
+    assert st_2["missed_scans"] == 2
+    assert st_2["first_missed_at"] == s1
+
+    # Matching resets completely
+    st_reset = absence_update(st_2, entry_in_scope=True, matched=True, scanned_at=s3)
+    assert st_reset["missed_scans"] == 0
+    assert st_reset["first_missed_at"] == ""
+
+
+# ---------------------------------------------------------------------------
+# 4. Scan scope extraction (`build_scan_scope`)
+# ---------------------------------------------------------------------------
+
+
+def test_build_scan_scope_from_posture_summary_with_aws_and_gcp() -> None:
+    aws = AWSPosture(
+        enabled=True,
+        account_id="111122223333",
+        regions=["us-east-1", "us-west-2"],
+        accounts=[
+            {"id": "111122223333", "name": "prod", "scanned": True},
+            {"id": "444455556666", "name": "ml", "scanned": True},
+            {"id": "999988887777", "name": "skipped", "scanned": False},
+        ],
+        collector_errors=[{"collector": "aws.bedrock", "error": "AccessDenied"}],
+    )
+    gcp = GCPPosture(
+        enabled=True,
+        project_ids=["proj-alpha", "proj-beta"],
+        collector_errors=[],
+    )
+    summary = _make_summary(
+        [],
+        subscription_id="sub-gov-001",
+        scanned_at=T0,
+        aws_posture=aws,
+        gcp_posture=gcp,
+        collector_errors=[],
+    )
+
+    scope = build_scan_scope(summary)
+    assert set(scope["clouds"]) == {"azure", "aws", "gcp"}
+    assert scope["azure"]["subscription_ids"] == ["sub-gov-001"]
+    assert set(scope["aws"]["account_ids"]) == {"111122223333", "444455556666"}
+    assert "999988887777" not in scope["aws"]["account_ids"]
+    assert set(scope["aws"]["regions"]) == {"us-east-1", "us-west-2"}
+    assert scope["gcp"]["project_ids"] == ["proj-alpha", "proj-beta"]
+    assert scope["errored_clouds"] == ["aws"]
+    assert scope["scanned_at"] == T0.isoformat()
+
+
+def test_build_scan_scope_defensive_on_minimal_object() -> None:
+    class _MinimalSummary:
+        subscription_id = "sub-minimal"
+        scanned_at = T0.isoformat()
+
+    scope = build_scan_scope(_MinimalSummary())  # type: ignore[arg-type]
+    assert scope["clouds"] == ["azure"]
+    assert scope["azure"]["subscription_ids"] == ["sub-minimal"]
+    assert scope["aws"] == {"account_ids": [], "regions": []}
+    assert scope["gcp"] == {"project_ids": []}
+    assert scope["errored_clouds"] == []
+    assert scope["scanned_at"] == T0.isoformat()
+
+
+def test_confirmed_link_wins_over_conflicting_resource_id_and_rejected_pair() -> None:
+    rec_a = _make_record("azure:sub-1:bot-a", name="bot-a")
+    rec_b = _make_record("azure:sub-1:bot-b", name="bot-b")
+    entry = _make_entry("e-win", name="bot-a", resource_id=rec_a["resource_id"])
+
+    res = reconcile(
+        [entry],
+        [rec_a, rec_b],
+        scope=_make_scope(),
+        confirmed_links={"e-win": "azure:sub-1:bot-b"},
+        rejected_pairs={("e-win", "azure:sub-1:bot-b")},
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {"e-win": {"asset_id": "azure:sub-1:bot-b", "tier": 1}}
+
+
+def test_offcloud_entry_fuzzy_candidate_becomes_declared_external_when_rejected() -> None:
+    rec = _make_record("azure:sub-1:copilot-prod", name="copilot-prod")
+    entry = _make_entry("e-off", name="Copilot", cloud="", account_ref="", platform="Copilot")
+
+    res_cand = reconcile(
+        [entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert _item_by_entry(res_cand, "e-off")["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert _item_by_entry(res_cand, "e-off")["match_tier"] == 4
+
+    res_ext = reconcile(
+        [entry],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs={("e-off", "azure:sub-1:copilot-prod")},
+        absence={},
+        now=T0,
+    )
+    assert _item_by_entry(res_ext, "e-off")["reconciliation_status"] == "DECLARED_EXTERNAL"
+
+
+def test_build_scan_scope_gcp_only_and_project_number_inference_from_workloads() -> None:
+    gcp_wl = DiscoveredWorkload(
+        id="ep-1",
+        name="vertex-ep",
+        resource_id="projects/555666777/locations/us-central1/endpoints/ep-1",
+        resource_type="aiplatform.googleapis.com/Endpoint",
+        location="us-central1",
+        workload_kind="NATIVE_MODEL_SERVICE",
+        cloud="gcp",
+        raw_evidence={"project_id": "proj-prod"},
+    )
+    gcp = GCPPosture(
+        enabled=True,
+        project_ids=["proj-prod"],
+        collector_errors=[{"collector": "gcp.vertex", "error": "403"}],
+    )
+    summary = _make_summary([gcp_wl], subscription_id="proj-prod", gcp_posture=gcp)
+    summary.clouds_scanned = ["gcp"]
+
+    scope = build_scan_scope(summary)
+    assert scope["clouds"] == ["gcp"]
+    assert scope["azure"]["subscription_ids"] == []
+    assert scope["gcp"]["project_ids"] == ["proj-prod"]
+    assert scope["gcp"]["project_numbers"] == {"proj-prod": "555666777"}
+    assert scope["errored_clouds"] == ["gcp"]
+
