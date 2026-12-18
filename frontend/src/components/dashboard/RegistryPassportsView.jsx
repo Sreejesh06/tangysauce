@@ -3,14 +3,24 @@ import { CloudBadge, ConfidenceBar, CoverageMeter, StatusPill } from '../shared/
 import {
   formatAssetType,
   formatEnumLabel,
+  formatGovernanceReason,
+  formatGovernanceState,
+  formatGraceReason,
+  formatGraceTimeRemaining,
   formatMethodLabel,
   formatMethodTone,
   formatRiskTier,
+  formatShadowReason,
   formatValidationStatus,
+  getGovernanceBadgeStyle,
+  normalizeGovernanceState,
+  resolveRawGovernanceStatus,
 } from '../../utils/postureAdapter'
 import {
   Activity,
   AlertTriangle,
+  Archive,
+  Ban,
   Bot,
   Check,
   CheckCircle2,
@@ -30,7 +40,6 @@ import {
   Loader2,
   Lock,
   Network,
-  Radar,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -45,12 +54,6 @@ import {
 function formatAssetTypeLabel(assetType, isAgent) {
   if (assetType) return formatAssetType(assetType)
   return isAgent ? 'AI Agent' : 'Non-Agent AI'
-}
-
-const VALIDATION_BADGE = {
-  APPROVED_AI: 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]',
-  SHADOW_AI: 'border-[#FFA344]/30 bg-[#3F2A1D] text-[#FFA344]',
-  RETIRED: 'border-white/[0.12] bg-[#2A2A29] text-[#9B9A97]',
 }
 
 const RISK_BADGE = {
@@ -111,8 +114,11 @@ function shouldHideCloudKey(key, val, cloud) {
 
 const RAIL_FILTERS = [
   { key: 'ALL', label: 'All' },
+  { key: 'REGISTERED', label: 'Registered' },
+  { key: 'GRACE', label: 'Unregistered (<72h)' },
   { key: 'SHADOW', label: 'Shadow AI' },
-  { key: 'APPROVED', label: 'Approved' },
+  { key: 'REJECTED', label: 'Rejected' },
+  { key: 'RETIRED', label: 'Retired' },
   { key: 'OVERDUE', label: 'SLA Overdue' },
   { key: 'AGENTS', label: 'Agents' },
 ]
@@ -180,6 +186,7 @@ function getConfidenceStyle(conf) {
 }
 
 function formatFieldLabel(key) {
+  if (key === 'created_by_hint') return 'Created by (hint)'
   return formatEnumLabel(key)
 }
 
@@ -189,7 +196,10 @@ function formatScalarValue(value, fieldKey = '') {
   if (typeof value === 'number') return Number.isFinite(value) ? value.toLocaleString() : String(value)
   const str = String(value)
   if (fieldKey === 'risk_tier') return formatRiskTier(str)
+  if (fieldKey === 'governance_state') return formatGovernanceState(str)
   if (fieldKey === 'validation_status') return formatValidationStatus(str)
+  if (fieldKey === 'shadow_reason') return formatShadowReason(str) || '—'
+  if (fieldKey === 'grace_reason') return formatGraceReason(str) || '—'
   if (fieldKey === 'asset_type' || fieldKey === 'classification' || fieldKey === 'workload_kind') {
     return formatAssetType(str)
   }
@@ -202,6 +212,33 @@ function formatScalarValue(value, fieldKey = '') {
     return formatEnumLabel(str)
   }
   return str
+}
+
+async function extractApiErrorMessage(res) {
+  let raw = ''
+  try {
+    raw = await res.text()
+  } catch {
+    return `HTTP ${res.status}`
+  }
+  const trimmed = String(raw || '').trim()
+  if (trimmed) {
+    try {
+      const json = JSON.parse(trimmed)
+      if (typeof json?.detail === 'string' && json.detail.trim()) return json.detail.trim()
+      if (Array.isArray(json?.detail) && json.detail.length > 0) {
+        const parts = json.detail
+          .map((item) => (typeof item === 'string' ? item : item?.msg || JSON.stringify(item)))
+          .filter(Boolean)
+        if (parts.length > 0) return parts.join('; ')
+      }
+      if (typeof json?.error === 'string' && json.error.trim()) return json.error.trim()
+      if (typeof json?.message === 'string' && json.message.trim()) return json.message.trim()
+    } catch {
+      return trimmed
+    }
+  }
+  return `HTTP ${res.status}`
 }
 
 function formatObjectChip(item) {
@@ -673,7 +710,8 @@ export default function RegistryPassportsView({
   const [ownerInput, setOwnerInput] = useState('')
   const [teamInput, setTeamInput] = useState('')
   const [triageBusy, setTriageBusy] = useState(false)
-  const [triageFeedback, setTriageFeedback] = useState('')
+  const [triageFeedback, setTriageFeedback] = useState({ text: '', tone: 'info' })
+  const ownerInputRef = useRef(null)
 
   // Policy mode & YAML editor state
   const [policyMode, setPolicyMode] = useState('merged')
@@ -844,11 +882,21 @@ export default function RegistryPassportsView({
         (idParts.length >= 3 ? idParts.slice(2).join(':') : reg?.workload_id || itemKey)
       const workloadId = reg?.workload_id || bareWorkloadId
 
-      const validationStatus =
-        reg?.validation_status ||
-        passport?.validation_status ||
-        asset?.validation_status ||
-        'SHADOW_AI'
+      const rawGovernanceState = resolveRawGovernanceStatus(reg, passport, asset)
+      const governanceState = normalizeGovernanceState(rawGovernanceState)
+      const shadowReason = reg?.shadow_reason || ''
+      const graceReason = reg?.grace_reason || ''
+      const reasonLabel = formatGovernanceReason(shadowReason, graceReason)
+      const graceStartedAt = reg?.grace_started_at || ''
+      const graceEndsAt = reg?.grace_ends_at || ''
+      const ownerSource = reg?.owner_source || ''
+      const createdByHint = reg?.created_by_hint || passport?.owner?.created_by_hint || ''
+      const registryEvidence = Array.isArray(reg?.registry_evidence) ? reg.registry_evidence : []
+      const owner = reg
+        ? reg.owner || ''
+        : asset?.owner && asset.owner !== createdByHint
+          ? asset.owner
+          : ''
 
       const isAgent =
         passport?.classification === 'AI_AGENT' ||
@@ -876,7 +924,18 @@ export default function RegistryPassportsView({
         asset,
         passport,
         registry: reg,
-        validationStatus,
+        owner,
+        ownerSource,
+        createdByHint,
+        rawGovernanceState,
+        governanceState,
+        shadowReason,
+        graceReason,
+        reasonLabel,
+        graceStartedAt,
+        graceEndsAt,
+        registryEvidence,
+        validationStatus: rawGovernanceState,
         isAgent,
         assetType: asset?.asset_type || '',
         securityAlertsCount: Array.isArray(asset?.security_alerts)
@@ -909,8 +968,11 @@ export default function RegistryPassportsView({
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     return cloudScopedItems.filter((item) => {
-      if (railFilter === 'SHADOW' && item.validationStatus !== 'SHADOW_AI') return false
-      if (railFilter === 'APPROVED' && item.validationStatus !== 'APPROVED_AI') return false
+      if (railFilter === 'REGISTERED' && item.governanceState !== 'REGISTERED') return false
+      if (railFilter === 'GRACE' && item.governanceState !== 'UNREGISTERED_IN_GRACE') return false
+      if (railFilter === 'SHADOW' && item.governanceState !== 'SHADOW') return false
+      if (railFilter === 'REJECTED' && item.governanceState !== 'REJECTED') return false
+      if (railFilter === 'RETIRED' && item.governanceState !== 'RETIRED') return false
       if (railFilter === 'OVERDUE' && !item.isSlaOverdue) return false
       if (railFilter === 'AGENTS' && !item.isAgent) return false
       if (q) {
@@ -921,8 +983,9 @@ export default function RegistryPassportsView({
           item.cloud,
           item.assetType,
           formatAssetTypeLabel(item.assetType, item.isAgent),
-          item.registry?.owner,
-          item.asset?.owner,
+          item.owner,
+          item.createdByHint,
+          item.reasonLabel,
           item.asset?.region_or_location,
         ]
           .filter(Boolean)
@@ -968,11 +1031,11 @@ export default function RegistryPassportsView({
 
   useEffect(() => {
     if (selectedItem) {
-      setOwnerInput(selectedItem.registry?.owner || selectedItem.asset?.owner || '')
+      setOwnerInput(selectedItem.owner || '')
       setTeamInput(selectedItem.registry?.team || selectedItem.asset?.team_or_project || '')
-      setTriageFeedback('')
+      setTriageFeedback({ text: '', tone: 'info' })
     }
-  }, [selectedItem?.assetId, selectedItem?.registry?.owner, selectedItem?.registry?.team])
+  }, [selectedItem?.assetId, selectedItem?.owner, selectedItem?.registry?.team])
 
   const handleSelectItem = (item) => {
     setLocalSelectedId(item.assetId)
@@ -981,12 +1044,26 @@ export default function RegistryPassportsView({
 
   const handleTriage = async (action) => {
     if (!selectedItem) return
-    if (action === 'ASSIGN_OWNER' && !ownerInput.trim()) {
-      setTriageFeedback('Enter an owner email or identifier before assigning.')
+    const typedOwner = ownerInput.trim()
+    const effectiveOwner = typedOwner || selectedItem.owner || ''
+    if (action === 'ASSIGN_OWNER' && !typedOwner) {
+      setTriageFeedback({
+        text: 'Enter an owner email or identifier before assigning.',
+        tone: 'error',
+      })
+      ownerInputRef.current?.focus()
+      return
+    }
+    if (action === 'APPROVE' && !effectiveOwner) {
+      setTriageFeedback({
+        text: 'An owner is required to approve this workload. Enter an owner above, then click Approve & Register.',
+        tone: 'error',
+      })
+      ownerInputRef.current?.focus()
       return
     }
     setTriageBusy(true)
-    setTriageFeedback('')
+    setTriageFeedback({ text: '', tone: 'info' })
     try {
       const triageId = selectedItem.assetId || selectedItem.workloadId
       const res = await fetch(`/api/registry/${encodeURIComponent(triageId)}/triage`, {
@@ -994,27 +1071,40 @@ export default function RegistryPassportsView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action,
-          owner: ownerInput.trim(),
+          owner: action === 'APPROVE' ? effectiveOwner : typedOwner,
           team: teamInput.trim(),
           notes: `Updated from Studio Registry (${action})`,
         }),
       })
       if (!res.ok) {
-        const msg = await res.text()
-        throw new Error(msg || `HTTP ${res.status}`)
+        const msg = await extractApiErrorMessage(res)
+        setTriageFeedback({ text: msg, tone: 'error' })
+        if (res.status === 422) {
+          ownerInputRef.current?.focus()
+        }
+        return
       }
       await fetchAll()
-      setTriageFeedback(
-        action === 'APPROVE'
-          ? 'Workload approved and registered.'
-          : action === 'ASSIGN_OWNER'
-            ? `Owner assigned to ${ownerInput.trim()}.`
-            : action === 'RETIRE'
-              ? 'Workload marked retired in AI Registry.'
-              : 'Registry status updated.'
-      )
+      setTriageFeedback({
+        text:
+          action === 'APPROVE'
+            ? 'Workload approved and registered.'
+            : action === 'ASSIGN_OWNER'
+              ? `Owner assigned to ${typedOwner}.`
+              : action === 'REJECT'
+                ? 'Workload marked rejected in AI Registry.'
+                : action === 'RETIRE'
+                  ? 'Workload marked retired in AI Registry.'
+                  : action === 'FLAG_SHADOW'
+                    ? 'Workload flagged as Shadow AI.'
+                    : 'Registry status updated.',
+        tone: 'success',
+      })
     } catch (err) {
-      setTriageFeedback(`Triage update failed: ${err?.message || 'unknown error'}`)
+      setTriageFeedback({
+        text: `Triage update failed: ${err?.message || 'unknown error'}`,
+        tone: 'error',
+      })
     } finally {
       setTriageBusy(false)
     }
@@ -1096,19 +1186,68 @@ export default function RegistryPassportsView({
   // Derived KPI counts
   const summary = registryData?.summary || {}
   const isCloudFiltered = cloudFilter && cloudFilter !== 'all'
-  const approvedCount = isCloudFiltered
-    ? cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
-    : summary.approved_count ??
-      cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length
+
+  const registeredCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.governanceState === 'REGISTERED').length
+    : summary.registered_count ??
+      summary.approved_count ??
+      cloudScopedItems.filter((i) => i.governanceState === 'REGISTERED').length
+
+  const graceItems = useMemo(
+    () => cloudScopedItems.filter((i) => i.governanceState === 'UNREGISTERED_IN_GRACE'),
+    [cloudScopedItems]
+  )
+  const graceCount = isCloudFiltered
+    ? graceItems.length
+    : summary.unregistered_in_grace_count ?? graceItems.length
+
+  const soonestGraceEndsAt = useMemo(() => {
+    let minMs = Infinity
+    let minIso = ''
+    for (const item of graceItems) {
+      if (!item.graceEndsAt) continue
+      const ms = Date.parse(item.graceEndsAt)
+      if (Number.isFinite(ms) && ms < minMs) {
+        minMs = ms
+        minIso = item.graceEndsAt
+      }
+    }
+    return minIso
+  }, [graceItems])
+  const graceTimeLeft = formatGraceTimeRemaining(soonestGraceEndsAt)
+
+  const shadowItems = useMemo(
+    () => cloudScopedItems.filter((i) => i.governanceState === 'SHADOW'),
+    [cloudScopedItems]
+  )
   const shadowCount = isCloudFiltered
-    ? cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
-    : summary.shadow_count ??
-      cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length
-  const agentsCount = cloudScopedItems.filter((i) => i.isAgent).length
-  const nonAgentsCount = Math.max(0, cloudScopedItems.length - agentsCount)
+    ? shadowItems.length
+    : summary.shadow_count ?? shadowItems.length
+  const hasSummaryShadowSplit =
+    !isCloudFiltered &&
+    summary.shadow_agent_count != null &&
+    summary.shadow_non_agent_count != null
+  const shadowAgentCount = hasSummaryShadowSplit
+    ? summary.shadow_agent_count
+    : shadowItems.filter((i) => i.isAgent).length
+  const shadowNonAgentCount = hasSummaryShadowSplit
+    ? summary.shadow_non_agent_count
+    : shadowItems.filter((i) => !i.isAgent).length
+
+  const rejectedCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.governanceState === 'REJECTED').length
+    : summary.rejected_count ??
+      cloudScopedItems.filter((i) => i.governanceState === 'REJECTED').length
+
+  const retiredCount = isCloudFiltered
+    ? cloudScopedItems.filter((i) => i.governanceState === 'RETIRED').length
+    : summary.retired_count ??
+      cloudScopedItems.filter((i) => i.governanceState === 'RETIRED').length
+
   const overdueCount = isCloudFiltered
     ? cloudScopedItems.filter((i) => i.isSlaOverdue).length
     : summary.sla_overdue_count ?? cloudScopedItems.filter((i) => i.isSlaOverdue).length
+
   const methodsCount = (capabilities?.supported_methods || []).length
   const azureSurfacesCount = (capabilities?.azure_surfaces_covered || []).length
   const awsSurfacesCount = (capabilities?.aws_surfaces_covered || []).length
@@ -1118,13 +1257,41 @@ export default function RegistryPassportsView({
   const railCounts = useMemo(
     () => ({
       ALL: cloudScopedItems.length,
-      SHADOW: cloudScopedItems.filter((i) => i.validationStatus === 'SHADOW_AI').length,
-      APPROVED: cloudScopedItems.filter((i) => i.validationStatus === 'APPROVED_AI').length,
+      REGISTERED: cloudScopedItems.filter((i) => i.governanceState === 'REGISTERED').length,
+      GRACE: cloudScopedItems.filter((i) => i.governanceState === 'UNREGISTERED_IN_GRACE').length,
+      SHADOW: cloudScopedItems.filter((i) => i.governanceState === 'SHADOW').length,
+      REJECTED: cloudScopedItems.filter((i) => i.governanceState === 'REJECTED').length,
+      RETIRED: cloudScopedItems.filter((i) => i.governanceState === 'RETIRED').length,
       OVERDUE: cloudScopedItems.filter((i) => i.isSlaOverdue).length,
       AGENTS: cloudScopedItems.filter((i) => i.isAgent).length,
     }),
     [cloudScopedItems]
   )
+
+  const selectedOwnerSectionData = useMemo(() => {
+    if (!selectedItem) return null
+    const base = selectedItem.passport?.owner
+    if (base && typeof base === 'object') {
+      return {
+        ...base,
+        ...(selectedItem.registry ? { owner: selectedItem.owner || null } : {}),
+        ...(selectedItem.ownerSource && !base.owner_source
+          ? { owner_source: selectedItem.ownerSource }
+          : {}),
+        ...(selectedItem.createdByHint && !base.created_by_hint
+          ? { created_by_hint: selectedItem.createdByHint }
+          : {}),
+      }
+    }
+    if (selectedItem.owner || selectedItem.createdByHint || selectedItem.ownerSource) {
+      return {
+        owner: selectedItem.owner || null,
+        ...(selectedItem.ownerSource ? { owner_source: selectedItem.ownerSource } : {}),
+        ...(selectedItem.createdByHint ? { created_by_hint: selectedItem.createdByHint } : {}),
+      }
+    }
+    return null
+  }, [selectedItem])
 
   // Selected workload policy evaluation entry + alerts
   const selectedPolicyWorkload = useMemo(() => {
@@ -1230,19 +1397,42 @@ export default function RegistryPassportsView({
 
       {/* Top KPI Strip + Export Actions */}
       <div className="space-y-3">
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
           <div className="studio-kpi studio-kpi-mint flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
             <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Approved AI</span>
+              <span>Registered AI</span>
               <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
                 <ShieldCheck className="h-3.5 w-3.5 text-[#4DAB9A]" />
               </span>
             </div>
-            <div className="mt-2 flex items-baseline gap-2">
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
-                {approvedCount}
+                {registeredCount}
               </span>
               <span className="text-[11px] text-[#4DAB9A]">IaC / triaged</span>
+            </div>
+          </div>
+
+          <div className="studio-kpi studio-kpi-sky flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>Unregistered (&lt;72h)</span>
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
+                <Clock className="h-3.5 w-3.5 text-[#529CCA]" />
+              </span>
+            </div>
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
+                {graceCount}
+              </span>
+              <span className="text-[11px] text-[#529CCA] tabular-nums">
+                {graceCount === 0
+                  ? 'none pending'
+                  : graceTimeLeft
+                    ? graceItems.length > 1
+                      ? `soonest ${graceTimeLeft}`
+                      : graceTimeLeft
+                    : 'in grace window'}
+              </span>
             </div>
           </div>
 
@@ -1253,28 +1443,43 @@ export default function RegistryPassportsView({
                 <ShieldAlert className="h-3.5 w-3.5 text-[#FFA344]" />
               </span>
             </div>
-            <div className="mt-2 flex items-baseline gap-2">
+            <div className="mt-2 flex flex-col gap-1">
               <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
                 {shadowCount}
               </span>
-              <span className="text-[11px] text-[#FFA344]">unregistered</span>
+              <span className="text-[11px] text-[#FFA344] tabular-nums">
+                {shadowAgentCount} agents · {shadowNonAgentCount} non-agent
+              </span>
             </div>
           </div>
 
-          <div className="studio-kpi studio-kpi-sky flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
+          <div className="studio-kpi studio-kpi-rose flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
             <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>AI Agents</span>
+              <span>Rejected</span>
               <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
-                <Bot className="h-3.5 w-3.5 text-[#529CCA]" />
+                <Ban className="h-3.5 w-3.5 text-[#FF7369]" />
               </span>
             </div>
-            <div className="mt-2 flex items-baseline gap-2">
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
-                {agentsCount}
+                {rejectedCount}
               </span>
-              <span className="text-[11px] text-[#9B9A97] tabular-nums">
-                + {nonAgentsCount} non-agent
+              <span className="text-[11px] text-[#FF7369]">reviewer rejected</span>
+            </div>
+          </div>
+
+          <div className="studio-kpi flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
+            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
+              <span>Retired</span>
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
+                <Archive className="h-3.5 w-3.5 text-[#9B9A97]" />
               </span>
+            </div>
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
+                {retiredCount}
+              </span>
+              <span className="text-[11px] text-[#9B9A97]">decommissioned</span>
             </div>
           </div>
 
@@ -1284,7 +1489,7 @@ export default function RegistryPassportsView({
             } flex min-h-[120px] flex-col justify-between rounded-2xl p-4`}
           >
             <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>SLA Overdue (&gt;72h)</span>
+              <span>SLA overdue (&gt;72h)</span>
               <span
                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
                   overdueCount > 0
@@ -1296,7 +1501,7 @@ export default function RegistryPassportsView({
                 <span>{overdueCount > 0 ? 'Action Due' : 'On Track'}</span>
               </span>
             </div>
-            <div className="mt-2 flex items-baseline gap-2">
+            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <span
                 className={`font-display text-[30px] leading-none font-semibold tracking-[-0.03em] tabular-nums ${
                   overdueCount > 0 ? 'text-[#FF7369]' : 'text-[#F0F0EF]'
@@ -1307,29 +1512,16 @@ export default function RegistryPassportsView({
               <span className="text-[11px] text-[#9B9A97]">unowned &gt;72h</span>
             </div>
           </div>
-
-          <div className="studio-kpi studio-kpi-lavender flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Discovery Methods</span>
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
-                <Radar className="h-3.5 w-3.5 text-[#9A6DD7]" />
-              </span>
-            </div>
-            <div className="mt-2 flex items-baseline gap-2">
-              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
-                {methodsCount}
-              </span>
-              <span className="truncate font-mono text-[10.5px] text-[#9A6DD7]">
-                {capabilities?.connector_version || 'azure-aispm'}
-              </span>
-            </div>
-          </div>
         </div>
 
         {/* Action Strip: Capabilities summary + CycloneDX & Common Assets Exports */}
         <div className="studio-well flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9B9A97]">
             <span className="font-semibold text-[#E6E6E5]">Normalized AI Registry &amp; BOM</span>
+            <span className="text-[#6E6D6A]">·</span>
+            <span className="font-mono tabular-nums">
+              {methodsCount} discovery methods
+            </span>
             <span className="text-[#6E6D6A]">·</span>
             <span
               title={`Azure: ${azureSurfacesCount} · AWS: ${awsSurfacesCount} · GCP: ${gcpSurfacesCount}`}
@@ -1527,12 +1719,19 @@ export default function RegistryPassportsView({
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <CloudBadge cloud={item.cloud} />
                       <span
-                        className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
-                          VALIDATION_BADGE[item.validationStatus] || VALIDATION_BADGE.SHADOW_AI
-                        }`}
+                        className={`rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${getGovernanceBadgeStyle(
+                          item.rawGovernanceState
+                        )}`}
                       >
-                        {formatValidationStatus(item.validationStatus)}
+                        {formatGovernanceState(item.rawGovernanceState)}
                       </span>
+
+                      {item.governanceState === 'UNREGISTERED_IN_GRACE' && item.graceEndsAt && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-[#529CCA]/30 bg-[#1E3244] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#529CCA] tabular-nums">
+                          <Clock className="h-2.5 w-2.5" />
+                          <span>{formatGraceTimeRemaining(item.graceEndsAt)}</span>
+                        </span>
+                      )}
 
                       {(item.securityAlertsCount > 0 || item.sentinelIncidentsCount > 0) && (
                         <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FF7369]">
@@ -1552,14 +1751,26 @@ export default function RegistryPassportsView({
                       )}
                     </div>
 
-                    <div className="mt-2 flex items-center justify-between text-[10.5px] text-[#9B9A97]">
+                    {item.reasonLabel && (
+                      <div className="mt-1.5 truncate text-[10.5px] text-[#9B9A97]">
+                        {item.reasonLabel}
+                      </div>
+                    )}
+
+                    <div className="mt-2 flex items-center justify-between gap-2 text-[10.5px] text-[#9B9A97]">
                       <span className="truncate">
-                        {item.registry?.owner || item.asset?.owner || 'Unassigned owner'}
+                        {item.owner || 'Unassigned owner'}
                       </span>
-                      <span className="font-mono tabular-nums">
+                      <span className="shrink-0 font-mono tabular-nums">
                         {item.asset?.region_or_location || item.cloud}
                       </span>
                     </div>
+
+                    {item.createdByHint && (
+                      <div className="mt-0.5 truncate text-[10px] text-[#6E6D6A]">
+                        Created by (hint): {item.createdByHint}
+                      </div>
+                    )}
                   </button>
                 )
               })
@@ -1584,12 +1795,24 @@ export default function RegistryPassportsView({
                     </h2>
                     <CloudBadge cloud={selectedItem.cloud} />
                     <span
-                      className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                        VALIDATION_BADGE[selectedItem.validationStatus] || VALIDATION_BADGE.SHADOW_AI
-                      }`}
+                      className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${getGovernanceBadgeStyle(
+                        selectedItem.rawGovernanceState
+                      )}`}
                     >
-                      {formatValidationStatus(selectedItem.validationStatus)}
+                      {formatGovernanceState(selectedItem.rawGovernanceState)}
                     </span>
+                    {selectedItem.reasonLabel && (
+                      <span className="rounded-md border border-white/[0.10] bg-[#252525] px-2 py-0.5 text-[10.5px] font-medium text-[#E6E6E5]">
+                        {selectedItem.reasonLabel}
+                      </span>
+                    )}
+                    {selectedItem.governanceState === 'UNREGISTERED_IN_GRACE' &&
+                      selectedItem.graceEndsAt && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-[#529CCA]/35 bg-[#1E3244] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#529CCA] tabular-nums">
+                          <Clock className="h-3 w-3" />
+                          <span>{formatGraceTimeRemaining(selectedItem.graceEndsAt)}</span>
+                        </span>
+                      )}
                     {selectedItem.isSlaOverdue && (
                       <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FF7369]">
                         <AlertTriangle className="h-3 w-3" />
@@ -1715,7 +1938,7 @@ export default function RegistryPassportsView({
                           <span>Stakeholder Governance Triage (72h SLA)</span>
                         </div>
                         <p className="mt-0.5 text-[11px] text-[#9B9A97]">
-                          Assign an owner, approve into the AI Registry, or retire decommissioned workloads.
+                          Assign an owner, approve into the AI Registry, reject unapproved workloads, or retire decommissioned ones.
                         </p>
                       </div>
                       {selectedItem.registry?.retired_with_active_traffic && (
@@ -1728,10 +1951,11 @@ export default function RegistryPassportsView({
                     <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
                       <div className="flex flex-1 flex-wrap items-center gap-2">
                         <input
+                          ref={ownerInputRef}
                           type="text"
                           value={ownerInput}
                           onChange={(e) => setOwnerInput(e.target.value)}
-                          placeholder="Owner email (e.g. ml-ops@org.example)"
+                          placeholder="Owner email (required to approve)"
                           aria-label="Assign owner"
                           className="min-w-[180px] flex-1 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
                         />
@@ -1764,6 +1988,14 @@ export default function RegistryPassportsView({
                         <button
                           type="button"
                           disabled={triageBusy}
+                          onClick={() => handleTriage('REJECT')}
+                          className="whitespace-nowrap rounded-lg border border-[#FF7369]/35 bg-[#3D2222] px-3 py-1.5 text-xs font-semibold text-[#FF7369] transition hover:bg-[#4A2727] disabled:opacity-50"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          type="button"
+                          disabled={triageBusy}
                           onClick={() => handleTriage('RETIRE')}
                           className="whitespace-nowrap rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:border-[#FF7369]/40 hover:text-[#FF7369] disabled:opacity-50"
                         >
@@ -1772,8 +2004,30 @@ export default function RegistryPassportsView({
                       </div>
                     </div>
 
-                    {triageFeedback && (
-                      <p className="mt-2 text-[11px] font-medium text-[#529CCA]">{triageFeedback}</p>
+                    {selectedItem.createdByHint && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[#9B9A97]">
+                        <span className="font-medium text-[#E6E6E5]">Created by (hint):</span>
+                        <span className="font-mono text-[#E6E6E5]">{selectedItem.createdByHint}</span>
+                        {!selectedItem.owner && (
+                          <span className="text-[#6E6D6A]">
+                            (hint only — not an assigned owner)
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {triageFeedback?.text && (
+                      <p
+                        className={`mt-2 text-[11px] font-medium ${
+                          triageFeedback.tone === 'error'
+                            ? 'text-[#FF7369]'
+                            : triageFeedback.tone === 'success'
+                              ? 'text-[#4DAB9A]'
+                              : 'text-[#529CCA]'
+                        }`}
+                      >
+                        {triageFeedback.text}
+                      </p>
                     )}
                   </div>
 
@@ -1816,7 +2070,7 @@ export default function RegistryPassportsView({
                       title="1. Owner"
                       icon={UserCheck}
                       accent="text-[#4DAB9A]"
-                      data={selectedItem.passport?.owner}
+                      data={selectedOwnerSectionData}
                       cloud={selectedItem.cloud}
                     />
                     <PassportSectionCard
@@ -1943,7 +2197,22 @@ export default function RegistryPassportsView({
                     cloud={selectedItem.cloud}
                     fieldEvidence={selectedItem.asset.field_evidence}
                     fields={[
-                      { key: 'owner', evidenceKey: 'ownership', label: 'Owner', value: selectedItem.asset.owner },
+                      {
+                        key: 'owner',
+                        evidenceKey: 'ownership',
+                        label: 'Owner',
+                        value: selectedItem.registry ? selectedItem.owner || null : selectedItem.asset.owner,
+                      },
+                      ...(selectedItem.createdByHint
+                        ? [
+                            {
+                              key: 'created_by_hint',
+                              evidenceKey: 'ownership',
+                              label: 'Created by (hint)',
+                              value: selectedItem.createdByHint,
+                            },
+                          ]
+                        : []),
                       {
                         key: 'team_or_project',
                         evidenceKey: 'ownership',

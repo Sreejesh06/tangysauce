@@ -22,7 +22,16 @@ import {
   StatusPill,
   useApi,
 } from '../shared/ui'
-import { formatEnumLabel, getWorkloadCloud } from '../../utils/postureAdapter'
+import {
+  formatEnumLabel,
+  formatGovernanceReason,
+  formatGovernanceState,
+  formatGraceTimeRemaining,
+  getGovernanceBadgeStyle,
+  getWorkloadCloud,
+  normalizeGovernanceState,
+  resolveRawGovernanceStatus,
+} from '../../utils/postureAdapter'
 
 const STATE_TONE = {
   DISCOVERED: 'text-[#9B9A97]',
@@ -34,8 +43,6 @@ const STATE_TONE = {
   VERIFIED: 'text-[#4DAB9A]',
   RETIRED: 'text-[#6E6D6A]',
 }
-
-const ACTIVE_SLA_STATES = new Set(['DISCOVERED', 'CLASSIFIED', 'OWNER_ASSIGNED', 'REMEDIATING'])
 
 const SUBTABS = [
   ['board', 'Lifecycle'],
@@ -290,7 +297,17 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
   const detailSla = detail?.sla || null
   const detailAllowed = Array.isArray(detail?.allowed_transitions) ? detail.allowed_transitions : []
   const detailEvents = Array.isArray(detail?.events) ? detail.events : []
-  const detailShowOverdue = ACTIVE_SLA_STATES.has(detailState) && Boolean(detailSla?.is_overdue)
+  const detailShowOverdue = Boolean(detailSla?.is_overdue ?? detail?.is_sla_overdue)
+  const detailHasGovernance = Boolean(detail?.governance_state || detail?.validation_status)
+  const detailRawGovernance = detailHasGovernance ? resolveRawGovernanceStatus(detail) : ''
+  const detailCanonicalGovernance = detailRawGovernance
+    ? normalizeGovernanceState(detailRawGovernance)
+    : ''
+  const detailReasonLabel = formatGovernanceReason(detail?.shadow_reason, detail?.grace_reason)
+  const detailGraceLeft =
+    detailCanonicalGovernance === 'UNREGISTERED_IN_GRACE'
+      ? formatGraceTimeRemaining(detail?.grace_ends_at)
+      : ''
 
   return (
     <div className="space-y-3">
@@ -391,8 +408,20 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                       </div>
                       <div className="space-y-2">
                         {cards.map((c) => {
-                          const showOverdue = ACTIVE_SLA_STATES.has(st) && Boolean(c?.is_sla_overdue)
+                          const showOverdue = Boolean(c?.is_sla_overdue)
                           const showApprovedUnassigned = st === 'APPROVED' && !c?.owner
+                          const cardRawGov =
+                            c?.governance_state || c?.validation_status
+                              ? resolveRawGovernanceStatus(c)
+                              : ''
+                          const cardCanonicalGov = cardRawGov
+                            ? normalizeGovernanceState(cardRawGov)
+                            : ''
+                          const cardGraceLeft =
+                            cardCanonicalGov === 'UNREGISTERED_IN_GRACE'
+                              ? formatGraceTimeRemaining(c?.grace_ends_at)
+                              : ''
+                          const cardReason = formatGovernanceReason(c?.shadow_reason, c?.grace_reason)
                           return (
                             <button
                               key={c.workload_id}
@@ -409,17 +438,31 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                                 <CloudBadge cloud={c.cloud} />
                                 {showOverdue ? (
                                   <StatusPill state="off" label="SLA overdue" />
+                                ) : st === 'REJECTED' ? (
+                                  <StatusPill state="warn" label="rejected" />
                                 ) : showApprovedUnassigned ? (
                                   <OwnerUnassignedPill />
+                                ) : cardGraceLeft ? (
+                                  <StatusPill state="built" label={cardGraceLeft} />
                                 ) : null}
                               </div>
                               <div className="truncate text-xs font-medium text-[#E6E6E5]" title={c.name}>
                                 {c.name}
                               </div>
+                              {cardReason && (
+                                <div className="mt-0.5 truncate text-[10px] text-[#9B9A97]">
+                                  {cardReason}
+                                </div>
+                              )}
                               <div className="mt-0.5 truncate text-[10.5px] text-[#6E6D6A]">
                                 {c.owner || 'no owner'}
                                 {c.is_agent ? ' · agent' : ''}
                               </div>
+                              {c?.created_by_hint && (
+                                <div className="mt-0.5 truncate text-[10px] text-[#6E6D6A]">
+                                  Created by (hint): {c.created_by_hint}
+                                </div>
+                              )}
                             </button>
                           )
                         })}
@@ -458,28 +501,53 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                   <span className={`font-semibold ${STATE_TONE[detailState] || 'text-[#E6E6E5]'}`}>
                     {detailState.replace(/_/g, ' ') || 'UNKNOWN'}
                   </span>
+                  {detailHasGovernance && (
+                    <span
+                      className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${getGovernanceBadgeStyle(
+                        detailRawGovernance
+                      )}`}
+                    >
+                      {formatGovernanceState(detailRawGovernance)}
+                    </span>
+                  )}
                   {detailShowOverdue ? (
                     <StatusPill
                       state="off"
                       label={`SLA overdue ${Math.round(Number(detailSla?.hours_unassigned || 0))}h`}
                     />
-                  ) : detailState === 'APPROVED' && !detail.owner ? (
-                    <OwnerUnassignedPill />
+                  ) : detailState === 'REJECTED' ? (
+                    <StatusPill
+                      state="warn"
+                      label={detail.owner ? `rejected · ${detail.owner}` : 'rejected'}
+                    />
                   ) : detailState === 'RETIRED' ? (
                     <StatusPill state="disabled" label="retired" />
-                  ) : (
+                  ) : detailState === 'APPROVED' && !detail.owner ? (
+                    <OwnerUnassignedPill />
+                  ) : detail.owner ? (
+                    <StatusPill state="on" label={`owned · ${detail.owner}`} />
+                  ) : detailGraceLeft ? (
+                    <StatusPill state="built" label={`${detailGraceLeft} in grace`} />
+                  ) : detailSla ? (
                     <StatusPill
-                      state="on"
-                      label={
-                        detail.owner
-                          ? `owned · ${detail.owner}`
-                          : detailSla
-                            ? `${Math.round(Number(detailSla.hours_unassigned || 0))}h of ${detailSla.sla_hours ?? 72}h`
-                            : 'unassigned'
-                      }
+                      state="built"
+                      label={`${Math.round(Number(detailSla.hours_unassigned || 0))}h of ${detailSla.sla_hours ?? 72}h`}
                     />
+                  ) : (
+                    <StatusPill state="pending" label="unassigned" />
                   )}
                 </div>
+
+                {detailReasonLabel && (
+                  <p className="text-[11px] text-[#9B9A97]">{detailReasonLabel}</p>
+                )}
+
+                {detail?.created_by_hint && (
+                  <p className="text-[11px] text-[#9B9A97]">
+                    <span className="font-medium text-[#E6E6E5]">Created by (hint):</span>{' '}
+                    <span className="font-mono">{detail.created_by_hint}</span>
+                  </p>
+                )}
 
                 <div className="grid grid-cols-1 gap-2">
                   <input
