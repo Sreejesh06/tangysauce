@@ -391,15 +391,51 @@ def _workload_cloud(w: DiscoveredWorkload) -> str:
     return w_cloud or "azure"
 
 
+def _dict_field(raw: dict[str, Any], key: str) -> dict[str, Any]:
+    val = raw.get(key)
+    return val if isinstance(val, dict) else {}
+
+
 def _extract_asset_id(w: DiscoveredWorkload, fallback_tenant: str) -> str:
+    """Return `<cloud>:<tenant>:<id>` using the same tenant order as `cloud_adapters.*.tenant_and_scope`.
+
+    Passports and assets are keyed by the normalizer through those adapters; if this differs, the UI
+    shows one workload as two cards and triage misses. Vertex resource names carry the project
+    number, so the explicit `project_id` must win over the resource-name segment.
+    """
     w_cloud = str(getattr(w, "cloud", "") or "").strip().lower()
     raw = w.raw_evidence or {}
     if w_cloud and w_cloud not in ("azure", "gcp"):
+        tenant = str(
+            raw.get("project_id")
+            or raw.get("account_id")
+            or _dict_field(raw, "aws_resource").get("account_id")
+            or ""
+        ) or fallback_tenant
+        return f"{w_cloud}:{tenant}:{w.id}"
+    if _is_gcp_workload(w):
+        m = re.search(r"projects/([^/]+)", str(w.resource_id or ""))
+        pid = (
+            str(raw.get("project_id") or "").strip()
+            or str(_dict_field(raw, "gcp_resource").get("project_id") or "").strip()
+            or (m.group(1) if m else "")
+            or fallback_tenant
+        )
+        return f"gcp:{pid}:{w.id}"
+    sub_id = _extract_sub_from_rid(w.resource_id, fallback_tenant)
+    return f"azure:{sub_id}:{w.id}"
+
+
+def _legacy_asset_id(w: DiscoveredWorkload, fallback_tenant: str) -> str:
+    """The asset_id rule that earlier releases stored; used only to carry a renamed row forward."""
+    w_cloud = str(getattr(w, "cloud", "") or "").lower()
+    if w_cloud and w_cloud not in ("azure", "gcp"):
+        raw = w.raw_evidence or {}
         tenant = str(raw.get("account_id") or raw.get("project_id") or "") or fallback_tenant
         return f"{w_cloud}:{tenant}:{w.id}"
     if _is_gcp_workload(w):
         m = re.search(r"projects/([^/]+)", str(w.resource_id or ""))
-        pid = m.group(1) if m else (str(raw.get("project_id") or "") or fallback_tenant)
+        pid = m.group(1) if m else fallback_tenant
         return f"gcp:{pid}:{w.id}"
     sub_id = _extract_sub_from_rid(w.resource_id, fallback_tenant)
     return f"azure:{sub_id}:{w.id}"
@@ -893,20 +929,11 @@ class AIRegistryStore:
             existing_by_id = {str(r["workload_id"]): r for r in existing_rows}
             existing_by_asset = {str(r["asset_id"]): r for r in existing_rows}
 
-            existing_by_cloud_bare: dict[tuple[str, str], list[Any]] = {}
-            for r in existing_rows:
-                r_cloud, r_bare = _parse_asset_id(str(r["asset_id"]), str(r["workload_id"]))
-                if r_cloud and r_bare:
-                    existing_by_cloud_bare.setdefault((r_cloud, r_bare), []).append(r)
-
             workload_entries = [
                 (w, _extract_asset_id(w, summary.subscription_id), _workload_cloud(w))
                 for w in summary.workloads
             ]
             current_assets = {aid for _, aid, _ in workload_entries}
-            summary_cloud_bare_counts: dict[tuple[str, str], int] = {}
-            for w, _aid, w_cloud in workload_entries:
-                summary_cloud_bare_counts[(w_cloud, w.id)] = summary_cloud_bare_counts.get((w_cloud, w.id), 0) + 1
 
             matched_existing: list[Any | None] = []
             claimed_pks: set[str] = set()
@@ -921,15 +948,18 @@ class AIRegistryStore:
                         cand_cloud, _ = _parse_asset_id(str(cand["asset_id"]), str(cand["workload_id"]))
                         if cand_cloud == w_cloud and str(cand["workload_id"]) not in claimed_pks:
                             existing = cand
-                if existing is None and summary_cloud_bare_counts.get((w_cloud, w.id), 0) == 1:
-                    same_cloud_cands = [
-                        r
-                        for r in existing_by_cloud_bare.get((w_cloud, w.id), [])
-                        if str(r["asset_id"]) not in current_assets
-                        and str(r["workload_id"]) not in claimed_pks
-                    ]
-                    if len(same_cloud_cands) == 1:
-                        existing = same_cloud_cands[0]
+                if existing is None:
+                    # Carry a row forward only when it is THIS workload under the earlier key rule.
+                    # Matching on cloud + bare id alone would hand one project's approval to a
+                    # same-named workload in another project whenever the first was not scanned.
+                    legacy = _legacy_asset_id(w, summary.subscription_id)
+                    cand = existing_by_asset.get(legacy) if legacy != asset_id else None
+                    if (
+                        cand is not None
+                        and legacy not in current_assets
+                        and str(cand["workload_id"]) not in claimed_pks
+                    ):
+                        existing = cand
                 if existing is not None:
                     claimed_pks.add(str(existing["workload_id"]))
                     old_asset = str(existing["asset_id"])

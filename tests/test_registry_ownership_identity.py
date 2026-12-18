@@ -17,6 +17,7 @@ if str(CONNECTOR_DIR) not in sys.path:
 from models import DiscoveredWorkload, IdentityVerification, PostureSummary  # noqa: E402
 from registry_store import (  # noqa: E402
     AIRegistryStore,
+    _extract_asset_id,
     RegistryTriageRequest,
     _extract_tags_ownership,
     discover_iac_declarations,
@@ -515,7 +516,7 @@ def test_reconcile_carries_over_triage_when_same_cloud_asset_id_changes(tmp_path
         conn.execute(
             """
             INSERT INTO ai_registry VALUES (
-                'vertex-bot', 'gcp:sub-legacy:vertex-bot', 'vertex-bot', 'NON_AGENT_LLM_APP',
+                'vertex-bot', 'gcp:123456789:vertex-bot', 'vertex-bot', 'NON_AGENT_LLM_APP',
                 0, 0, '', 'APPROVED_AI', 'APPROVE', 'ml-owner@example.com', 'vertex-team',
                 '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', 72, 0, 'approved in Q4', 'admin'
             )
@@ -532,11 +533,13 @@ def test_reconcile_carries_over_triage_when_same_cloud_asset_id_changes(tmp_path
         )
         conn.commit()
 
-    # Construction migrates legacy PK 'vertex-bot' -> 'gcp:sub-legacy:vertex-bot'
+    # Construction migrates legacy PK 'vertex-bot' -> 'gcp:123456789:vertex-bot' (main keyed
+    # Vertex by the project number in its resource name).
     store = AIRegistryStore(db_path=db_path)
 
     # Next reconcile derives the real GCP project_id ('gcp:proj-real:vertex-bot')
     gcp_moved = _make_gcp_workload("vertex-bot", project_id="proj-real", is_shadow_ai=True)
+    gcp_moved.resource_id = "projects/123456789/locations/us-central1/endpoints/vertex-bot"
     # Cross-cloud same-name workload must NOT inherit Azure's approval
     gcp_cross = _make_gcp_workload("other-bot", project_id="proj-real", is_shadow_ai=True)
     summary = _make_summary([gcp_moved, gcp_cross], subscription_id="sub-az-1")
@@ -554,10 +557,10 @@ def test_reconcile_carries_over_triage_when_same_cloud_asset_id_changes(tmp_path
     assert cross.validation_status == "SHADOW_AI"
     assert cross.owner is None
 
-    # Old 'gcp:sub-legacy:vertex-bot' row must be migrated in-place (not orphaned)
+    # Old 'gcp:123456789:vertex-bot' row must be migrated in-place (not orphaned)
     with sqlite3.connect(db_path) as conn:
         pks = {r[0] for r in conn.execute("SELECT workload_id FROM ai_registry").fetchall()}
-    assert "gcp:sub-legacy:vertex-bot" not in pks
+    assert "gcp:123456789:vertex-bot" not in pks
     assert "gcp:proj-real:vertex-bot" in pks
     assert "azure:sub-az-1:other-bot" in pks
     assert "gcp:proj-real:other-bot" in pks
@@ -592,4 +595,71 @@ def test_discover_iac_declarations_uses_config_local_repo_path_with_tilde_and_do
         os.environ.pop("CONNECTOR_LOCAL_REPO_PATH", None)
 
 
+def test_registry_asset_id_matches_normalizer_adapter_tenant() -> None:
+    """The registry key and the passport/asset key must agree, or the UI splits one workload into two cards."""
+    from cloud_adapters import adapter_for
 
+    vertex = _make_gcp_workload("gcp-chat", project_id="my-proj")
+    vertex.resource_id = "projects/123456789/locations/us-central1/endpoints/gcp-chat"
+    aws = DiscoveredWorkload(
+        id="aws-bot",
+        name="aws-bot",
+        resource_id="arn:aws:lambda:us-east-1:111122223333:function:aws-bot",
+        resource_type="AWS::Lambda::Function",
+        location="us-east-1",
+        workload_kind="NON_AGENT_LLM_APP",
+        cloud="aws",
+        raw_evidence={"account_id": "111122223333", "project_id": "payments"},
+    )
+    azure = _make_azure_workload("az-bot", subscription_id="sub-az-9")
+    summary = _make_summary([vertex, aws, azure], subscription_id="sub-test-001")
+    for w in (vertex, aws, azure):
+        adapter = adapter_for(w.cloud)
+        raw = w.raw_evidence or {}
+        tenant, _ = adapter.tenant_and_scope(w, raw, adapter.resource_meta(raw), summary)
+        assert _extract_asset_id(w, summary.subscription_id) == f"{w.cloud}:{tenant}:{w.id}"
+
+
+def test_reconcile_does_not_move_approval_from_an_unscanned_project(tmp_path: Path) -> None:
+    """A same-name workload in another project must not inherit an approval when that project is missing from a scan."""
+    store = AIRegistryStore(db_path=tmp_path / "unscanned.sqlite3")
+    in_b = _make_gcp_workload("gcp-chat", project_id="proj-b", is_shadow_ai=True)
+    store.reconcile_posture(_make_summary([in_b]), root_dir=tmp_path)
+    store.apply_triage(
+        "gcp:proj-b:gcp-chat",
+        RegistryTriageRequest(action="APPROVE", owner="b-owner@example.com", team="b-team", actor="admin"),
+        _make_summary([in_b]),
+    )
+
+    # Project B is denied this run; project A has a new endpoint with the same name.
+    in_a = _make_gcp_workload("gcp-chat", project_id="proj-a", is_shadow_ai=True)
+    records = {r.asset_id: r for r in store.reconcile_posture(_make_summary([in_a]), root_dir=tmp_path)}
+
+    new_a = records["gcp:proj-a:gcp-chat"]
+    assert new_a.validation_status == "SHADOW_AI"
+    assert new_a.owner in (None, "")
+    b = store.get_record("gcp:proj-b:gcp-chat")
+    assert b is not None
+    assert b.validation_status == "APPROVED_AI"
+    assert b.owner == "b-owner@example.com"
+
+
+def test_workflow_history_survives_a_later_cross_cloud_id_collision(tmp_path: Path) -> None:
+    """Events logged while an id was unique must still show once another cloud reuses that bare id."""
+    az_w = _make_azure_workload("helper-bot", subscription_id="sub-az-1", is_shadow_ai=True)
+    reg_store = AIRegistryStore(db_path=tmp_path / "wf_history.sqlite3")
+    wf = WorkflowStore(reg_store)
+    only_azure = _make_summary([az_w], subscription_id="sub-az-1")
+    wf.transition(
+        only_azure,
+        "helper-bot",
+        WorkflowTransitionRequest(to_state="OWNER_ASSIGNED", owner="az@example.com", actor="reviewer"),
+    )
+
+    gcp_w = _make_gcp_workload("helper-bot", project_id="gcp-proj-1", is_shadow_ai=True)
+    both = _make_summary([az_w, gcp_w], subscription_id="sub-az-1")
+    reg_store.reconcile_posture(both, root_dir=tmp_path)
+
+    az_desc = wf.describe(both, "azure:sub-az-1:helper-bot")
+    assert [e["to_state"] for e in az_desc["events"]] == ["OWNER_ASSIGNED"]
+    assert wf.describe(both, "gcp:gcp-proj-1:helper-bot")["events"] == []
