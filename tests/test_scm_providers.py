@@ -710,9 +710,12 @@ def test_gitlab_subgroup_pagination_ci_config_path_and_no_variables() -> None:
                 headers={"X-Next-Page": ""},
             )
 
+        if path == "/api/v4/projects/101/repository/branches/main":
+            return httpx.Response(200, json={"name": "main", "commit": {"id": "glsha101"}})
+
         if path == "/api/v4/projects/101/repository/tree":
             assert qs.get("recursive") == ["true"]
-            assert qs.get("ref") == ["main"]
+            assert qs.get("ref") == ["glsha101"]
             page = qs.get("page", ["1"])[0]
             if page == "1":
                 return httpx.Response(
@@ -733,17 +736,22 @@ def test_gitlab_subgroup_pagination_ci_config_path_and_no_variables() -> None:
             )
 
         if path == "/api/v4/projects/101/repository/files/ops%2Fcustom-ci.yml/raw":
-            assert qs.get("ref") == ["main"]
-            return httpx.Response(200, text="stages:\n  - deploy\n", headers={"X-Gitlab-Commit-Id": "glsha101"})
+            assert qs.get("ref") == ["glsha101"]
+            return httpx.Response(200, text="stages:\n  - deploy\n")
 
         if path == "/api/v4/projects/101/repository/files/Dockerfile/raw":
+            assert qs.get("ref") == ["glsha101"]
             return httpx.Response(200, text="FROM python:3.11\nRUN pip install openai\n")
 
         if path == "/api/v4/projects/101/repository/files/infra%2Foversize.tf/raw":
+            assert qs.get("ref") == ["glsha101"]
             return httpx.Response(200, text="z" * (512 * 1024 + 5))
 
+        if path == "/api/v4/projects/102/repository/branches/develop":
+            return httpx.Response(200, json={"name": "develop", "commit": {"id": "glsha102"}})
+
         if path == "/api/v4/projects/102/repository/tree":
-            assert qs.get("ref") == ["develop"]
+            assert qs.get("ref") == ["glsha102"]
             return httpx.Response(
                 200,
                 json=[
@@ -753,6 +761,7 @@ def test_gitlab_subgroup_pagination_ci_config_path_and_no_variables() -> None:
             )
 
         if path == "/api/v4/projects/102/repository/files/.gitlab-ci.yml/raw":
+            assert qs.get("ref") == ["glsha102"]
             return httpx.Response(200, text="test:\n  script:\n    - pytest\n")
 
         return httpx.Response(404)
@@ -1058,6 +1067,8 @@ def test_on_repo_transforms_snapshots_and_handles_callback_errors() -> None:
                 ],
             )
         for pid in ("1", "2"):
+            if path == f"/api/v4/projects/{pid}/repository/branches/main":
+                return httpx.Response(200, json={"name": "main", "commit": {"id": f"glc-{pid}"}})
             if path == f"/api/v4/projects/{pid}/repository/tree":
                 return httpx.Response(200, json=[{"type": "blob", "path": "requirements.txt"}])
             if path == f"/api/v4/projects/{pid}/repository/files/requirements.txt/raw":
@@ -1205,6 +1216,8 @@ def test_deadline_stops_requests_marks_truncated_and_records_one_error(monkeypat
                     {"id": 2, "path_with_namespace": "dlgrp/p2", "web_url": "https://gitlab.com/dlgrp/p2", "default_branch": "main", "archived": False},
                 ],
             )
+        if path == "/api/v4/projects/1/repository/branches/main":
+            return httpx.Response(200, json={"name": "main", "commit": {"id": "gl-dl-1"}})
         if path == "/api/v4/projects/1/repository/tree":
             return httpx.Response(200, json=[{"type": "blob", "path": "Dockerfile"}, {"type": "blob", "path": "requirements.txt"}])
         if path == "/api/v4/projects/1/repository/files/Dockerfile/raw":
@@ -1508,6 +1521,8 @@ def test_3xx_responses_treated_as_errors_and_redirects_not_followed() -> None:
                 200,
                 json=[{"id": 1, "path_with_namespace": "redirgrp/p1", "web_url": "https://gitlab.com/redirgrp/p1", "default_branch": "main", "archived": False}],
             )
+        if path == "/api/v4/projects/1/repository/branches/main":
+            return httpx.Response(200, json={"name": "main", "commit": {"id": "gl-redir-1"}})
         if path == "/api/v4/projects/1/repository/tree":
             return httpx.Response(200, json=[{"type": "blob", "path": "requirements.txt"}])
         if path == "/api/v4/projects/1/repository/files/requirements.txt/raw":
@@ -1565,3 +1580,76 @@ def test_github_does_not_call_per_repo_metadata_endpoint() -> None:
     assert result["repos"][0]["commit_sha"] == "c-nm"
     assert [f["path"] for f in result["repos"][0]["files"]] == ["requirements.txt"]
     assert result["repos"][0]["secret_names"] == ["OPENAI_API_KEY"]
+
+
+def test_gitlab_resolves_branch_commit_sha_and_pins_tree_and_files() -> None:
+    branch_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raw_path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+        qs = parse_qs(request.url.query.decode("utf-8"))
+        if raw_path == "/api/v4/groups/glsha/projects":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 201,
+                        "path_with_namespace": "glsha/pinned",
+                        "web_url": "https://gitlab.com/glsha/pinned",
+                        "default_branch": "release/v2",
+                        "archived": False,
+                    },
+                    {
+                        "id": 202,
+                        "path_with_namespace": "glsha/fallback",
+                        "web_url": "https://gitlab.com/glsha/fallback",
+                        "default_branch": "main",
+                        "archived": False,
+                    },
+                ],
+            )
+        if raw_path == "/api/v4/projects/201/repository/branches/release%2Fv2":
+            branch_calls.append(raw_path)
+            return httpx.Response(200, json={"name": "release/v2", "commit": {"id": "gl-commit-201"}})
+        if raw_path == "/api/v4/projects/201/repository/tree":
+            if qs.get("ref") != ["gl-commit-201"]:
+                return httpx.Response(404)
+            return httpx.Response(
+                200,
+                json=[{"type": "blob", "path": ".gitlab-ci.yml"}, {"type": "blob", "path": "requirements.txt"}],
+            )
+        if raw_path.startswith("/api/v4/projects/201/repository/files/"):
+            if qs.get("ref") != ["gl-commit-201"]:
+                return httpx.Response(404)
+            return httpx.Response(200, text="openai>=1.0\n")
+
+        if raw_path == "/api/v4/projects/202/repository/branches/main":
+            branch_calls.append(raw_path)
+            return httpx.Response(500, json={"message": "Internal Server Error"})
+        if raw_path == "/api/v4/projects/202/repository/tree":
+            if qs.get("ref") != ["main"]:
+                return httpx.Response(404)
+            return httpx.Response(200, json=[{"type": "blob", "path": ".gitlab-ci.yml"}])
+        if raw_path == "/api/v4/projects/202/repository/files/.gitlab-ci.yml/raw":
+            if qs.get("ref") != ["main"]:
+                return httpx.Response(404)
+            return httpx.Response(200, text="stages: [test]\n")
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_gitlab_group("glsha", "tok", client=client, sleep_fn=lambda _: None)
+
+    assert branch_calls == [
+        "/api/v4/projects/201/repository/branches/release%2Fv2",
+        "/api/v4/projects/202/repository/branches/main",
+    ]
+    by_name = {r["full_name"]: r for r in result["repos"]}
+    pinned = by_name["glsha/pinned"]
+    assert pinned["commit_sha"] == "gl-commit-201"
+    assert [f["path"] for f in pinned["files"]] == [".gitlab-ci.yml", "requirements.txt"]
+    assert pinned["errors"] == []
+
+    fb = by_name["glsha/fallback"]
+    assert fb["commit_sha"] == ""
+    assert [f["path"] for f in fb["files"]] == [".gitlab-ci.yml"]
+    assert any(e["status"] == 500 and "branch" in e["scope"] for e in fb["errors"])

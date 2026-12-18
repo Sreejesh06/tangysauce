@@ -133,12 +133,56 @@ def _list_group_projects(
     return projects, truncated
 
 
-def _list_project_tree(
+def _resolve_branch_commit(
     client: httpx.Client,
     api_base: str,
     project_id: str,
     full_name: str,
     default_branch: str,
+    *,
+    headers: dict[str, str],
+    wait_budget: WaitBudget,
+    repo_errors: list[dict[str, Any]],
+    secrets: tuple[str, ...],
+    now_fn: Callable[[], float],
+) -> str:
+    """Resolve the HEAD commit SHA for `default_branch` via `/repository/branches/{branch}`.
+
+    Returns `""` on failure (after recording an isolated error) so callers fall back to `default_branch`.
+    """
+    if not default_branch:
+        return ""
+    url = (
+        f"{api_base}/projects/{quote(project_id, safe='')}/repository/branches/"
+        f"{quote(default_branch, safe='')}"
+    )
+    resp = safe_get(
+        client,
+        url,
+        scope=f"repo:{full_name}:branch",
+        errors=repo_errors,
+        headers=headers,
+        wait_budget=wait_budget,
+        secrets=secrets,
+        now_fn=now_fn,
+    )
+    if resp is None:
+        return ""
+    data = decode_json(resp, scope=f"repo:{full_name}:branch", errors=repo_errors, secrets=secrets)
+    if not isinstance(data, dict):
+        return ""
+    commit_obj = data.get("commit")
+    if isinstance(commit_obj, dict) and commit_obj.get("id"):
+        return str(commit_obj["id"]).strip()
+    return ""
+
+
+def _list_project_tree(
+    client: httpx.Client,
+    api_base: str,
+    project_id: str,
+    full_name: str,
+    ref: str,
     *,
     headers: dict[str, str],
     wait_budget: WaitBudget,
@@ -164,8 +208,8 @@ def _list_project_tree(
         page_count += 1
 
         params: dict[str, str] = {"recursive": "true", "per_page": "100", "page": page}
-        if default_branch:
-            params["ref"] = default_branch
+        if ref:
+            params["ref"] = ref
 
         resp = safe_get(
             client,
@@ -284,14 +328,30 @@ def fetch_gitlab_group(
             repo_errors: list[dict[str, Any]] = []
             files: list[dict[str, str]] = []
             skipped_files = 0
-            commit_sha = ""
 
-            blob_paths, repo_truncated = _list_project_tree(
+            commit_sha = _resolve_branch_commit(
                 http,
                 api_base,
                 project_id,
                 full_name,
                 default_branch,
+                headers=headers,
+                wait_budget=wait_budget,
+                repo_errors=repo_errors,
+                secrets=secrets,
+                now_fn=clock,
+            )
+            if wait_budget.stopped:
+                truncated = True
+                break
+
+            ref = commit_sha or default_branch
+            blob_paths, repo_truncated = _list_project_tree(
+                http,
+                api_base,
+                project_id,
+                full_name,
+                ref,
                 headers=headers,
                 wait_budget=wait_budget,
                 repo_errors=repo_errors,
@@ -326,7 +386,7 @@ def fetch_gitlab_group(
                     f"{api_base}/projects/{quote(project_id, safe='')}/repository/files/"
                     f"{quote(norm_path, safe='')}/raw"
                 )
-                params = {"ref": default_branch} if default_branch else None
+                params = {"ref": ref} if ref else None
                 resp = safe_get(
                     http,
                     file_url,
@@ -345,12 +405,6 @@ def fetch_gitlab_group(
                 if resp is None:
                     skipped_files += 1
                     continue
-
-                if not commit_sha:
-                    # GitLab raw file responses expose commit SHA in X-Gitlab-Commit-Id when present.
-                    commit_sha = str(
-                        resp.headers.get("X-Gitlab-Commit-Id") or resp.headers.get("X-Gitlab-Last-Commit-Id") or ""
-                    ).strip()
 
                 cl_header = (resp.headers.get("Content-Length") or "").strip()
                 if cl_header.isdigit() and int(cl_header) > MAX_FILE_BYTES:
