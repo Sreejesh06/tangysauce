@@ -22,7 +22,7 @@ from pydantic import BaseModel
 
 from db import adapt_sql
 from models import PostureSummary
-from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest
+from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest, _extract_asset_id
 
 STATES = ("DISCOVERED", "CLASSIFIED", "OWNER_ASSIGNED", "APPROVED", "REJECTED", "REMEDIATING", "VERIFIED", "RETIRED")
 ALLOWED: dict[str, tuple[str, ...]] = {
@@ -65,7 +65,12 @@ def derive_state(record: RegistryRecord, *, classified: bool = True) -> str:
 
 
 def _classified(summary: PostureSummary, workload_id: str) -> bool:
-    w = next((x for x in summary.workloads if x.id == workload_id), None)
+    w = next(
+        (x for x in summary.workloads if _extract_asset_id(x, summary.subscription_id) == workload_id),
+        None,
+    )
+    if w is None:
+        w = next((x for x in summary.workloads if x.id == workload_id), None)
     cls = ((w.raw_evidence or {}).get("classification") or {}) if w else {}
     return str(cls.get("classification") or "").lower() != "unknown"
 
@@ -120,7 +125,10 @@ class WorkflowStore:
     def _record(self, summary: PostureSummary, workload_id: str) -> RegistryRecord:
         rec = self.registry.get_record(workload_id)
         if rec is None:
-            if not any(w.id == workload_id for w in summary.workloads):
+            if not any(
+                w.id == workload_id or _extract_asset_id(w, summary.subscription_id) == workload_id
+                for w in summary.workloads
+            ):
                 raise KeyError(f"Workload '{workload_id}' not found")
             self.registry.reconcile_posture(summary)
             rec = self.registry.get_record(workload_id)
@@ -130,9 +138,9 @@ class WorkflowStore:
 
     def current_state(self, summary: PostureSummary, workload_id: str, rec: RegistryRecord | None = None) -> str:
         rec = rec or self._record(summary, workload_id)
-        ev = self.events(workload_id)
+        ev = self.events(rec.workload_id)
         # Registry changes made outside the workflow (older triage endpoint, retire from reconcile) win over a stale event.
-        derived = derive_state(rec, classified=_classified(summary, workload_id))
+        derived = derive_state(rec, classified=_classified(summary, rec.asset_id or workload_id))
         if not ev:
             return derived
         last = ev[-1]["to_state"]
@@ -147,7 +155,7 @@ class WorkflowStore:
             "workload_id": workload_id, "asset_id": rec.asset_id, "name": rec.name, "cloud": cloud_of(rec), "state": state,
             "allowed_transitions": list(ALLOWED[state]), "owner": rec.owner, "team": rec.team,
             "sla": {"sla_hours": rec.sla_hours, "hours_unassigned": rec.hours_unassigned, "is_overdue": rec.is_sla_overdue},
-            "events": self.events(workload_id),
+            "events": self.events(rec.workload_id),
         }
 
     # ------------------------------------------------------------------ transitions
@@ -170,8 +178,8 @@ class WorkflowStore:
             actor = req.actor.strip() or "security-reviewer"
             action = _TRIAGE_FOR.get(to)
             if action:
-                self.registry.apply_triage(workload_id, RegistryTriageRequest(action=action, owner=owner, team=req.team, notes=req.note, actor=actor), summary)  # type: ignore[arg-type]
-            self._append(workload_id, frm, to, actor, req.note)
+                self.registry.apply_triage(rec.asset_id or workload_id, RegistryTriageRequest(action=action, owner=owner, team=req.team, notes=req.note, actor=actor), summary)  # type: ignore[arg-type]
+            self._append(rec.workload_id, frm, to, actor, req.note)
             return self.describe(summary, workload_id)
 
     def record_triage(self, summary: PostureSummary, workload_id: str, action: str, actor: str, note: str = "") -> None:
@@ -183,11 +191,11 @@ class WorkflowStore:
             rec = self._record(summary, workload_id)
         except KeyError:
             return
-        ev = self.events(workload_id)
+        ev = self.events(rec.workload_id)
         # The registry has already been updated, so the "before" state is only known if an earlier event recorded it.
         frm = ev[-1]["to_state"] if ev else "UNTRACKED"
         if frm != to:
-            self._append(workload_id, frm, to, actor, note)
+            self._append(rec.workload_id, frm, to, actor, note)
 
     # ------------------------------------------------------------------ board
     def board(self, summary: PostureSummary, cloud: str | None = None) -> dict[str, Any]:

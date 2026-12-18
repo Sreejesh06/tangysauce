@@ -20,6 +20,7 @@ from registry_store import (  # noqa: E402
     _extract_tags_ownership,
     discover_iac_declarations,
 )
+from workflow_store import WorkflowStore, WorkflowTransitionRequest, _classified  # noqa: E402
 
 
 def _make_identity(subscription_id: str = "sub-test-001") -> IdentityVerification:
@@ -423,5 +424,63 @@ def test_reconcile_posture_does_not_match_product_repo_iac_by_default(
     records = store.reconcile_posture(_make_summary([w]))
     assert records[0].iac_matched is False
     assert records[0].validation_status == "SHADOW_AI"
+
+
+def test_workflow_store_classified_and_lifecycle_with_colliding_asset_ids(tmp_path: Path) -> None:
+    """WorkflowStore._classified and lifecycle methods must match colliding workloads by asset_id."""
+    az_w = _make_azure_workload("shared-agent", subscription_id="sub-az-1", is_shadow_ai=True)
+    az_w.raw_evidence["classification"] = {"classification": "confirmed_ai"}
+
+    gcp_w = _make_gcp_workload("shared-agent", project_id="gcp-proj-1", is_shadow_ai=True)
+    gcp_w.raw_evidence["classification"] = {"classification": "unknown"}
+
+    unique_w = _make_azure_workload("unique-agent", subscription_id="sub-az-1", is_shadow_ai=True)
+    unique_w.raw_evidence["classification"] = {"classification": "confirmed_ai"}
+
+    summary = _make_summary([az_w, gcp_w, unique_w], subscription_id="sub-az-1")
+
+    # _classified must distinguish same-name workloads by asset_id (and still accept bare ids)
+    assert _classified(summary, "azure:sub-az-1:shared-agent") is True
+    assert _classified(summary, "gcp:gcp-proj-1:shared-agent") is False
+    assert _classified(summary, "unique-agent") is True
+
+    reg_store = AIRegistryStore(db_path=tmp_path / "wf_reg.sqlite3")
+    wf = WorkflowStore(reg_store)
+
+    # Cold describe by asset_id must reconcile and reflect per-cloud classification state
+    gcp_desc = wf.describe(summary, "gcp:gcp-proj-1:shared-agent")
+    assert gcp_desc["cloud"] == "gcp"
+    assert gcp_desc["state"] == "DISCOVERED"
+
+    az_desc = wf.describe(summary, "azure:sub-az-1:shared-agent")
+    assert az_desc["cloud"] == "azure"
+    assert az_desc["state"] == "CLASSIFIED"
+
+    # Board separates colliding workloads into their own states without leaking state across clouds
+    board = wf.board(summary)
+    assert [c["asset_id"] for c in board["cards"]["DISCOVERED"]] == ["gcp:gcp-proj-1:shared-agent"]
+    assert set(c["asset_id"] for c in board["cards"]["CLASSIFIED"]) == {
+        "azure:sub-az-1:shared-agent",
+        "azure:sub-az-1:unique-agent",
+    }
+
+    # Transitioning Azure by asset_id leaves GCP untouched
+    az_assigned = wf.transition(
+        summary,
+        "azure:sub-az-1:shared-agent",
+        WorkflowTransitionRequest(to_state="OWNER_ASSIGNED", owner="az@example.com", actor="reviewer"),
+    )
+    assert az_assigned["state"] == "OWNER_ASSIGNED"
+    assert wf.describe(summary, "gcp:gcp-proj-1:shared-agent")["state"] == "DISCOVERED"
+
+    # Non-colliding triage addressed by asset_id (as UI sends) logs under the record's workflow timeline
+    reg_store.apply_triage(
+        "azure:sub-az-1:unique-agent",
+        RegistryTriageRequest(action="ASSIGN_OWNER", owner="u@example.com"),
+        summary,
+    )
+    wf.record_triage(summary, "azure:sub-az-1:unique-agent", "ASSIGN_OWNER", "reviewer")
+    assert wf.describe(summary, "unique-agent")["state"] == "OWNER_ASSIGNED"
+    assert wf.describe(summary, "unique-agent")["events"][-1]["to_state"] == "OWNER_ASSIGNED"
 
 
