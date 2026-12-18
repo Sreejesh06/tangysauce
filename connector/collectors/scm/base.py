@@ -264,7 +264,7 @@ def finalize_repo_snapshot(
         err = make_error(
             f"repo:{full_name}:on_repo",
             None,
-            f"on_repo_error: {type(exc).__name__}: {exc}",
+            f"on_repo_error: {type(exc).__name__}",  # never the message: it can quote file text
             secrets=secrets,
         )
         repo_errs = list(snapshot.get("errors") or [])

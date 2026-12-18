@@ -1121,8 +1121,9 @@ def test_on_repo_transforms_snapshots_and_handles_callback_errors() -> None:
         failed_entry, ok_entry = res["repos"][0], res["repos"][1]
         assert failed_entry["full_name"] == failed_name
         assert failed_entry["files"] == []
-        assert any("parser crash" in e["message"] for e in failed_entry["errors"])
-        assert any("parser crash" in e["message"] for e in res["errors"])
+        # Only the exception type is recorded: its message can quote repository file text.
+        assert any("RuntimeError" in e["message"] for e in failed_entry["errors"])
+        assert not any("parser crash" in e["message"] for e in res["errors"])
         assert ok_entry == {"full_name": ok_name, "file_count": 1, "parsed": True}
         assert "openai #" not in json.dumps(res)
         assert "anthropic #" not in json.dumps(res)
