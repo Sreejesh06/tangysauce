@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -235,6 +236,89 @@ def validate_webhook_url(
     return hostname, port, path, vetted_ip
 
 
+class _DeadlineRawIO(io.RawIOBase):
+    """RawIO adapter so `http.client` buffered reads route through `_DeadlineSocket.recv_into`."""
+
+    def __init__(self, deadline_sock: "_DeadlineSocket") -> None:
+        self._ds = deadline_sock
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        return self._ds.recv_into(b)
+
+
+class _DeadlineSocket:
+    """Socket wrapper enforcing a monotonic wall-clock deadline on every read and write."""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = float(deadline)
+
+    def _apply_remaining_timeout(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("total request timeout exceeded")
+        self._sock.settimeout(remaining)
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._apply_remaining_timeout()
+        if flags:
+            return self._sock.recv(bufsize, flags)
+        return self._sock.recv(bufsize)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        self._apply_remaining_timeout()
+        if flags:
+            return self._sock.recv_into(buffer, nbytes, flags)
+        if nbytes:
+            return self._sock.recv_into(buffer, nbytes)
+        return self._sock.recv_into(buffer)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._apply_remaining_timeout()
+        if flags:
+            return self._sock.send(data, flags)
+        return self._sock.send(data)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        view = memoryview(data)
+        total = len(view)
+        sent = 0
+        while sent < total:
+            self._apply_remaining_timeout()
+            n = self._sock.send(view[sent:], flags) if flags else self._sock.send(view[sent:])
+            if n <= 0:
+                raise OSError("socket connection broken")
+            sent += n
+
+    def makefile(self, mode: str = "r", buffering: int | None = None, **kwargs: Any) -> Any:
+        if "b" in mode and "r" in mode and "w" not in mode:
+            raw = _DeadlineRawIO(self)
+            buf_size = io.DEFAULT_BUFFER_SIZE if (buffering is None or buffering < 0) else buffering
+            if buf_size == 0:
+                return raw
+            return io.BufferedReader(raw, buffer_size=buf_size)
+        return self._sock.makefile(mode, buffering, **kwargs)
+
+    def settimeout(self, timeout: float | None) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("total request timeout exceeded")
+        effective = remaining if timeout is None else min(float(timeout), remaining)
+        self._sock.settimeout(max(0.001, effective))
+
+    def gettimeout(self) -> float:
+        return max(0.0, self._deadline - time.monotonic())
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection that connects directly to a vetted IP while preserving SNI and Host = hostname."""
 
@@ -259,14 +343,18 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         self._deadline = time.monotonic() + self._total_timeout
+        connect_budget = min(self._connect_timeout, max(0.05, self._deadline - time.monotonic()))
         if self._socket_connector is not None:
-            raw_sock = self._socket_connector(self._connect_ip, self.port, self._connect_timeout)
+            raw_sock = self._socket_connector(self._connect_ip, self.port, connect_budget)
         else:
-            raw_sock = socket.create_connection((self._connect_ip, self.port), timeout=self._connect_timeout)
+            raw_sock = socket.create_connection((self._connect_ip, self.port), timeout=connect_budget)
         try:
-            remaining = max(0.05, self._deadline - time.monotonic())
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("total request timeout exceeded")
             raw_sock.settimeout(remaining)
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+            wrapped = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+            self.sock = _DeadlineSocket(wrapped, self._deadline)
         except Exception:
             try:
                 raw_sock.close()
@@ -431,6 +519,7 @@ def build_slack_payload(event: Mapping[str, Any]) -> dict[str, Any]:
         {
             "type": "mrkdwn",
             "text": f"*{escape_slack_mrkdwn(k, max_len=40)}:*\n{escape_slack_mrkdwn(v, max_len=MAX_FIELD_LEN)}",
+            "verbatim": True,
         }
         for k, v in _event_facts(event)[:10]
         if v
@@ -439,7 +528,11 @@ def build_slack_payload(event: Mapping[str, Any]) -> dict[str, Any]:
     blocks: list[dict[str, Any]] = [
         {
             "type": "section",
-            "text": {"type": "mrkdwn", "text": f"*[{severity}] {title}*\n{summary}"},
+            "text": {
+                "type": "mrkdwn",
+                "text": f"*[{severity}] {title}*\n{summary}",
+                "verbatim": True,
+            },
         }
     ]
     if fact_fields:
@@ -450,7 +543,13 @@ def build_slack_payload(event: Mapping[str, Any]) -> dict[str, Any]:
         blocks.append(
             {
                 "type": "context",
-                "elements": [{"type": "mrkdwn", "text": f"<{studio_url}|Open in Truvan Studio>"}],
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": f"<{studio_url}|Open in Truvan Studio>",
+                        "verbatim": True,
+                    }
+                ],
             }
         )
 

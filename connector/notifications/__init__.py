@@ -27,16 +27,20 @@ from notifications.events import (
     escape_slack_mrkdwn,
     escape_teams_text,
     evaluate_triggers,
+    infer_scan_scope,
     sanitize_error,
     sanitize_text,
+    scope_clouds,
+    subject_in_scope,
 )
-from notifications.store import NotificationStore
+from notifications.store import DROPPED_QUEUE_FULL_ERROR, NotificationStore
 
 __all__ = [
     "CHANNEL_NAMES",
     "CandidateEvent",
     "ChannelDeliveryError",
     "DEFAULT_MAX_QUEUE_SIZE",
+    "DROPPED_QUEUE_FULL_ERROR",
     "NotificationDispatcher",
     "NotificationStore",
     "TRIGGERS",
@@ -54,9 +58,12 @@ __all__ = [
     "escape_slack_mrkdwn",
     "escape_teams_text",
     "evaluate_triggers",
+    "infer_scan_scope",
     "post_webhook_json",
     "sanitize_error",
     "sanitize_text",
+    "scope_clouds",
     "send_to_channel",
     "sign_webhook_payload",
+    "subject_in_scope",
 ]

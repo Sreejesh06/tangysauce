@@ -12,6 +12,7 @@ import copy
 import hmac
 import inspect
 import json
+import logging
 import os
 import re
 import sys
@@ -72,7 +73,6 @@ from config import (
 from notifications import (
     NotificationDispatcher,
     NotificationStore,
-    evaluate_triggers,
 )
 from declared_registry_store import (
     DeclaredRegistryStore,
@@ -864,7 +864,7 @@ def get_posture(cloud: CloudTarget | None = None) -> dict:
         if cloud == "aws":
             if not demo_replay.aws_demo_available():
                 raise HTTPException(status_code=404, detail="AWS demo replay data is not bundled.")
-            summary = demo_replay.get_demo_aws_posture(refresh_timestamp=True)
+            summary = demo_replay.get_demo_aws_posture()
             _, records, _, _ = _build_normalized_context(summary, demo=True)
             return _apply_posture_governance_overlay(summary, records)
         if cloud == "gcp":
@@ -1379,6 +1379,7 @@ def _build_normalized_context_with_reconciliation(
         reconciliation_items=recon["items"],
         match_records=match_records,
         active_entries=active_entries,
+        scope=scope,
         demo=use_demo,
         now=now,
     )
@@ -1623,10 +1624,11 @@ def _evaluate_notifications_for_scan(
     reconciliation_items: list[dict[str, Any]],
     match_records: list[dict[str, Any]],
     active_entries: list[dict[str, Any]],
+    scope: dict[str, Any] | None = None,
     demo: bool,
     now: datetime,
 ) -> None:
-    """Evaluate stakeholder notification triggers at most once per distinct `summary.scanned_at`."""
+    """Evaluate stakeholder notification triggers at most once per distinct `(scope, summary.scanned_at)`."""
     scanned_at = str(summary.scanned_at or "").strip()
     if not scanned_at:
         return
@@ -1651,12 +1653,16 @@ def _evaluate_notifications_for_scan(
             reconciliation_items,
             scanned_at=scanned_at,
             demo=demo,
+            scope=scope,
             workloads_meta=workloads_meta,
             declared_entries_by_id=entries_by_id,
             now=now,
         )
-    except Exception:  # noqa: BLE001 — notification evaluation must never break posture/registry APIs
-        pass
+    except Exception as exc:  # noqa: BLE001 — notification evaluation must never break posture/registry APIs
+        logging.getLogger("notifications").warning(
+            "notification scan evaluation failed error_type=%s",
+            type(exc).__name__,
+        )
 
 
 class NotificationTriggersUpdateRequest(BaseModel):
@@ -1725,7 +1731,12 @@ def test_notification_channel(
     req: NotificationTestRequest,
     x_registry_admin_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Send a fixed sample notification to one configured channel (suppressed_demo in demo mode)."""
+    """Send a fixed sample notification to one configured channel.
+
+    Intentionally permitted while `AISPM_NOTIFICATIONS_ENABLED=false` so admins can verify
+    a channel before enabling automatic notifications; enforces `X-Registry-Admin-Token` in
+    live mode and returns `suppressed_demo` without sending in demo mode.
+    """
     demo = demo_replay.is_demo_mode()
     _require_registry_admin_token(x_registry_admin_token, demo=demo)
     actor = _normalize_registry_actor(req.actor)

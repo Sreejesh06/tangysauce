@@ -356,6 +356,23 @@ def test_slack_payload_shape_and_mrkdwn_escaping() -> None:
     assert isinstance(payload.get("text"), str) and payload["text"]
     assert isinstance(payload.get("blocks"), list) and len(payload["blocks"]) >= 2
 
+    # Every mrkdwn text object must set verbatim=True so Slack does not auto-link or parse @here/#channel
+    mrkdwn_objs: list[dict[str, Any]] = []
+
+    def _collect_mrkdwn(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "mrkdwn":
+                mrkdwn_objs.append(node)
+            for v in node.values():
+                _collect_mrkdwn(v)
+        elif isinstance(node, list):
+            for item in node:
+                _collect_mrkdwn(item)
+
+    _collect_mrkdwn(payload["blocks"])
+    assert len(mrkdwn_objs) >= 2
+    assert all(obj.get("verbatim") is True for obj in mrkdwn_objs)
+
     raw = json.dumps(payload)
     assert "<!channel>" not in raw
     assert "<https://evil|click>" not in raw
@@ -366,7 +383,7 @@ def test_slack_payload_shape_and_mrkdwn_escaping() -> None:
 
 def test_teams_adaptive_card_14_payload_shape_and_escaping() -> None:
     ev = _sample_event()
-    ev["subject"]["name"] = "<at>everyone</at> [click](https://evil.example)"
+    ev["subject"]["name"] = "R&D <at>everyone</at> [click](https://evil.example) *bold*"
 
     payload = build_teams_payload(ev)
     assert payload["type"] == "message"
@@ -379,8 +396,15 @@ def test_teams_adaptive_card_14_payload_shape_and_escaping() -> None:
     assert isinstance(card["body"], list) and len(card["body"]) >= 2
 
     raw = json.dumps(payload)
+    # Teams renders HTML entities literally: must NOT HTML-escape &, <, >
+    assert "R&D" in raw
+    assert "&amp;" not in raw
+    assert "&lt;" not in raw
+    assert "&gt;" not in raw
+    # Markdown/mention control sequences are backslash-escaped
     assert "<at>everyone</at>" not in raw
     assert "[click](https://evil.example)" not in raw
+    assert "*bold*" not in raw
 
 
 # ---------------------------------------------------------------------------
@@ -650,3 +674,74 @@ def test_bounded_queue_drops_oldest_and_counts_dropped(tmp_path: Path) -> None:
     finally:
         gate.set()
         disp.stop()
+
+
+def test_dribbling_slowloris_server_aborts_within_total_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    import notifications.channels as ch_mod
+
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    stop_srv = threading.Event()
+
+    def _serve() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    conn.recv(65536)
+                except OSError:
+                    return
+                conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                for i in range(10):
+                    if stop_srv.wait(0.7):
+                        return
+                    try:
+                        conn.sendall(f"X-Drip-{i}: a\r\n".encode("ascii"))
+                    except OSError:
+                        return
+                conn.sendall(b"Content-Length: 0\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+    t_srv = threading.Thread(target=_serve, daemon=True)
+    t_srv.start()
+
+    class _FakeCtx(ssl.SSLContext):
+        def wrap_socket(self, sock: Any, server_hostname: Any = None, **_kw: Any) -> Any:
+            return sock
+
+    monkeypatch.setattr(ch_mod.ssl, "create_default_context", lambda: _FakeCtx(ssl.PROTOCOL_TLS_CLIENT))
+
+    total_timeout = 2.0
+    t0 = time.monotonic()
+    try:
+        with pytest.raises((socket.timeout, TimeoutError)):
+            ch_mod._default_https_connector(
+                ip="127.0.0.1",
+                port=port,
+                server_hostname="example.com",
+                method="POST",
+                path="/",
+                headers={"Host": "example.com"},
+                body=b"{}",
+                connect_timeout=1.0,
+                total_timeout=total_timeout,
+            )
+    finally:
+        stop_srv.set()
+        t_srv.join(timeout=2.0)
+
+    elapsed = time.monotonic() - t0
+    assert elapsed <= total_timeout + 0.5, f"Slowloris request took {elapsed:.2f}s (limit {total_timeout + 0.5:.2f}s)"

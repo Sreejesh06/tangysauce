@@ -113,10 +113,9 @@ def escape_slack_mrkdwn(value: Any, *, max_len: int = MAX_FIELD_LEN) -> str:
 
 
 def escape_teams_text(value: Any, *, max_len: int = MAX_FIELD_LEN) -> str:
-    """Escape Adaptive Card Markdown and <at> mention control characters and cap length."""
+    """Escape Adaptive Card Markdown control characters without HTML-escaping (Teams renders HTML entities literally)."""
     cleaned = sanitize_text(value, max_len=max_len)
-    cleaned = cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    for ch in ("\\", "[", "]", "(", ")", "*", "`", "~"):
+    for ch in ("\\", "[", "]", "(", ")", "*", "_", "`", "~", "<", ">", "#"):
         cleaned = cleaned.replace(ch, f"\\{ch}")
     return cleaned
 
@@ -145,10 +144,16 @@ def compute_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def build_studio_url(base_url: str, subject_key: str) -> str:
-    """Build `<base>/?tab=registry&asset=<subject_key>` when `base_url` is a valid http(s) URL."""
+def build_studio_url(
+    base_url: str,
+    subject_key: str,
+    *,
+    param_name: str = "asset",
+) -> str:
+    """Build `<base>/?tab=registry&<param_name>=<subject_key>` when `base_url` is a valid http(s) URL."""
     base = str(base_url or "").strip().rstrip("/")
     key = sanitize_text(subject_key, max_len=256)
+    param = "entry" if param_name == "entry" else "asset"
     if not base or not key:
         return ""
     try:
@@ -158,7 +163,171 @@ def build_studio_url(base_url: str, subject_key: str) -> str:
     if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
         return ""
     encoded_key = quote(key, safe=":/-_.")
-    return f"{base}/?tab=registry&asset={encoded_key}"
+    return f"{base}/?tab=registry&{param}={encoded_key}"
+
+
+def _norm_aws_account(account_ref: str) -> str:
+    low = str(account_ref or "").strip().lower()
+    if low.isdigit() and len(low) <= 12:
+        return low.zfill(12)
+    return low
+
+
+def scope_clouds(scope: Mapping[str, Any] | None) -> list[str]:
+    """Return sorted distinct lowercase cloud names covered by `scope` (excluding errored clouds)."""
+    if not isinstance(scope, Mapping):
+        return []
+    errored = {
+        str(c).strip().lower()
+        for c in (scope.get("errored_clouds") or ())
+        if str(c or "").strip()
+    }
+    clouds = {
+        str(c).strip().lower()
+        for c in (scope.get("clouds") or ())
+        if str(c or "").strip()
+    }
+    return sorted(clouds - errored)
+
+
+def infer_scan_scope(
+    records: Sequence[Any],
+    reconciliation_items: Sequence[Mapping[str, Any]] = (),
+    workloads_meta: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Infer a scan scope dict from evaluated records/items when no explicit scope was supplied."""
+    meta_by_asset = workloads_meta if isinstance(workloads_meta, Mapping) else {}
+    clouds: set[str] = set()
+    az_subs: set[str] = set()
+    aws_accts: set[str] = set()
+    aws_regions: set[str] = set()
+    gcp_projs: set[str] = set()
+
+    def _add(cloud: str, acct: str, region: str) -> None:
+        c = str(cloud or "").strip().lower()
+        a = str(acct or "").strip()
+        r = str(region or "").strip()
+        if not c:
+            return
+        clouds.add(c)
+        if c == "azure" and a:
+            az_subs.add(a)
+        elif c == "aws":
+            if a:
+                aws_accts.add(a)
+            if r:
+                aws_regions.add(r)
+        elif c == "gcp" and a:
+            gcp_projs.add(a)
+
+    for rec in records or ():
+        aid = sanitize_text(_attr_or_key(rec, "asset_id", ""), max_len=256)
+        inferred_cloud, inferred_acct = _split_asset_id(aid)
+        meta = meta_by_asset.get(aid) if aid else None
+        meta_map = meta if isinstance(meta, Mapping) else {}
+        _add(
+            str(meta_map.get("cloud") or inferred_cloud),
+            str(meta_map.get("account_ref") or inferred_acct),
+            str(meta_map.get("region") or ""),
+        )
+
+    for item in reconciliation_items or ():
+        if not isinstance(item, Mapping):
+            continue
+        _add(
+            str(item.get("cloud") or ""),
+            str(item.get("account_ref") or ""),
+            str(item.get("region") or ""),
+        )
+
+    return {
+        "clouds": sorted(clouds),
+        "azure": {"subscription_ids": sorted(az_subs)},
+        "aws": {"account_ids": sorted(aws_accts), "regions": sorted(aws_regions)},
+        "gcp": {"project_ids": sorted(gcp_projs)},
+        "errored_clouds": [],
+    }
+
+
+def subject_in_scope(
+    cloud: str,
+    account_ref: str,
+    region: str,
+    scope: Mapping[str, Any] | None,
+) -> bool:
+    """Return True iff a notification subject `(cloud, account_ref, region)` was cleanly covered by `scope`."""
+    c = str(cloud or "").strip().lower()
+    if not c or not isinstance(scope, Mapping):
+        return False
+
+    errored = {
+        str(x).strip().lower()
+        for x in (scope.get("errored_clouds") or ())
+        if str(x or "").strip()
+    }
+    if c in errored:
+        return False
+
+    scanned = {
+        str(x).strip().lower()
+        for x in (scope.get("clouds") or ())
+        if str(x or "").strip()
+    }
+    if c not in scanned:
+        return False
+
+    acct = str(account_ref or "").strip().lower()
+    reg = str(region or "").strip().lower()
+
+    if c == "azure":
+        az_scope = scope.get("azure") if isinstance(scope.get("azure"), Mapping) else {}
+        subs = {
+            str(s).strip().lower()
+            for s in (az_scope.get("subscription_ids") or ())
+            if str(s or "").strip()
+        }
+        if acct and subs and acct not in subs:
+            return False
+        return True
+
+    if c == "aws":
+        aws_scope = scope.get("aws") if isinstance(scope.get("aws"), Mapping) else {}
+        accts = {
+            _norm_aws_account(str(a))
+            for a in (aws_scope.get("account_ids") or ())
+            if str(a or "").strip()
+        }
+        regions = {
+            str(r).strip().lower()
+            for r in (aws_scope.get("regions") or ())
+            if str(r or "").strip()
+        }
+        if acct and accts and _norm_aws_account(acct) not in accts:
+            return False
+        if reg and regions and reg not in regions:
+            return False
+        return True
+
+    if c == "gcp":
+        gcp_scope = scope.get("gcp") if isinstance(scope.get("gcp"), Mapping) else {}
+        projs = {
+            str(p).strip().lower()
+            for p in (gcp_scope.get("project_ids") or ())
+            if str(p or "").strip()
+        }
+        pnums = gcp_scope.get("project_numbers") if isinstance(gcp_scope.get("project_numbers"), Mapping) else {}
+        all_gcp = set(projs)
+        for k, v in pnums.items():
+            ks, vs = str(k or "").strip().lower(), str(v or "").strip().lower()
+            if ks:
+                all_gcp.add(ks)
+            if vs:
+                all_gcp.add(vs)
+        if acct and all_gcp and acct not in all_gcp:
+            return False
+        return True
+
+    return False
 
 
 def _attr_or_key(obj: Any, key: str, default: Any = "") -> Any:
@@ -208,6 +377,7 @@ def _build_event_payload(
     detected_at: str,
     subject_key: str,
     studio_base_url: str = "",
+    studio_param: str = "asset",
     event_id: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -220,7 +390,7 @@ def _build_event_payload(
         "details": details,
         "detected_at": detected_at,
     }
-    studio_url = build_studio_url(studio_base_url, subject_key)
+    studio_url = build_studio_url(studio_base_url, subject_key, param_name=studio_param)
     if studio_url:
         payload["studio_url"] = studio_url
     return payload
@@ -449,6 +619,7 @@ def evaluate_triggers(
             detected_at=detected_at,
             subject_key=entry_id,
             studio_base_url=studio_base_url,
+            studio_param="entry",
         )
         _add("POSSIBLY_RETIRED", entry_id, {"first_missed_at": first_missed_at}, payload)
 
