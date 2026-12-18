@@ -15,7 +15,9 @@ is returned.
 from __future__ import annotations
 
 import copy
+import inspect
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -331,6 +333,17 @@ def filter_code_and_cicd(
     return out
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return True if `fn` accepts keyword argument `name` (directly or via `**kwargs`)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _iter_ado_targets(
     ado_orgs: tuple[Any, ...],
     on_error: Callable[[str, str], None] | None = None,
@@ -436,7 +449,87 @@ def scan_code_and_cicd(
                 str(cfg_err.get("message") or ""),
             )
 
-    targets: list[tuple[str, str, str, Callable[[], dict[str, Any]]]] = []
+    deadline = time.monotonic() + max(1, int(resolved_cfg.scan_timeout_seconds))
+
+    def _process_snapshot(
+        snap: dict[str, Any],
+        *,
+        provider: str,
+        org_label: str,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        full_name = str(snap.get("full_name") or "").strip()
+        clean_url = sanitize_web_url(str(snap.get("url") or ""))
+        default_branch = str(snap.get("default_branch") or "")
+        commit_sha = str(snap.get("commit_sha") or "")
+        archived = bool(snap.get("archived", False))
+        files = snap.get("files") if isinstance(snap.get("files"), list) else []
+        secret_names = [str(s) for s in (snap.get("secret_names") or []) if isinstance(s, str)]
+        skipped_files = int(snap.get("skipped_files") or 0)
+        truncated = bool(snap.get("truncated", False))
+
+        snap_notes = [n for n in (snap.get("notes") or []) if isinstance(n, str)]
+
+        iac_declarations = parse_iac_files(files, repo_url=clean_url, commit_sha=commit_sha)
+        ai_sdks = _extract_manifest_sdks(files)
+        ai_context = bool(iac_declarations or ai_sdks)
+
+        sp_kwargs: dict[str, Any] = {"secret_names": secret_names, "repo_url": clean_url}
+        if _accepts_kwarg(scan_pipelines, "ai_context"):
+            sp_kwargs["ai_context"] = ai_context
+        cicd_res = scan_pipelines(files, **sp_kwargs)
+
+        snap_errors: list[dict[str, Any]] = []
+        repo_errors: list[dict[str, Any]] = []
+        for err in snap.get("errors") or []:
+            if not isinstance(err, dict):
+                continue
+            cleaned_err = {
+                "scope": str(err.get("scope") or f"repo:{full_name}"),
+                "status": err.get("status") if isinstance(err.get("status"), int) else None,
+                "message": scrub_secrets(str(err.get("message") or ""), secret_values),
+            }
+            repo_errors.append(cleaned_err)
+            snap_errors.append(cleaned_err)
+
+        for perr in cicd_res.get("parse_errors") or []:
+            if not isinstance(perr, dict):
+                continue
+            ppath = str(perr.get("path") or "")
+            pmsg = scrub_secrets(str(perr.get("error") or ""), secret_values)
+            repo_errors.append(
+                {
+                    "scope": f"pipeline:{ppath}" if ppath else f"pipeline:{full_name}",
+                    "status": None,
+                    "message": pmsg,
+                }
+            )
+
+        repo_findings = [
+            _scrub_finding(f, provider=provider, repo=full_name, secrets=secret_values)
+            for f in (cicd_res.get("findings") or [])
+            if isinstance(f, dict)
+        ]
+        pipelines = [p for p in (cicd_res.get("pipelines") or []) if isinstance(p, dict)]
+
+        repo_record: dict[str, Any] = {
+            "provider": provider,
+            "org": org_label,
+            "full_name": full_name,
+            "url": clean_url,
+            "default_branch": default_branch,
+            "commit_sha": commit_sha,
+            "archived": archived,
+            "ai_sdks": ai_sdks,
+            "iac_declarations": iac_declarations,
+            "pipelines": pipelines,
+            "findings_count": len(repo_findings),
+            "truncated": truncated,
+            "skipped_files": skipped_files,
+            "errors": repo_errors,
+        }
+        return repo_record, repo_findings, snap_errors, snap_notes
+
+    targets: list[tuple[str, str, str, Callable[..., dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]]]] = []
     for gh_org in resolved_cfg.github_orgs:
         reason = validate_scm_org_name(gh_org)
         if reason is not None:
@@ -449,7 +542,10 @@ def scan_code_and_cicd(
                 "github",
                 clean_org,
                 f"fetch:github:{clean_org}",
-                lambda _fn=fn, _org=clean_org: _fn(_org, resolved_cfg.github_token, max_repos=resolved_cfg.max_repos),
+                fn,
+                lambda extra, _fn=fn, _org=clean_org: _fn(
+                    _org, resolved_cfg.github_token, max_repos=resolved_cfg.max_repos, **extra
+                ),
             )
         )
     if resolved_cfg.gitlab_groups:
@@ -474,11 +570,13 @@ def scan_code_and_cicd(
                         "gitlab",
                         clean_grp,
                         f"fetch:gitlab:{clean_grp}",
-                        lambda _fn=fn, _grp=clean_grp: _fn(
+                        fn,
+                        lambda extra, _fn=fn, _grp=clean_grp: _fn(
                             _grp,
                             resolved_cfg.gitlab_token,
                             base_url=resolved_cfg.gitlab_base_url,
                             max_repos=resolved_cfg.max_repos,
+                            **extra,
                         ),
                     )
                 )
@@ -493,19 +591,54 @@ def scan_code_and_cicd(
                 "azure_devops",
                 ado_org,
                 f"fetch:azure_devops:{scope_label}",
-                lambda _fn=fn, _org=ado_org, _proj=ado_project: _fn(
+                fn,
+                lambda extra, _fn=fn, _org=ado_org, _proj=ado_project: _fn(
                     _org,
                     pat=resolved_cfg.ado_pat,
                     bearer=resolved_cfg.ado_bearer_token,
                     project=_proj,
                     max_repos=resolved_cfg.max_repos,
+                    **extra,
                 ),
             )
         )
 
-    for provider, org_label, fetch_scope, invoke in targets:
+    for provider, org_label, fetch_scope, fetcher_fn, invoke in targets:
+        if time.monotonic() >= deadline:
+            _add_top_error(provider, org_label, "deadline", None, "scan time limit reached")
+            break
+
+        parsed_ids: set[int] = set()
+        parsed_full_names: set[str] = set()
+        callback_findings: list[dict[str, Any]] = []
+        callback_snap_errors: list[dict[str, Any]] = []
+        callback_notes: list[str] = []
+
+        def _on_repo(
+            snap: dict[str, Any],
+            *,
+            _provider: str = provider,
+            _org_label: str = org_label,
+        ) -> dict[str, Any]:
+            rec, r_findings, r_snap_errors, r_notes = _process_snapshot(
+                snap, provider=_provider, org_label=_org_label
+            )
+            parsed_ids.add(id(rec))
+            if rec["full_name"]:
+                parsed_full_names.add(rec["full_name"])
+            callback_findings.extend(r_findings)
+            callback_snap_errors.extend(r_snap_errors)
+            callback_notes.extend(r_notes)
+            return rec
+
+        extra_kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(fetcher_fn, "on_repo"):
+            extra_kwargs["on_repo"] = _on_repo
+        if _accepts_kwarg(fetcher_fn, "deadline"):
+            extra_kwargs["deadline"] = deadline
+
         try:
-            provider_res = invoke()
+            provider_res = invoke(extra_kwargs)
         except Exception as exc:  # noqa: BLE001 — isolate each SCM org/group fetch
             _add_top_error(provider, org_label, fetch_scope, None, f"{type(exc).__name__}: {exc}")
             continue
@@ -534,84 +667,47 @@ def scan_code_and_cicd(
         if raw_repos or not provider_errors:
             succeeded_targets += 1
 
+        all_findings.extend(callback_findings)
+        for snap_err in callback_snap_errors:
+            _add_top_error(
+                provider,
+                effective_org,
+                snap_err["scope"],
+                snap_err["status"],
+                snap_err["message"],
+            )
+        for note in callback_notes:
+            _add_note(note)
+
         for snap in raw_repos:
             if not isinstance(snap, dict):
                 continue
-            full_name = str(snap.get("full_name") or "").strip()
-            clean_url = sanitize_web_url(str(snap.get("url") or ""))
-            default_branch = str(snap.get("default_branch") or "")
-            commit_sha = str(snap.get("commit_sha") or "")
-            archived = bool(snap.get("archived", False))
-            files = snap.get("files") if isinstance(snap.get("files"), list) else []
-            secret_names = [str(s) for s in (snap.get("secret_names") or []) if isinstance(s, str)]
-            skipped_files = int(snap.get("skipped_files") or 0)
-            truncated = bool(snap.get("truncated", False))
+            already_parsed = id(snap) in parsed_ids or (
+                "files" not in snap
+                and "pipelines" in snap
+                and "iac_declarations" in snap
+                and str(snap.get("full_name") or "") in parsed_full_names
+            )
+            if already_parsed:
+                snap["org"] = effective_org
+                repositories.append(snap)
+                continue
 
-            for note in snap.get("notes") or []:
-                _add_note(note)
-
-            iac_declarations = parse_iac_files(files, repo_url=clean_url, commit_sha=commit_sha)
-            cicd_res = scan_pipelines(files, secret_names=secret_names, repo_url=clean_url)
-            ai_sdks = _extract_manifest_sdks(files)
-
-            repo_errors: list[dict[str, Any]] = []
-            for err in snap.get("errors") or []:
-                if not isinstance(err, dict):
-                    continue
-                cleaned_err = {
-                    "scope": str(err.get("scope") or f"repo:{full_name}"),
-                    "status": err.get("status") if isinstance(err.get("status"), int) else None,
-                    "message": scrub_secrets(str(err.get("message") or ""), secret_values),
-                }
-                repo_errors.append(cleaned_err)
+            rec, r_findings, r_snap_errors, r_notes = _process_snapshot(
+                snap, provider=provider, org_label=effective_org
+            )
+            all_findings.extend(r_findings)
+            for snap_err in r_snap_errors:
                 _add_top_error(
                     provider,
                     effective_org,
-                    cleaned_err["scope"],
-                    cleaned_err["status"],
-                    cleaned_err["message"],
+                    snap_err["scope"],
+                    snap_err["status"],
+                    snap_err["message"],
                 )
-
-            for perr in cicd_res.get("parse_errors") or []:
-                if not isinstance(perr, dict):
-                    continue
-                ppath = str(perr.get("path") or "")
-                pmsg = scrub_secrets(str(perr.get("error") or ""), secret_values)
-                repo_errors.append(
-                    {
-                        "scope": f"pipeline:{ppath}" if ppath else f"pipeline:{full_name}",
-                        "status": None,
-                        "message": pmsg,
-                    }
-                )
-
-            repo_findings = [
-                _scrub_finding(f, provider=provider, repo=full_name, secrets=secret_values)
-                for f in (cicd_res.get("findings") or [])
-                if isinstance(f, dict)
-            ]
-            all_findings.extend(repo_findings)
-
-            pipelines = [p for p in (cicd_res.get("pipelines") or []) if isinstance(p, dict)]
-
-            repositories.append(
-                {
-                    "provider": provider,
-                    "org": effective_org,
-                    "full_name": full_name,
-                    "url": clean_url,
-                    "default_branch": default_branch,
-                    "commit_sha": commit_sha,
-                    "archived": archived,
-                    "ai_sdks": ai_sdks,
-                    "iac_declarations": iac_declarations,
-                    "pipelines": pipelines,
-                    "findings_count": len(repo_findings),
-                    "truncated": truncated,
-                    "skipped_files": skipped_files,
-                    "errors": repo_errors,
-                }
-            )
+            for note in r_notes:
+                _add_note(note)
+            repositories.append(rec)
 
     if not top_errors:
         status = "scanned"

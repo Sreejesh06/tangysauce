@@ -27,6 +27,7 @@ _SCM_ENV_VARS = (
     "ADO_PAT",
     "ADO_BEARER_TOKEN",
     "SCM_MAX_REPOS",
+    "SCM_SCAN_TIMEOUT_SECONDS",
 )
 
 
@@ -1172,6 +1173,138 @@ def test_scan_code_and_cicd_surfaces_notes_without_triggering_partial_status() -
     assert res_partial["status"] == "partial"
     assert "secret names unavailable (HTTP 403)" in res_partial["notes"]
     assert len(res_partial["errors"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Review Item 2: Streaming on_repo, deadline, and ai_context forwarding
+# ---------------------------------------------------------------------------
+
+
+def test_scm_config_scan_timeout_seconds_default_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert connector_config.SCMConfig.from_env().scan_timeout_seconds == 1800
+
+    monkeypatch.setenv("SCM_SCAN_TIMEOUT_SECONDS", "600")
+    assert connector_config.SCMConfig.from_env().scan_timeout_seconds == 600
+
+    for bad in ("", "abc", "0", "-10"):
+        monkeypatch.setenv("SCM_SCAN_TIMEOUT_SECONDS", bad)
+        assert connector_config.SCMConfig.from_env().scan_timeout_seconds == 1800
+
+
+def test_scan_code_and_cicd_streams_on_repo_passes_deadline_and_ai_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from collectors import code_cicd
+    from collectors.cicd_scanner import scan_pipelines as real_scan_pipelines
+
+    ai_context_calls: list[tuple[str, bool]] = []
+
+    def spy_scan_pipelines(
+        files: list[dict[str, Any]],
+        *,
+        secret_names: list[str] | None = None,
+        repo_url: str = "",
+        ai_context: bool = False,
+    ) -> dict[str, Any]:
+        ai_context_calls.append((repo_url, ai_context))
+        return real_scan_pipelines(files, secret_names=secret_names, repo_url=repo_url)
+
+    monkeypatch.setattr(code_cicd, "scan_pipelines", spy_scan_pipelines)
+
+    observed_deadlines: list[float | None] = []
+    streamed_records: list[dict[str, Any]] = []
+    planted_file_body = "PLANTED_STREAMED_FILE_BODY_DROP_ME_987"
+
+    def fake_github(
+        org: str,
+        token: str,
+        *,
+        max_repos: int = 200,
+        on_repo: Any = None,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        observed_deadlines.append(deadline)
+        assert on_repo is not None
+        raw_snaps = [
+            {
+                "full_name": f"{org}/ai-app",
+                "url": f"https://github.com/{org}/ai-app",
+                "default_branch": "main",
+                "commit_sha": "sha1",
+                "archived": False,
+                "files": [
+                    {"path": "requirements.txt", "text": f"# {planted_file_body}\nopenai>=1.0\n"},
+                    {
+                        "path": ".github/workflows/deploy.yml",
+                        "text": "name: Deploy\non: [push]\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: terraform apply\n",
+                    },
+                ],
+                "secret_names": [],
+                "skipped_files": 0,
+                "truncated": False,
+                "errors": [],
+            },
+            {
+                "full_name": f"{org}/web-app",
+                "url": f"https://github.com/{org}/web-app",
+                "default_branch": "main",
+                "commit_sha": "sha2",
+                "archived": False,
+                "files": [
+                    {"path": "requirements.txt", "text": "flask==3.0.0\n"},
+                    {
+                        "path": ".github/workflows/deploy.yml",
+                        "text": "name: Deploy\non: [push]\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n",
+                    },
+                ],
+                "secret_names": [],
+                "skipped_files": 0,
+                "truncated": False,
+                "errors": [],
+            },
+        ]
+        repos_out = []
+        for snap in raw_snaps:
+            parsed = on_repo(snap)
+            assert "files" not in parsed
+            streamed_records.append(parsed)
+            repos_out.append(parsed)
+        return {"provider": "github", "org": org, "repos": repos_out, "errors": [], "notes": [], "truncated": False}
+
+    t0 = time.monotonic()
+    cfg = connector_config.SCMConfig(github_orgs=("acme",), scan_timeout_seconds=900)
+    res = code_cicd.scan_code_and_cicd(cfg, fetchers={"github": fake_github})
+    t1 = time.monotonic()
+
+    assert len(observed_deadlines) == 1
+    assert observed_deadlines[0] is not None
+    assert (t0 + 895.0) <= observed_deadlines[0] <= (t1 + 905.0)
+    assert len(streamed_records) == 2
+    assert res["status"] == "scanned"
+    assert len(res["repositories"]) == 2
+    # Each repo must be scanned by scan_pipelines exactly once (no double-parsing) with accurate ai_context.
+    assert ai_context_calls == [
+        ("https://github.com/acme/ai-app", True),
+        ("https://github.com/acme/web-app", False),
+    ]
+    assert planted_file_body not in json.dumps(res)
+
+    # When deadline has already passed before the second org, do not start the second org and record deadline error.
+    calls_order: list[str] = []
+    clock_vals = iter([100.0, 100.0, 200.0])  # start=100, deadline=150; before org1=100; before org2=200 >= 150
+    monkeypatch.setattr(code_cicd.time, "monotonic", lambda: next(clock_vals, 200.0))
+
+    def first_ok(org: str, token: str, *, max_repos: int = 200, on_repo: Any = None, deadline: float | None = None) -> dict[str, Any]:
+        calls_order.append(org)
+        return {"provider": "github", "org": org, "repos": [], "errors": [], "notes": [], "truncated": False}
+
+    cfg_two = connector_config.SCMConfig(github_orgs=("org-1", "org-2"), scan_timeout_seconds=50)
+    res_dl = code_cicd.scan_code_and_cicd(cfg_two, fetchers={"github": first_ok})
+    assert calls_order == ["org-1"]
+    assert res_dl["status"] == "partial"
+    assert any(e["scope"] == "deadline" and "time limit" in e["message"] for e in res_dl["errors"])
+
 
 
 
