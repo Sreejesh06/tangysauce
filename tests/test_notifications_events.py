@@ -208,6 +208,9 @@ def test_all_five_triggers_fire_once_with_expected_severity_and_studio_url(tmp_p
     assert by_trigger["NEW_UNREGISTERED"]["studio_url"] == (
         "https://studio.truvan.example/?tab=registry&asset=azure:sub-1:wl-new"
     )
+    assert by_trigger["POSSIBLY_RETIRED"]["studio_url"] == (
+        "https://studio.truvan.example/?tab=registry&entry=entry-gone-1"
+    )
     assert by_trigger["POSSIBLY_RETIRED"]["subject"]["entry_id"] == "entry-gone-1"
     assert by_trigger["POSSIBLY_RETIRED"]["details"]["missed_scans"] == 3
     assert by_trigger["APPROVED_DRIFT"]["details"]["drift_fields"] == [
@@ -489,3 +492,226 @@ def test_cooldown_hours_env_clamping(monkeypatch: pytest.MonkeyPatch) -> None:
     assert NotificationConfig.from_env().cooldown_hours == 24
     monkeypatch.setenv("AISPM_NOTIFY_COOLDOWN_HOURS", "12")
     assert NotificationConfig.from_env().cooldown_hours == 12
+
+
+# ---------------------------------------------------------------------------
+# Review regression tests: scope-aware resolve, per-cloud scan set, dropped/stale
+# queued handling, atomic multi-store safety, and claim-after-evaluation
+# ---------------------------------------------------------------------------
+
+
+def test_alternating_cloud_scans_keep_out_of_scope_events_and_cooldown(tmp_path: Path) -> None:
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    clock = {"now": t0}
+    sent: list[tuple[str, dict[str, Any]]] = []
+    _store, dispatcher = _make_dispatcher(tmp_path, clock_box=clock, sent_log=sent, cooldown_hours=24)
+
+    az = _make_record(
+        "azure:sub-1:wl-az",
+        name="wl-az",
+        governance_state="SHADOW",
+        shadow_reason="SLA_EXPIRED_NO_OWNER",
+        is_sla_overdue=True,
+    )
+    aw = _make_record(
+        "aws:123456789012:wl-aw",
+        name="wl-aw",
+        governance_state="SHADOW",
+        shadow_reason="SLA_EXPIRED_NO_OWNER",
+        is_sla_overdue=True,
+    )
+
+    for i in range(4):
+        clock["now"] = t0 + timedelta(minutes=10 * i)
+        recs = [az] if i % 2 == 0 else [aw]
+        dispatcher.evaluate_scan(recs, [], scanned_at=clock["now"].isoformat(), now=clock["now"])
+
+    assert [ev["subject"]["asset_id"] for _ch, ev in sent] == [
+        "azure:sub-1:wl-az",
+        "aws:123456789012:wl-aw",
+    ]
+
+
+def test_aba_scan_timestamps_evaluate_twice_not_three_times(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t_a = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    t_b = datetime(2026, 12, 1, 11, 0, 0, tzinfo=timezone.utc)
+    clock = {"now": t_a}
+    sent: list[tuple[str, dict[str, Any]]] = []
+    _store, dispatcher = _make_dispatcher(tmp_path, clock_box=clock, sent_log=sent)
+
+    import notifications.dispatcher as disp_mod
+
+    eval_calls = {"n": 0}
+    orig_eval = disp_mod.evaluate_triggers
+
+    def _counting_eval(*args: Any, **kwargs: Any) -> Any:
+        eval_calls["n"] += 1
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(disp_mod, "evaluate_triggers", _counting_eval)
+
+    rec = _make_record("azure:sub-1:wl-aba", name="wl-aba", governance_state="UNREGISTERED_IN_GRACE")
+    dispatcher.evaluate_scan([rec], [], scanned_at=t_a.isoformat(), now=t_a)
+    clock["now"] = t_b
+    dispatcher.evaluate_scan([rec], [], scanned_at=t_b.isoformat(), now=t_b)
+    clock["now"] = t_b + timedelta(minutes=5)
+    dispatcher.evaluate_scan([rec], [], scanned_at=t_a.isoformat(), now=clock["now"])
+
+    assert eval_calls["n"] == 2
+
+
+def test_dropped_new_unregistered_marked_failed_and_retried_next_scan(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    reg = AIRegistryStore(db_path=tmp_path / "drop_retry.sqlite3")
+    store = NotificationStore(reg)
+    cfg = NotificationConfig(enabled=True, slack_webhook_url="https://hooks.slack.com/services/T/B/X")
+
+    gate = threading.Event()
+    delivered: list[str] = []
+
+    def _slow_send(_ch: str, ev: dict[str, Any], _cfg: NotificationConfig) -> None:
+        gate.wait(timeout=3.0)
+        delivered.append(ev["subject"]["asset_id"])
+
+    disp = NotificationDispatcher(
+        store,
+        config_loader=lambda: cfg,
+        send_fn=_slow_send,
+        sleep_fn=lambda _s: None,
+        max_queue_size=1,
+    )
+    try:
+        recs = [_make_record(f"azure:sub:wl-{i}", name=f"wl-{i}") for i in range(3)]
+        disp.evaluate_scan(recs, [], scanned_at=t0.isoformat(), now=t0)
+        time.sleep(0.15)
+        gate.set()
+        assert disp.wait_idle(timeout=3.0)
+
+        by_key = {e["subject_key"]: e for e in store.list_events(limit=10)}
+        failed_rows = [e for e in by_key.values() if e["last_status"] == "failed"]
+        assert len(failed_rows) >= 1
+        assert all(r["last_error"] == "dropped (queue full)" for r in failed_rows)
+        assert set(delivered) != {f"azure:sub:wl-{i}" for i in range(3)}
+
+        # Next scan retries the dropped NEW_UNREGISTERED workload and does NOT resend already-sent ones
+        t1 = t0 + timedelta(days=2)
+        disp.evaluate_scan(recs, [], scanned_at=t1.isoformat(), now=t1)
+        assert disp.wait_idle(timeout=3.0)
+        assert len(delivered) == 3
+        assert set(delivered) == {f"azure:sub:wl-{i}" for i in range(3)}
+        assert all(e["last_status"] == "sent" for e in store.list_events(limit=10))
+    finally:
+        gate.set()
+        disp.stop()
+
+
+def test_stale_queued_event_older_than_1h_is_retried_and_only_sent_counts_once_ever(tmp_path: Path) -> None:
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    reg = AIRegistryStore(db_path=tmp_path / "stale_q.sqlite3")
+    store = NotificationStore(reg)
+    rec = _make_record("azure:sub-1:wl-stuck", name="wl-stuck", governance_state="UNREGISTERED_IN_GRACE")
+    cand = evaluate_triggers([rec], [], now=t0)[0]
+
+    # Simulate an event left in "queued" (e.g. process crashed before worker delivered it)
+    decision0, item0 = store.evaluate_candidate(
+        cand,
+        cooldown_hours=24,
+        demo=False,
+        configured_channels=["slack"],
+        now=t0,
+    )
+    assert decision0 == "send" and item0 is not None
+    stored0 = store.get_event(item0["event_id"])
+    assert stored0 is not None and stored0["last_status"] == "queued"
+
+    # 30 min later (< 1h): still in-flight, do NOT duplicate
+    decision_30m, _ = store.evaluate_candidate(
+        cand,
+        cooldown_hours=24,
+        demo=False,
+        configured_channels=["slack"],
+        now=t0 + timedelta(minutes=30),
+    )
+    assert decision_30m == "cooldown"
+
+    # 61 min later (>= 1h, still inside 24h cooldown): stale queued is treated as failed/retryable
+    decision_61m, item_61m = store.evaluate_candidate(
+        cand,
+        cooldown_hours=24,
+        demo=False,
+        configured_channels=["slack"],
+        now=t0 + timedelta(minutes=61),
+    )
+    assert decision_61m == "send" and item_61m is not None
+
+    # Once marked sent, NEW_UNREGISTERED never repeats
+    store.record_delivery_result(item_61m["event_id"], status="sent", channels=["slack"], now=t0 + timedelta(minutes=62))
+    decision_after, _ = store.evaluate_candidate(
+        cand,
+        cooldown_hours=24,
+        demo=False,
+        configured_channels=["slack"],
+        now=t0 + timedelta(days=5),
+    )
+    assert decision_after == "skip_ever"
+
+
+def test_two_store_instances_on_one_db_atomic_scan_claim_and_event_insert(tmp_path: Path) -> None:
+    db_file = tmp_path / "shared_two_stores.sqlite3"
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    reg1 = AIRegistryStore(db_path=db_file)
+    reg2 = AIRegistryStore(db_path=db_file)
+    store1 = NotificationStore(reg1)
+    store2 = NotificationStore(reg2)
+
+    # Atomic scan claim across two independent store instances
+    c1 = store1.claim_scan_evaluation(t0.isoformat(), scope_clouds=["azure"], now=t0)
+    c2 = store2.claim_scan_evaluation(t0.isoformat(), scope_clouds=["azure"], now=t0)
+    assert c1 is True
+    assert c2 is False
+
+    # Atomic event insert with partial unique index + ON CONFLICT handling across two stores
+    rec = _make_record("azure:sub-1:wl-race", name="wl-race", governance_state="SHADOW", shadow_reason="SLA_EXPIRED_NO_OWNER")
+    cand = evaluate_triggers([rec], [], now=t0)[0]
+    d1, item1 = store1.evaluate_candidate(cand, cooldown_hours=24, demo=False, configured_channels=["slack"], now=t0)
+    d2, item2 = store2.evaluate_candidate(cand, cooldown_hours=24, demo=False, configured_channels=["slack"], now=t0)
+    assert (d1, d2) == ("send", "cooldown")
+    assert item1 is not None and item2 is None
+    assert len(store1.list_events(limit=10)) == 1
+
+
+def test_mid_evaluation_db_failure_does_not_claim_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    clock = {"now": t0}
+    sent: list[tuple[str, dict[str, Any]]] = []
+    store, dispatcher = _make_dispatcher(tmp_path, clock_box=clock, sent_log=sent)
+    rec = _make_record("azure:sub-1:wl-fail", name="wl-fail", governance_state="UNREGISTERED_IN_GRACE")
+
+    # Inject a mid-evaluation failure before commit
+    orig_eval_cand = store._evaluate_candidate_locked
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("injected db error mid-evaluation")
+
+    monkeypatch.setattr(store, "_evaluate_candidate_locked", _boom)
+    with pytest.raises(RuntimeError, match="injected db error"):
+        dispatcher.evaluate_scan([rec], [], scanned_at=t0.isoformat(), now=t0)
+
+    # Because evaluation failed, the scan must NOT have been claimed
+    assert sent == []
+    assert store.list_events() == []
+
+    # Restoring normal behavior lets the exact same scanned_at evaluate and send!
+    monkeypatch.setattr(store, "_evaluate_candidate_locked", orig_eval_cand)
+    dispatcher.evaluate_scan([rec], [], scanned_at=t0.isoformat(), now=t0)
+    assert len(sent) == 1
+    assert sent[0][1]["subject"]["asset_id"] == "azure:sub-1:wl-fail"

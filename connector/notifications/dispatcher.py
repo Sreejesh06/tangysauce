@@ -18,9 +18,11 @@ from notifications.events import (
     MAX_ERROR_LEN,
     build_sample_event,
     evaluate_triggers,
+    infer_scan_scope,
     sanitize_error,
+    scope_clouds,
 )
-from notifications.store import NotificationStore
+from notifications.store import DROPPED_QUEUE_FULL_ERROR, NotificationStore
 
 logger = logging.getLogger("notifications")
 
@@ -159,6 +161,7 @@ class NotificationDispatcher:
             self._deliver_job(job)
             return
 
+        dropped_jobs: list[_DeliveryJob] = []
         with self._cond:
             if self._worker is None or not self._worker.is_alive():
                 self._stop_requested = False
@@ -171,10 +174,26 @@ class NotificationDispatcher:
                 self._worker = thread
                 thread.start()
             while len(self._queue) >= self._max_queue_size:
-                self._queue.popleft()
+                dropped_jobs.append(self._queue.popleft())
                 self._dropped += 1
             self._queue.append(job)
             self._cond.notify()
+
+        for dropped in dropped_jobs:
+            try:
+                self.store.record_delivery_result(
+                    dropped.event_id,
+                    status="failed",
+                    channels=list(dropped.channels),
+                    error=DROPPED_QUEUE_FULL_ERROR,
+                    now=self._clock(),
+                )
+            except Exception as exc:  # noqa: BLE001 — never fail enqueue on drop accounting
+                logger.warning(
+                    "notification drop status update failed event_id=%s error_type=%s",
+                    dropped.event_id,
+                    type(exc).__name__,
+                )
 
     def _worker_loop(self) -> None:
         while True:
@@ -253,18 +272,27 @@ class NotificationDispatcher:
         *,
         scanned_at: str,
         demo: bool = False,
+        scope: Mapping[str, Any] | None = None,
         workloads_meta: Mapping[str, Mapping[str, Any]] | None = None,
         declared_entries_by_id: Mapping[str, Mapping[str, Any]] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Evaluate triggers at most once per distinct `scanned_at` and enqueue qualifying events."""
+        """Evaluate triggers at most once per distinct `(scope, scanned_at)` and enqueue qualifying events."""
         ref_now = now if now is not None else self._clock()
         cfg = self._config_loader()
 
         if not demo and not cfg.enabled:
             return {"evaluated": False, "reason": "disabled", "queued": 0, "suppressed_demo": 0}
 
-        if not self.store.claim_scan_evaluation(scanned_at, now=ref_now):
+        effective_scope = (
+            dict(scope)
+            if isinstance(scope, Mapping)
+            else infer_scan_scope(records, reconciliation_items, workloads_meta=workloads_meta)
+        )
+        clouds = scope_clouds(effective_scope)
+
+        # Fast-path read check avoids re-running trigger evaluation for already-evaluated (cloud, scanned_at).
+        if self.store.is_scan_evaluated(scanned_at, scope_clouds=clouds):
             return {"evaluated": False, "reason": "already_evaluated", "queued": 0, "suppressed_demo": 0}
 
         candidates = evaluate_triggers(
@@ -276,37 +304,27 @@ class NotificationDispatcher:
             now=ref_now,
         )
 
-        # Mark previously unresolved events as resolved when their condition is no longer true.
-        active_keys_by_trigger: dict[str, set[str]] = {}
-        for cand in candidates:
-            active_keys_by_trigger.setdefault(cand.trigger, set()).add(cand.subject_key)
-        self.store.mark_resolved_missing(active_keys_by_trigger, now=ref_now)
-
-        trigger_settings = self.store.get_trigger_settings()
         configured_channels = cfg.configured_channel_names()
+        commit_res = self.store.commit_scan_evaluation(
+            scanned_at,
+            scope=effective_scope,
+            candidates=candidates,
+            cooldown_hours=cfg.cooldown_hours,
+            demo=demo,
+            configured_channels=configured_channels,
+            now=ref_now,
+        )
+        if not commit_res["claimed"]:
+            return {"evaluated": False, "reason": "already_evaluated", "queued": 0, "suppressed_demo": 0}
 
-        queued = 0
-        suppressed_demo = 0
-        for cand in candidates:
-            if not trigger_settings.get(cand.trigger, True):
-                continue
-            decision, item = self.store.evaluate_candidate(
-                cand,
-                cooldown_hours=cfg.cooldown_hours,
-                demo=demo,
-                configured_channels=configured_channels,
-                now=ref_now,
-            )
-            if decision == "send" and item is not None:
-                self.enqueue(item["event_id"], item["payload"], configured_channels, cfg)
-                queued += 1
-            elif decision == "suppressed_demo":
-                suppressed_demo += 1
+        jobs = commit_res["jobs"]
+        for item in jobs:
+            self.enqueue(item["event_id"], item["payload"], configured_channels, cfg)
 
         return {
             "evaluated": True,
-            "queued": queued,
-            "suppressed_demo": suppressed_demo,
+            "queued": len(jobs),
+            "suppressed_demo": int(commit_res["suppressed_demo"]),
         }
 
     def send_test(
@@ -317,7 +335,13 @@ class NotificationDispatcher:
         actor: str = "",
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Send a fixed sample notification to one channel (demo mode returns `suppressed_demo`)."""
+        """Send a fixed sample notification to one configured channel.
+
+        Intentionally works even while `AISPM_NOTIFICATIONS_ENABLED=false` so admins can verify
+        channel connectivity before enabling automatic scan notifications. Caller endpoints still
+        enforce `X-Registry-Admin-Token` in live mode, and demo mode always returns
+        `suppressed_demo` without any outbound network call.
+        """
         ch = str(channel or "").strip().lower()
         if ch not in CHANNEL_NAMES:
             raise ValueError(f"Unknown channel '{channel}'. Expected one of: {', '.join(CHANNEL_NAMES)}")
