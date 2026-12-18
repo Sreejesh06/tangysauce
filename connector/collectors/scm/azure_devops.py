@@ -59,7 +59,7 @@ def _list_projects(
     pages = 0
 
     while True:
-        if wait_budget.is_deadline_exceeded():
+        if wait_budget.should_stop():
             truncated = True
             break
         if pages >= SAFETY_MAX_PAGES:
@@ -162,7 +162,7 @@ def fetch_ado_org(
         org_enc = quote(org_clean, safe="")
 
         for proj_name in projects:
-            if wait_budget.is_deadline_exceeded():
+            if wait_budget.should_stop():
                 truncated = True
                 break
             if len(snapshots) >= max_repos:
@@ -182,7 +182,7 @@ def fetch_ado_org(
                 secrets=secrets,
                 now_fn=clock,
             )
-            if wait_budget.deadline_hit:
+            if repos_resp is None and wait_budget.stopped:
                 truncated = True
                 break
             if repos_resp is None:
@@ -198,7 +198,7 @@ def fetch_ado_org(
                 continue
 
             for repo in repos_data.get("value") or []:
-                if wait_budget.is_deadline_exceeded():
+                if wait_budget.should_stop():
                     truncated = True
                     break
                 if not isinstance(repo, dict):
@@ -255,7 +255,7 @@ def fetch_ado_org(
                     secrets=secrets,
                     now_fn=clock,
                 )
-                if wait_budget.deadline_hit:
+                if list_resp is None and wait_budget.stopped:
                     truncated = True
                     break
                 if list_resp is not None:
@@ -283,7 +283,7 @@ def fetch_ado_org(
                             repo_truncated = True
 
                         for idx, norm_path in enumerate(sorted_paths):
-                            if wait_budget.is_deadline_exceeded():
+                            if wait_budget.should_stop():
                                 skipped_files += len(sorted_paths) - idx
                                 repo_truncated = True
                                 break
@@ -307,7 +307,7 @@ def fetch_ado_org(
                                 secrets=secrets,
                                 now_fn=clock,
                             )
-                            if wait_budget.deadline_hit:
+                            if file_resp is None and wait_budget.stopped:
                                 skipped_files += len(sorted_paths) - idx
                                 repo_truncated = True
                                 break
@@ -350,16 +350,25 @@ def fetch_ado_org(
                     truncated=repo_truncated,
                 )
                 snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
-                if wait_budget.deadline_hit:
+                if wait_budget.should_stop():
                     truncated = True
                     break
 
-            if wait_budget.deadline_hit:
+            if wait_budget.should_stop():
                 break
 
     if wait_budget.deadline_hit:
         truncated = True
         errors.append(make_error("deadline", None, DEADLINE_ERROR_MESSAGE))
+    if wait_budget.rate_limit_exhausted:
+        truncated = True
+        errors.append(
+            make_error(
+                "rate_limit",
+                wait_budget.rate_limit_status,
+                f"rate limit wait budget exhausted (HTTP {wait_budget.rate_limit_status})",
+            )
+        )
 
     return make_provider_result(
         provider="azure_devops",

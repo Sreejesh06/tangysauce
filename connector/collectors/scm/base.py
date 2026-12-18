@@ -286,6 +286,8 @@ class WaitBudget:
     total_waited: float = 0.0
     deadline: float | None = None
     deadline_hit: bool = False
+    rate_limit_exhausted: bool = False
+    rate_limit_status: int | None = None
 
     def is_deadline_exceeded(self) -> bool:
         """Return True once the monotonic scan deadline has been reached."""
@@ -295,6 +297,15 @@ class WaitBudget:
             self.deadline_hit = True
             return True
         return False
+
+    @property
+    def stopped(self) -> bool:
+        """Return True if a prior check already triggered deadline or rate-limit stop."""
+        return self.rate_limit_exhausted or self.deadline_hit
+
+    def should_stop(self) -> bool:
+        """Return True when no further HTTP requests may start (deadline or spent rate-limit budget)."""
+        return self.rate_limit_exhausted or self.is_deadline_exceeded()
 
     def remaining(self) -> float:
         return max(0.0, self.max_total_wait - self.total_waited)
@@ -398,7 +409,7 @@ def safe_get(
 ) -> httpx.Response | None:
     """Perform an isolated GET with bounded retries on 429 or GitHub rate-limit 403."""
     for attempt in range(max_retries + 1):
-        if wait_budget.is_deadline_exceeded():
+        if wait_budget.should_stop():
             return None
         try:
             resp = client.get(url, headers=headers, params=params)
@@ -418,6 +429,13 @@ def safe_get(
                     continue
                 if wait_budget.deadline_hit:
                     return None
+                wait_budget.rate_limit_exhausted = True
+                wait_budget.rate_limit_status = resp.status_code
+                return None
+            if wait_budget.remaining() <= 0.0:
+                wait_budget.rate_limit_exhausted = True
+                wait_budget.rate_limit_status = resp.status_code
+                return None
             errors.append(
                 make_error(scope, resp.status_code, f"rate_limited: HTTP {resp.status_code}", secrets=secrets)
             )

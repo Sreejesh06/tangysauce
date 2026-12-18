@@ -1258,3 +1258,83 @@ def test_deadline_stops_requests_marks_truncated_and_records_one_error(monkeypat
     assert [e for e in ado_res["errors"] if e["scope"] == "deadline"] == [
         {"scope": "deadline", "status": None, "message": "scan time limit reached"}
     ]
+
+
+def test_rate_limit_budget_exhausted_stops_provider_and_caps_requests() -> None:
+    # GitHub: 5 repos; 403 with X-RateLimit-Remaining: 0 spends 60s WaitBudget on r0 and stops completely.
+    gh_paths: list[str] = []
+    gh_sleeps: list[float] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        gh_paths.append(request.url.path)
+        if request.url.path == "/orgs/rlstop/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {"full_name": f"rlstop/r{i}", "html_url": f"https://github.com/rlstop/r{i}", "default_branch": "main", "archived": False}
+                    for i in range(5)
+                ],
+            )
+        return httpx.Response(403, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2000"})
+
+    with httpx.Client(transport=httpx.MockTransport(gh_handler)) as c1:
+        gh_res = fetch_github_org("rlstop", "tok", client=c1, sleep_fn=gh_sleeps.append, now_fn=lambda: 1000.0)
+
+    assert gh_sleeps == [30.0, 30.0]
+    assert len(gh_paths) == 4  # 1 org list + 3 attempts on r0 (2 sleeps + final hit)
+    assert not any(f"rlstop/r{i}" in p for i in range(1, 5) for p in gh_paths)
+    assert gh_res["truncated"] is True
+    gh_rl_errors = [e for e in gh_res["errors"] if e["scope"] == "rate_limit"]
+    assert len(gh_rl_errors) == 1
+    assert gh_rl_errors[0]["status"] == 403
+
+    # GitLab: 5 projects; 429 spends WaitBudget on p0 and stops completely.
+    gl_paths: list[str] = []
+    gl_sleeps: list[float] = []
+
+    def gl_handler(request: httpx.Request) -> httpx.Response:
+        gl_paths.append(request.url.path)
+        if request.url.path == "/api/v4/groups/rlstop/projects":
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": i, "path_with_namespace": f"rlstop/p{i}", "web_url": f"https://gitlab.com/rlstop/p{i}", "default_branch": "main", "archived": False}
+                    for i in range(5)
+                ],
+            )
+        return httpx.Response(429, headers={"Retry-After": "999"})
+
+    with httpx.Client(transport=httpx.MockTransport(gl_handler)) as c2:
+        gl_res = fetch_gitlab_group("rlstop", "tok", client=c2, sleep_fn=gl_sleeps.append)
+
+    assert gl_sleeps == [30.0, 30.0]
+    assert len(gl_paths) == 4
+    assert not any(f"/projects/{i}/" in p for i in range(1, 5) for p in gl_paths)
+    assert gl_res["truncated"] is True
+    gl_rl_errors = [e for e in gl_res["errors"] if e["scope"] == "rate_limit"]
+    assert len(gl_rl_errors) == 1
+    assert gl_rl_errors[0]["status"] == 429
+
+    # Azure DevOps: 5 repos; 429 spends WaitBudget on r0 and stops completely.
+    ado_paths: list[str] = []
+    ado_sleeps: list[float] = []
+
+    def ado_handler(request: httpx.Request) -> httpx.Response:
+        ado_paths.append(request.url.path)
+        if request.url.path == "/rlstop/P/_apis/git/repositories":
+            return httpx.Response(
+                200,
+                json={"value": [{"id": str(i), "name": f"r{i}", "defaultBranch": "refs/heads/main"} for i in range(5)]},
+            )
+        return httpx.Response(429, headers={"Retry-After": "999"})
+
+    with httpx.Client(transport=httpx.MockTransport(ado_handler)) as c3:
+        ado_res = fetch_ado_org("rlstop", pat="pat", project="P", client=c3, sleep_fn=ado_sleeps.append)
+
+    assert ado_sleeps == [30.0, 30.0]
+    assert len(ado_paths) == 4
+    assert not any(f"/repositories/r{i}/" in p for i in range(1, 5) for p in ado_paths)
+    assert ado_res["truncated"] is True
+    ado_rl_errors = [e for e in ado_res["errors"] if e["scope"] == "rate_limit"]
+    assert len(ado_rl_errors) == 1
+    assert ado_rl_errors[0]["status"] == 429

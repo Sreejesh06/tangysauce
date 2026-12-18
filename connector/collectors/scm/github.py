@@ -93,7 +93,7 @@ def _list_org_repos(
     pages = 0
 
     while next_url:
-        if wait_budget.is_deadline_exceeded():
+        if wait_budget.should_stop():
             truncated = True
             break
         if next_url in seen_urls or pages >= SAFETY_MAX_PAGES:
@@ -159,7 +159,7 @@ def _fetch_secret_names(
     pages = 0
 
     while next_url and next_url not in seen_urls and pages < SAFETY_MAX_PAGES:
-        if wait_budget.is_deadline_exceeded():
+        if wait_budget.should_stop():
             break
         seen_urls.add(next_url)
         pages += 1
@@ -369,7 +369,7 @@ def fetch_github_org(
         truncated = truncated or org_truncated
 
         for item in raw_repos:
-            if wait_budget.is_deadline_exceeded():
+            if wait_budget.should_stop():
                 truncated = True
                 break
 
@@ -419,7 +419,7 @@ def fetch_github_org(
                 now_fn=clock,
             )
             if meta_resp is None:
-                if wait_budget.deadline_hit:
+                if wait_budget.stopped:
                     truncated = True
                     break
                 errors.extend(dict(e) for e in repo_errors)
@@ -456,7 +456,7 @@ def fetch_github_org(
                     snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
                     continue
 
-            if default_branch and not wait_budget.is_deadline_exceeded():
+            if default_branch and not wait_budget.should_stop():
                 commit_sha, tree_ref = _resolve_branch_commit(
                     http,
                     repo_path,
@@ -468,7 +468,7 @@ def fetch_github_org(
                     secrets=secrets,
                     now_fn=clock,
                 )
-                if wait_budget.deadline_hit:
+                if wait_budget.stopped:
                     repo_truncated = True
                 else:
                     tree_resp = safe_get(
@@ -483,7 +483,7 @@ def fetch_github_org(
                         secrets=secrets,
                         now_fn=clock,
                     )
-                    if wait_budget.deadline_hit:
+                    if wait_budget.stopped:
                         repo_truncated = True
                     elif tree_resp is not None:
                         tree_data = decode_json(
@@ -512,7 +512,7 @@ def fetch_github_org(
 
                             ref = commit_sha or default_branch
                             for idx, norm_path in enumerate(sorted_paths):
-                                if wait_budget.is_deadline_exceeded():
+                                if wait_budget.should_stop():
                                     skipped_files += len(sorted_paths) - idx
                                     repo_truncated = True
                                     break
@@ -533,7 +533,7 @@ def fetch_github_org(
                                     secrets=secrets,
                                     now_fn=clock,
                                 )
-                                if wait_budget.deadline_hit:
+                                if raw_bytes is None and wait_budget.stopped:
                                     skipped_files += len(sorted_paths) - idx
                                     repo_truncated = True
                                     break
@@ -545,7 +545,7 @@ def fetch_github_org(
                                     continue
                                 files.append({"path": norm_path, "text": raw_bytes.decode("utf-8", errors="replace")})
 
-            if not wait_budget.is_deadline_exceeded():
+            if not wait_budget.should_stop():
                 secret_names = _fetch_secret_names(
                     http,
                     repo_path,
@@ -574,13 +574,22 @@ def fetch_github_org(
                 truncated=repo_truncated,
             )
             snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
-            if wait_budget.deadline_hit:
+            if wait_budget.should_stop():
                 truncated = True
                 break
 
     if wait_budget.deadline_hit:
         truncated = True
         errors.append(make_error("deadline", None, DEADLINE_ERROR_MESSAGE))
+    if wait_budget.rate_limit_exhausted:
+        truncated = True
+        errors.append(
+            make_error(
+                "rate_limit",
+                wait_budget.rate_limit_status,
+                f"rate limit wait budget exhausted (HTTP {wait_budget.rate_limit_status})",
+            )
+        )
 
     return make_provider_result(
         provider="github",

@@ -74,7 +74,7 @@ def _list_group_projects(
     page_count = 0
 
     while page:
-        if wait_budget.is_deadline_exceeded():
+        if wait_budget.should_stop():
             truncated = True
             break
         if page in seen_pages or page_count >= SAFETY_MAX_PAGES:
@@ -153,7 +153,7 @@ def _list_project_tree(
     page_count = 0
 
     while page:
-        if wait_budget.is_deadline_exceeded():
+        if wait_budget.should_stop():
             repo_truncated = True
             break
         if page in seen_pages or page_count >= SAFETY_MAX_PAGES:
@@ -239,7 +239,7 @@ def fetch_gitlab_group(
         truncated = truncated or group_truncated
 
         for proj in raw_projects:
-            if wait_budget.is_deadline_exceeded():
+            if wait_budget.should_stop():
                 truncated = True
                 break
 
@@ -306,7 +306,7 @@ def fetch_gitlab_group(
                 repo_truncated = True
 
             for idx, norm_path in enumerate(sorted_paths):
-                if wait_budget.is_deadline_exceeded():
+                if wait_budget.should_stop():
                     skipped_files += len(sorted_paths) - idx
                     repo_truncated = True
                     break
@@ -326,7 +326,7 @@ def fetch_gitlab_group(
                     secrets=secrets,
                     now_fn=clock,
                 )
-                if wait_budget.deadline_hit:
+                if resp is None and wait_budget.stopped:
                     skipped_files += len(sorted_paths) - idx
                     repo_truncated = True
                     break
@@ -367,13 +367,22 @@ def fetch_gitlab_group(
                 truncated=repo_truncated,
             )
             snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
-            if wait_budget.deadline_hit:
+            if wait_budget.should_stop():
                 truncated = True
                 break
 
     if wait_budget.deadline_hit:
         truncated = True
         errors.append(make_error("deadline", None, DEADLINE_ERROR_MESSAGE))
+    if wait_budget.rate_limit_exhausted:
+        truncated = True
+        errors.append(
+            make_error(
+                "rate_limit",
+                wait_budget.rate_limit_status,
+                f"rate limit wait budget exhausted (HTTP {wait_budget.rate_limit_status})",
+            )
+        )
 
     return make_provider_result(
         provider="gitlab",
