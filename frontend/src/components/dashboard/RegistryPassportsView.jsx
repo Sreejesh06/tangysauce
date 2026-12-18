@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CloudBadge, ConfidenceBar, CoverageMeter, StatusPill } from '../shared/ui'
 import RegistryImportDrawer from './RegistryImportDrawer'
+import NotificationsDrawer from './NotificationsDrawer'
 import RegistryReconcilePanel from './RegistryReconcilePanel'
 import {
   formatAssetType,
@@ -24,6 +25,7 @@ import {
   AlertTriangle,
   Archive,
   Ban,
+  Bell,
   Bot,
   Check,
   CheckCircle2,
@@ -731,6 +733,7 @@ export default function RegistryPassportsView({
   const [adminToken, setAdminToken] = useState(() => readSessionAdminToken())
   const [importDrawerOpen, setImportDrawerOpen] = useState(false)
   const [importDrawerTab, setImportDrawerTab] = useState('import')
+  const [notificationsDrawerOpen, setNotificationsDrawerOpen] = useState(false)
   const [exportMenuOpen, setExportMenuOpen] = useState(false)
   const [exportBusyFormat, setExportBusyFormat] = useState('')
   const exportMenuRef = useRef(null)
@@ -1742,6 +1745,15 @@ export default function RegistryPassportsView({
                 </div>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setNotificationsDrawerOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F]"
+            >
+              <Bell className="h-3.5 w-3.5 text-[#529CCA]" />
+              <span>Notifications</span>
+            </button>
 
             <button
               type="button"
@@ -2916,6 +2928,14 @@ export default function RegistryPassportsView({
         adminToken={adminToken}
         onAdminTokenChange={handleAdminTokenChange}
         onMutated={fetchAll}
+        runtimeMode={runtimeMode}
+      />
+
+      <NotificationsDrawer
+        open={notificationsDrawerOpen}
+        onClose={() => setNotificationsDrawerOpen(false)}
+        adminToken={adminToken}
+        onAdminTokenChange={handleAdminTokenChange}
         runtimeMode={runtimeMode}
       />
     </div>
