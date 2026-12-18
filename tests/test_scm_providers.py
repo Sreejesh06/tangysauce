@@ -1386,3 +1386,64 @@ def test_github_secrets_denied_adds_note_and_skips_remaining_repos(status_code: 
         assert repo["errors"] == []
         assert repo["secret_names"] == []
         assert [f["path"] for f in repo["files"]] == ["requirements.txt"]
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "",
+        "   ",
+        ".",
+        "..",
+        "groups/../projects",
+        "/acme",
+        "acme/",
+        "acme//sub",
+        "acme/./sub",
+        "acme/../sub",
+        "acme?foo=1",
+        "acme#frag",
+        "acme space",
+        "acme%2fsub",
+        r"acme\sub",
+    ],
+)
+def test_invalid_org_and_group_names_rejected_without_requests(bad_name: str) -> None:
+    calls = {"count": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        results = [
+            fetch_github_org(bad_name, "tok", client=client, sleep_fn=lambda _: None),
+            fetch_gitlab_group(bad_name, "tok", client=client, sleep_fn=lambda _: None),
+            fetch_ado_org(bad_name, pat="pat", client=client, sleep_fn=lambda _: None),
+        ]
+
+    assert calls["count"] == 0
+    for res in results:
+        assert res["repos"] == []
+        assert res["truncated"] is False
+        assert res["notes"] == []
+        assert len(res["errors"]) == 1
+        assert res["errors"][0]["scope"] == "config"
+        assert res["errors"][0]["status"] is None
+
+
+def test_github_and_ado_reject_slash_in_org_name() -> None:
+    calls = {"count": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        gh_res = fetch_github_org("acme/sub", "tok", client=client, sleep_fn=lambda _: None)
+        ado_res = fetch_ado_org("acme/sub", pat="pat", client=client, sleep_fn=lambda _: None)
+
+    assert calls["count"] == 0
+    for res in (gh_res, ado_res):
+        assert len(res["errors"]) == 1
+        assert res["errors"][0]["scope"] == "config"

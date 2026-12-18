@@ -25,6 +25,7 @@ from .base import (
     make_repo_snapshot,
     normalize_repo_path,
     safe_get,
+    validate_org_name,
 )
 
 ADO_API_BASE = "https://dev.azure.com"
@@ -119,10 +120,21 @@ def fetch_ado_org(
 
     Strictly read-only: never calls variable-group or secure-file endpoints.
     """
-    org_clean = org.strip()
+    org_clean = org.strip() if isinstance(org, str) else ""
     project_clean = project.strip()
-    headers = _ado_headers(pat=pat, bearer=bearer)
     secrets = tuple(s for s in (pat, bearer) if s)
+    invalid_reason = validate_org_name(org, allow_slash=False)
+    if invalid_reason is not None:
+        return make_provider_result(
+            provider="azure_devops",
+            org=org_clean,
+            repos=[],
+            errors=[make_error("config", None, invalid_reason, secrets=secrets)],
+            notes=[],
+            truncated=False,
+        )
+
+    headers = _ado_headers(pat=pat, bearer=bearer)
     clock = now_fn or time.time
     wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep, deadline=deadline)
 

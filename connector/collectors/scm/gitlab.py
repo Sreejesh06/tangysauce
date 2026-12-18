@@ -26,6 +26,7 @@ from .base import (
     make_repo_snapshot,
     normalize_repo_path,
     safe_get,
+    validate_org_name,
 )
 
 DEFAULT_GITLAB_BASE_URL = "https://gitlab.com"
@@ -212,10 +213,21 @@ def fetch_gitlab_group(
 
     Strictly read-only: never calls `/projects/:id/variables` or `/groups/:id/variables`.
     """
-    group_clean = group.strip()
+    group_clean = group.strip() if isinstance(group, str) else ""
+    secrets = (token,) if token else ()
+    invalid_reason = validate_org_name(group, allow_slash=True)
+    if invalid_reason is not None:
+        return make_provider_result(
+            provider="gitlab",
+            org=group_clean,
+            repos=[],
+            errors=[make_error("config", None, invalid_reason, secrets=secrets)],
+            notes=[],
+            truncated=False,
+        )
+
     api_base = f"{base_url.rstrip('/')}/api/v4"
     headers = _gitlab_headers(token)
-    secrets = (token,) if token else ()
     clock = now_fn or time.time
     wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep, deadline=deadline)
 

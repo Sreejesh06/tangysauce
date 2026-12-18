@@ -27,6 +27,7 @@ from .base import (
     normalize_repo_path,
     parse_link_next,
     safe_get,
+    validate_org_name,
 )
 
 GITHUB_API_BASE = "https://api.github.com"
@@ -352,9 +353,20 @@ def fetch_github_org(
 
     Top-level `errors` includes org-level errors plus a copy of per-repo errors for summary reporting.
     """
-    org_clean = org.strip()
-    headers = _github_headers(token)
+    org_clean = org.strip() if isinstance(org, str) else ""
     secrets = (token,) if token else ()
+    invalid_reason = validate_org_name(org, allow_slash=False)
+    if invalid_reason is not None:
+        return make_provider_result(
+            provider="github",
+            org=org_clean,
+            repos=[],
+            errors=[make_error("config", None, invalid_reason, secrets=secrets)],
+            notes=[],
+            truncated=False,
+        )
+
+    headers = _github_headers(token)
     clock = now_fn or time.time
     wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep, deadline=deadline)
 

@@ -58,6 +58,36 @@ MANIFEST_EXACT_NAMES: frozenset[str] = frozenset(
 )
 
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>\s*;\s*[^,]*\brel="?next"?', re.IGNORECASE)
+_ORG_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_org_name(name: str, *, allow_slash: bool = False) -> str | None:
+    """Validate an org or group identifier; return an error reason string or None if valid.
+
+    Rejects empty strings, `.`, `..`, any `.`/`..` path segment, leading/trailing/empty `/`
+    segments, and characters outside `[A-Za-z0-9._-]` (`/` allowed only between segments
+    when `allow_slash=True`, e.g. GitLab subgroups).
+    """
+    if not isinstance(name, str) or not name.strip():
+        return "org/group name is empty"
+    if name != name.strip():
+        return "org/group name contains surrounding whitespace"
+    if name.startswith("/") or name.endswith("/"):
+        return "org/group name must not start or end with '/'"
+    if allow_slash:
+        for seg in name.split("/"):
+            if not seg:
+                return "org/group name contains an empty path segment"
+            if seg in (".", ".."):
+                return f"org/group name contains disallowed segment {seg!r}"
+            if not _ORG_SEGMENT_RE.fullmatch(seg):
+                return "org/group name contains invalid characters"
+        return None
+    if name in (".", ".."):
+        return f"org/group name {name!r} is disallowed"
+    if not _ORG_SEGMENT_RE.fullmatch(name):
+        return "org/group name contains invalid characters"
+    return None
 
 
 def normalize_repo_path(path: str) -> str:
