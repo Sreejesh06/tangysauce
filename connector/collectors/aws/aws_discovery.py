@@ -14,6 +14,8 @@ Every service/operation is isolated: `AccessDenied` is recorded and the scan con
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from datetime import date, datetime
 from typing import Any, Callable
 
@@ -34,8 +36,18 @@ from collectors.aws.confidence import (
     TelemetryCoverage,
     make_evidence_id,
 )
-from collectors.aws.agentcore_discovery import collect_agentcore
-from collectors.aws.managed_ai_discovery import collect_amazon_q, collect_identity_center, collect_managed_ai, collect_marketplace
+from collectors.aws.agentcore_discovery import AGENTCORE_DELTA_KEYS, collect_agentcore, collect_agentcore_delta
+from collectors.aws.managed_ai_discovery import (
+    Q_EXTRA_KEYS,
+    VECTOR_BI_KEYS,
+    collect_amazon_q,
+    collect_identity_center,
+    collect_managed_ai,
+    collect_managed_ai_delta,
+    collect_marketplace,
+    collect_q_extras,
+    collect_vector_and_bi,
+)
 from registry import AWS_AI_ENV_HINTS
 
 MAX_S3_BUCKETS = 100
@@ -56,11 +68,21 @@ WORKLOAD_TYPES: frozenset[tuple[str, str]] = frozenset(
         ("agentcore", "gateway"),
         ("managed_ai", "service"),
         ("qbusiness", "application"),
+        # playbook delta
+        ("bedrock", "custom_model"), ("bedrock", "imported_model"), ("bedrock", "custom_model_deployment"), ("bedrock", "inference_profile"),
+        ("bedrock", "marketplace_endpoint"), ("bedrock", "prompt_router"), ("bedrock", "flow"),
+        ("agentcore", "browser"), ("agentcore", "code_interpreter"), ("agentcore", "harness"),
+        ("sagemaker", "inference_component"), ("sagemaker", "transform_job"), ("sagemaker", "tuning_job"), ("sagemaker", "automl_job"),
+        ("sagemaker", "hyperpod_cluster"),
+        ("stepfunctions", "state_machine"), ("apprunner", "service"), ("ecs", "task_definition"), ("eks", "nodegroup"), ("batch", "job_definition"),
+        ("s3vectors", "vector_bucket"), ("aoss", "vector_collection"), ("qapps", "app"), ("qconnect", "assistant"),
+        ("cross_service", "ai_resource"),
     }
 )
 
 
-from collectors.aws.common import _isolated, iso, sha256_ref, tags_to_dict  # noqa: E402,F401
+from collectors.aws.common import _isolated, get_op, iso, list_op, sha256_ref, tags_to_dict  # noqa: E402,F401
+from collectors.aws.common import ai_package_hits, is_gpu_instance_type  # noqa: E402
 
 
 # --------------------------------------------------------------------------- per-service collectors
@@ -247,6 +269,333 @@ def _collect_sagemaker_extras(sm: AWSSessionManager, region: str, acct: str, E: 
     return out
 
 
+# --------------------------------------------------------------------------- playbook delta: Bedrock / SageMaker
+
+BEDROCK_DELTA_KEYS: tuple[str, ...] = (
+    "custom_models", "custom_model_deployments", "imported_models", "inference_profiles", "marketplace_endpoints", "prompt_routers",
+    "automated_reasoning_policies", "customization_jobs", "invocation_jobs", "evaluation_jobs", "flows", "prompts",
+)
+SAGEMAKER_DELTA_KEYS: tuple[str, ...] = (
+    "inference_components", "transform_jobs", "tuning_jobs", "automl_jobs", "hyperpod_clusters", "feature_groups", "partner_apps",
+)
+
+
+def _collect_bedrock_delta(sm: AWSSessionManager, region: str, acct: str, E: list, P: list) -> dict[str, list[dict[str, Any]]]:
+    """Bedrock presence APIs from the playbook delta. Summary metadata only: names/ARNs/status/model ARNs.
+
+    Free-text descriptions are hashed (`description_ref`); prompt templates are never fetched (no `GetPrompt`).
+    """
+    br = sm.get_client("bedrock", region)
+    ag = sm.get_client("bedrock-agent", region)
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in BEDROCK_DELTA_KEYS}
+
+    def ref(text: Any) -> str:
+        return sha256_ref(str(text)) if text else ""
+
+    for m in list_op(br, "bedrock", "list_custom_models", "modelSummaries", region, E, P):
+        out["custom_models"].append({"name": m.get("modelName"), "arn": m.get("modelArn") or "", "region": region, "base_model_arn": m.get("baseModelArn") or "",
+                                     "customization_type": m.get("customizationType") or "", "status": m.get("modelStatus") or "",
+                                     "owner_account_id": m.get("ownerAccountId") or "", "created_at": iso(m.get("creationTime"))})
+    for d in list_op(br, "bedrock", "list_custom_model_deployments", "modelDeploymentSummaries", region, E, P):
+        out["custom_model_deployments"].append({"name": d.get("customModelDeploymentName"), "arn": d.get("customModelDeploymentArn") or "", "region": region,
+                                                "model_arn": d.get("modelArn") or "", "status": d.get("status") or "", "created_at": iso(d.get("createdAt"))})
+    for m in list_op(br, "bedrock", "list_imported_models", "modelSummaries", region, E, P):
+        out["imported_models"].append({"name": m.get("modelName"), "arn": m.get("modelArn") or "", "region": region, "architecture": m.get("modelArchitecture") or "",
+                                       "created_at": iso(m.get("creationTime"))})
+    # APPLICATION profiles are customer-created (SYSTEM_DEFINED cross-region profiles are AWS catalog noise).
+    for p in list_op(br, "bedrock", "list_inference_profiles", "inferenceProfileSummaries", region, E, P, typeEquals="APPLICATION"):
+        if str(p.get("type") or "APPLICATION") != "APPLICATION":
+            continue
+        out["inference_profiles"].append({"name": p.get("inferenceProfileName"), "id": p.get("inferenceProfileId") or "", "arn": p.get("inferenceProfileArn") or "",
+                                          "region": region, "status": p.get("status") or "", "type": p.get("type") or "APPLICATION",
+                                          "models": [str(x.get("modelArn")) for x in p.get("models") or [] if x.get("modelArn")],
+                                          "description_ref": ref(p.get("description")), "created_at": iso(p.get("createdAt"))})
+    for e in list_op(br, "bedrock", "list_marketplace_model_endpoints", "marketplaceModelEndpoints", region, E, P):
+        arn = str(e.get("endpointArn") or "")
+        out["marketplace_endpoints"].append({"name": arn.rsplit("/", 1)[-1] or arn, "arn": arn, "region": region, "model_source": e.get("modelSourceIdentifier") or "",
+                                             "status": e.get("status") or "", "created_at": iso(e.get("createdAt"))})
+    for r in list_op(br, "bedrock", "list_prompt_routers", "promptRouterSummaries", region, E, P, type="custom"):
+        if str(r.get("type") or "custom").lower() != "custom":
+            continue
+        out["prompt_routers"].append({"name": r.get("promptRouterName"), "arn": r.get("promptRouterArn") or "", "region": region, "status": r.get("status") or "",
+                                      "models": [str(x.get("modelArn")) for x in r.get("models") or [] if x.get("modelArn")],
+                                      "fallback_model": as_dict(r.get("fallbackModel")).get("modelArn") or "", "created_at": iso(r.get("createdAt"))})
+    for p in list_op(br, "bedrock", "list_automated_reasoning_policies", "automatedReasoningPolicySummaries", region, E, P):
+        out["automated_reasoning_policies"].append({"name": p.get("name"), "id": p.get("policyId") or "", "arn": p.get("policyArn") or "", "region": region,
+                                                    "version": p.get("version") or "", "created_at": iso(p.get("createdAt"))})
+    for j in list_op(br, "bedrock", "list_model_customization_jobs", "modelCustomizationJobSummaries", region, E, P, max_pages=2):
+        out["customization_jobs"].append({"name": j.get("jobName"), "arn": j.get("jobArn") or "", "region": region, "status": j.get("status") or "",
+                                          "base_model_arn": j.get("baseModelArn") or "", "custom_model_arn": j.get("customModelArn") or "",
+                                          "customization_type": j.get("customizationType") or "", "created_at": iso(j.get("creationTime"))})
+    for j in list_op(br, "bedrock", "list_model_invocation_jobs", "invocationJobSummaries", region, E, P, max_pages=2):
+        # Batch-inference input/output S3 locations are not retained (bucket contents are never read anyway).
+        out["invocation_jobs"].append({"name": j.get("jobName"), "arn": j.get("jobArn") or "", "region": region, "status": j.get("status") or "",
+                                       "model_id": j.get("modelId") or "", "role_arn": j.get("roleArn") or "", "created_at": iso(j.get("submitTime"))})
+    for j in list_op(br, "bedrock", "list_evaluation_jobs", "jobSummaries", region, E, P, max_pages=2):
+        out["evaluation_jobs"].append({"name": j.get("jobName"), "arn": j.get("jobArn") or "", "region": region, "status": j.get("status") or "",
+                                       "job_type": j.get("jobType") or "", "models": list(j.get("modelIdentifiers") or [])[:10], "created_at": iso(j.get("creationTime"))})
+    for f in list_op(ag, "bedrock-agent", "list_flows", "flowSummaries", region, E, P):
+        out["flows"].append({"name": f.get("name"), "id": f.get("id") or "", "arn": f.get("arn") or "", "region": region, "status": f.get("status") or "",
+                             "version": f.get("version") or "", "description_ref": ref(f.get("description")), "created_at": iso(f.get("createdAt"))})
+    for p in list_op(ag, "bedrock-agent", "list_prompts", "promptSummaries", region, E, P):
+        # Prompt Management: only the summary. The template text (GetPrompt) is intentionally never requested.
+        out["prompts"].append({"name": p.get("name"), "id": p.get("id") or "", "arn": p.get("arn") or "", "region": region, "version": p.get("version") or "",
+                               "prompts_ref": ref(p.get("description")), "created_at": iso(p.get("createdAt"))})
+    return out
+
+
+def _collect_sagemaker_delta(sm: AWSSessionManager, region: str, acct: str, E: list, P: list) -> dict[str, list[dict[str, Any]]]:
+    """SageMaker presence APIs from the playbook delta (summaries only; no data/artifact access)."""
+    c = sm.get_client("sagemaker", region)
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in SAGEMAKER_DELTA_KEYS}
+    specs: tuple[tuple[str, str, str, str, str, str], ...] = (
+        ("inference_components", "list_inference_components", "InferenceComponents", "InferenceComponentName", "InferenceComponentArn", "InferenceComponentStatus"),
+        ("transform_jobs", "list_transform_jobs", "TransformJobSummaries", "TransformJobName", "TransformJobArn", "TransformJobStatus"),
+        ("tuning_jobs", "list_hyper_parameter_tuning_jobs", "HyperParameterTuningJobSummaries", "HyperParameterTuningJobName", "HyperParameterTuningJobArn", "HyperParameterTuningJobStatus"),
+        ("automl_jobs", "list_auto_ml_jobs", "AutoMLJobSummaries", "AutoMLJobName", "AutoMLJobArn", "AutoMLJobStatus"),
+        ("hyperpod_clusters", "list_clusters", "ClusterSummaries", "ClusterName", "ClusterArn", "ClusterStatus"),
+        ("feature_groups", "list_feature_groups", "FeatureGroupSummaries", "FeatureGroupName", "FeatureGroupArn", "FeatureGroupStatus"),
+        ("partner_apps", "list_partner_apps", "Summaries", "Name", "Arn", "Status"),
+    )
+    for key, op, rk, nk, ak, stk in specs:
+        for it in list_op(c, "sagemaker", op, rk, region, E, P, token="NextToken", max_pages=3):
+            row = {"name": it.get(nk), "arn": it.get(ak) or "", "region": region, "status": it.get(stk) or "", "created_at": iso(it.get("CreationTime"))}
+            if key == "inference_components":
+                row["endpoint"] = it.get("EndpointName") or ""
+            if key == "partner_apps":
+                row["app_type"] = it.get("Type") or ""
+            out[key].append(row)
+    return out
+
+
+# --------------------------------------------------------------------------- playbook delta: serverless / container AI hosts
+
+SERVERLESS_DELTA_KEYS: tuple[str, ...] = (
+    "lambda_details", "state_machines", "app_runner_services", "ecr_repositories", "ecs_task_definitions", "eks_nodegroups",
+    "batch_compute_environments", "batch_job_definitions",
+)
+MAX_LAMBDA_DETAILS = 200
+MAX_ECR_REPOS = 50
+MAX_TASK_DEFINITIONS = 50
+AI_IMAGE_HINTS: tuple[str, ...] = (
+    "vllm", "ollama", "tgi", "text-generation-inference", "triton", "huggingface", "pytorch", "tensorflow", "sagemaker",
+    "deep-learning-containers", "llama", "mistral", "langchain", "nvidia", "neuron", "comfyui", "stable-diffusion", "openai", "anthropic",
+)
+_SFN_AI_RE = re.compile(r"(arn:aws[a-z-]*:states:::(bedrock|sagemaker)[:a-zA-Z.]*|arn:aws[a-z-]*:(bedrock|sagemaker):[^\"'\s]*)")
+
+
+def _image_ai_hints(image: Any) -> list[str]:
+    s = str(image or "").lower()
+    return sorted({h for h in AI_IMAGE_HINTS if h in s})
+
+
+def _gpu_requirements(container: dict[str, Any]) -> bool:
+    return any(str(r.get("type") or "").upper() == "GPU" for r in container.get("resourceRequirements") or [] if isinstance(r, dict))
+
+
+def _sfn_ai_integrations(definition: str) -> list[str]:
+    """AI service integrations referenced by an ASL definition. The definition itself is never stored."""
+    found: set[str] = set()
+    for m in _SFN_AI_RE.finditer(definition or ""):
+        val = m.group(0)
+        # Keep only the integration / service prefix (e.g. `arn:aws:states:::bedrock:invokeModel`), never parameters.
+        found.add(val if ":states:::" in val else ":".join(val.split(":")[:3]) + ":*")
+    return sorted(found)
+
+
+def _collect_serverless_ai(sm: AWSSessionManager, region: str, acct: str, E: list, P: list, inv: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Serverless / container ML hosts. NAMES and metadata only.
+
+    - Lambda `GetFunction`: layer ARNs + package-type/image URI; the presigned `Code.Location` URL is discarded, env values never kept.
+    - Step Functions: the ASL definition is scanned in memory for bedrock:/sagemaker: integrations, then discarded.
+    - App Runner / Batch / ECS: env var and secret NAMES only.
+    - ECR: manifest metadata (media type, layer count, size) + scan-finding PACKAGE NAMES only. No layer blobs are downloaded.
+    """
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in SERVERLESS_DELTA_KEYS}
+    lam = sm.get_client("lambda", region)
+    layer_cache: dict[str, dict[str, Any]] = {}
+    for fn in [f for f in inv.get("lambda") or [] if f.get("region") == region][:MAX_LAMBDA_DETAILS]:
+        name = str(fn.get("name") or "")
+        g = get_op(lam, "lambda", "get_function", region, E, P, FunctionName=name)
+        if not g:
+            continue
+        cfg = as_dict(g.get("Configuration"))
+        layers: list[dict[str, Any]] = []
+        for ly in cfg.get("Layers") or []:
+            larn = str(as_dict(ly).get("Arn") or "")
+            parts = larn.split(":")
+            if len(parts) < 8:
+                continue
+            lname, lver = parts[6], parts[7]
+            if larn not in layer_cache:
+                lv = get_op(lam, "lambda", "get_layer_version", region, E, P, LayerName=":".join(parts[:7]), VersionNumber=int(lver) if lver.isdigit() else 0)
+                layer_cache[larn] = {
+                    "name": lname, "version": lver, "arn": larn,
+                    "compatible_runtimes": list(lv.get("CompatibleRuntimes") or []),
+                    # `Content.Location` is a presigned download URL: never stored, never followed.
+                    "ai_hints": ai_package_hits([lname, *str(lv.get("Description") or "").replace(",", " ").split()]),
+                }
+            layers.append(layer_cache[larn])
+        code = as_dict(g.get("Code"))
+        image = str(code.get("ImageUri") or "")
+        hints = sorted({h for ly in layers for h in ly["ai_hints"]} | set(_image_ai_hints(image)))
+        out["lambda_details"].append({
+            "name": name, "arn": cfg.get("FunctionArn") or fn.get("arn") or "", "region": region, "package_type": cfg.get("PackageType") or "",
+            "image_uri": image, "layers": layers, "architectures": list(cfg.get("Architectures") or []),
+            "tracing_mode": as_dict(cfg.get("TracingConfig")).get("Mode") or "", "ai_hints": hints,
+        })
+
+    sfn = sm.get_client("stepfunctions", region)
+    for s in list_op(sfn, "stepfunctions", "list_state_machines", "stateMachines", region, E, P, max_pages=5):
+        arn = str(s.get("stateMachineArn") or "")
+        d = get_op(sfn, "stepfunctions", "describe_state_machine", region, E, P, stateMachineArn=arn) if arn else {}
+        integrations = _sfn_ai_integrations(str(d.get("definition") or ""))
+        out["state_machines"].append({
+            "name": s.get("name"), "arn": arn, "region": region, "type": s.get("type") or "", "role_arn": d.get("roleArn") or "",
+            "ai_integrations": integrations, "invokes_ai": bool(integrations),
+            "logging_level": as_dict(d.get("loggingConfiguration")).get("level") or "", "tracing": bool(as_dict(d.get("tracingConfiguration")).get("enabled")),
+            "created_at": iso(s.get("creationDate")),
+        })
+
+    ar = sm.get_client("apprunner", region)
+    for s in list_op(ar, "apprunner", "list_services", "ServiceSummaryList", region, E, P, token="NextToken", max_pages=5):
+        arn = str(s.get("ServiceArn") or "")
+        d = as_dict(get_op(ar, "apprunner", "describe_service", region, E, P, ServiceArn=arn).get("Service")) if arn else {}
+        src = as_dict(d.get("SourceConfiguration"))
+        img = as_dict(src.get("ImageRepository"))
+        icfg = as_dict(img.get("ImageConfiguration")) or as_dict(as_dict(as_dict(src.get("CodeRepository")).get("CodeConfiguration")).get("CodeConfigurationValues"))
+        image = str(img.get("ImageIdentifier") or "")
+        out["app_runner_services"].append({
+            "name": s.get("ServiceName"), "arn": arn, "region": region, "status": s.get("Status") or "", "url": s.get("ServiceUrl") or "",
+            "image": image, "ai_hints": _image_ai_hints(image),
+            # NAMES ONLY: values of runtime env vars / secrets are dropped here.
+            "env_var_names": sorted(str(k) for k in (icfg.get("RuntimeEnvironmentVariables") or {})),
+            "secret_names": sorted(str(k) for k in (icfg.get("RuntimeEnvironmentSecrets") or {})),
+            "role_arn": as_dict(d.get("InstanceConfiguration")).get("InstanceRoleArn") or "",
+            "egress_type": as_dict(as_dict(d.get("NetworkConfiguration")).get("EgressConfiguration")).get("EgressType") or "",
+            "publicly_accessible": as_dict(as_dict(d.get("NetworkConfiguration")).get("IngressConfiguration")).get("IsPubliclyAccessible"),
+            "created_at": iso(s.get("CreatedAt")), "tags": {},
+        })
+
+    ecr = sm.get_client("ecr", region)
+    for repo in list_op(ecr, "ecr", "describe_repositories", "repositories", region, E, P, max_pages=3)[:MAX_ECR_REPOS]:
+        rname = str(repo.get("repositoryName") or "")
+        images = list_op(ecr, "ecr", "describe_images", "imageDetails", region, E, P, max_pages=1, repositoryName=rname, maxResults=100)
+        latest = max(images, key=lambda i: str(iso(i.get("imagePushedAt")))) if images else {}
+        digest = str(latest.get("imageDigest") or "")
+        manifest: dict[str, Any] = {}
+        packages: list[str] = []
+        sev: dict[str, Any] = {}
+        if digest:
+            bg = get_op(ecr, "ecr", "batch_get_image", region, E, P, repositoryName=rname, imageIds=[{"imageDigest": digest}])
+            img = as_dict((bg.get("images") or [{}])[0])
+            try:
+                man = json.loads(str(img.get("imageManifest") or "{}"))
+            except ValueError:
+                man = {}
+            man = man if isinstance(man, dict) else {}
+            layers_ = man.get("layers") or man.get("manifests") or []
+            manifest = {"media_type": img.get("imageManifestMediaType") or man.get("mediaType") or "", "layer_count": len(layers_) if isinstance(layers_, list) else 0,
+                        "annotation_keys": sorted(str(k) for k in as_dict(man.get("annotations")))}
+            fs = get_op(ecr, "ecr", "describe_image_scan_findings", region, E, P, repositoryName=rname, imageId={"imageDigest": digest}, maxResults=1000)
+            sf = as_dict(fs.get("imageScanFindings"))
+            sev = dict(as_dict(sf.get("findingSeverityCounts")))
+            names: set[str] = set()
+            for f in sf.get("findings") or []:
+                for a in as_dict(f).get("attributes") or []:
+                    if as_dict(a).get("key") == "package_name":
+                        names.add(str(a.get("value") or ""))
+            for f in sf.get("enhancedFindings") or []:
+                for p in as_dict(as_dict(f).get("packageVulnerabilityDetails")).get("vulnerablePackages") or []:
+                    names.add(str(as_dict(p).get("name") or ""))
+            packages = ai_package_hits(names)
+        hints = sorted(set(_image_ai_hints(rname)) | set(packages))
+        out["ecr_repositories"].append({
+            "name": rname, "arn": repo.get("repositoryArn") or "", "region": region, "uri": repo.get("repositoryUri") or "",
+            "scan_on_push": bool(as_dict(repo.get("imageScanningConfiguration")).get("scanOnPush")), "image_count": len(images),
+            "latest_digest": digest, "latest_tags": list(latest.get("imageTags") or [])[:5], "manifest": manifest,
+            "finding_severity_counts": sev, "ai_packages": packages, "ai_hints": hints, "created_at": iso(repo.get("createdAt")),
+        })
+
+    ecs = sm.get_client("ecs", region)
+    used = {str(s.get("task_definition") or "") for s in inv.get("ecs") or []}
+    tds = list_op(ecs, "ecs", "list_task_definitions", "taskDefinitionArns", region, E, P, max_pages=3, status="ACTIVE", sort="DESC")
+    seen_families: set[str] = set()
+    for td_arn in tds:
+        family = str(td_arn).rsplit("/", 1)[-1].rsplit(":", 1)[0]
+        if family in seen_families or td_arn in used:
+            continue
+        seen_families.add(family)
+        if len(out["ecs_task_definitions"]) >= MAX_TASK_DEFINITIONS:
+            break
+        td = as_dict(get_op(ecs, "ecs", "describe_task_definition", region, E, P, taskDefinition=td_arn).get("taskDefinition"))
+        cts = [as_dict(c) for c in td.get("containerDefinitions") or []]
+        images = [str(c.get("image") or "") for c in cts]
+        out["ecs_task_definitions"].append({
+            "name": family, "arn": td_arn, "region": region, "role_arn": td.get("taskRoleArn") or "",
+            "images": images, "gpu": any(_gpu_requirements(c) for c in cts), "ai_hints": sorted({h for i in images for h in _image_ai_hints(i)}),
+            "env_var_names": sorted({str(e.get("name")) for c in cts for e in c.get("environment") or []}),
+            "secret_names": sorted({str(e.get("name")) for c in cts for e in c.get("secrets") or []}),
+        })
+
+    eks = sm.get_client("eks", region)
+    for cl in [c for c in inv.get("eks") or [] if c.get("region") == region]:
+        cname = str(cl.get("name") or "")
+        for ng in list_op(eks, "eks", "list_nodegroups", "nodegroups", region, E, P, clusterName=cname):
+            d = as_dict(get_op(eks, "eks", "describe_nodegroup", region, E, P, clusterName=cname, nodegroupName=ng).get("nodegroup"))
+            types = [str(t) for t in d.get("instanceTypes") or []]
+            ami = str(d.get("amiType") or "")
+            out["eks_nodegroups"].append({
+                "name": f"{cname}/{ng}", "arn": d.get("nodegroupArn") or "", "cluster": cname, "region": region, "instance_types": types, "ami_type": ami,
+                "gpu": any(is_gpu_instance_type(t) for t in types) or any(k in ami.upper() for k in ("GPU", "NVIDIA", "NEURON")),
+                "role_arn": d.get("nodeRole") or "", "status": d.get("status") or "", "tags": tags_to_dict(d.get("tags")),
+            })
+
+    bt = sm.get_client("batch", region)
+    for ce in list_op(bt, "batch", "describe_compute_environments", "computeEnvironments", region, E, P, max_pages=3):
+        cr = as_dict(ce.get("computeResources"))
+        types = [str(t) for t in cr.get("instanceTypes") or []]
+        out["batch_compute_environments"].append({
+            "name": ce.get("computeEnvironmentName"), "arn": ce.get("computeEnvironmentArn") or "", "region": region, "state": ce.get("state") or "",
+            "instance_types": types, "gpu": any(is_gpu_instance_type(t) for t in types), "image_id": cr.get("imageId") or "",
+        })
+    for jd in list_op(bt, "batch", "describe_job_definitions", "jobDefinitions", region, E, P, max_pages=3, status="ACTIVE"):
+        cp = as_dict(jd.get("containerProperties"))
+        image = str(cp.get("image") or "")
+        out["batch_job_definitions"].append({
+            "name": jd.get("jobDefinitionName"), "arn": jd.get("jobDefinitionArn") or "", "region": region, "image": image,
+            "gpu": _gpu_requirements(cp), "ai_hints": _image_ai_hints(image), "role_arn": cp.get("jobRoleArn") or "",
+            "env_var_names": sorted(str(e.get("name")) for e in cp.get("environment") or []),
+            "secret_names": sorted(str(e.get("name")) for e in cp.get("secrets") or []),
+        })
+    return out
+
+
+def extend_inventory_skeleton(inv: dict[str, Any]) -> dict[str, Any]:
+    """Add the playbook-delta sections to an inventory (idempotent). Every section is dict[str, list] or a flat list so the
+    Organizations merge (one level deep) and older stored scans keep working."""
+    for sect, keys in (("bedrock", BEDROCK_DELTA_KEYS), ("sagemaker", SAGEMAKER_DELTA_KEYS), ("agentcore", AGENTCORE_DELTA_KEYS),
+                       ("amazon_q", Q_EXTRA_KEYS), ("vector_bi", VECTOR_BI_KEYS), ("serverless_ai", SERVERLESS_DELTA_KEYS)):
+        tgt = inv.setdefault(sect, {})
+        for k in keys:
+            tgt.setdefault(k, [])
+    from collectors.aws.cross_service_discovery import CROSS_SERVICE_KEYS  # local: avoids a cycle at import time
+
+    cs = inv.setdefault("cross_service", {})
+    for k in CROSS_SERVICE_KEYS:
+        cs.setdefault(k, [])
+    inv.setdefault("region_scope", {"enabled": [], "opt_in": [], "scanned": [], "skipped_enabled": [], "source": "not_checked"})
+    return inv
+
+
+def _deep_learning_ami_ids(sm: AWSSessionManager, region: str, E: list, P: list) -> set[str]:
+    """Official AWS Deep Learning AMI ids from the PUBLIC `/aws/service/deeplearning/ami` namespace (AWS-owned, not customer data)."""
+    c = sm.get_client("ssm", region)
+    params = list_op(c, "ssm", "get_parameters_by_path", "Parameters", region, E, P, token="NextToken", max_pages=30,
+                     Path="/aws/service/deeplearning/ami", Recursive=True, MaxResults=10)
+    return {str(p.get("Value")) for p in params if re.fullmatch(r"ami-[0-9a-f]{8,17}", str(p.get("Value") or ""))}
+
+
 def _collect_ec2(sm: AWSSessionManager, region: str, acct: str, E: list, P: list) -> list[dict[str, Any]]:
     c = sm.get_client("ec2", region)
     res = _isolated("ec2:DescribeInstances", lambda: paginate_boto3(c, "describe_instances", "Reservations", service="ec2", region=region), E, P, region=region, default=[])
@@ -262,6 +611,8 @@ def _collect_ec2(sm: AWSSessionManager, region: str, acct: str, E: list, P: list
                     "subnet_id": i.get("SubnetId") or "", "private_ip": i.get("PrivateIpAddress") or "",
                     "public_ip": i.get("PublicIpAddress") or "",
                     "role_arn": as_dict(i.get("IamInstanceProfile")).get("Arn") or "",
+                    "instance_type": i.get("InstanceType") or "", "image_id": i.get("ImageId") or "",
+                    "gpu": is_gpu_instance_type(i.get("InstanceType")), "deep_learning_ami": False,
                     "launch_time": iso(i.get("LaunchTime")), "tags": tags,
                 }
             )
@@ -450,6 +801,7 @@ def discover_control_plane(sm: AWSSessionManager, regions: list[str], account_id
         "managed_ai": [], "amazon_q": {"applications": [], "identity_center_instances": []}, "marketplace": [],
         "ec2": [], "ecs": [], "eks": [], "s3": [], "log_groups": [], "cloudtrail": [], "role_policies": {}, "role_ai_actions": {},
     }
+    extend_inventory_skeleton(inv)
     for region in regions:
         inv["lambda"] += _collect_lambda(sm, region, account_id, errors, perms)
         b = _collect_bedrock(sm, region, account_id, errors, perms)
@@ -472,9 +824,30 @@ def discover_control_plane(sm: AWSSessionManager, regions: list[str], account_id
         inv["eks"] += _collect_eks(sm, region, account_id, errors, perms)
         inv["log_groups"] += _collect_log_groups(sm, region, account_id, errors, perms)
         inv["cloudtrail"] += _collect_trails(sm, region, account_id, errors, perms)
+        # ---- playbook delta (all isolated; every list below exists even when the service is denied/unsupported)
+        for k, v in _collect_bedrock_delta(sm, region, account_id, errors, perms).items():
+            inv["bedrock"][k] += v
+        for k, v in _collect_sagemaker_delta(sm, region, account_id, errors, perms).items():
+            inv["sagemaker"][k] += v
+        for k, v in collect_agentcore_delta(sm, region, account_id, errors, perms).items():
+            inv["agentcore"][k] += v
+        inv["managed_ai"] += collect_managed_ai_delta(sm, region, account_id, errors, perms)
+        for k, v in collect_vector_and_bi(sm, region, account_id, errors, perms).items():
+            inv["vector_bi"][k] += v
+        for k, v in _collect_serverless_ai(sm, region, account_id, errors, perms, inv).items():
+            inv["serverless_ai"][k] += v
+        region_ec2 = [i for i in inv["ec2"] if i.get("region") == region]
+        if region_ec2:
+            dlami = _deep_learning_ami_ids(sm, region, errors, perms)
+            for i in region_ec2:
+                i["deep_learning_ami"] = bool(i.get("image_id")) and i.get("image_id") in dlami
     inv["s3"] = _collect_s3(sm, regions[0], account_id, errors, perms)  # S3 listing is account-global
     inv["amazon_q"]["identity_center_instances"] = collect_identity_center(sm, regions[0], errors, perms)
     inv["marketplace"] = collect_marketplace(sm, regions[0], errors, perms, inv["sagemaker"]["model_packages"])
+    for region in regions:
+        for k, v in collect_q_extras(sm, region, account_id, errors, perms, inv["amazon_q"]["applications"],
+                                     inv["amazon_q"]["identity_center_instances"] if region == regions[0] else []).items():
+            inv["amazon_q"][k] += v
 
     role_arns: set[str] = {str(x.get("role_arn") or "") for x in inv["lambda"]}
     role_arns |= {str(x.get("role_arn") or "") for x in inv["bedrock"]["agents"]}
@@ -483,6 +856,8 @@ def discover_control_plane(sm: AWSSessionManager, regions: list[str], account_id
     role_arns |= {str(x.get("role_arn") or "") for x in inv["sagemaker"]["pipelines"] + inv["amazon_q"]["applications"]}
     role_arns |= {str(x.get("role_arn") or "") for x in inv["ecs"]}
     role_arns |= {str(x.get("role_arn") or "") for x in inv["eks"]}
+    sv = inv["serverless_ai"]
+    role_arns |= {str(x.get("role_arn") or "") for x in sv["state_machines"] + sv["app_runner_services"] + sv["batch_job_definitions"]}
     inv["role_policies"] = _collect_role_policies(sm, {r for r in role_arns if r}, errors, perms)
     inv["role_ai_actions"] = _collect_role_ai_actions(sm, {r for r in role_arns if r}, errors, perms)
     inv["collector_errors"] = errors
@@ -544,10 +919,152 @@ def build_workload_candidates(inv: dict[str, Any], account_id: str) -> list[dict
     for g in ac.get("gateways", []):
         add("agentcore", "gateway", g, g["arn"] or g["id"], str(g["name"]))
     for m in inv.get("managed_ai") or []:
+        if m.get("usage_signal"):
+            continue  # jobs / insights prove usage, but are not long-lived workloads (shown in the posture instead)
         add("managed_ai", "service", {**m, "service_name": m["service"]}, m["arn"] or m["id"], f"{m['service']}:{m['name']}")
     for q in (inv.get("amazon_q") or {}).get("applications", []):
         add("qbusiness", "application", q, q["arn"], str(q["name"]))
+    _add_delta_candidates(inv, add)
+    known = {str(c["arn"]) for c in cands if c.get("arn")} | {str(c["resource_id"]) for c in cands}
+    for r in uncorrelated_cross_service_resources(inv, known):
+        add("cross_service", "ai_resource", r, r["arn"] or r["resource_id"], str(r["name"]))
     return cands
+
+
+_BEDROCK_DELTA_TYPES: tuple[tuple[str, str], ...] = (
+    ("custom_models", "custom_model"), ("imported_models", "imported_model"), ("custom_model_deployments", "custom_model_deployment"),
+    ("inference_profiles", "inference_profile"), ("marketplace_endpoints", "marketplace_endpoint"), ("prompt_routers", "prompt_router"), ("flows", "flow"),
+)
+_SAGEMAKER_DELTA_TYPES: tuple[tuple[str, str], ...] = (
+    ("inference_components", "inference_component"), ("transform_jobs", "transform_job"), ("tuning_jobs", "tuning_job"),
+    ("automl_jobs", "automl_job"), ("hyperpod_clusters", "hyperpod_cluster"),
+)
+
+
+def _add_delta_candidates(inv: dict[str, Any], add: Callable[..., None]) -> None:
+    def rid(r: dict[str, Any]) -> str:
+        return str(r.get("arn") or r.get("id") or r.get("name") or "")
+
+    br = inv.get("bedrock") or {}
+    for key, rtype in _BEDROCK_DELTA_TYPES:
+        for r in br.get(key) or []:
+            add("bedrock", rtype, r, rid(r), str(r.get("name") or rid(r)))
+    ac = inv.get("agentcore") or {}
+    for key, rtype in (("browsers", "browser"), ("code_interpreters", "code_interpreter"), ("harnesses", "harness")):
+        for r in ac.get(key) or []:
+            add("agentcore", rtype, r, rid(r), str(r.get("name") or rid(r)))
+    sg = inv.get("sagemaker") or {}
+    for key, rtype in _SAGEMAKER_DELTA_TYPES:
+        for r in sg.get(key) or []:
+            add("sagemaker", rtype, r, rid(r), str(r.get("name") or rid(r)))
+    sv = inv.get("serverless_ai") or {}
+    for r in sv.get("state_machines") or []:
+        if r.get("invokes_ai"):
+            add("stepfunctions", "state_machine", r, rid(r), str(r.get("name")))
+    for r in sv.get("app_runner_services") or []:
+        add("apprunner", "service", r, rid(r), str(r.get("name")))
+    for key, svc, rtype in (("ecs_task_definitions", "ecs", "task_definition"), ("eks_nodegroups", "eks", "nodegroup"), ("batch_job_definitions", "batch", "job_definition")):
+        for r in sv.get(key) or []:
+            if r.get("gpu") or r.get("ai_hints"):  # only GPU / AI-image hosts; generic compute stays out of the AI inventory
+                add(svc, rtype, r, rid(r), str(r.get("name")))
+    vb = inv.get("vector_bi") or {}
+    for r in vb.get("s3_vector_buckets") or []:
+        add("s3vectors", "vector_bucket", r, rid(r), str(r.get("name")))
+    for r in vb.get("opensearch_vector_collections") or []:
+        add("aoss", "vector_collection", r, rid(r), str(r.get("name")))
+    q = inv.get("amazon_q") or {}
+    for r in q.get("q_apps") or []:
+        add("qapps", "app", r, rid(r), str(r.get("name")))
+    for r in q.get("qconnect_assistants") or []:
+        add("qconnect", "assistant", r, rid(r), str(r.get("name")))
+
+
+def _inventory_arns(obj: Any, acc: set[str]) -> set[str]:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("arn", "resource_id", "id") and isinstance(v, str) and v:
+                acc.add(v)
+            elif isinstance(v, (dict, list)) and k != "cross_service":
+                _inventory_arns(v, acc)
+    elif isinstance(obj, list):
+        for v in obj:
+            _inventory_arns(v, acc)
+    return acc
+
+
+def uncorrelated_cross_service_resources(inv: dict[str, Any], known: set[str] | None = None) -> list[dict[str, Any]]:
+    """AI resources reported by Security Hub (AI/ML) / Resource Explorer / Config that no per-service collector found.
+
+    These are the "missed by enumeration" cases (unsupported region, missing List permission, new resource type)."""
+    cs = inv.get("cross_service") or {}
+    seen = _inventory_arns({k: v for k, v in inv.items() if k != "cross_service"}, set()) | set(known or set())
+
+    def tail(s: str) -> str:
+        return s.rsplit("/", 1)[-1].rsplit(":", 1)[-1] if s.startswith("arn:") else s
+
+    seen_tails = {tail(s) for s in seen if len(tail(s)) > 6}
+    out: list[dict[str, Any]] = []
+    picked: set[str] = set()
+    for key in ("securityhub_ai_resources", "resource_explorer", "config_aggregate"):
+        for r in cs.get(key) or []:
+            ident = str(r.get("arn") or r.get("resource_id") or "")
+            if not ident or ident in seen or ident in picked or tail(ident) in seen_tails:
+                continue
+            picked.add(ident)
+            name = str(r.get("name") or "") or ident.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+            out.append({"arn": ident if ident.startswith("arn:") else "", "resource_id": ident, "name": name, "region": r.get("region") or "",
+                        "resource_type": r.get("resource_type") or "", "source": r.get("source") or key, "tags": dict(r.get("tags") or {})})
+    return out[:500]
+
+
+def _delta_config_evidence(c: dict[str, Any], svc: str, rtype: str, res: dict[str, Any], inv: dict[str, Any], put: Callable[..., None]) -> None:
+    """Evidence from playbook-delta resources and cross-service catchers. Names/metadata only."""
+    S, M = EvidenceStrength.STRONG, EvidenceStrength.MODERATE
+    if svc == "bedrock" and rtype == "flow":
+        put(c, "bedrock_flow_resource", S, f"Amazon Bedrock Flow '{c['name']}' orchestrates prompts/models.", {"status": res.get("status")})
+    elif svc == "bedrock" and rtype in {t for _, t in _BEDROCK_DELTA_TYPES}:
+        put(c, "bedrock_native_resource", S, f"Amazon Bedrock {rtype.replace('_', ' ')} '{c['name']}'.", {"resource_type": rtype})
+    if svc == "agentcore" and rtype in ("browser", "code_interpreter"):
+        put(c, "agentcore_tool_resource", S, f"Bedrock AgentCore {rtype.replace('_', ' ')} tool '{c['name']}' available to agents.", {"resource_type": rtype})
+    if svc == "agentcore" and rtype == "harness":
+        put(c, "agentcore_harness_resource", S, f"Bedrock AgentCore harness (managed agent loop) '{c['name']}'.", {"version": res.get("version")})
+    if svc == "stepfunctions" and res.get("invokes_ai"):
+        put(c, "stepfunctions_ai_integration", S, f"Step Functions state machine '{c['name']}' calls AI services.", {"integrations": list(res.get("ai_integrations") or [])[:10]})
+    if svc in ("s3vectors", "aoss"):
+        put(c, "vector_store_resource", S, f"Vector store '{c['name']}' ({'S3 Vectors' if svc == 's3vectors' else 'OpenSearch Serverless VECTORSEARCH'}).", {"service": svc})
+    if svc in ("qapps", "qconnect"):
+        put(c, "amazon_q_application", S, f"Amazon Q {'App' if svc == 'qapps' else 'in Connect assistant'} '{c['name']}'.", {"service": svc})
+    if svc == "cross_service":
+        put(c, "cross_service_ai_inventory", S, f"{res.get('source')} reports AI resource '{c['name']}' that per-service enumeration did not find.",
+            {"source": res.get("source"), "resource_type": res.get("resource_type")})
+    if res.get("gpu"):
+        put(c, "gpu_ml_host", M, f"'{c['name']}' runs on GPU / AWS Neuron accelerated capacity.", {"instance_types": list(res.get("instance_types") or [res.get("instance_type")])[:10]})
+    if res.get("deep_learning_ami"):
+        put(c, "deep_learning_ami", M, f"Instance '{c['name']}' was launched from an official AWS Deep Learning AMI.", {"image_id": res.get("image_id")})
+    if res.get("ai_hints") and svc != "lambda":
+        put(c, "ai_container_image", M, f"Image / package names suggest an AI stack: {', '.join(list(res['ai_hints'])[:6])}.", {"ai_hints": list(res["ai_hints"])[:20]})
+    # Lambda layers / images (GetFunction + GetLayerVersion), SSM inventory and Security Hub / billing cross-checks.
+    sv = inv.get("serverless_ai") or {}
+    if svc == "lambda":
+        det = next((d for d in sv.get("lambda_details") or [] if d.get("arn") == res.get("arn") or d.get("name") == c["name"]), None)
+        if det and det.get("ai_hints"):
+            put(c, "ai_package_detected", M, f"Lambda layers / image reference AI packages: {', '.join(det['ai_hints'][:6])}.", {"ai_hints": det["ai_hints"][:20]})
+    cs = inv.get("cross_service") or {}
+    if svc == "ec2":
+        pk = next((p for p in cs.get("ssm_ai_packages") or [] if p.get("instance_id") == c["resource_id"]), None)
+        if pk:
+            put(c, "ai_package_detected", M, f"SSM Inventory shows AI packages on the host: {', '.join(pk['packages'][:6])}.", {"packages": pk["packages"][:20]})
+    ids = {str(c.get("arn") or ""), str(c["resource_id"])} - {""}
+    for r in cs.get("securityhub_ai_resources") or []:
+        if str(r.get("resource_id") or "") in ids and svc != "cross_service":
+            put(c, "securityhub_ai_inventory", M, f"Security Hub AI inventory lists '{c['name']}' ({r.get('sub_category') or r.get('category')}).",
+                {"sub_category": r.get("sub_category"), "discovery_type": r.get("discovery_type")})
+            break
+    for r in cs.get("cost_resources") or []:
+        if str(r.get("resource_id") or "") in ids:
+            put(c, "ai_billing_attributed", M, f"Billing attributes {r.get('cost')} {r.get('unit')} of {r.get('service')} spend (14d) to '{c['name']}'.",
+                {"service": r.get("service"), "cost": r.get("cost")})
+            break
 
 
 def collect_config_evidence(
@@ -586,6 +1103,7 @@ def collect_config_evidence(
             put(c, "amazon_q_application", EvidenceStrength.STRONG, f"Amazon Q Business application '{c['name']}'.", {"data_sources": len(res.get("data_sources") or [])})
         if svc == "bedrock" and rtype == "provisioned_throughput":
             put(c, "bedrock_provisioned_throughput", EvidenceStrength.STRONG, f"Bedrock provisioned throughput '{c['name']}'.", {"model_arn": res.get("model_arn")})
+        _delta_config_evidence(c, svc, rtype, res, inv, put)
         env_names = list(res.get("env_var_names") or [])
         for ct in res.get("containers") or []:
             env_names += ct.get("env_var_names") or []
@@ -596,7 +1114,7 @@ def collect_config_evidence(
         specific = [a for a in ai_actions if a != "*"]
         if specific:
             put(c, "iam_ai_permissions", EvidenceStrength.MODERATE, f"Execution role grants AI service actions: {', '.join(specific[:8])}.", {"actions": specific[:20]})
-        policies = inv["role_policies"].get(c["role_arn"], [])
+        policies = (inv.get("role_policies") or {}).get(c["role_arn"], [])
         ai_pol = [p for p in policies if any(t in p.lower() for t in ("bedrock", "sagemaker"))]
         if ai_pol:
             put(c, "iam_ai_policy", EvidenceStrength.MODERATE, f"Execution role has AI-related policies: {', '.join(ai_pol)}.", {"policies": ai_pol})

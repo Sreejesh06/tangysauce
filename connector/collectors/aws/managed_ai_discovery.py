@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from collectors.aws.auth import AWSSessionManager, as_dict, call_with_retry, paginate_manual
-from collectors.aws.common import _isolated, iso
+from collectors.aws.common import _isolated, get_op, iso, list_op
 
 # (service, client name, operation, response key, resource_type, name key, arn key, extra paging)
 MANAGED_AI_OPS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
@@ -63,6 +63,121 @@ def collect_managed_ai(sm: AWSSessionManager, region: str, acct: str, E: list, P
                 "created_at": iso(item.get("SubmitTime") or item.get("CreationTime") or item.get("creationDateTime") or item.get("CreatedAt")),
                 "tags": {},
             })
+    return out
+
+
+# Playbook delta: (service, client, op, response key, resource_type, name key, id/arn key, token param, kwargs, is_usage_job)
+# `is_usage_job` rows prove the service is being USED (jobs) but are not long-lived workloads: they are listed in the
+# posture and never turned into workload candidates. Jobs are bounded to one page.
+MANAGED_AI_DELTA_OPS: tuple[tuple[str, str, str, str, str, str, str, str, dict[str, Any], bool], ...] = (
+    ("comprehend", "comprehend", "list_flywheels", "FlywheelSummaryList", "flywheel", "FlywheelArn", "FlywheelArn", "NextToken", {}, False),
+    ("comprehend", "comprehend", "list_pii_entities_detection_jobs", "PiiEntitiesDetectionJobPropertiesList", "pii_detection_job", "JobName", "JobArn", "NextToken", {}, True),
+    ("comprehendmedical", "comprehendmedical", "list_entities_detection_v2_jobs", "ComprehendMedicalAsyncJobPropertiesList", "entities_detection_job", "JobName", "JobId", "NextToken", {}, True),
+    ("comprehendmedical", "comprehendmedical", "list_phi_detection_jobs", "ComprehendMedicalAsyncJobPropertiesList", "phi_detection_job", "JobName", "JobId", "NextToken", {}, True),
+    ("rekognition", "rekognition", "list_collections", "CollectionIds", "face_collection", "CollectionId", "CollectionId", "NextToken", {}, False),
+    ("rekognition", "rekognition", "list_stream_processors", "StreamProcessors", "stream_processor", "Name", "Name", "NextToken", {}, False),
+    ("transcribe", "transcribe", "list_transcription_jobs", "TranscriptionJobSummaries", "transcription_job", "TranscriptionJobName", "TranscriptionJobName", "NextToken", {}, True),
+    ("transcribe", "transcribe", "list_medical_transcription_jobs", "MedicalTranscriptionJobSummaries", "medical_transcription_job", "MedicalTranscriptionJobName", "MedicalTranscriptionJobName", "NextToken", {}, True),
+    ("translate", "translate", "list_text_translation_jobs", "TextTranslationJobPropertiesList", "text_translation_job", "JobName", "JobId", "NextToken", {}, True),
+    ("translate", "translate", "list_parallel_data", "ParallelDataPropertiesList", "parallel_data", "Name", "Arn", "NextToken", {}, False),
+    ("polly", "polly", "list_speech_synthesis_tasks", "SynthesisTasks", "speech_synthesis_task", "TaskId", "TaskId", "NextToken", {}, True),
+    ("forecast", "forecast", "list_dataset_groups", "DatasetGroups", "dataset_group", "DatasetGroupName", "DatasetGroupArn", "NextToken", {}, False),
+    ("forecast", "forecast", "list_predictors", "Predictors", "predictor", "PredictorName", "PredictorArn", "NextToken", {}, False),
+    ("lookoutequipment", "lookoutequipment", "list_models", "ModelSummaries", "model", "ModelName", "ModelArn", "NextToken", {}, False),
+    ("codeguru-reviewer", "codeguru-reviewer", "list_repository_associations", "RepositoryAssociationSummaries", "repository_association", "Name", "AssociationArn", "NextToken", {}, False),
+    ("codeguruprofiler", "codeguruprofiler", "list_profiling_groups", "profilingGroups", "profiling_group", "name", "arn", "nextToken", {"includeDescription": True}, False),
+    ("devops-guru", "devops-guru", "list_insights", "ReactiveInsights", "reactive_insight", "Name", "Id", "NextToken", {"StatusFilter": {"Ongoing": {"Type": "REACTIVE"}}}, True),
+    ("devops-guru", "devops-guru", "list_insights", "ProactiveInsights", "proactive_insight", "Name", "Id", "NextToken", {"StatusFilter": {"Ongoing": {"Type": "PROACTIVE"}}}, True),
+    ("aiops", "aiops", "list_investigation_groups", "investigationGroups", "investigation_group", "name", "arn", "nextToken", {}, False),
+)
+
+
+def collect_managed_ai_delta(sm: AWSSessionManager, region: str, acct: str, E: list, P: list) -> list[dict[str, Any]]:
+    """Managed AI top-level enumerators added by the playbook delta. Job input/output S3 locations are never kept."""
+    out: list[dict[str, Any]] = []
+    for service, client_name, op, key, rtype, name_key, arn_key, token, kwargs, is_job in MANAGED_AI_DELTA_OPS:
+        c = sm.get_client(client_name, region)
+        for raw in list_op(c, service, op, key, region, E, P, token=token, max_pages=1 if is_job else 5, **kwargs):
+            item = as_dict(raw) if isinstance(raw, dict) else {name_key: str(raw)}
+            name = str(item.get(name_key) or "")
+            ident = str(item.get(arn_key) or name)
+            if not name:
+                continue
+            out.append({
+                "service": service, "resource_type": rtype, "name": name.rsplit("/", 1)[-1] if name.startswith("arn:") else name,
+                "arn": ident if ident.startswith("arn:") else "", "id": ident, "region": region,
+                "status": str(item.get("Status") or item.get("JobStatus") or item.get("TranscriptionJobStatus") or item.get("TaskStatus") or item.get("State") or item.get("status") or ""),
+                "created_at": iso(item.get("CreationTime") or item.get("SubmitTime") or item.get("CreatedAt") or item.get("createdAt")),
+                "usage_signal": is_job, "tags": {},
+            })
+    return out
+
+
+Q_EXTRA_KEYS: tuple[str, ...] = ("q_apps", "qconnect_assistants", "qconnect_ai_agents", "sso_applications", "sso_application_assignments")
+VECTOR_BI_KEYS: tuple[str, ...] = ("s3_vector_buckets", "opensearch_vector_collections", "quicksight_agents", "quicksight_topics")
+_Q_APP_PROVIDER_HINTS = ("qbusiness", "amazonq", "q-business", "qdeveloper", "q-developer", "codewhisperer", "qapps", "sagemaker", "quicksight")
+
+
+def collect_q_extras(sm: AWSSessionManager, region: str, acct: str, E: list, P: list, q_applications: list[dict[str, Any]],
+                     identity_center_instances: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Amazon Q Apps, Q in Connect assistants/AI agents and workforce (Identity Center) assignments to Q / Studio apps.
+
+    Assignments are reduced to principal TYPE counts: user/group ids are not stored.
+    """
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in Q_EXTRA_KEYS}
+    qa = sm.get_client("qapps", region)
+    for app in [a for a in q_applications if a.get("region") == region and a.get("id")]:
+        # Q Apps live inside a Q Business application: `instanceId` is that application id.
+        for x in list_op(qa, "qapps", "list_q_apps", "apps", region, E, P, instanceId=str(app["id"])):
+            out["q_apps"].append({"id": x.get("appId"), "name": x.get("title") or x.get("appId"), "arn": x.get("appArn") or "", "region": region,
+                                  "q_application_id": app["id"], "status": x.get("status") or "", "verified": bool(x.get("isVerified")), "created_at": iso(x.get("createdAt"))})
+    qc = sm.get_client("qconnect", region)
+    for a in list_op(qc, "qconnect", "list_assistants", "assistantSummaries", region, E, P):
+        aid = str(a.get("assistantId") or "")
+        out["qconnect_assistants"].append({"id": aid, "name": a.get("name") or aid, "arn": a.get("assistantArn") or "", "region": region, "status": a.get("status") or "",
+                                           "type": a.get("type") or "", "kms_key": as_dict(a.get("serverSideEncryptionConfiguration")).get("kmsKeyId") or ""})
+        if not aid:
+            continue
+        for ag in list_op(qc, "qconnect", "list_ai_agents", "aiAgentSummaries", region, E, P, assistantId=aid, origin="CUSTOMER"):
+            out["qconnect_ai_agents"].append({"id": ag.get("aiAgentId"), "name": ag.get("name") or ag.get("aiAgentId"), "arn": ag.get("aiAgentArn") or "", "region": region,
+                                              "assistant_id": aid, "type": ag.get("type") or "", "status": ag.get("status") or ""})
+    sso = sm.get_client("sso-admin", region)
+    for inst in [i for i in identity_center_instances if i.get("instance_arn")]:
+        for app in list_op(sso, "sso-admin", "list_applications", "Applications", region, E, P, token="NextToken", InstanceArn=str(inst["instance_arn"])):
+            provider = str(app.get("ApplicationProviderArn") or "").lower()
+            if not any(h in provider for h in _Q_APP_PROVIDER_HINTS):
+                continue
+            app_arn = str(app.get("ApplicationArn") or "")
+            out["sso_applications"].append({"name": app.get("Name") or app_arn, "arn": app_arn, "provider_arn": app.get("ApplicationProviderArn") or "", "region": region,
+                                            "status": app.get("Status") or ""})
+            assigns = list_op(sso, "sso-admin", "list_application_assignments", "ApplicationAssignments", region, E, P, token="NextToken", ApplicationArn=app_arn)
+            out["sso_application_assignments"].append({"application_arn": app_arn, "region": region,
+                                                       "users": sum(1 for x in assigns if x.get("PrincipalType") == "USER"),
+                                                       "groups": sum(1 for x in assigns if x.get("PrincipalType") == "GROUP")})
+    return out
+
+
+def collect_vector_and_bi(sm: AWSSessionManager, region: str, acct: str, E: list, P: list) -> dict[str, list[dict[str, Any]]]:
+    """AI vector stores (S3 Vectors, OpenSearch Serverless VECTORSEARCH) and QuickSight AI agents / Q topics. Metadata only."""
+    out: dict[str, list[dict[str, Any]]] = {k: [] for k in VECTOR_BI_KEYS}
+    s3v = sm.get_client("s3vectors", region)
+    for b in list_op(s3v, "s3vectors", "list_vector_buckets", "vectorBuckets", region, E, P):
+        out["s3_vector_buckets"].append({"name": b.get("vectorBucketName"), "arn": b.get("vectorBucketArn") or "", "region": region, "created_at": iso(b.get("creationTime"))})
+    aoss = sm.get_client("opensearchserverless", region)
+    summaries = list_op(aoss, "opensearchserverless", "list_collections", "collectionSummaries", region, E, P)
+    ids = [str(s.get("id")) for s in summaries if s.get("id")]
+    for i in range(0, len(ids), 100):
+        det = get_op(aoss, "opensearchserverless", "batch_get_collection", region, E, P, ids=ids[i:i + 100])
+        for d in det.get("collectionDetails") or []:
+            if str(d.get("type") or "").upper() != "VECTORSEARCH":
+                continue
+            out["opensearch_vector_collections"].append({"id": d.get("id"), "name": d.get("name"), "arn": d.get("arn") or "", "region": region, "status": d.get("status") or "",
+                                                         "kms_key": d.get("kmsKeyArn") or "", "created_at": iso(d.get("createdDate"))})
+    qs = sm.get_client("quicksight", region)
+    for a in list_op(qs, "quicksight", "list_agents", "AgentSummaries", region, E, P, token="NextToken", AwsAccountId=acct):
+        out["quicksight_agents"].append({"id": a.get("AgentId"), "name": a.get("Name") or a.get("AgentId"), "arn": a.get("Arn") or "", "region": region, "created_at": iso(a.get("CreatedAt"))})
+    for t in list_op(qs, "quicksight", "list_topics", "TopicsSummaries", region, E, P, token="NextToken", AwsAccountId=acct):
+        out["quicksight_topics"].append({"id": t.get("TopicId"), "name": t.get("Name") or t.get("TopicId"), "arn": t.get("Arn") or "", "region": region})
     return out
 
 
