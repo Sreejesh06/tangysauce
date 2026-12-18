@@ -9,9 +9,10 @@ the connector never falls back to a developer's admin `az login` session.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 
 from azure.identity import ClientSecretCredential
@@ -119,9 +120,11 @@ def is_aws_configured() -> bool:
 
 
 DEFAULT_GITLAB_BASE_URL = "https://gitlab.com"
+DEFAULT_BITBUCKET_BASE_URL = "https://api.bitbucket.org/2.0"
 DEFAULT_SCM_MAX_REPOS = 200
 DEFAULT_SCM_SCAN_TIMEOUT_SECONDS = 1800
 DEFAULT_SCM_REFRESH_HOURS = 24
+_BITBUCKET_WORKSPACE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def validate_scm_org_name(name: str) -> str | None:
@@ -154,6 +157,46 @@ def is_valid_gitlab_base_url(url: str) -> bool:
     return parts.scheme.lower() == "https" and bool(parts.hostname)
 
 
+def validate_bitbucket_workspace(name: str) -> str | None:
+    """Validate a Bitbucket workspace slug against path traversal and invalid characters."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return "bitbucket workspace must not be empty"
+    if cleaned in (".", "..") or ".." in cleaned:
+        return f"bitbucket workspace {cleaned!r} is disallowed"
+    if not _BITBUCKET_WORKSPACE_RE.fullmatch(cleaned):
+        return "bitbucket workspace contains invalid characters"
+    return None
+
+
+def is_valid_bitbucket_base_url(
+    url: str,
+    *,
+    allow_insecure_local_for_tests: bool = False,
+) -> bool:
+    """Return True iff `url` uses `https` with a valid host, or local HTTP when allowed for tests."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.query or parts.fragment:
+        return False
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if not host:
+        return False
+    if scheme == "https":
+        return True
+    if allow_insecure_local_for_tests and scheme == "http" and host in ("127.0.0.1", "localhost"):
+        return True
+    return False
+
+
 def _make_scm_config_error(provider: str, org: str, scope: str, message: str) -> dict[str, Any]:
     return {
         "provider": provider,
@@ -170,6 +213,7 @@ def _parse_validated_csv(
     provider: str,
     scope: str,
     errors: list[dict[str, Any]],
+    validator: Callable[[str], str | None] = validate_scm_org_name,
 ) -> tuple[str, ...]:
     """Split and validate a comma-separated SCM org/group env var, recording config errors."""
     if not (raw or "").strip():
@@ -177,7 +221,7 @@ def _parse_validated_csv(
     seen: set[str] = set()
     items: list[str] = []
     for part in raw.split(","):
-        reason = validate_scm_org_name(part)
+        reason = validator(part)
         if reason is not None:
             errors.append(_make_scm_config_error(provider, part.strip(), scope, reason))
             continue
@@ -230,6 +274,11 @@ class SCMConfig:
     ado_orgs: tuple[tuple[str, str], ...] = ()
     ado_pat: str = field(default="", repr=False)
     ado_bearer_token: str = field(default="", repr=False)
+    bitbucket_workspaces: tuple[str, ...] = ()
+    bitbucket_username: str = ""
+    bitbucket_app_password: str = field(default="", repr=False)
+    bitbucket_token: str = field(default="", repr=False)
+    bitbucket_base_url: str = DEFAULT_BITBUCKET_BASE_URL
     max_repos: int = DEFAULT_SCM_MAX_REPOS
     scan_timeout_seconds: int = DEFAULT_SCM_SCAN_TIMEOUT_SECONDS
     refresh_hours: int = DEFAULT_SCM_REFRESH_HOURS
@@ -237,8 +286,10 @@ class SCMConfig:
 
     @property
     def is_configured(self) -> bool:
-        """Return True when at least one GitHub org, GitLab group, or ADO org is configured."""
-        return bool(self.github_orgs or self.gitlab_groups or self.ado_orgs)
+        """Return True when at least one GitHub org, GitLab group, ADO org, or Bitbucket workspace is configured."""
+        return bool(
+            self.github_orgs or self.gitlab_groups or self.ado_orgs or self.bitbucket_workspaces
+        )
 
     @classmethod
     def from_env(cls) -> "SCMConfig":
@@ -304,6 +355,33 @@ class SCMConfig:
         else:
             gitlab_base_url = DEFAULT_GITLAB_BASE_URL
 
+        bitbucket_workspaces = _parse_validated_csv(
+            os.getenv("CONNECTOR_BITBUCKET_WORKSPACES", ""),
+            provider="bitbucket",
+            scope="config:bitbucket_workspaces",
+            errors=config_errors,
+            validator=validate_bitbucket_workspace,
+        )
+
+        raw_bb_url = os.getenv("BITBUCKET_BASE_URL", "").strip()
+        if raw_bb_url:
+            if not is_valid_bitbucket_base_url(raw_bb_url):
+                # Never echo raw URL in error messages in case credentials were embedded in userinfo.
+                config_errors.append(
+                    _make_scm_config_error(
+                        "bitbucket",
+                        "",
+                        "config:bitbucket_base_url",
+                        "BITBUCKET_BASE_URL must use https with a valid host; Bitbucket scanning disabled",
+                    )
+                )
+                bitbucket_workspaces = ()
+                bitbucket_base_url = ""
+            else:
+                bitbucket_base_url = raw_bb_url.rstrip("/")
+        else:
+            bitbucket_base_url = DEFAULT_BITBUCKET_BASE_URL
+
         return cls(
             github_orgs=github_orgs,
             github_token=os.getenv("GITHUB_TOKEN", "").strip(),
@@ -313,6 +391,11 @@ class SCMConfig:
             ado_orgs=tuple(ado_list),
             ado_pat=os.getenv("ADO_PAT", "").strip(),
             ado_bearer_token=os.getenv("ADO_BEARER_TOKEN", "").strip(),
+            bitbucket_workspaces=bitbucket_workspaces,
+            bitbucket_username=os.getenv("BITBUCKET_USERNAME", "").strip(),
+            bitbucket_app_password=os.getenv("BITBUCKET_APP_PASSWORD", "").strip(),
+            bitbucket_token=os.getenv("BITBUCKET_TOKEN", "").strip(),
+            bitbucket_base_url=bitbucket_base_url,
             max_repos=_parse_positive_int(os.getenv("SCM_MAX_REPOS"), DEFAULT_SCM_MAX_REPOS),
             scan_timeout_seconds=_parse_positive_int(
                 os.getenv("SCM_SCAN_TIMEOUT_SECONDS"), DEFAULT_SCM_SCAN_TIMEOUT_SECONDS
