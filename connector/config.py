@@ -8,6 +8,7 @@ the connector never falls back to a developer's admin `az login` session.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import os
 import re
 from dataclasses import dataclass, field
@@ -643,3 +644,313 @@ def get_rescan_cloud() -> RescanCloud | None:
     if raw == "all":
         return "all"
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Security Alert Pull & OCSF 1.3 SIEM Push Opt-In Settings (Phase 4)
+# --------------------------------------------------------------------------- #
+DEFAULT_ALERT_LOOKBACK_HOURS = 168
+DEFAULT_SENTINEL_STREAM_NAME = "Custom-TruvanAIFindings_CL"
+DEFAULT_SPLUNK_SOURCE = "truvanai:aispm"
+DEFAULT_SPLUNK_SOURCETYPE = "ocsf:security_finding"
+DEFAULT_INTEGRATION_SETTINGS_DB_FILE = DEFAULT_DATA_DIR / "integration_settings.sqlite3"
+
+INTEGRATION_TOGGLE_SPECS: dict[str, str] = {
+    "defender_alerts_pull_enabled": "CONNECTOR_ENABLE_DEFENDER_ALERTS",
+    "sentinel_alerts_pull_enabled": "CONNECTOR_ENABLE_SENTINEL_INCIDENTS",
+    "guardduty_alerts_pull_enabled": "AWS_ENABLE_GUARDDUTY_ALERTS",
+    "scc_alerts_pull_enabled": "GCP_ENABLE_SCC_ALERTS",
+    "siem_push_enabled": "CONNECTOR_SIEM_PUSH_ENABLED",
+    "siem_push_webhook_enabled": "CONNECTOR_WEBHOOK_PUSH_ENABLED",
+    "siem_push_sentinel_enabled": "SENTINEL_PUSH_ENABLED",
+    "siem_push_splunk_enabled": "SPLUNK_PUSH_ENABLED",
+}
+
+INTEGRATION_TOGGLE_ALIASES: dict[str, str] = {
+    "defender_alerts_enabled": "defender_alerts_pull_enabled",
+    "sentinel_incidents_enabled": "sentinel_alerts_pull_enabled",
+    "guardduty_alerts_enabled": "guardduty_alerts_pull_enabled",
+    "scc_alerts_enabled": "scc_alerts_pull_enabled",
+}
+
+
+def normalize_integration_toggle_key(key: str) -> str:
+    """Resolve canonical or alias integration toggle name; raise `ValueError` if unknown."""
+    raw = str(key or "").strip()
+    canonical = INTEGRATION_TOGGLE_ALIASES.get(raw, raw)
+    if canonical not in INTEGRATION_TOGGLE_SPECS:
+        raise ValueError(f"Unknown integration toggle: {raw!r}")
+    return canonical
+
+
+def get_integration_env_defaults() -> dict[str, bool]:
+    """Return environment defaults for every integration toggle (strictly OFF by default)."""
+    load_env()
+    return {
+        key: _env_flag(env_var, default=False)
+        for key, env_var in INTEGRATION_TOGGLE_SPECS.items()
+    }
+
+
+@dataclass(frozen=True)
+class SiemPushConfig:
+    """SIEM push sink and alert pull configuration loaded strictly from environment variables.
+
+    Secret fields are marked `repr=False` and are never emitted in `public_summary()`, `repr()`, or `str()`.
+    """
+
+    webhook_url: str = ""
+    webhook_secret: str = field(default="", repr=False)
+    sentinel_dce_url: str = ""
+    sentinel_dcr_immutable_id: str = ""
+    sentinel_stream_name: str = DEFAULT_SENTINEL_STREAM_NAME
+    sentinel_push_tenant_id: str = ""
+    sentinel_push_client_id: str = ""
+    sentinel_push_client_secret: str = field(default="", repr=False)
+    connector_client_id: str = ""
+    splunk_hec_url: str = ""
+    splunk_hec_token: str = field(default="", repr=False)
+    splunk_hec_index: str = ""
+    splunk_hec_source: str = DEFAULT_SPLUNK_SOURCE
+    splunk_hec_sourcetype: str = DEFAULT_SPLUNK_SOURCETYPE
+    alert_lookback_hours: int = DEFAULT_ALERT_LOOKBACK_HOURS
+    sentinel_workspace_ids: tuple[str, ...] = ()
+    defender_alerts_pull_enabled: bool = False
+    sentinel_alerts_pull_enabled: bool = False
+    guardduty_alerts_pull_enabled: bool = False
+    scc_alerts_pull_enabled: bool = False
+    siem_push_enabled: bool = False
+    siem_push_webhook_enabled: bool = False
+    siem_push_sentinel_enabled: bool = False
+    siem_push_splunk_enabled: bool = False
+
+    @property
+    def sentinel_identity_isolated(self) -> bool:
+        """Return True when Sentinel push uses a configured SP distinct from CONNECTOR_CLIENT_ID."""
+        if not self.sentinel_push_client_id:
+            return False
+        if not self.connector_client_id:
+            return True
+        return self.sentinel_push_client_id.lower() != self.connector_client_id.lower()
+
+    @classmethod
+    def from_env(cls) -> "SiemPushConfig":
+        """Load SIEM push and alert pull configuration from environment variables."""
+        defaults = get_integration_env_defaults()
+        raw_ws = os.getenv("CONNECTOR_SENTINEL_WORKSPACE_IDS", "").strip()
+        ws_ids = tuple(part.strip() for part in raw_ws.split(",") if part.strip()) if raw_ws else ()
+        return cls(
+            webhook_url=os.getenv("CONNECTOR_WEBHOOK_URL", "").strip(),
+            webhook_secret=os.getenv("CONNECTOR_WEBHOOK_SECRET", "").strip(),
+            sentinel_dce_url=os.getenv("SENTINEL_DCE_URL", "").strip(),
+            sentinel_dcr_immutable_id=os.getenv("SENTINEL_DCR_IMMUTABLE_ID", "").strip(),
+            sentinel_stream_name=(
+                os.getenv("SENTINEL_STREAM_NAME", DEFAULT_SENTINEL_STREAM_NAME).strip()
+                or DEFAULT_SENTINEL_STREAM_NAME
+            ),
+            sentinel_push_tenant_id=(
+                os.getenv("SENTINEL_PUSH_TENANT_ID", "") or os.getenv("CONNECTOR_TENANT_ID", "")
+            ).strip(),
+            sentinel_push_client_id=os.getenv("SENTINEL_PUSH_CLIENT_ID", "").strip(),
+            sentinel_push_client_secret=os.getenv("SENTINEL_PUSH_CLIENT_SECRET", "").strip(),
+            connector_client_id=os.getenv("CONNECTOR_CLIENT_ID", "").strip(),
+            splunk_hec_url=os.getenv("SPLUNK_HEC_URL", "").strip(),
+            splunk_hec_token=os.getenv("SPLUNK_HEC_TOKEN", "").strip(),
+            splunk_hec_index=os.getenv("SPLUNK_HEC_INDEX", "").strip(),
+            splunk_hec_source=(
+                os.getenv("SPLUNK_HEC_SOURCE", DEFAULT_SPLUNK_SOURCE).strip() or DEFAULT_SPLUNK_SOURCE
+            ),
+            splunk_hec_sourcetype=(
+                os.getenv("SPLUNK_HEC_SOURCETYPE", DEFAULT_SPLUNK_SOURCETYPE).strip()
+                or DEFAULT_SPLUNK_SOURCETYPE
+            ),
+            alert_lookback_hours=_parse_positive_int(
+                os.getenv("CONNECTOR_ALERT_LOOKBACK_HOURS"),
+                DEFAULT_ALERT_LOOKBACK_HOURS,
+            ),
+            sentinel_workspace_ids=ws_ids,
+            defender_alerts_pull_enabled=defaults["defender_alerts_pull_enabled"],
+            sentinel_alerts_pull_enabled=defaults["sentinel_alerts_pull_enabled"],
+            guardduty_alerts_pull_enabled=defaults["guardduty_alerts_pull_enabled"],
+            scc_alerts_pull_enabled=defaults["scc_alerts_pull_enabled"],
+            siem_push_enabled=defaults["siem_push_enabled"],
+            siem_push_webhook_enabled=defaults["siem_push_webhook_enabled"],
+            siem_push_sentinel_enabled=defaults["siem_push_sentinel_enabled"],
+            siem_push_splunk_enabled=defaults["siem_push_splunk_enabled"],
+        )
+
+    def public_summary(self) -> dict[str, dict[str, Any]]:
+        """Return non-secret configured status per sink (never exposes URLs, secrets, or tokens)."""
+        sentinel_configured = bool(
+            self.sentinel_dce_url
+            and self.sentinel_dcr_immutable_id
+            and self.sentinel_push_tenant_id
+            and self.sentinel_push_client_id
+            and self.sentinel_push_client_secret
+            and self.sentinel_identity_isolated
+        )
+        return {
+            "webhook": {
+                "configured": bool(self.webhook_url and self.webhook_secret),
+            },
+            "sentinel_dcr": {
+                "configured": sentinel_configured,
+                "identity_isolated": self.sentinel_identity_isolated,
+            },
+            "splunk_hec": {
+                "configured": bool(self.splunk_hec_url and self.splunk_hec_token),
+            },
+        }
+
+
+class IntegrationSettingsStore:
+    """Dual-backend store (SQLite / PostgreSQL) persisting opt-in integration toggles."""
+
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        *,
+        database_url: str | None = None,
+    ) -> None:
+        import db as connector_db
+
+        self.backend: Literal["postgresql", "sqlite"]
+        self.backend, self.database_url = connector_db.resolve_backend(db_path, database_url)
+        if db_path is not None:
+            self.db_path = Path(db_path)
+        elif os.getenv("AISPM_DATA_DIR", "").strip():
+            self.db_path = resolve_data_dir() / "integration_settings.sqlite3"
+        else:
+            self.db_path = DEFAULT_INTEGRATION_SETTINGS_DB_FILE
+        if self.backend == "sqlite":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> Any:
+        import db as connector_db
+
+        return connector_db.open_db_connection(
+            self.backend,
+            database_url=self.database_url,
+            db_path=self.db_path,
+        )
+
+    def _sql(self, sql: str) -> str:
+        import db as connector_db
+
+        return connector_db.adapt_sql(sql, self.backend)
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS integration_toggles (
+                    key TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    updated_by TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def list_overrides(self) -> dict[str, dict[str, Any]]:
+        """Return persisted toggle overrides keyed by canonical toggle name."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key, enabled, updated_at, updated_by FROM integration_toggles"
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            raw_key = str(row["key"])
+            if raw_key not in INTEGRATION_TOGGLE_SPECS:
+                continue
+            out[raw_key] = {
+                "enabled": bool(int(row["enabled"])),
+                "updated_at": str(row["updated_at"]),
+                "updated_by": str(row["updated_by"]),
+            }
+        return out
+
+    def get_toggles(self, env_defaults: dict[str, bool] | None = None) -> dict[str, bool]:
+        """Merge environment defaults (all False) with persisted overrides."""
+        merged = dict(env_defaults) if env_defaults is not None else get_integration_env_defaults()
+        for key, meta in self.list_overrides().items():
+            merged[key] = bool(meta["enabled"])
+        return merged
+
+    def set_toggle(
+        self,
+        key: str,
+        enabled: bool,
+        *,
+        updated_by: str = "api",
+    ) -> dict[str, bool]:
+        """Persist a single boolean toggle override and return the updated toggle map."""
+        return self.update_toggles({key: enabled}, updated_by=updated_by)
+
+    def update_toggles(
+        self,
+        updates: dict[str, bool],
+        *,
+        updated_by: str = "api",
+    ) -> dict[str, bool]:
+        """Validate and persist one or more boolean integration toggles."""
+        normalized: dict[str, bool] = {}
+        for raw_key, raw_val in (updates or {}).items():
+            canonical = normalize_integration_toggle_key(raw_key)
+            if not isinstance(raw_val, bool):
+                raise ValueError(f"Integration toggle {canonical!r} must be a boolean")
+            normalized[canonical] = raw_val
+
+        if normalized:
+            ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            actor = str(updated_by or "api").strip() or "api"
+            sql = self._sql(
+                """
+                INSERT INTO integration_toggles (key, enabled, updated_at, updated_by)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (key) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at,
+                    updated_by = excluded.updated_by
+                """
+            )
+            with self._connect() as conn:
+                for key, enabled in normalized.items():
+                    conn.execute(sql, (key, 1 if enabled else 0, ts, actor))
+                conn.commit()
+        return self.get_toggles()
+
+    def get_public_summary(self, push_config: SiemPushConfig | None = None) -> dict[str, Any]:
+        """Return a non-secret public summary of toggles and sink configuration status."""
+        cfg = push_config if push_config is not None else SiemPushConfig.from_env()
+        env_defaults = get_integration_env_defaults()
+        overrides = self.list_overrides()
+        toggles = self.get_toggles(env_defaults=env_defaults)
+        sinks = cfg.public_summary()
+        sinks["webhook"]["enabled"] = bool(toggles["siem_push_webhook_enabled"])
+        sinks["sentinel_dcr"]["enabled"] = bool(toggles["siem_push_sentinel_enabled"])
+        sinks["splunk_hec"]["enabled"] = bool(toggles["siem_push_splunk_enabled"])
+        return {
+            "toggles": toggles,
+            "env_defaults": env_defaults,
+            "lookback_hours": cfg.alert_lookback_hours,
+            "sinks": sinks,
+            "pull_sources": {
+                "defender_alerts": {"enabled": bool(toggles["defender_alerts_pull_enabled"])},
+                "sentinel_incidents": {"enabled": bool(toggles["sentinel_alerts_pull_enabled"])},
+                "guardduty_alerts": {"enabled": bool(toggles["guardduty_alerts_pull_enabled"])},
+                "scc_alerts": {"enabled": bool(toggles["scc_alerts_pull_enabled"])},
+            },
+            "overrides": overrides,
+            "storage_backend": self.backend,
+        }
+
+
+def get_integration_toggles(
+    store: IntegrationSettingsStore | None = None,
+) -> dict[str, bool]:
+    """Return effective integration toggles (env defaults merged with persisted overrides)."""
+    active_store = store if store is not None else IntegrationSettingsStore()
+    return active_store.get_toggles()

@@ -21,11 +21,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from aibom import build_cyclonedx_aibom
 from compliance_crosswalk import build_compliance_summary
@@ -53,13 +53,16 @@ from collectors.code_cicd import (
 from collectors.network_flow_miner import mine_network_flows
 from collectors.repo_scanner import empty_repo_scan_result, scan_repository_ai_inventory
 from collectors.scm.base import scrub_secrets
+import config as _config_mod
 from config import (
     AWSConfig,
     ConnectorConfig,
     DEFAULT_DATA_DIR,
     GCPConfig,
+    IntegrationSettingsStore,
     ROOT_DIR,
     SCMConfig,
+    SiemPushConfig,
     get_local_repo_path,
     is_aws_configured,
     is_gcp_configured,
@@ -107,7 +110,7 @@ from gcp_auth_verifier import verify_gcp_readonly_access
 from gcp_config import GCPConnectorConfig
 from models import AssistedRemediationRequest, PostureDriftReport, PostureSummary
 from provider_contract import GCPProviderAdapter
-from redactor import install_access_log_redaction
+from redactor import install_access_log_redaction, sanitize_evidence_payload
 from config import get_rescan_cloud, get_rescan_interval_minutes
 from rescan_scheduler import RescanScheduler
 
@@ -182,11 +185,37 @@ def _invalidate_normalized_cache() -> None:
 _demo_registry_store: AIRegistryStore | None = None
 _eventgrid_store: EventGridEventStore | None = None
 _demo_eventgrid_store: EventGridEventStore | None = None
+_integration_settings_store: IntegrationSettingsStore | None = None
+_siem_watermark_store: Any = None
+_siem_push_semaphore = threading.Semaphore(1)
 
 
 class PolicyEvalRequest(BaseModel):
     mode: PolicyMode = "merged"
     client_policy: str | dict[str, Any] | None = None
+
+
+class IntegrationTogglesPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    defender_alerts_pull_enabled: StrictBool | None = None
+    sentinel_alerts_pull_enabled: StrictBool | None = None
+    guardduty_alerts_pull_enabled: StrictBool | None = None
+    scc_alerts_pull_enabled: StrictBool | None = None
+    siem_push_enabled: StrictBool | None = None
+    siem_push_webhook_enabled: StrictBool | None = None
+    siem_push_sentinel_enabled: StrictBool | None = None
+    siem_push_splunk_enabled: StrictBool | None = None
+    defender_alerts_enabled: StrictBool | None = None
+    sentinel_incidents_enabled: StrictBool | None = None
+    guardduty_alerts_enabled: StrictBool | None = None
+    scc_alerts_enabled: StrictBool | None = None
+
+
+class SiemPushRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sinks: list[Literal["webhook", "sentinel_dcr", "splunk_hec"]] | None = None
 
 
 def get_history_store(demo: bool | None = None) -> ScanHistoryStore:
@@ -257,6 +286,87 @@ def get_eventgrid_store(demo: bool | None = None) -> EventGridEventStore:
         if _eventgrid_store is None:
             _eventgrid_store = EventGridEventStore()
         return _eventgrid_store
+
+
+def get_integration_settings_store() -> IntegrationSettingsStore:
+    """Return app-scoped store for persisted opt-in integration toggles."""
+    global _integration_settings_store
+    override = getattr(app.state, "integration_settings_store", None)
+    if override is not None:
+        return override
+    with _store_lock:
+        if _integration_settings_store is None:
+            db_path = (
+                DEFAULT_DATA_DIR / "integration_settings.sqlite3"
+                if DEFAULT_DATA_DIR != _config_mod.DEFAULT_DATA_DIR
+                else None
+            )
+            _integration_settings_store = IntegrationSettingsStore(db_path=db_path)
+        return _integration_settings_store
+
+
+def get_siem_watermark_store() -> Any:
+    """Return app-scoped SIEM push watermark store (SQLite/PostgreSQL)."""
+    global _siem_watermark_store
+    from integrations.siem_push import SiemPushWatermarkStore
+
+    override = getattr(app.state, "siem_watermark_store", None)
+    if override is not None:
+        return override
+    with _store_lock:
+        if _siem_watermark_store is None:
+            db_path = (
+                DEFAULT_DATA_DIR / "siem_watermarks.sqlite3"
+                if DEFAULT_DATA_DIR != _config_mod.DEFAULT_DATA_DIR
+                else None
+            )
+            _siem_watermark_store = SiemPushWatermarkStore(db_path=db_path)
+        return _siem_watermark_store
+
+
+def _allow_insecure_local_siem() -> bool:
+    return bool(getattr(app.state, "allow_insecure_local_siem_for_tests", False))
+
+
+def _maybe_dispatch_post_scan_siem(summary: PostureSummary) -> None:
+    """Dispatch OCSF 1.3 findings asynchronously outside `_scan_lock` when opt-in push is enabled."""
+    if demo_replay.is_demo_mode():
+        return
+    try:
+        toggles = get_integration_settings_store().get_toggles()
+    except Exception:  # noqa: BLE001
+        return
+    if not toggles.get("siem_push_enabled", False):
+        return
+    target_sinks = {
+        "webhook": bool(toggles.get("siem_push_webhook_enabled", False)),
+        "sentinel_dcr": bool(toggles.get("siem_push_sentinel_enabled", False)),
+        "splunk_hec": bool(toggles.get("siem_push_splunk_enabled", False)),
+    }
+    if not any(target_sinks.values()):
+        return
+    if not _siem_push_semaphore.acquire(blocking=False):
+        return
+
+    allow_local = _allow_insecure_local_siem()
+    wm_store = get_siem_watermark_store()
+
+    def _run() -> None:
+        try:
+            from integrations.siem_push import push_summary_to_siem
+
+            push_summary_to_siem(
+                summary,
+                enabled_sinks=target_sinks,
+                watermark_store=wm_store,
+                allow_insecure_local_for_tests=allow_local,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            _siem_push_semaphore.release()
+
+    threading.Thread(target=_run, daemon=True, name="siem-post-scan-push").start()
 
 
 def _run_eventgrid_rescan(reason: dict[str, Any]) -> None:
@@ -664,7 +774,9 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
 def execute_live_scan(cloud: CloudTarget | None = None) -> PostureSummary:
     """Always perform a fresh scan (live Azure/GCP or Demo Replay) and update posture."""
     with _scan_lock:
-        return _execute_live_scan_unlocked(cloud=cloud)
+        summary = _execute_live_scan_unlocked(cloud=cloud)
+    _maybe_dispatch_post_scan_siem(summary)
+    return summary
 
 
 def load_or_scan(cloud: CloudTarget | None = None) -> PostureSummary:
@@ -1864,6 +1976,315 @@ def list_integration_alerts() -> dict:
     from integrations.alerts import gcp_mode, mode, recent_alerts, recent_gcp_alerts
 
     return {"quarantine_mode": mode(), "alerts": recent_alerts(), "gcp_quarantine_mode": gcp_mode(), "gcp_alerts": recent_gcp_alerts()}
+
+
+def _build_integration_settings_response() -> dict[str, Any]:
+    store = get_integration_settings_store()
+    push_cfg = SiemPushConfig.from_env()
+    payload = store.get_public_summary(push_config=push_cfg)
+    payload["auth_configured"] = bool(os.getenv("AISPM_INTEGRATION_TOKEN", "").strip())
+    payload["demo_mode"] = demo_replay.is_demo_mode()
+    return payload
+
+
+def _apply_integration_toggles_update(
+    req: IntegrationTogglesPatch,
+    x_aispm_token: str | None,
+) -> dict[str, Any]:
+    _control_auth(x_aispm_token, "AISPM_INTEGRATION_TOKEN")
+    updates = req.model_dump(exclude_none=True)
+    if not updates:
+        raise HTTPException(
+            status_code=422,
+            detail="At least one boolean integration toggle must be provided.",
+        )
+    try:
+        get_integration_settings_store().update_toggles(updates, updated_by="api")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _build_integration_settings_response()
+
+
+@app.get("/api/integrations/settings")
+def get_integration_settings() -> dict[str, Any]:
+    """Return non-secret opt-in integration toggles and sink configuration status."""
+    return _build_integration_settings_response()
+
+
+@app.get("/api/integrations/config")
+def get_integration_config() -> dict[str, Any]:
+    """Alias for GET /api/integrations/settings."""
+    return _build_integration_settings_response()
+
+
+@app.put("/api/integrations/settings")
+def put_integration_settings(
+    req: IntegrationTogglesPatch,
+    x_aispm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Persist boolean opt-in integration toggle updates (admin-token gated)."""
+    return _apply_integration_toggles_update(req, x_aispm_token)
+
+
+@app.patch("/api/integrations/settings")
+def patch_integration_settings(
+    req: IntegrationTogglesPatch,
+    x_aispm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Partially update boolean opt-in integration toggles (admin-token gated)."""
+    return _apply_integration_toggles_update(req, x_aispm_token)
+
+
+@app.patch("/api/integrations/config")
+def patch_integration_config(
+    req: IntegrationTogglesPatch,
+    x_aispm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Alias for PATCH /api/integrations/settings (fails closed in demo mode if configured)."""
+    if demo_replay.is_demo_mode():
+        _control_auth(x_aispm_token, "AISPM_INTEGRATION_TOKEN")
+        raise HTTPException(status_code=409, detail="Integration config updates are unavailable in demo mode.")
+    return _apply_integration_toggles_update(req, x_aispm_token)
+
+
+def _collect_posture_security_alerts(
+    summary: PostureSummary,
+    toggles: dict[str, bool],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect raw alert and incident records from current posture respecting opt-in pull toggles."""
+    raw_alerts: list[dict[str, Any]] = []
+    raw_incidents: list[dict[str, Any]] = []
+
+    if toggles.get("defender_alerts_pull_enabled", False):
+        sec_ops = summary.security_ops_posture
+        if sec_ops.defender_alerts:
+            raw_alerts.extend(dict(a) for a in sec_ops.defender_alerts if isinstance(a, dict))
+        else:
+            for w in summary.workloads:
+                for a in w.security_alerts or []:
+                    if isinstance(a, dict):
+                        raw_alerts.append(dict(a))
+
+    if toggles.get("sentinel_alerts_pull_enabled", False):
+        sec_ops = summary.security_ops_posture
+        if sec_ops.sentinel_incidents:
+            raw_incidents.extend(dict(i) for i in sec_ops.sentinel_incidents if isinstance(i, dict))
+        else:
+            for w in summary.workloads:
+                for inc in w.sentinel_incidents or []:
+                    if isinstance(inc, dict):
+                        raw_incidents.append(dict(inc))
+
+    if toggles.get("guardduty_alerts_pull_enabled", False):
+        aws_live = (_live_inputs or {}).get("aws_data") if isinstance(_live_inputs, dict) else None
+        if isinstance(aws_live, dict):
+            for item in aws_live.get("guardduty_findings") or []:
+                if isinstance(item, dict):
+                    raw_alerts.append(dict(item))
+        for item in summary.aws_posture.enforcement_findings or []:
+            if isinstance(item, dict) and str(item.get("source") or "").lower().startswith("guardduty"):
+                raw_alerts.append(dict(item))
+
+    if toggles.get("scc_alerts_pull_enabled", False):
+        gcp_live = (_live_inputs or {}).get("gcp_data") if isinstance(_live_inputs, dict) else None
+        if isinstance(gcp_live, dict):
+            for item in gcp_live.get("scc_findings") or []:
+                if isinstance(item, dict):
+                    raw_alerts.append(dict(item))
+        for item in summary.gcp_posture.enforcement_findings or []:
+            if isinstance(item, dict) and "scc" in str(item.get("source") or "").lower():
+                raw_alerts.append(dict(item))
+
+    return raw_alerts, raw_incidents
+
+
+@app.get("/api/security-alerts")
+def get_security_alerts() -> dict[str, Any]:
+    """Return AI-only filtered, workload/agent-attributed, and deduped security alerts."""
+    from integrations.alerts import attribute_alert_to_workload, dedupe_and_correlate_alerts
+    from integrations.cnapp_siem import filter_ai_security_alerts
+
+    toggles = get_integration_settings_store().get_toggles()
+    push_cfg = SiemPushConfig.from_env()
+    pull_enabled = any(
+        bool(toggles.get(k, False))
+        for k in (
+            "defender_alerts_pull_enabled",
+            "sentinel_alerts_pull_enabled",
+            "guardduty_alerts_pull_enabled",
+            "scc_alerts_pull_enabled",
+        )
+    )
+    if not pull_enabled:
+        return {
+            "enabled": False,
+            "toggles": toggles,
+            "lookback_hours": push_cfg.alert_lookback_hours,
+            "note": "Security alert pull integrations are disabled (opt-in toggles default to OFF).",
+            "alerts": [],
+            "suppressed_alerts": [],
+            "incidents": [],
+            "corroborating_signals": {},
+            "corroborating_signals_list": [],
+            "filtered_out_count": 0,
+            "filtered_out_alerts_count": 0,
+            "filtered_out_incidents_count": 0,
+            "drop_reasons": {},
+            "stats": {
+                "input_alerts": 0,
+                "merged_alerts": 0,
+                "active_alerts": 0,
+                "suppressed_alerts": 0,
+                "incidents": 0,
+                "unique_alert_groups": 0,
+            },
+        }
+
+    summary = load_or_scan()
+    raw_alerts, raw_incidents = _collect_posture_security_alerts(summary, toggles)
+    filtered = filter_ai_security_alerts(
+        raw_alerts,
+        raw_incidents,
+        summary.workloads,
+        lookback_hours=push_cfg.alert_lookback_hours,
+    )
+    correlated = dedupe_and_correlate_alerts(
+        filtered["alerts"],
+        filtered["incidents"],
+        summary.workloads,
+    )
+    active_alerts = [
+        a if a.get("attribution_scope") else attribute_alert_to_workload(a, summary.workloads)
+        for a in correlated["alerts"]
+    ]
+    suppressed_alerts = [
+        a if a.get("attribution_scope") else attribute_alert_to_workload(a, summary.workloads)
+        for a in correlated["suppressed_alerts"]
+    ]
+    payload = {
+        "enabled": True,
+        "toggles": toggles,
+        "lookback_hours": push_cfg.alert_lookback_hours,
+        "alerts": active_alerts,
+        "suppressed_alerts": suppressed_alerts,
+        "incidents": correlated["incidents"],
+        "corroborating_signals": correlated["corroborating_signals"],
+        "corroborating_signals_list": correlated["corroborating_signals_list"],
+        "filtered_out_count": filtered["filtered_out_count"],
+        "filtered_out_alerts_count": filtered["filtered_out_alerts_count"],
+        "filtered_out_incidents_count": filtered["filtered_out_incidents_count"],
+        "drop_reasons": filtered["drop_reasons"],
+        "stats": correlated["stats"],
+    }
+    sanitized, _ = sanitize_evidence_payload(payload)
+    return sanitized
+
+
+def _resolve_siem_push_targets(req: SiemPushRequest | None) -> dict[str, bool]:
+    from integrations.siem_push import get_siem_sink_configuration
+
+    toggles = get_integration_settings_store().get_toggles()
+    sink_toggles = {
+        "webhook": bool(toggles.get("siem_push_webhook_enabled", False)),
+        "sentinel_dcr": bool(toggles.get("siem_push_sentinel_enabled", False)),
+        "splunk_hec": bool(toggles.get("siem_push_splunk_enabled", False)),
+    }
+
+    if req is not None and req.sinks is not None:
+        if not req.sinks:
+            raise HTTPException(status_code=422, detail="At least one target SIEM sink must be specified.")
+        disabled = [s for s in req.sinks if not sink_toggles.get(s, False)]
+        if disabled:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Requested SIEM push sink toggle(s) are disabled: {', '.join(disabled)}.",
+            )
+        target_sinks = {s: (s in req.sinks) for s in sink_toggles}
+    else:
+        if not any(sink_toggles.values()):
+            raise HTTPException(
+                status_code=409,
+                detail="All SIEM push sink toggles are disabled. Enable at least one sink via PUT /api/integrations/settings.",
+            )
+        target_sinks = sink_toggles
+
+    sink_cfg = get_siem_sink_configuration()
+    active_sinks = [name for name, enabled in target_sinks.items() if enabled]
+    configured_active = [name for name in active_sinks if (sink_cfg.get(name) or {}).get("configured")]
+    if not configured_active:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Enabled SIEM sink(s) are not configured in environment: {', '.join(active_sinks)}.",
+        )
+    return target_sinks
+
+
+@app.get("/api/integrations/siem/status")
+def get_siem_push_status() -> dict[str, Any]:
+    """Return non-secret SIEM sink enablement, configuration status, and watermark summary."""
+    summary = _build_integration_settings_response()
+    summary["watermarks"] = get_siem_watermark_store().summary()
+    return summary
+
+
+@app.post("/api/siem/push")
+def push_siem_findings(
+    req: SiemPushRequest | None = Body(default=None),
+    x_aispm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Push current failing posture findings as OCSF 1.3 events to enabled SIEM sinks."""
+    from integrations.siem_push import push_summary_to_siem
+
+    _control_auth(x_aispm_token, "AISPM_INTEGRATION_TOKEN")
+    if demo_replay.is_demo_mode():
+        raise HTTPException(status_code=409, detail="SIEM push is unavailable in demo mode.")
+    target_sinks = _resolve_siem_push_targets(req)
+    summary = load_or_scan()
+    wm_store = get_siem_watermark_store()
+    delivery = push_summary_to_siem(
+        summary,
+        enabled_sinks=target_sinks,
+        watermark_store=wm_store,
+        allow_insecure_local_for_tests=_allow_insecure_local_siem(),
+    )
+    sanitized, _ = sanitize_evidence_payload({**delivery, "watermark_summary": wm_store.summary()})
+    return sanitized
+
+
+def _execute_siem_test_push(
+    req: SiemPushRequest | None,
+    x_aispm_token: str | None,
+) -> dict[str, Any]:
+    from integrations.siem_push import dispatch_test_finding
+
+    _control_auth(x_aispm_token, "AISPM_INTEGRATION_TOKEN")
+    if demo_replay.is_demo_mode():
+        raise HTTPException(status_code=409, detail="SIEM test push is unavailable in demo mode.")
+    target_sinks = _resolve_siem_push_targets(req)
+    delivery = dispatch_test_finding(
+        enabled_sinks=target_sinks,
+        allow_insecure_local_for_tests=_allow_insecure_local_siem(),
+    )
+    sanitized, _ = sanitize_evidence_payload({**delivery, "is_test": True})
+    return sanitized
+
+
+@app.post("/api/siem/push/test")
+def push_siem_test_finding(
+    req: SiemPushRequest | None = Body(default=None),
+    x_aispm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Dispatch a single synthetic redacted OCSF 1.3 test finding (`is_test=True`)."""
+    return _execute_siem_test_push(req, x_aispm_token)
+
+
+@app.post("/api/integrations/siem/test")
+def push_integration_siem_test(
+    req: SiemPushRequest | None = Body(default=None),
+    x_aispm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Alias for POST /api/siem/push/test."""
+    return _execute_siem_test_push(req, x_aispm_token)
 
 
 @app.post("/api/gcp/alerts")
