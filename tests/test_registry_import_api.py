@@ -55,56 +55,6 @@ def _entry_supersedes_contract(new_e: dict[str, Any], old_e: dict[str, Any]) -> 
     )
 
 
-def _install_pre_integration_superseding_stub(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Provide the parallel store worker's `superseding_map` + superseding commit until merged."""
-    if hasattr(DeclaredRegistryStore, "superseding_map"):
-        return
-
-    def _superseding_map(self: DeclaredRegistryStore, batch_id: str) -> dict[str, list[str]]:
-        preview_entries = self.list_entries(active_only=False, batch_id=batch_id)
-        active_entries = self.list_entries(active_only=True)
-        out: dict[str, list[str]] = {}
-        for new_e in preview_entries:
-            new_eid = str(new_e.get("entry_id") or "")
-            if not new_eid:
-                continue
-            replaced = [
-                str(old_e["entry_id"])
-                for old_e in active_entries
-                if str(old_e.get("entry_id") or "") != new_eid
-                and _entry_supersedes_contract(new_e, old_e)
-            ]
-            if replaced:
-                out[new_eid] = replaced
-        return out
-
-    orig_commit = DeclaredRegistryStore.commit_batch
-
-    def _commit_with_superseding(
-        self: DeclaredRegistryStore,
-        batch_id: str,
-        actor: str = "",
-        *,
-        reference_now: datetime | None = None,
-    ) -> dict[str, Any]:
-        sup = _superseding_map(self, batch_id)
-        old_ids = [oid for oids in sup.values() for oid in oids]
-        result = orig_commit(self, batch_id, actor=actor, reference_now=reference_now)
-        if old_ids:
-            with self._lock, self._connect() as conn:
-                for oid in old_ids:
-                    conn.execute(
-                        self._sql("UPDATE registry_entries SET active = 0 WHERE entry_id = ?"),
-                        (oid,),
-                    )
-                conn.commit()
-        return result
-
-    monkeypatch.setattr(DeclaredRegistryStore, "superseding_map", _superseding_map, raising=False)
-    monkeypatch.setattr(DeclaredRegistryStore, "commit_batch", _commit_with_superseding)
-
-
-@pytest.fixture(autouse=True)
 def _isolate_import_api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate each test from host env vars, global caches, and demo mode."""
     for name in _ENV_VARS_TO_CLEAR:
@@ -115,7 +65,6 @@ def _isolate_import_api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(connector_main, "_last_platform", None)
     monkeypatch.setattr(connector_main, "_last_arm_data", None)
     monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
-    _install_pre_integration_superseding_stub(monkeypatch)
     connector_main._invalidate_normalized_cache()
 
 
@@ -1008,7 +957,6 @@ def test_demo_mode_import_manual_add_and_rollback_work_without_admin_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.undo()
-    _install_pre_integration_superseding_stub(monkeypatch)
     monkeypatch.delenv("REGISTRY_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("AISPM_DEMO_INCLUDE_AWS", raising=False)
     monkeypatch.setattr(connector_main, "DEFAULT_DATA_DIR", tmp_path / "demo-data")
