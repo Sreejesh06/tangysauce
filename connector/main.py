@@ -40,9 +40,21 @@ from analyzer.remediation_copilot import synthesize_assisted_remediation
 from auth_verifier import verify_reader_only_access
 from collectors.app_log_miner import mine_application_logs
 from collectors.arm_discovery import apply_cost_metric_fallback, discover_control_plane
+from collectors.code_cicd import empty_code_cicd_result, filter_code_and_cicd, scan_code_and_cicd
 from collectors.network_flow_miner import mine_network_flows
 from collectors.repo_scanner import empty_repo_scan_result, scan_repository_ai_inventory
-from config import AWSConfig, ConnectorConfig, DEFAULT_DATA_DIR, GCPConfig, ROOT_DIR, get_local_repo_path, is_aws_configured, is_gcp_configured
+from collectors.scm.base import scrub_secrets
+from config import (
+    AWSConfig,
+    ConnectorConfig,
+    DEFAULT_DATA_DIR,
+    GCPConfig,
+    ROOT_DIR,
+    get_local_repo_path,
+    is_aws_configured,
+    is_gcp_configured,
+    is_scm_configured,
+)
 import demo_replay
 from eventgrid_handler import EventGridEventStore, verify_webhook_secret
 from history_store import ScanHistoryStore
@@ -574,11 +586,67 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
             ),
         }
     )
+    cicd_t0 = time.perf_counter()
+    if is_scm_configured():
+        try:
+            code_cicd_data = scan_code_and_cicd()
+        except Exception as exc:  # noqa: BLE001 — SCM failure must never abort cloud scan
+            scm_secrets = tuple(
+                val
+                for val in (
+                    os.getenv("GITHUB_TOKEN", "").strip(),
+                    os.getenv("GITLAB_TOKEN", "").strip(),
+                    os.getenv("ADO_PAT", "").strip(),
+                    os.getenv("ADO_BEARER_TOKEN", "").strip(),
+                )
+                if val
+            )
+            code_cicd_data = empty_code_cicd_result(status="error")
+            code_cicd_data["errors"] = [
+                {
+                    "provider": "scm",
+                    "org": "",
+                    "scope": "code_cicd",
+                    "status": None,
+                    "message": scrub_secrets(f"{type(exc).__name__}: {exc}", scm_secrets),
+                }
+            ]
+    else:
+        code_cicd_data = empty_code_cicd_result(status="not_configured")
+    cicd_status = str(code_cicd_data.get("status") or "not_configured")
+    if cicd_status == "scanned":
+        cicd_telemetry_status = "ok"
+    elif cicd_status == "partial":
+        cicd_telemetry_status = "partial"
+    elif cicd_status == "error":
+        cicd_telemetry_status = "error"
+    else:
+        cicd_telemetry_status = "skipped"
+    cicd_summary = code_cicd_data.get("summary") or {}
+    cicd_repos_count = int(cicd_summary.get("repositories", len(code_cicd_data.get("repositories") or [])))
+    cicd_pipelines_count = int(cicd_summary.get("pipelines", 0))
+    cicd_findings_count = len(code_cicd_data.get("findings") or [])
+    collector_telemetry.append(
+        {
+            "stage": "code_cicd",
+            "collector": "code_cicd",
+            "api_or_table": "github+gitlab+ado",
+            "status": cicd_telemetry_status,
+            "duration_ms": round(max(0.0, (time.perf_counter() - cicd_t0) * 1000.0), 2),
+            "row_count": cicd_repos_count,
+            "note": (
+                f"repos={cicd_repos_count}, "
+                f"pipelines={cicd_pipelines_count}, "
+                f"findings={cicd_findings_count}"
+            ),
+        }
+    )
     recent_eg_events = get_eventgrid_store(demo=False).list_recent(limit=50)
     _live_inputs = {
         "cfg": cfg, "identity": identity, "base_workloads": copy.deepcopy([w for w in correlated if w.cloud not in ("aws", "gcp")]),
         "arm_data": arm_data, "app_logs": app_logs, "net_flows": net_flows, "gcp_data": copy.deepcopy(gcp_data), "gcp_identity": gcp_identity,
         "aws_data": copy.deepcopy(aws_data), "aws_identity": aws_identity, "repo_scan": copy.deepcopy(repo_scan_data),
+        "code_and_cicd": copy.deepcopy(code_cicd_data),
     } if (aws_data is not None or gcp_data is not None) else None
     _clouds_run = [c for c, on in (("azure", run_azure), ("gcp", run_gcp), ("aws", run_aws)) if on]
     with _pipeline.stage(_clouds_run[0], "benchmark"):
@@ -597,6 +665,7 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
             aws_data=aws_data,
             aws_identity=aws_identity,
         )
+    summary.code_and_cicd = code_cicd_data
     for _c in _clouds_run[1:]:
         _pipeline.skip(_c, "benchmark", f"scored together with {_clouds_run[0]} in one pass")
     _live_posture = summary
@@ -1248,6 +1317,28 @@ def get_repo_ai_scan() -> dict:
     return fresh
 
 
+@app.get("/api/cicd-posture")
+def get_cicd_posture(
+    rule: str | None = Query(default=None),
+    repo: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return cached Code & CI/CD posture (demo-safe; never triggers a live scan)."""
+    if demo_replay.is_demo_mode():
+        payload = empty_code_cicd_result(status="demo")
+        payload["demo"] = True
+        return filter_code_and_cicd(payload, rule=rule, repo=repo)
+
+    cached = (
+        _live_posture.code_and_cicd
+        if _live_posture is not None
+        else None
+    )
+    if isinstance(cached, dict) and cached:
+        return filter_code_and_cicd(cached, rule=rule, repo=repo)
+
+    return filter_code_and_cicd(empty_code_cicd_result(status="not_configured"), rule=rule, repo=repo)
+
+
 @app.get("/api/gcp-surface")
 def get_gcp_surface_posture() -> dict:
     """Return GCP AI-SPM surface posture, WIF auth status, network, audit feed, and org policies."""
@@ -1279,6 +1370,8 @@ def _rebuild_aws_posture_from_inputs() -> PostureSummary:
         gcp_data=gcp_data, gcp_identity=inp["gcp_identity"], aws_data=aws_data, aws_identity=inp["aws_identity"],
         repo_scan=inp.get("repo_scan"),
     )
+    if isinstance(inp.get("code_and_cicd"), dict) and inp["code_and_cicd"]:
+        summary.code_and_cicd = copy.deepcopy(inp["code_and_cicd"])
     _live_posture = summary
     return summary
 

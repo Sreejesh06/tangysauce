@@ -1,0 +1,927 @@
+"""Offline integration tests for Code & CI/CD posture config, aggregator, model, and API wiring."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+import config as connector_config
+import main as connector_main
+from history_store import ScanHistoryStore
+from models import PostureSummary
+
+
+_SCM_ENV_VARS = (
+    "CONNECTOR_GITHUB_ORGS",
+    "GITHUB_TOKEN",
+    "CONNECTOR_GITLAB_GROUPS",
+    "GITLAB_TOKEN",
+    "GITLAB_BASE_URL",
+    "CONNECTOR_ADO_ORGS",
+    "ADO_PAT",
+    "ADO_BEARER_TOKEN",
+    "SCM_MAX_REPOS",
+)
+
+
+@pytest.fixture(autouse=True)
+def clear_scm_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every test isolated from host SCM environment variables."""
+    for name in _SCM_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _stub_azure_collectors(monkeypatch: pytest.MonkeyPatch, sample_config: Any, sample_identity: Any) -> None:
+    monkeypatch.setattr(connector_main.ConnectorConfig, "from_env", classmethod(lambda cls: sample_config))
+    monkeypatch.setattr(connector_main, "verify_reader_only_access", lambda _cfg: sample_identity)
+    monkeypatch.setattr(
+        connector_main,
+        "discover_control_plane",
+        lambda _cfg: {"workspaces": [], "ai_accounts": [], "compute_apps": []},
+    )
+    monkeypatch.setattr(connector_main, "mine_application_logs", lambda _cfg, _ws: {})
+    monkeypatch.setattr(connector_main, "mine_network_flows", lambda _cfg, _ws, _hosts: {})
+
+
+# ---------------------------------------------------------------------------
+# 1. SCMConfig & is_scm_configured
+# ---------------------------------------------------------------------------
+
+
+def test_scm_config_defaults_and_not_configured() -> None:
+    cfg = connector_config.SCMConfig.from_env()
+    assert cfg.github_orgs == ()
+    assert cfg.github_token == ""
+    assert cfg.gitlab_groups == ()
+    assert cfg.gitlab_token == ""
+    assert cfg.gitlab_base_url == "https://gitlab.com"
+    assert cfg.ado_orgs == ()
+    assert cfg.ado_pat == ""
+    assert cfg.ado_bearer_token == ""
+    assert cfg.max_repos == 200
+    assert connector_config.is_scm_configured() is False
+
+
+def test_scm_config_parses_orgs_ado_project_entries_and_hides_tokens(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / "scm.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "CONNECTOR_GITHUB_ORGS=acme, beta-org, acme, ",
+                "GITHUB_TOKEN=ghp_PLANTED_GH_TOKEN_SECRET_111",
+                "CONNECTOR_GITLAB_GROUPS=ml-group, platform/ai",
+                "GITLAB_TOKEN=glpat-PLANTED_GL_TOKEN_SECRET_222",
+                "GITLAB_BASE_URL=https://gitlab.internal.example/",
+                "CONNECTOR_ADO_ORGS=contoso, fabrikam/ai-platform, / , contoso/ml-ops/",
+                "ADO_PAT=PLANTED_ADO_PAT_SECRET_333",
+                "ADO_BEARER_TOKEN=PLANTED_ADO_BEARER_SECRET_444",
+                "SCM_MAX_REPOS=75",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AISPM_ENV_FILE", str(env_file))
+
+    cfg = connector_config.SCMConfig.from_env()
+    assert cfg.github_orgs == ("acme", "beta-org")
+    assert cfg.github_token == "ghp_PLANTED_GH_TOKEN_SECRET_111"
+    assert cfg.gitlab_groups == ("ml-group", "platform/ai")
+    assert cfg.gitlab_token == "glpat-PLANTED_GL_TOKEN_SECRET_222"
+    assert cfg.gitlab_base_url == "https://gitlab.internal.example"
+    assert cfg.ado_orgs == (
+        ("contoso", ""),
+        ("fabrikam", "ai-platform"),
+        ("contoso", "ml-ops"),
+    )
+    assert cfg.ado_pat == "PLANTED_ADO_PAT_SECRET_333"
+    assert cfg.ado_bearer_token == "PLANTED_ADO_BEARER_SECRET_444"
+    assert cfg.max_repos == 75
+    assert connector_config.is_scm_configured() is True
+
+    # Tokens must NEVER appear in repr() or str() of SCMConfig.
+    rendered = f"{repr(cfg)}\n{str(cfg)}"
+    for secret in (
+        "ghp_PLANTED_GH_TOKEN_SECRET_111",
+        "glpat-PLANTED_GL_TOKEN_SECRET_222",
+        "PLANTED_ADO_PAT_SECRET_333",
+        "PLANTED_ADO_BEARER_SECRET_444",
+    ):
+        assert secret not in rendered
+
+
+@pytest.mark.parametrize("bad_value", ["", "   ", "not-an-int", "12.5", "0", "-42"])
+def test_scm_config_invalid_max_repos_falls_back_to_default(
+    monkeypatch: pytest.MonkeyPatch, bad_value: str
+) -> None:
+    monkeypatch.setenv("SCM_MAX_REPOS", bad_value)
+    cfg = connector_config.SCMConfig.from_env()
+    assert cfg.max_repos == 200
+
+
+# ---------------------------------------------------------------------------
+# 2. scan_code_and_cicd aggregator
+# ---------------------------------------------------------------------------
+
+
+def test_scan_code_and_cicd_not_configured_never_calls_fetchers() -> None:
+    from collectors.code_cicd import scan_code_and_cicd
+
+    def forbid_fetch(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("Fetcher must not be called when SCM is not configured")
+
+    result = scan_code_and_cicd(
+        fetchers={
+            "github": forbid_fetch,
+            "gitlab": forbid_fetch,
+            "azure_devops": forbid_fetch,
+        }
+    )
+    assert result["status"] == "not_configured"
+    assert isinstance(result["scanned_at"], str) and result["scanned_at"]
+    assert result["repositories"] == []
+    assert result["findings"] == []
+    assert result["errors"] == []
+    assert result["summary"] == {
+        "repositories": 0,
+        "ai_repositories": 0,
+        "pipelines": 0,
+        "iac_declarations": 0,
+        "findings_by_rule": {},
+        "high_findings": 0,
+    }
+    json.dumps(result)
+
+
+def test_scan_code_and_cicd_multi_provider_aggregation_and_counts() -> None:
+    from collectors.code_cicd import scan_code_and_cicd
+
+    github_calls: list[tuple[Any, ...]] = []
+    ado_calls: list[tuple[Any, ...]] = []
+
+    def fake_github(org: str, token: str, *, max_repos: int = 200) -> dict[str, Any]:
+        github_calls.append((org, token, max_repos))
+        return {
+            "provider": "github",
+            "org": org,
+            "repos": [
+                {
+                    "full_name": "acme/bedrock-agent",
+                    "url": "https://github.com/acme/bedrock-agent",
+                    "default_branch": "main",
+                    "commit_sha": "abc1234",
+                    "archived": False,
+                    "files": [
+                        {
+                            "path": ".github/workflows/deploy.yml",
+                            "text": (
+                                "name: Deploy AI\n"
+                                "on: [push]\n"
+                                "jobs:\n"
+                                "  deploy:\n"
+                                "    runs-on: ubuntu-latest\n"
+                                "    env:\n"
+                                "      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+                                "      ANTHROPIC_API_KEY: sk-ant-PLANTED_EMBEDDED_KEY_999\n"
+                                "    steps:\n"
+                                "      - run: terraform apply -auto-approve\n"
+                            ),
+                        },
+                        {
+                            "path": "infra/agent.tf",
+                            "text": (
+                                'resource "aws_bedrockagent_agent" "support_bot" {\n'
+                                '  agent_name  = "support-bot-prod"\n'
+                                '  instruction = "PLANTED_AGENT_PROMPT_DO_NOT_LEAK"\n'
+                                "}\n"
+                            ),
+                        },
+                        {
+                            "path": "requirements.txt",
+                            "text": "openai>=1.40.0\nflask==3.0.0\n",
+                        },
+                        {
+                            "path": "src/helper.py",
+                            "text": "import anthropic  # non-manifest must not add to ai_sdks\n",
+                        },
+                    ],
+                    "secret_names": ["GROQ_API_KEY"],
+                    "skipped_files": 1,
+                    "truncated": False,
+                    "errors": [],
+                },
+                {
+                    "full_name": "acme/plain-web",
+                    "url": "https://github.com/acme/plain-web",
+                    "default_branch": "main",
+                    "commit_sha": "def5678",
+                    "archived": False,
+                    "files": [
+                        {
+                            "path": "requirements.txt",
+                            "text": "flask==3.0.0\npytest==8.0.0\n",
+                        },
+                        {
+                            "path": ".github/workflows/ci.yml",
+                            "text": (
+                                "name: CI\n"
+                                "on: [push]\n"
+                                "jobs:\n"
+                                "  test:\n"
+                                "    runs-on: ubuntu-latest\n"
+                                "    steps:\n"
+                                "      - run: pytest\n"
+                            ),
+                        },
+                    ],
+                    "secret_names": [],
+                    "skipped_files": 0,
+                    "truncated": False,
+                    "errors": [],
+                },
+            ],
+            "errors": [],
+            "truncated": False,
+        }
+
+    def fake_ado(
+        org: str,
+        *,
+        pat: str = "",
+        bearer: str = "",
+        project: str = "",
+        max_repos: int = 200,
+    ) -> dict[str, Any]:
+        ado_calls.append((org, pat, bearer, project, max_repos))
+        return {
+            "provider": "azure_devops",
+            "org": org,
+            "repos": [
+                {
+                    "full_name": f"{org}/{project}/ml-service",
+                    "url": f"https://dev.azure.com/{org}/{project}/_git/ml-service",
+                    "default_branch": "main",
+                    "commit_sha": "999aaaa",
+                    "archived": False,
+                    "files": [
+                        {
+                            "path": "package.json",
+                            "text": json.dumps({"dependencies": {"@anthropic-ai/sdk": "^0.30.0"}}),
+                        },
+                        {
+                            "path": "Dockerfile",
+                            "text": "FROM python:3.11\nRUN pip install langchain\n",
+                        },
+                        {
+                            "path": "Pipfile",
+                            "text": "[packages]\ncohere = '*'\n",
+                        },
+                        {
+                            "path": "environment.yml",
+                            "text": "name: ai\ndependencies:\n  - pip:\n      - google-genai>=1.0\n",
+                        },
+                        {
+                            "path": "pyproject.toml",
+                            "text": '[project]\ndependencies = ["langgraph>=0.2"]\n',
+                        },
+                    ],
+                    "secret_names": [],
+                    "skipped_files": 0,
+                    "truncated": True,
+                    "errors": [],
+                }
+            ],
+            "errors": [],
+            "truncated": True,
+        }
+
+    cfg = connector_config.SCMConfig(
+        github_orgs=("acme",),
+        github_token="ghp_PLANTED_TOKEN_A",
+        ado_orgs=(("contoso", "ai-proj"),),
+        ado_pat="PLANTED_ADO_PAT_B",
+        max_repos=50,
+    )
+
+    result = scan_code_and_cicd(cfg, fetchers={"github": fake_github, "azure_devops": fake_ado})
+
+    assert github_calls == [("acme", "ghp_PLANTED_TOKEN_A", 50)]
+    assert ado_calls == [("contoso", "PLANTED_ADO_PAT_B", "", "ai-proj", 50)]
+
+    assert result["status"] == "scanned"
+    assert result["errors"] == []
+    assert len(result["repositories"]) == 3
+
+    by_name = {r["full_name"]: r for r in result["repositories"]}
+    bedrock_repo = by_name["acme/bedrock-agent"]
+    assert bedrock_repo["provider"] == "github"
+    assert bedrock_repo["org"] == "acme"
+    assert bedrock_repo["commit_sha"] == "abc1234"
+    assert bedrock_repo["archived"] is False
+    assert bedrock_repo["skipped_files"] == 1
+    assert bedrock_repo["truncated"] is False
+    assert bedrock_repo["ai_sdks"] == ["openai"]  # src/helper.py ignored (manifests only)
+    assert "files" not in bedrock_repo
+    assert len(bedrock_repo["iac_declarations"]) == 1
+    assert bedrock_repo["iac_declarations"][0]["canonical_resource_type"] == "AWS::Bedrock::Agent"
+    assert bedrock_repo["iac_declarations"][0]["name"] == "support-bot-prod"
+    assert bedrock_repo["iac_declarations"][0]["repo_url"] == "https://github.com/acme/bedrock-agent"
+    assert bedrock_repo["iac_declarations"][0]["commit_sha"] == "abc1234"
+    assert len(bedrock_repo["pipelines"]) == 1
+    assert bedrock_repo["findings_count"] == len(
+        [f for f in result["findings"] if f["repo"] == "acme/bedrock-agent"]
+    )
+    assert bedrock_repo["findings_count"] >= 3  # CICD2 (workflow + embedded + platform), CICD4, CICD5
+
+    ado_repo = by_name["contoso/ai-proj/ml-service"]
+    assert ado_repo["provider"] == "azure_devops"
+    assert ado_repo["truncated"] is True
+    assert set(ado_repo["ai_sdks"]) == {"anthropic", "cohere", "google-genai", "langchain", "langgraph"}
+
+    plain_repo = by_name["acme/plain-web"]
+    assert plain_repo["ai_sdks"] == []
+    assert plain_repo["iac_declarations"] == []
+    assert plain_repo["findings_count"] == 0
+
+    # Findings carry provider and repo tags.
+    assert result["findings"]
+    for finding in result["findings"]:
+        assert finding["provider"] == "github"
+        assert finding["repo"] == "acme/bedrock-agent"
+
+    summary = result["summary"]
+    assert summary["repositories"] == 3
+    assert summary["ai_repositories"] == 2  # bedrock-agent + ml-service (plain-web excluded)
+    assert summary["pipelines"] == 2  # deploy.yml + ci.yml
+    assert summary["iac_declarations"] == 1
+    assert summary["findings_by_rule"]["CICD2-AI-SECRET-IN-PIPELINE"] == 3
+    assert summary["findings_by_rule"]["CICD4-AI-INFRA-DEPLOY"] == 1
+    assert summary["findings_by_rule"]["CICD5-MISSING-IAC-OPA-GATE"] == 1
+    assert summary["high_findings"] == 1  # embedded ANTHROPIC_API_KEY literal
+
+    # Strict privacy assertion: no planted token, embedded secret, or prompt text in serialized output.
+    serialized = json.dumps(result)
+    for forbidden in (
+        "ghp_PLANTED_TOKEN_A",
+        "PLANTED_ADO_PAT_B",
+        "sk-ant-PLANTED_EMBEDDED_KEY_999",
+        "PLANTED_AGENT_PROMPT_DO_NOT_LEAK",
+    ):
+        assert forbidden not in serialized
+
+
+def test_scan_code_and_cicd_partial_and_total_error_isolation_and_privacy() -> None:
+    from collectors.code_cicd import scan_code_and_cicd
+
+    planted_gh_token = "ghp_PLANTED_FAIL_TOKEN_777"
+    planted_gl_token = "glpat-PLANTED_OK_TOKEN_888"
+    planted_script_secret = "PLANTED_RAW_SCRIPT_SECRET_555"
+    planted_manifest_text = "PLANTED_MANIFEST_COMMENT_444"
+
+    def failing_github(org: str, token: str, *, max_repos: int = 200) -> dict[str, Any]:
+        raise RuntimeError(f"GitHub API failure for {org} using bearer {token}")
+
+    def ok_gitlab(
+        group: str,
+        token: str,
+        *,
+        base_url: str = "https://gitlab.com",
+        max_repos: int = 200,
+    ) -> dict[str, Any]:
+        return {
+            "provider": "gitlab",
+            "org": group,
+            "repos": [
+                {
+                    "full_name": f"{group}/llm-worker",
+                    "url": f"https://oauth2:{token}@gitlab.example.com/{group}/llm-worker?private_token={token}",
+                    "default_branch": "main",
+                    "commit_sha": "gl111",
+                    "archived": False,
+                    "files": [
+                        {
+                            "path": "requirements.txt",
+                            "text": f"# {planted_manifest_text}\nopenai>=1.0\n",
+                        },
+                        {
+                            "path": ".gitlab-ci.yml",
+                            "text": (
+                                "stages: [run]\n"
+                                "infer:\n"
+                                "  stage: run\n"
+                                "  variables:\n"
+                                f"    OPENAI_API_KEY: {planted_script_secret}\n"
+                                "  script:\n"
+                                f"    - echo {planted_script_secret} && pip install openai\n"
+                            ),
+                        },
+                    ],
+                    "secret_names": [],
+                    "skipped_files": 0,
+                    "truncated": False,
+                    "errors": [],
+                }
+            ],
+            "errors": [],
+            "truncated": False,
+        }
+
+    cfg = connector_config.SCMConfig(
+        github_orgs=("broken-org",),
+        github_token=planted_gh_token,
+        gitlab_groups=("ai-team",),
+        gitlab_token=planted_gl_token,
+        gitlab_base_url="https://gitlab.example.com",
+    )
+
+    partial = scan_code_and_cicd(cfg, fetchers={"github": failing_github, "gitlab": ok_gitlab})
+    assert partial["status"] == "partial"
+    assert len(partial["repositories"]) == 1
+    assert partial["repositories"][0]["full_name"] == "ai-team/llm-worker"
+    assert partial["repositories"][0]["url"] == "https://gitlab.example.com/ai-team/llm-worker"
+    assert len(partial["errors"]) == 1
+    assert partial["errors"][0]["provider"] == "github"
+    assert partial["errors"][0]["org"] == "broken-org"
+    assert "[REDACTED]" in partial["errors"][0]["message"]
+
+    serialized = json.dumps(partial)
+    for forbidden in (planted_gh_token, planted_gl_token, planted_script_secret, planted_manifest_text):
+        assert forbidden not in serialized
+
+    # When EVERY configured provider fails, status must be "error".
+    all_fail_cfg = connector_config.SCMConfig(
+        github_orgs=("broken-org",),
+        github_token=planted_gh_token,
+    )
+    errored = scan_code_and_cicd(all_fail_cfg, fetchers={"github": failing_github})
+    assert errored["status"] == "error"
+    assert errored["repositories"] == []
+    assert len(errored["errors"]) == 1
+    assert planted_gh_token not in json.dumps(errored)
+
+
+# ---------------------------------------------------------------------------
+# 3. PostureSummary additive model field
+# ---------------------------------------------------------------------------
+
+
+def test_posture_summary_has_additive_code_and_cicd_field(sample_identity: Any) -> None:
+    summary = PostureSummary(
+        scanned_at="2026-12-18T00:00:00+00:00",
+        subscription_id="sub-1",
+        resource_group="rg-1",
+        location="eastus",
+        identity=sample_identity,
+        org_risk_score=0,
+        total_workloads=0,
+        native_count=0,
+        shadow_count=0,
+        agent_count=0,
+        multi_agent_count=0,
+        safe_count=0,
+        risky_count=0,
+        total_tokens_24h=0,
+        external_egress_bytes_24h=0,
+    )
+    assert summary.code_and_cicd == {}
+
+
+# ---------------------------------------------------------------------------
+# 4. GET /api/cicd-posture endpoint & live scan telemetry wiring
+# ---------------------------------------------------------------------------
+
+
+def test_cicd_posture_endpoint_demo_mode_never_scans(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: True)
+
+    def forbid_scan(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("GET /api/cicd-posture must NEVER run scan_code_and_cicd")
+
+    monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
+
+    with TestClient(connector_main.app) as client:
+        resp = client.get("/api/cicd-posture")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "demo"
+        assert body["demo"] is True
+        assert body["repositories"] == []
+        assert body["findings"] == []
+        assert body["errors"] == []
+        assert body["summary"] == {
+            "repositories": 0,
+            "ai_repositories": 0,
+            "pipelines": 0,
+            "iac_declarations": 0,
+            "findings_by_rule": {},
+            "high_findings": 0,
+        }
+
+
+def test_cicd_posture_endpoint_live_uncached_and_cached_with_filters(
+    monkeypatch: pytest.MonkeyPatch, sample_identity: Any
+) -> None:
+    monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "acme")
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+
+    def forbid_scan(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("GET /api/cicd-posture must NEVER trigger a live scan")
+
+    monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
+
+    with TestClient(connector_main.app) as client:
+        # Uncached live posture -> returns not_configured without calling scanner.
+        resp_empty = client.get("/api/cicd-posture")
+        assert resp_empty.status_code == 200
+        empty_body = resp_empty.json()
+        assert empty_body["status"] == "not_configured"
+        assert empty_body["repositories"] == []
+        assert empty_body["findings"] == []
+
+        # Populate cached _live_posture.code_and_cicd and test unfiltered + filtered queries.
+        cached_payload = {
+            "status": "scanned",
+            "scanned_at": "2026-12-18T10:00:00+00:00",
+            "repositories": [
+                {
+                    "provider": "github",
+                    "org": "acme",
+                    "full_name": "acme/agent-app",
+                    "url": "https://github.com/acme/agent-app",
+                    "default_branch": "main",
+                    "commit_sha": "aaa111",
+                    "archived": False,
+                    "ai_sdks": ["openai"],
+                    "iac_declarations": [{"canonical_resource_type": "AWS::Bedrock::Agent", "name": "bot-1"}],
+                    "pipelines": [
+                        {
+                            "provider": "github_actions",
+                            "path": ".github/workflows/deploy.yml",
+                            "name": "Deploy",
+                            "triggers": ["push"],
+                            "jobs": 1,
+                            "ai_signals": ["ai_infra_deploy:terraform_apply"],
+                            "secret_names": ["OPENAI_API_KEY"],
+                            "identity": "unknown",
+                            "rules": ["CICD2", "CICD4"],
+                        }
+                    ],
+                    "findings_count": 2,
+                    "truncated": False,
+                    "skipped_files": 0,
+                    "errors": [],
+                },
+                {
+                    "provider": "gitlab",
+                    "org": "ml",
+                    "full_name": "ml/model-loader",
+                    "url": "https://gitlab.com/ml/model-loader",
+                    "default_branch": "main",
+                    "commit_sha": "bbb222",
+                    "archived": False,
+                    "ai_sdks": [],
+                    "iac_declarations": [],
+                    "pipelines": [
+                        {
+                            "provider": "gitlab_ci",
+                            "path": ".gitlab-ci.yml",
+                            "name": ".gitlab-ci",
+                            "triggers": ["push"],
+                            "jobs": 1,
+                            "ai_signals": ["model_download:hf_cli"],
+                            "secret_names": [],
+                            "identity": "unknown",
+                            "rules": ["CICD3"],
+                        }
+                    ],
+                    "findings_count": 1,
+                    "truncated": False,
+                    "skipped_files": 0,
+                    "errors": [],
+                },
+            ],
+            "findings": [
+                {
+                    "rule_id": "CICD2-AI-SECRET-IN-PIPELINE",
+                    "severity": "high",
+                    "path": ".github/workflows/deploy.yml",
+                    "line": 10,
+                    "job": "deploy",
+                    "evidence": "AI secret env var OPENAI_API_KEY assigned a literal value",
+                    "provider": "github",
+                    "repo": "acme/agent-app",
+                },
+                {
+                    "rule_id": "CICD4-AI-INFRA-DEPLOY",
+                    "severity": "low",
+                    "path": ".github/workflows/deploy.yml",
+                    "line": 14,
+                    "job": "deploy",
+                    "evidence": "Step runs Terraform apply",
+                    "provider": "github",
+                    "repo": "acme/agent-app",
+                },
+                {
+                    "rule_id": "CICD3-UNVERIFIED-MODEL-DOWNLOAD",
+                    "severity": "medium",
+                    "path": ".gitlab-ci.yml",
+                    "line": 8,
+                    "job": "pull",
+                    "evidence": "Downloads weights from Hugging Face Hub",
+                    "provider": "gitlab",
+                    "repo": "ml/model-loader",
+                },
+            ],
+            "summary": {
+                "repositories": 2,
+                "ai_repositories": 2,
+                "pipelines": 2,
+                "iac_declarations": 1,
+                "findings_by_rule": {
+                    "CICD2-AI-SECRET-IN-PIPELINE": 1,
+                    "CICD3-UNVERIFIED-MODEL-DOWNLOAD": 1,
+                    "CICD4-AI-INFRA-DEPLOY": 1,
+                },
+                "high_findings": 1,
+            },
+            "errors": [],
+        }
+        snapshot_before = copy.deepcopy(cached_payload)
+        posture = PostureSummary(
+            scanned_at="2026-12-18T10:00:00+00:00",
+            subscription_id="sub-1",
+            resource_group="rg-1",
+            location="eastus",
+            identity=sample_identity,
+            org_risk_score=10,
+            total_workloads=0,
+            native_count=0,
+            shadow_count=0,
+            agent_count=0,
+            multi_agent_count=0,
+            safe_count=0,
+            risky_count=0,
+            total_tokens_24h=0,
+            external_egress_bytes_24h=0,
+            code_and_cicd=cached_payload,
+        )
+        monkeypatch.setattr(connector_main, "_live_posture", posture)
+
+        # Unfiltered cached response
+        resp_all = client.get("/api/cicd-posture")
+        assert resp_all.status_code == 200
+        body_all = resp_all.json()
+        assert body_all["status"] == "scanned"
+        assert len(body_all["repositories"]) == 2
+        assert len(body_all["findings"]) == 3
+
+        # ?rule=CICD2 filters findings only
+        resp_rule = client.get("/api/cicd-posture", params={"rule": "CICD2"})
+        assert resp_rule.status_code == 200
+        body_rule = resp_rule.json()
+        assert len(body_rule["repositories"]) == 2
+        assert [f["rule_id"] for f in body_rule["findings"]] == ["CICD2-AI-SECRET-IN-PIPELINE"]
+        assert body_rule["summary"]["findings_by_rule"] == {"CICD2-AI-SECRET-IN-PIPELINE": 1}
+        assert body_rule["summary"]["high_findings"] == 1
+
+        # ?repo=acme/agent-app filters both repositories and findings
+        resp_repo = client.get("/api/cicd-posture", params={"repo": "acme/agent-app"})
+        assert resp_repo.status_code == 200
+        body_repo = resp_repo.json()
+        assert [r["full_name"] for r in body_repo["repositories"]] == ["acme/agent-app"]
+        assert {f["rule_id"] for f in body_repo["findings"]} == {
+            "CICD2-AI-SECRET-IN-PIPELINE",
+            "CICD4-AI-INFRA-DEPLOY",
+        }
+        assert body_repo["summary"]["repositories"] == 1
+
+        # Combined ?repo=...&rule=...
+        resp_both = client.get("/api/cicd-posture", params={"repo": "acme/agent-app", "rule": "CICD4"})
+        assert resp_both.status_code == 200
+        body_both = resp_both.json()
+        assert [r["full_name"] for r in body_both["repositories"]] == ["acme/agent-app"]
+        assert [f["rule_id"] for f in body_both["findings"]] == ["CICD4-AI-INFRA-DEPLOY"]
+        assert body_both["summary"]["high_findings"] == 0
+
+        # Cached posture was never mutated by filtering
+        assert posture.code_and_cicd == snapshot_before
+
+
+def test_live_scan_records_code_cicd_telemetry_and_survives_scanner_exception(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    _stub_azure_collectors(monkeypatch, sample_config, sample_identity)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    monkeypatch.setattr(connector_main, "_last_platform", None)
+
+    connector_main.app.state.history_store = ScanHistoryStore(db_path=tmp_path / "cicd_hist.sqlite3")
+    try:
+        # 1) When SCM is NOT configured -> scanner not called, telemetry status "skipped"
+        def forbid_scan(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("scan_code_and_cicd should not run when SCM is not configured")
+
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
+        summary_skipped = connector_main.execute_live_scan(cloud="azure")
+        assert summary_skipped.code_and_cicd["status"] == "not_configured"
+        tel_skipped = next(t for t in summary_skipped.collector_telemetry if t["stage"] == "code_cicd")
+        assert tel_skipped["collector"] == "code_cicd"
+        assert tel_skipped["api_or_table"] == "github+gitlab+ado"
+        assert tel_skipped["status"] == "skipped"
+        assert tel_skipped["row_count"] == 0
+        assert tel_skipped["note"] == "repos=0, pipelines=0, findings=0"
+
+        # 2) When SCM IS configured and scanner succeeds -> telemetry status "ok" and cached on posture
+        monkeypatch.setenv("CONNECTOR_GITHUB_ORGS", "acme")
+        fake_result = {
+            "status": "scanned",
+            "scanned_at": "2026-12-18T10:15:00+00:00",
+            "repositories": [{"full_name": "acme/ai-api", "provider": "github"}],
+            "findings": [{"rule_id": "CICD2-AI-SECRET-IN-PIPELINE", "severity": "medium", "repo": "acme/ai-api"}],
+            "summary": {
+                "repositories": 1,
+                "ai_repositories": 1,
+                "pipelines": 2,
+                "iac_declarations": 1,
+                "findings_by_rule": {"CICD2-AI-SECRET-IN-PIPELINE": 1},
+                "high_findings": 0,
+            },
+            "errors": [],
+        }
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", lambda: copy.deepcopy(fake_result))
+        summary_ok = connector_main.execute_live_scan(cloud="azure")
+        assert summary_ok.code_and_cicd == fake_result
+        tel_ok = next(t for t in summary_ok.collector_telemetry if t["stage"] == "code_cicd")
+        assert tel_ok["status"] == "ok"
+        assert tel_ok["row_count"] == 1
+        assert tel_ok["note"] == "repos=1, pipelines=2, findings=1"
+
+        # 3) When SCM scanner raises -> cloud scan still completes, telemetry status "error", token scrubbed
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_PLANTED_LIVE_CRASH_TOKEN_321")
+
+        def crash_scan() -> dict[str, Any]:
+            raise RuntimeError("boom with ghp_PLANTED_LIVE_CRASH_TOKEN_321")
+
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", crash_scan)
+        summary_err = connector_main.execute_live_scan(cloud="azure")
+        assert summary_err.code_and_cicd["status"] == "error"
+        assert len(summary_err.code_and_cicd["errors"]) == 1
+        assert "ghp_PLANTED_LIVE_CRASH_TOKEN_321" not in json.dumps(summary_err.code_and_cicd)
+        tel_err = next(t for t in summary_err.collector_telemetry if t["stage"] == "code_cicd")
+        assert tel_err["status"] == "error"
+        assert tel_err["row_count"] == 0
+
+        # 4) When SCM scanner returns "partial" -> telemetry status is "partial" and /api/cicd-posture serves cache
+        partial_result = copy.deepcopy(fake_result)
+        partial_result["status"] = "partial"
+        partial_result["errors"] = [
+            {"provider": "gitlab", "org": "ml", "scope": "group:ml:projects", "status": 403, "message": "HTTP 403"}
+        ]
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", lambda: copy.deepcopy(partial_result))
+        summary_partial = connector_main.execute_live_scan(cloud="azure")
+        tel_partial = next(t for t in summary_partial.collector_telemetry if t["stage"] == "code_cicd")
+        assert tel_partial["status"] == "partial"
+
+        monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
+        with TestClient(connector_main.app) as client:
+            resp = client.get("/api/cicd-posture")
+            assert resp.status_code == 200
+            assert resp.json() == partial_result
+    finally:
+        connector_main.app.state.history_store = None
+
+
+def test_scan_code_and_cicd_provider_error_dict_without_exception() -> None:
+    from collectors.code_cicd import scan_code_and_cicd
+
+    def unauthorized_github(org: str, token: str, *, max_repos: int = 200) -> dict[str, Any]:
+        return {
+            "provider": "github",
+            "org": org,
+            "repos": [],
+            "errors": [{"scope": f"org:{org}:repos", "status": 401, "message": "HTTP 401"}],
+            "truncated": False,
+        }
+
+    cfg = connector_config.SCMConfig(github_orgs=("locked-org",), github_token="ghp_PLANTED_401_TOK")
+    res = scan_code_and_cicd(cfg, fetchers={"github": unauthorized_github})
+    assert res["status"] == "error"
+    assert res["repositories"] == []
+    assert res["errors"] == [
+        {
+            "provider": "github",
+            "org": "locked-org",
+            "scope": "org:locked-org:repos",
+            "status": 401,
+            "message": "HTTP 401",
+        }
+    ]
+    assert "ghp_PLANTED_401_TOK" not in json.dumps(res)
+
+
+def test_scan_code_and_cicd_end_to_end_with_real_github_fetcher_mock_transport() -> None:
+    from collectors.code_cicd import scan_code_and_cicd
+    from collectors.scm import fetch_github_org
+
+    planted_token = "ghp_PLANTED_E2E_MOCK_TOKEN_654"
+    planted_rhs = "sk-PLANTED_E2E_OPENAI_KEY_321"
+    wf_text = (
+        "name: AI CI\n"
+        "on: [push]\n"
+        "jobs:\n"
+        "  run:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    env:\n"
+        f"      OPENAI_API_KEY: {planted_rhs}\n"
+        "    steps:\n"
+        "      - run: pip install openai\n"
+    )
+    tf_text = 'resource "aws_bedrockagent_agent" "bot" {\n  agent_name = "e2e-bot"\n}\n'
+    req_text = "openai>=1.0\n"
+
+    def _b64(s: str) -> str:
+        return base64.b64encode(s.encode("utf-8")).decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/acme/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "full_name": "acme/e2e-ai",
+                        "html_url": "https://github.com/acme/e2e-ai",
+                        "default_branch": "main",
+                        "archived": False,
+                    }
+                ],
+            )
+        if path == "/repos/acme/e2e-ai":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "acme/e2e-ai",
+                    "html_url": "https://github.com/acme/e2e-ai",
+                    "default_branch": "main",
+                    "archived": False,
+                },
+            )
+        if path == "/repos/acme/e2e-ai/commits/main":
+            return httpx.Response(200, json={"sha": "deadbeef1234", "commit": {"tree": {"sha": "tree1234"}}})
+        if path == "/repos/acme/e2e-ai/git/trees/tree1234":
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [
+                        {"path": ".github/workflows/ai.yml", "type": "blob", "sha": "s1", "size": len(wf_text)},
+                        {"path": "infra/main.tf", "type": "blob", "sha": "s2", "size": len(tf_text)},
+                        {"path": "requirements.txt", "type": "blob", "sha": "s3", "size": len(req_text)},
+                    ],
+                },
+            )
+        if path == "/repos/acme/e2e-ai/contents/.github/workflows/ai.yml":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64(wf_text), "size": len(wf_text)})
+        if path == "/repos/acme/e2e-ai/contents/infra/main.tf":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64(tf_text), "size": len(tf_text)})
+        if path == "/repos/acme/e2e-ai/contents/requirements.txt":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64(req_text), "size": len(req_text)})
+        if path == "/repos/acme/e2e-ai/actions/secrets":
+            return httpx.Response(200, json={"secrets": [{"name": "ANTHROPIC_API_KEY"}]})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    cfg = connector_config.SCMConfig(github_orgs=("acme",), github_token=planted_token)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
+        result = scan_code_and_cicd(
+            cfg,
+            fetchers={
+                "github": lambda org, tok, *, max_repos=200: fetch_github_org(
+                    org, tok, max_repos=max_repos, client=mock_client, sleep_fn=lambda _s: None
+                )
+            },
+        )
+
+    assert result["status"] == "scanned"
+    assert result["summary"]["repositories"] == 1
+    assert result["summary"]["ai_repositories"] == 1
+    assert result["summary"]["iac_declarations"] == 1
+    assert result["summary"]["pipelines"] == 1
+    assert result["summary"]["high_findings"] == 1
+    assert result["repositories"][0]["ai_sdks"] == ["openai"]
+    assert result["repositories"][0]["commit_sha"] == "deadbeef1234"
+    serialized = json.dumps(result)
+    assert planted_token not in serialized
+    assert planted_rhs not in serialized
+

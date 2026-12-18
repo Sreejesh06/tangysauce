@@ -594,6 +594,7 @@ class PostureSummary(BaseModel):
     gcp_posture: GCPPosture = Field(default_factory=GCPPosture)
     aws_identity: dict[str, Any] | None = None
     aws_posture: AWSPosture = Field(default_factory=AWSPosture)
+    code_and_cicd: dict[str, Any] = Field(default_factory=dict)
 
 
 class ScanSnapshotMeta(BaseModel):
