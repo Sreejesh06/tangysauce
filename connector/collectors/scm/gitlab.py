@@ -9,6 +9,7 @@ from urllib.parse import quote
 import httpx
 
 from .base import (
+    DEADLINE_ERROR_MESSAGE,
     DEFAULT_MAX_REPOS,
     MAX_FILE_BYTES,
     MAX_FILES_PER_REPO,
@@ -16,6 +17,7 @@ from .base import (
     WaitBudget,
     borrow_client,
     decode_json,
+    finalize_repo_snapshot,
     is_in_skipped_dir,
     is_relevant_path,
     is_secret_env_file,
@@ -72,6 +74,9 @@ def _list_group_projects(
     page_count = 0
 
     while page:
+        if wait_budget.is_deadline_exceeded():
+            truncated = True
+            break
         if page in seen_pages or page_count >= SAFETY_MAX_PAGES:
             truncated = True
             break
@@ -148,6 +153,9 @@ def _list_project_tree(
     page_count = 0
 
     while page:
+        if wait_budget.is_deadline_exceeded():
+            repo_truncated = True
+            break
         if page in seen_pages or page_count >= SAFETY_MAX_PAGES:
             repo_truncated = True
             break
@@ -197,6 +205,8 @@ def fetch_gitlab_group(
     client: httpx.Client | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     now_fn: Callable[[], float] | None = None,
+    on_repo: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Enumerate projects in a GitLab group (including subgroups) and fetch AI-relevant files.
 
@@ -207,9 +217,10 @@ def fetch_gitlab_group(
     headers = _gitlab_headers(token)
     secrets = (token,) if token else ()
     clock = now_fn or time.time
-    wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep)
+    wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep, deadline=deadline)
 
     errors: list[dict[str, Any]] = []
+    notes: list[str] = []
     snapshots: list[dict[str, Any]] = []
     truncated = False
 
@@ -228,6 +239,10 @@ def fetch_gitlab_group(
         truncated = truncated or group_truncated
 
         for proj in raw_projects:
+            if wait_budget.is_deadline_exceeded():
+                truncated = True
+                break
+
             raw_id = proj.get("id")
             full_name = str(proj.get("path_with_namespace") or proj.get("name") or raw_id or "").strip()
             project_id = str(raw_id) if raw_id is not None else full_name
@@ -240,19 +255,18 @@ def fetch_gitlab_group(
             custom_ci_path = _resolve_local_ci_config_path(str(proj.get("ci_config_path") or ""))
 
             if archived or bool(proj.get("empty_repo", False)):
-                snapshots.append(
-                    make_repo_snapshot(
-                        full_name=full_name,
-                        url=web_url,
-                        default_branch=default_branch,
-                        commit_sha="",
-                        archived=archived,
-                        files=[],
-                        secret_names=[],
-                        skipped_files=0,
-                        errors=[],
-                    )
+                snap = make_repo_snapshot(
+                    full_name=full_name,
+                    url=web_url,
+                    default_branch=default_branch,
+                    commit_sha="",
+                    archived=archived,
+                    files=[],
+                    secret_names=[],
+                    skipped_files=0,
+                    errors=[],
                 )
+                snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
                 continue
 
             repo_errors: list[dict[str, Any]] = []
@@ -291,7 +305,11 @@ def fetch_gitlab_group(
                 sorted_paths = sorted_paths[:MAX_FILES_PER_REPO]
                 repo_truncated = True
 
-            for norm_path in sorted_paths:
+            for idx, norm_path in enumerate(sorted_paths):
+                if wait_budget.is_deadline_exceeded():
+                    skipped_files += len(sorted_paths) - idx
+                    repo_truncated = True
+                    break
                 file_url = (
                     f"{api_base}/projects/{quote(project_id, safe='')}/repository/files/"
                     f"{quote(norm_path, safe='')}/raw"
@@ -308,6 +326,10 @@ def fetch_gitlab_group(
                     secrets=secrets,
                     now_fn=clock,
                 )
+                if wait_budget.deadline_hit:
+                    skipped_files += len(sorted_paths) - idx
+                    repo_truncated = True
+                    break
                 if resp is None:
                     skipped_files += 1
                     continue
@@ -332,25 +354,32 @@ def fetch_gitlab_group(
 
             truncated = truncated or repo_truncated
             errors.extend(dict(e) for e in repo_errors)
-            snapshots.append(
-                make_repo_snapshot(
-                    full_name=full_name,
-                    url=web_url,
-                    default_branch=default_branch,
-                    commit_sha=commit_sha,
-                    archived=False,
-                    files=files,
-                    secret_names=[],
-                    skipped_files=skipped_files,
-                    errors=repo_errors,
-                    truncated=repo_truncated,
-                )
+            snap = make_repo_snapshot(
+                full_name=full_name,
+                url=web_url,
+                default_branch=default_branch,
+                commit_sha=commit_sha,
+                archived=False,
+                files=files,
+                secret_names=[],
+                skipped_files=skipped_files,
+                errors=repo_errors,
+                truncated=repo_truncated,
             )
+            snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
+            if wait_budget.deadline_hit:
+                truncated = True
+                break
+
+    if wait_budget.deadline_hit:
+        truncated = True
+        errors.append(make_error("deadline", None, DEADLINE_ERROR_MESSAGE))
 
     return make_provider_result(
         provider="gitlab",
         org=group_clean,
         repos=snapshots,
         errors=errors,
+        notes=notes,
         truncated=truncated,
     )

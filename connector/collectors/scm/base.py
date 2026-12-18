@@ -22,6 +22,7 @@ MAX_RETRIES: int = 3
 MAX_SINGLE_SLEEP_SECONDS: float = 30.0
 MAX_TOTAL_WAIT_SECONDS: float = 60.0
 SAFETY_MAX_PAGES: int = 100
+DEADLINE_ERROR_MESSAGE: str = "scan time limit reached"
 
 SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -216,6 +217,35 @@ def make_repo_snapshot(
     }
 
 
+def finalize_repo_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    on_repo: Callable[[dict[str, Any]], dict[str, Any]] | None,
+    errors: list[dict[str, Any]],
+    secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Pass a finished `RepoSnapshot` through `on_repo`, isolating exceptions with `files: []`."""
+    if on_repo is None:
+        return snapshot
+    try:
+        return on_repo(snapshot)
+    except Exception as exc:  # noqa: BLE001
+        full_name = str(snapshot.get("full_name") or "unknown")
+        err = make_error(
+            f"repo:{full_name}:on_repo",
+            None,
+            f"on_repo_error: {type(exc).__name__}: {exc}",
+            secrets=secrets,
+        )
+        repo_errs = list(snapshot.get("errors") or [])
+        repo_errs.append(err)
+        errors.append(dict(err))
+        fallback = dict(snapshot)
+        fallback["files"] = []
+        fallback["errors"] = repo_errs
+        return fallback
+
+
 def make_provider_result(
     *,
     provider: str,
@@ -223,6 +253,7 @@ def make_provider_result(
     repos: list[dict[str, Any]],
     errors: list[dict[str, Any]],
     truncated: bool,
+    notes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Construct a JSON-serializable top-level SCM provider result dict."""
     return {
@@ -230,6 +261,7 @@ def make_provider_result(
         "org": org,
         "repos": repos,
         "errors": errors,
+        "notes": list(notes) if notes else [],
         "truncated": bool(truncated),
     }
 
@@ -246,23 +278,41 @@ def borrow_client(client: httpx.Client | None, *, timeout: float = DEFAULT_TIMEO
 
 @dataclass
 class WaitBudget:
-    """Tracks bounded rate-limit retry sleeps across a single provider fetch."""
+    """Tracks bounded rate-limit retry sleeps and scan deadline across a single provider fetch."""
 
     sleep_fn: Callable[[float], None] = time.sleep
     max_single_sleep: float = MAX_SINGLE_SLEEP_SECONDS
     max_total_wait: float = MAX_TOTAL_WAIT_SECONDS
     total_waited: float = 0.0
+    deadline: float | None = None
+    deadline_hit: bool = False
+
+    def is_deadline_exceeded(self) -> bool:
+        """Return True once the monotonic scan deadline has been reached."""
+        if self.deadline_hit:
+            return True
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.deadline_hit = True
+            return True
+        return False
 
     def remaining(self) -> float:
         return max(0.0, self.max_total_wait - self.total_waited)
 
     def sleep(self, requested_seconds: float) -> bool:
-        """Sleep up to the bounded budget; return False if total wait budget is exhausted."""
+        """Sleep up to the bounded budget; return False if wait budget or deadline is exceeded."""
+        if self.is_deadline_exceeded():
+            return False
         req = max(0.0, float(requested_seconds))
         rem = self.remaining()
         if req > 0.0 and rem <= 0.0:
             return False
         delay = min(req, self.max_single_sleep, rem) if req > 0.0 else 0.0
+        if self.deadline is not None:
+            left = self.deadline - time.monotonic()
+            if left <= 0.0 or delay >= left:
+                self.deadline_hit = True
+                return False
         self.sleep_fn(delay)
         self.total_waited += delay
         return True
@@ -348,6 +398,8 @@ def safe_get(
 ) -> httpx.Response | None:
     """Perform an isolated GET with bounded retries on 429 or GitHub rate-limit 403."""
     for attempt in range(max_retries + 1):
+        if wait_budget.is_deadline_exceeded():
+            return None
         try:
             resp = client.get(url, headers=headers, params=params)
         except httpx.TimeoutException as exc:
@@ -364,6 +416,8 @@ def safe_get(
                     delay = min(wait_budget.max_single_sleep, float(2**attempt))
                 if wait_budget.sleep(delay):
                     continue
+                if wait_budget.deadline_hit:
+                    return None
             errors.append(
                 make_error(scope, resp.status_code, f"rate_limited: HTTP {resp.status_code}", secrets=secrets)
             )

@@ -11,6 +11,7 @@ from urllib.parse import quote
 import httpx
 
 from .base import (
+    DEADLINE_ERROR_MESSAGE,
     DEFAULT_MAX_REPOS,
     MAX_FILE_BYTES,
     MAX_FILES_PER_REPO,
@@ -18,6 +19,7 @@ from .base import (
     WaitBudget,
     borrow_client,
     decode_json,
+    finalize_repo_snapshot,
     is_relevant_path,
     make_error,
     make_provider_result,
@@ -91,6 +93,9 @@ def _list_org_repos(
     pages = 0
 
     while next_url:
+        if wait_budget.is_deadline_exceeded():
+            truncated = True
+            break
         if next_url in seen_urls or pages >= SAFETY_MAX_PAGES:
             truncated = True
             break
@@ -154,6 +159,8 @@ def _fetch_secret_names(
     pages = 0
 
     while next_url and next_url not in seen_urls and pages < SAFETY_MAX_PAGES:
+        if wait_budget.is_deadline_exceeded():
+            break
         seen_urls.add(next_url)
         pages += 1
         resp = safe_get(
@@ -330,6 +337,8 @@ def fetch_github_org(
     client: httpx.Client | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     now_fn: Callable[[], float] | None = None,
+    on_repo: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Enumerate repositories in a GitHub org and fetch AI-relevant files and Actions secret names.
 
@@ -339,9 +348,10 @@ def fetch_github_org(
     headers = _github_headers(token)
     secrets = (token,) if token else ()
     clock = now_fn or time.time
-    wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep)
+    wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep, deadline=deadline)
 
     errors: list[dict[str, Any]] = []
+    notes: list[str] = []
     snapshots: list[dict[str, Any]] = []
     truncated = False
 
@@ -359,6 +369,10 @@ def fetch_github_org(
         truncated = truncated or org_truncated
 
         for item in raw_repos:
+            if wait_budget.is_deadline_exceeded():
+                truncated = True
+                break
+
             full_name = str(item.get("full_name") or "").strip()
             if not full_name and item.get("name"):
                 full_name = f"{org_clean}/{item['name']}"
@@ -370,19 +384,18 @@ def fetch_github_org(
             archived = bool(item.get("archived", False))
 
             if archived:
-                snapshots.append(
-                    make_repo_snapshot(
-                        full_name=full_name,
-                        url=html_url,
-                        default_branch=default_branch,
-                        commit_sha="",
-                        archived=True,
-                        files=[],
-                        secret_names=[],
-                        skipped_files=0,
-                        errors=[],
-                    )
+                snap = make_repo_snapshot(
+                    full_name=full_name,
+                    url=html_url,
+                    default_branch=default_branch,
+                    commit_sha="",
+                    archived=True,
+                    files=[],
+                    secret_names=[],
+                    skipped_files=0,
+                    errors=[],
                 )
+                snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
                 continue
 
             owner, repo_name = full_name.split("/", 1)
@@ -406,20 +419,22 @@ def fetch_github_org(
                 now_fn=clock,
             )
             if meta_resp is None:
+                if wait_budget.deadline_hit:
+                    truncated = True
+                    break
                 errors.extend(dict(e) for e in repo_errors)
-                snapshots.append(
-                    make_repo_snapshot(
-                        full_name=full_name,
-                        url=html_url,
-                        default_branch=default_branch,
-                        commit_sha="",
-                        archived=False,
-                        files=[],
-                        secret_names=[],
-                        skipped_files=0,
-                        errors=repo_errors,
-                    )
+                snap = make_repo_snapshot(
+                    full_name=full_name,
+                    url=html_url,
+                    default_branch=default_branch,
+                    commit_sha="",
+                    archived=False,
+                    files=[],
+                    secret_names=[],
+                    skipped_files=0,
+                    errors=repo_errors,
                 )
+                snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
                 continue
 
             meta = decode_json(meta_resp, scope=f"repo:{full_name}:metadata", errors=repo_errors, secrets=secrets)
@@ -427,22 +442,21 @@ def fetch_github_org(
                 default_branch = str(meta.get("default_branch") or default_branch)
                 html_url = str(meta.get("html_url") or html_url)
                 if bool(meta.get("archived", False)):
-                    snapshots.append(
-                        make_repo_snapshot(
-                            full_name=full_name,
-                            url=html_url,
-                            default_branch=default_branch,
-                            commit_sha="",
-                            archived=True,
-                            files=[],
-                            secret_names=[],
-                            skipped_files=0,
-                            errors=repo_errors,
-                        )
+                    snap = make_repo_snapshot(
+                        full_name=full_name,
+                        url=html_url,
+                        default_branch=default_branch,
+                        commit_sha="",
+                        archived=True,
+                        files=[],
+                        secret_names=[],
+                        skipped_files=0,
+                        errors=repo_errors,
                     )
+                    snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
                     continue
 
-            if default_branch:
+            if default_branch and not wait_budget.is_deadline_exceeded():
                 commit_sha, tree_ref = _resolve_branch_commit(
                     http,
                     repo_path,
@@ -454,102 +468,125 @@ def fetch_github_org(
                     secrets=secrets,
                     now_fn=clock,
                 )
-                tree_resp = safe_get(
+                if wait_budget.deadline_hit:
+                    repo_truncated = True
+                else:
+                    tree_resp = safe_get(
+                        http,
+                        f"{GITHUB_API_BASE}/repos/{repo_path}/git/trees/{quote(tree_ref, safe='')}",
+                        scope=f"repo:{full_name}:tree",
+                        errors=repo_errors,
+                        headers=headers,
+                        params={"recursive": "1"},
+                        wait_budget=wait_budget,
+                        github_rate_limit=True,
+                        secrets=secrets,
+                        now_fn=clock,
+                    )
+                    if wait_budget.deadline_hit:
+                        repo_truncated = True
+                    elif tree_resp is not None:
+                        tree_data = decode_json(
+                            tree_resp, scope=f"repo:{full_name}:tree", errors=repo_errors, secrets=secrets
+                        )
+                        if isinstance(tree_data, dict):
+                            if bool(tree_data.get("truncated", False)):
+                                repo_truncated = True
+
+                            by_path: dict[str, tuple[str, int | None]] = {}
+                            for entry in tree_data.get("tree") or []:
+                                if not isinstance(entry, dict) or entry.get("type") != "blob":
+                                    continue
+                                norm_path = normalize_repo_path(str(entry.get("path") or ""))
+                                if not norm_path or not is_relevant_path(norm_path):
+                                    continue
+                                raw_size = entry.get("size")
+                                size_val = raw_size if isinstance(raw_size, int) else None
+                                by_path[norm_path] = (str(entry.get("sha") or ""), size_val)
+
+                            sorted_paths = sorted(by_path.keys())
+                            if len(sorted_paths) > MAX_FILES_PER_REPO:
+                                skipped_files += len(sorted_paths) - MAX_FILES_PER_REPO
+                                sorted_paths = sorted_paths[:MAX_FILES_PER_REPO]
+                                repo_truncated = True
+
+                            ref = commit_sha or default_branch
+                            for idx, norm_path in enumerate(sorted_paths):
+                                if wait_budget.is_deadline_exceeded():
+                                    skipped_files += len(sorted_paths) - idx
+                                    repo_truncated = True
+                                    break
+                                blob_sha, size_val = by_path[norm_path]
+                                if size_val is not None and size_val > MAX_FILE_BYTES:
+                                    skipped_files += 1
+                                    continue
+                                raw_bytes, was_oversize = _fetch_file_bytes(
+                                    http,
+                                    repo_path,
+                                    full_name,
+                                    norm_path,
+                                    ref=ref,
+                                    blob_sha=blob_sha,
+                                    headers=headers,
+                                    wait_budget=wait_budget,
+                                    repo_errors=repo_errors,
+                                    secrets=secrets,
+                                    now_fn=clock,
+                                )
+                                if wait_budget.deadline_hit:
+                                    skipped_files += len(sorted_paths) - idx
+                                    repo_truncated = True
+                                    break
+                                if was_oversize:
+                                    skipped_files += 1
+                                    continue
+                                if raw_bytes is None:
+                                    skipped_files += 1
+                                    continue
+                                files.append({"path": norm_path, "text": raw_bytes.decode("utf-8", errors="replace")})
+
+            if not wait_budget.is_deadline_exceeded():
+                secret_names = _fetch_secret_names(
                     http,
-                    f"{GITHUB_API_BASE}/repos/{repo_path}/git/trees/{quote(tree_ref, safe='')}",
-                    scope=f"repo:{full_name}:tree",
-                    errors=repo_errors,
+                    repo_path,
+                    full_name,
                     headers=headers,
-                    params={"recursive": "1"},
                     wait_budget=wait_budget,
-                    github_rate_limit=True,
+                    repo_errors=repo_errors,
                     secrets=secrets,
                     now_fn=clock,
                 )
-                if tree_resp is not None:
-                    tree_data = decode_json(
-                        tree_resp, scope=f"repo:{full_name}:tree", errors=repo_errors, secrets=secrets
-                    )
-                    if isinstance(tree_data, dict):
-                        if bool(tree_data.get("truncated", False)):
-                            repo_truncated = True
-
-                        by_path: dict[str, tuple[str, int | None]] = {}
-                        for entry in tree_data.get("tree") or []:
-                            if not isinstance(entry, dict) or entry.get("type") != "blob":
-                                continue
-                            norm_path = normalize_repo_path(str(entry.get("path") or ""))
-                            if not norm_path or not is_relevant_path(norm_path):
-                                continue
-                            raw_size = entry.get("size")
-                            size_val = raw_size if isinstance(raw_size, int) else None
-                            by_path[norm_path] = (str(entry.get("sha") or ""), size_val)
-
-                        sorted_paths = sorted(by_path.keys())
-                        if len(sorted_paths) > MAX_FILES_PER_REPO:
-                            skipped_files += len(sorted_paths) - MAX_FILES_PER_REPO
-                            sorted_paths = sorted_paths[:MAX_FILES_PER_REPO]
-                            repo_truncated = True
-
-                        ref = commit_sha or default_branch
-                        for norm_path in sorted_paths:
-                            blob_sha, size_val = by_path[norm_path]
-                            if size_val is not None and size_val > MAX_FILE_BYTES:
-                                skipped_files += 1
-                                continue
-                            raw_bytes, was_oversize = _fetch_file_bytes(
-                                http,
-                                repo_path,
-                                full_name,
-                                norm_path,
-                                ref=ref,
-                                blob_sha=blob_sha,
-                                headers=headers,
-                                wait_budget=wait_budget,
-                                repo_errors=repo_errors,
-                                secrets=secrets,
-                                now_fn=clock,
-                            )
-                            if was_oversize:
-                                skipped_files += 1
-                                continue
-                            if raw_bytes is None:
-                                skipped_files += 1
-                                continue
-                            files.append({"path": norm_path, "text": raw_bytes.decode("utf-8", errors="replace")})
-
-            secret_names = _fetch_secret_names(
-                http,
-                repo_path,
-                full_name,
-                headers=headers,
-                wait_budget=wait_budget,
-                repo_errors=repo_errors,
-                secrets=secrets,
-                now_fn=clock,
-            )
+            else:
+                repo_truncated = True
 
             truncated = truncated or repo_truncated
             errors.extend(dict(e) for e in repo_errors)
-            snapshots.append(
-                make_repo_snapshot(
-                    full_name=full_name,
-                    url=html_url,
-                    default_branch=default_branch,
-                    commit_sha=commit_sha,
-                    archived=False,
-                    files=files,
-                    secret_names=secret_names,
-                    skipped_files=skipped_files,
-                    errors=repo_errors,
-                    truncated=repo_truncated,
-                )
+            snap = make_repo_snapshot(
+                full_name=full_name,
+                url=html_url,
+                default_branch=default_branch,
+                commit_sha=commit_sha,
+                archived=False,
+                files=files,
+                secret_names=secret_names,
+                skipped_files=skipped_files,
+                errors=repo_errors,
+                truncated=repo_truncated,
             )
+            snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
+            if wait_budget.deadline_hit:
+                truncated = True
+                break
+
+    if wait_budget.deadline_hit:
+        truncated = True
+        errors.append(make_error("deadline", None, DEADLINE_ERROR_MESSAGE))
 
     return make_provider_result(
         provider="github",
         org=org_clean,
         repos=snapshots,
         errors=errors,
+        notes=notes,
         truncated=truncated,
     )

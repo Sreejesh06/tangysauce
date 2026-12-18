@@ -10,6 +10,7 @@ from urllib.parse import quote
 import httpx
 
 from .base import (
+    DEADLINE_ERROR_MESSAGE,
     DEFAULT_MAX_REPOS,
     MAX_FILE_BYTES,
     MAX_FILES_PER_REPO,
@@ -17,7 +18,9 @@ from .base import (
     WaitBudget,
     borrow_client,
     decode_json,
+    finalize_repo_snapshot,
     is_relevant_path,
+    make_error,
     make_provider_result,
     make_repo_snapshot,
     normalize_repo_path,
@@ -56,6 +59,9 @@ def _list_projects(
     pages = 0
 
     while True:
+        if wait_budget.is_deadline_exceeded():
+            truncated = True
+            break
         if pages >= SAFETY_MAX_PAGES:
             truncated = True
             break
@@ -106,6 +112,8 @@ def fetch_ado_org(
     client: httpx.Client | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     now_fn: Callable[[], float] | None = None,
+    on_repo: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Enumerate Azure DevOps projects/repos (REST 7.1) and fetch AI-relevant files.
 
@@ -116,9 +124,10 @@ def fetch_ado_org(
     headers = _ado_headers(pat=pat, bearer=bearer)
     secrets = tuple(s for s in (pat, bearer) if s)
     clock = now_fn or time.time
-    wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep)
+    wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep, deadline=deadline)
 
     errors: list[dict[str, Any]] = []
+    notes: list[str] = []
     snapshots: list[dict[str, Any]] = []
     truncated = False
 
@@ -128,11 +137,15 @@ def fetch_ado_org(
             org=org_clean,
             repos=[],
             errors=[],
+            notes=notes,
             truncated=False,
         )
 
     with borrow_client(client) as http:
-        if project_clean:
+        if wait_budget.is_deadline_exceeded():
+            projects: list[str] = []
+            truncated = True
+        elif project_clean:
             projects = [project_clean]
         else:
             projects, proj_truncated = _list_projects(
@@ -149,6 +162,9 @@ def fetch_ado_org(
         org_enc = quote(org_clean, safe="")
 
         for proj_name in projects:
+            if wait_budget.is_deadline_exceeded():
+                truncated = True
+                break
             if len(snapshots) >= max_repos:
                 truncated = True
                 break
@@ -166,6 +182,9 @@ def fetch_ado_org(
                 secrets=secrets,
                 now_fn=clock,
             )
+            if wait_budget.deadline_hit:
+                truncated = True
+                break
             if repos_resp is None:
                 continue
 
@@ -179,6 +198,9 @@ def fetch_ado_org(
                 continue
 
             for repo in repos_data.get("value") or []:
+                if wait_budget.is_deadline_exceeded():
+                    truncated = True
+                    break
                 if not isinstance(repo, dict):
                     continue
                 if len(snapshots) >= max_repos:
@@ -197,19 +219,18 @@ def fetch_ado_org(
                 archived = bool(repo.get("isDisabled", False))
 
                 if archived:
-                    snapshots.append(
-                        make_repo_snapshot(
-                            full_name=full_name,
-                            url=web_url,
-                            default_branch=default_branch,
-                            commit_sha="",
-                            archived=True,
-                            files=[],
-                            secret_names=[],
-                            skipped_files=0,
-                            errors=[],
-                        )
+                    snap = make_repo_snapshot(
+                        full_name=full_name,
+                        url=web_url,
+                        default_branch=default_branch,
+                        commit_sha="",
+                        archived=True,
+                        files=[],
+                        secret_names=[],
+                        skipped_files=0,
+                        errors=[],
                     )
+                    snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
                     continue
 
                 repo_errors: list[dict[str, Any]] = []
@@ -234,6 +255,9 @@ def fetch_ado_org(
                     secrets=secrets,
                     now_fn=clock,
                 )
+                if wait_budget.deadline_hit:
+                    truncated = True
+                    break
                 if list_resp is not None:
                     items_data = decode_json(
                         list_resp, scope=f"repo:{full_name}:items", errors=repo_errors, secrets=secrets
@@ -258,7 +282,11 @@ def fetch_ado_org(
                             sorted_paths = sorted_paths[:MAX_FILES_PER_REPO]
                             repo_truncated = True
 
-                        for norm_path in sorted_paths:
+                        for idx, norm_path in enumerate(sorted_paths):
+                            if wait_budget.is_deadline_exceeded():
+                                skipped_files += len(sorted_paths) - idx
+                                repo_truncated = True
+                                break
                             raw_path = raw_by_norm[norm_path]
                             item_params: dict[str, str] = {
                                 "path": raw_path,
@@ -279,6 +307,10 @@ def fetch_ado_org(
                                 secrets=secrets,
                                 now_fn=clock,
                             )
+                            if wait_budget.deadline_hit:
+                                skipped_files += len(sorted_paths) - idx
+                                repo_truncated = True
+                                break
                             if file_resp is None:
                                 skipped_files += 1
                                 continue
@@ -305,25 +337,35 @@ def fetch_ado_org(
 
                 truncated = truncated or repo_truncated
                 errors.extend(dict(e) for e in repo_errors)
-                snapshots.append(
-                    make_repo_snapshot(
-                        full_name=full_name,
-                        url=web_url,
-                        default_branch=default_branch,
-                        commit_sha=commit_sha,
-                        archived=False,
-                        files=files,
-                        secret_names=[],
-                        skipped_files=skipped_files,
-                        errors=repo_errors,
-                        truncated=repo_truncated,
-                    )
+                snap = make_repo_snapshot(
+                    full_name=full_name,
+                    url=web_url,
+                    default_branch=default_branch,
+                    commit_sha=commit_sha,
+                    archived=False,
+                    files=files,
+                    secret_names=[],
+                    skipped_files=skipped_files,
+                    errors=repo_errors,
+                    truncated=repo_truncated,
                 )
+                snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
+                if wait_budget.deadline_hit:
+                    truncated = True
+                    break
+
+            if wait_budget.deadline_hit:
+                break
+
+    if wait_budget.deadline_hit:
+        truncated = True
+        errors.append(make_error("deadline", None, DEADLINE_ERROR_MESSAGE))
 
     return make_provider_result(
         provider="azure_devops",
         org=org_clean,
         repos=snapshots,
         errors=errors,
+        notes=notes,
         truncated=truncated,
     )

@@ -1006,3 +1006,255 @@ def test_tokens_never_appear_in_urls_or_error_messages() -> None:
     assert ado_pat not in ado_dump
     assert ado_b64 not in ado_dump
     assert ado_res["repos"][0]["url"] == "https://dev.azure.com/leakado/P/_git/r1"
+
+
+# ---------------------------------------------------------------------------
+# Shared contract: on_repo, deadline, notes
+# ---------------------------------------------------------------------------
+
+
+def test_on_repo_transforms_snapshots_and_handles_callback_errors() -> None:
+    seen_gh: list[tuple[str, int]] = []
+    seen_gl: list[tuple[str, int]] = []
+    seen_ado: list[tuple[str, int]] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
+        if path == "/orgs/cborg/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {"full_name": "cborg/r1", "html_url": "https://github.com/cborg/r1", "default_branch": "main", "archived": False},
+                    {"full_name": "cborg/r2", "html_url": "https://github.com/cborg/r2", "default_branch": "main", "archived": False},
+                ],
+            )
+        for repo in ("r1", "r2"):
+            if path == f"/repos/cborg/{repo}":
+                return httpx.Response(200, json={"default_branch": "main"})
+            if path == f"/repos/cborg/{repo}/commits/main":
+                return httpx.Response(200, json={"sha": f"c-{repo}", "commit": {"tree": {"sha": f"t-{repo}"}}})
+            if path == f"/repos/cborg/{repo}/git/trees/t-{repo}":
+                return httpx.Response(
+                    200,
+                    json={"sha": f"t-{repo}", "truncated": False, "tree": [{"type": "blob", "path": "requirements.txt", "sha": "b1", "size": 10}]},
+                )
+            if path == f"/repos/cborg/{repo}/contents/requirements.txt":
+                if qs.get("ref") != [f"c-{repo}"]:
+                    return httpx.Response(404)
+                return httpx.Response(200, json={"encoding": "base64", "content": _b64(f"openai # {repo}\n")})
+            if path == f"/repos/cborg/{repo}/actions/secrets":
+                return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    def gl_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+        if path == "/api/v4/groups/cbgrp/projects":
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 1, "path_with_namespace": "cbgrp/p1", "web_url": "https://gitlab.com/cbgrp/p1", "default_branch": "main", "archived": False},
+                    {"id": 2, "path_with_namespace": "cbgrp/p2", "web_url": "https://gitlab.com/cbgrp/p2", "default_branch": "main", "archived": False},
+                ],
+            )
+        for pid in ("1", "2"):
+            if path == f"/api/v4/projects/{pid}/repository/tree":
+                return httpx.Response(200, json=[{"type": "blob", "path": "requirements.txt"}])
+            if path == f"/api/v4/projects/{pid}/repository/files/requirements.txt/raw":
+                return httpx.Response(200, text=f"anthropic # {pid}\n")
+        return httpx.Response(404)
+
+    def ado_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
+        if path == "/cbado/Proj/_apis/git/repositories":
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {"id": "1", "name": "a1", "defaultBranch": "refs/heads/main"},
+                        {"id": "2", "name": "a2", "defaultBranch": "refs/heads/main"},
+                    ]
+                },
+            )
+        for repo in ("a1", "a2"):
+            if path == f"/cbado/Proj/_apis/git/repositories/{repo}/items":
+                if qs.get("recursionLevel") == ["Full"]:
+                    return httpx.Response(200, json={"value": [{"path": "/requirements.txt", "isFolder": False}]})
+                return httpx.Response(200, json={"content": f"langchain # {repo}\n"})
+        return httpx.Response(404)
+
+    def _make_cb(seen: list[tuple[str, int]], fail_on: str):
+        def _cb(snap: dict[str, Any]) -> dict[str, Any]:
+            seen.append((snap["full_name"], len(snap["files"])))
+            if snap["full_name"] == fail_on:
+                raise RuntimeError("parser crash")
+            return {"full_name": snap["full_name"], "file_count": len(snap["files"]), "parsed": True}
+
+        return _cb
+
+    with httpx.Client(transport=httpx.MockTransport(gh_handler)) as c1:
+        gh_res = fetch_github_org("cborg", "tok", client=c1, sleep_fn=lambda _: None, on_repo=_make_cb(seen_gh, "cborg/r1"))
+    with httpx.Client(transport=httpx.MockTransport(gl_handler)) as c2:
+        gl_res = fetch_gitlab_group("cbgrp", "tok", client=c2, sleep_fn=lambda _: None, on_repo=_make_cb(seen_gl, "cbgrp/p1"))
+    with httpx.Client(transport=httpx.MockTransport(ado_handler)) as c3:
+        ado_res = fetch_ado_org("cbado", pat="pat", project="Proj", client=c3, sleep_fn=lambda _: None, on_repo=_make_cb(seen_ado, "cbado/Proj/a1"))
+
+    for res, seen, failed_name, ok_name in (
+        (gh_res, seen_gh, "cborg/r1", "cborg/r2"),
+        (gl_res, seen_gl, "cbgrp/p1", "cbgrp/p2"),
+        (ado_res, seen_ado, "cbado/Proj/a1", "cbado/Proj/a2"),
+    ):
+        assert res["notes"] == []
+        assert seen == [(failed_name, 1), (ok_name, 1)]
+        failed_entry, ok_entry = res["repos"][0], res["repos"][1]
+        assert failed_entry["full_name"] == failed_name
+        assert failed_entry["files"] == []
+        assert any("parser crash" in e["message"] for e in failed_entry["errors"])
+        assert any("parser crash" in e["message"] for e in res["errors"])
+        assert ok_entry == {"full_name": ok_name, "file_count": 1, "parsed": True}
+        assert "openai #" not in json.dumps(res)
+        assert "anthropic #" not in json.dumps(res)
+        assert "langchain #" not in json.dumps(res)
+
+
+def test_deadline_stops_requests_marks_truncated_and_records_one_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import collectors.scm.base as scm_base
+
+    # 1. Already expired deadline before any request starts -> 0 HTTP requests across all providers.
+    pre_calls = {"count": 0}
+
+    def fail_if_called(_request: httpx.Request) -> httpx.Response:
+        pre_calls["count"] += 1
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(scm_base.time, "monotonic", lambda: 100.0)
+    with httpx.Client(transport=httpx.MockTransport(fail_if_called)) as client:
+        for res in (
+            fetch_github_org("dlorg", "tok", client=client, sleep_fn=lambda _: None, deadline=99.0),
+            fetch_gitlab_group("dlgrp", "tok", client=client, sleep_fn=lambda _: None, deadline=99.0),
+            fetch_ado_org("dlado", pat="pat", client=client, sleep_fn=lambda _: None, deadline=99.0),
+        ):
+            assert res["truncated"] is True
+            assert res["notes"] == []
+            assert res["errors"] == [{"scope": "deadline", "status": None, "message": "scan time limit reached"}]
+    assert pre_calls["count"] == 0
+
+    # 2. Mid-scan deadline firing after the first file of repo 1 -> stops before file 2 and repo 2.
+    now = {"t": 100.0}
+    monkeypatch.setattr(scm_base.time, "monotonic", lambda: now["t"])
+    gh_calls: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        gh_calls.append(path)
+        if path == "/orgs/dlorg/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {"full_name": "dlorg/r1", "html_url": "https://github.com/dlorg/r1", "default_branch": "main", "archived": False},
+                    {"full_name": "dlorg/r2", "html_url": "https://github.com/dlorg/r2", "default_branch": "main", "archived": False},
+                ],
+            )
+        if path == "/repos/dlorg/r1":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/dlorg/r1/commits/main":
+            return httpx.Response(200, json={"sha": "c1", "commit": {"tree": {"sha": "t1"}}})
+        if path == "/repos/dlorg/r1/git/trees/t1":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "t1",
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "Dockerfile", "sha": "b1", "size": 10},
+                        {"type": "blob", "path": "requirements.txt", "sha": "b2", "size": 10},
+                    ],
+                },
+            )
+        if path == "/repos/dlorg/r1/contents/Dockerfile":
+            # Advance clock past deadline after first file fetch
+            now["t"] = 200.0
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64("FROM python:3.11\n")})
+        return httpx.Response(200, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(gh_handler)) as client:
+        res = fetch_github_org("dlorg", "tok", client=client, sleep_fn=lambda _: None, deadline=150.0)
+
+    assert res["truncated"] is True
+    assert not any("requirements.txt" in p for p in gh_calls)
+    assert not any("dlorg/r2" in p for p in gh_calls)
+    assert not any("/actions/secrets" in p for p in gh_calls)
+    deadline_errs = [e for e in res["errors"] if e["scope"] == "deadline"]
+    assert deadline_errs == [{"scope": "deadline", "status": None, "message": "scan time limit reached"}]
+    assert len(res["repos"]) == 1
+    assert [f["path"] for f in res["repos"][0]["files"]] == ["Dockerfile"]
+
+    # 3. Mid-scan deadline on GitLab and ADO between repos
+    now["t"] = 100.0
+    gl_calls: list[str] = []
+
+    def gl_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+        gl_calls.append(path)
+        if path == "/api/v4/groups/dlgrp/projects":
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 1, "path_with_namespace": "dlgrp/p1", "web_url": "https://gitlab.com/dlgrp/p1", "default_branch": "main", "archived": False},
+                    {"id": 2, "path_with_namespace": "dlgrp/p2", "web_url": "https://gitlab.com/dlgrp/p2", "default_branch": "main", "archived": False},
+                ],
+            )
+        if path == "/api/v4/projects/1/repository/tree":
+            return httpx.Response(200, json=[{"type": "blob", "path": "Dockerfile"}, {"type": "blob", "path": "requirements.txt"}])
+        if path == "/api/v4/projects/1/repository/files/Dockerfile/raw":
+            now["t"] = 200.0
+            return httpx.Response(200, text="FROM python:3.11\n")
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(gl_handler)) as client:
+        gl_res = fetch_gitlab_group("dlgrp", "tok", client=client, sleep_fn=lambda _: None, deadline=150.0)
+
+    assert gl_res["truncated"] is True
+    assert not any("requirements.txt" in p for p in gl_calls)
+    assert not any("/projects/2/" in p for p in gl_calls)
+    assert [e for e in gl_res["errors"] if e["scope"] == "deadline"] == [
+        {"scope": "deadline", "status": None, "message": "scan time limit reached"}
+    ]
+
+    now["t"] = 100.0
+    ado_calls: list[str] = []
+
+    def ado_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        qs = parse_qs(request.url.query.decode("utf-8"))
+        ado_calls.append(f"{path}?{request.url.query.decode('utf-8')}")
+        if path == "/dlado/P/_apis/git/repositories":
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {"id": "1", "name": "r1", "defaultBranch": "refs/heads/main"},
+                        {"id": "2", "name": "r2", "defaultBranch": "refs/heads/main"},
+                    ]
+                },
+            )
+        if path == "/dlado/P/_apis/git/repositories/r1/items":
+            if qs.get("recursionLevel") == ["Full"]:
+                return httpx.Response(
+                    200,
+                    json={"value": [{"path": "/Dockerfile", "isFolder": False}, {"path": "/requirements.txt", "isFolder": False}]},
+                )
+            now["t"] = 200.0
+            return httpx.Response(200, json={"content": "FROM python:3.11\n"})
+        return httpx.Response(200, json={"value": []})
+
+    with httpx.Client(transport=httpx.MockTransport(ado_handler)) as client:
+        ado_res = fetch_ado_org("dlado", pat="pat", project="P", client=client, sleep_fn=lambda _: None, deadline=150.0)
+
+    assert ado_res["truncated"] is True
+    assert not any("requirements.txt" in u for u in ado_calls)
+    assert not any("/repositories/r2/" in u for u in ado_calls)
+    assert [e for e in ado_res["errors"] if e["scope"] == "deadline"] == [
+        {"scope": "deadline", "status": None, "message": "scan time limit reached"}
+    ]
