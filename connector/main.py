@@ -1750,6 +1750,26 @@ def aws_quarantine(req: QuarantineRequest, x_aispm_token: str | None = Header(de
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.post("/api/azure/alerts")
+async def ingest_azure_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """CNAPP / Defender / SIEM alert webhook for Azure. Fail-closed (AZURE_ALERT_TOKEN). Defaults to dry_run."""
+    from integrations.alerts import handle_azure_alert
+
+    expected = os.getenv("AZURE_ALERT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Azure alert webhook is disabled (set AZURE_ALERT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid alert token.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Alert must be a JSON object.")
+    inputs = _live_inputs
+    try:
+        return handle_azure_alert(payload, (inputs or {}).get("arm_data"), cfg=(inputs or {}).get("cfg"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.get("/api/gcp/controls/plan")
 def gcp_control_plan() -> dict:
     """Advisory GCP control plan (Org Policy, VPC-SC, Model Armor, egress blocks, identities). Read-only: executes nothing."""
@@ -1782,6 +1802,26 @@ def gcp_quarantine(req: GcpQuarantineRequest, x_aispm_token: str | None = Header
         return execute_quarantine(GCPConfig.from_env(), plan, confirm_token=req.confirm_token, dry_run=req.dry_run, allow_destructive=req.allow_destructive)
     except ControlRefused as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/azure/alerts")
+async def ingest_azure_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """CNAPP / Defender / SIEM alert webhook for Azure. Fail-closed (AZURE_ALERT_TOKEN). Defaults to dry_run."""
+    from integrations.alerts import handle_azure_alert
+
+    expected = os.getenv("AZURE_ALERT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Azure alert webhook is disabled (set AZURE_ALERT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid alert token.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Alert must be a JSON object.")
+    inputs = _live_inputs
+    try:
+        return handle_azure_alert(payload, (inputs or {}).get("arm_data"), cfg=(inputs or {}).get("cfg"))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1839,6 +1879,26 @@ def azure_quarantine(req: AzureQuarantineRequest, x_aispm_token: str | None = He
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.post("/api/azure/alerts")
+async def ingest_azure_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """CNAPP / Defender / SIEM alert webhook for Azure. Fail-closed (AZURE_ALERT_TOKEN). Defaults to dry_run."""
+    from integrations.alerts import handle_azure_alert
+
+    expected = os.getenv("AZURE_ALERT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Azure alert webhook is disabled (set AZURE_ALERT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid alert token.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Alert must be a JSON object.")
+    inputs = _live_inputs
+    try:
+        return handle_azure_alert(payload, (inputs or {}).get("arm_data"), cfg=(inputs or {}).get("cfg"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.post("/api/integrations/alert")
 async def ingest_integration_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
     """CNAPP / SIEM alert webhook. Fail-closed (AWS_ALERT_TOKEN). Records the alert; quarantine only per AWS_ALERT_QUARANTINE_MODE."""
@@ -1859,11 +1919,38 @@ async def ingest_integration_alert(request: Request, x_aispm_token: str | None =
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.post("/api/azure/alerts")
+async def ingest_azure_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """CNAPP / Defender / SIEM alert webhook for Azure. Fail-closed (AZURE_ALERT_TOKEN). Defaults to dry_run."""
+    from integrations.alerts import handle_azure_alert
+
+    expected = os.getenv("AZURE_ALERT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Azure alert webhook is disabled (set AZURE_ALERT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid alert token.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Alert must be a JSON object.")
+    inputs = _live_inputs
+    try:
+        return handle_azure_alert(payload, (inputs or {}).get("arm_data"), cfg=(inputs or {}).get("cfg"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.get("/api/integrations/alerts")
 def list_integration_alerts() -> dict:
-    from integrations.alerts import gcp_mode, mode, recent_alerts, recent_gcp_alerts
+    from integrations.alerts import azure_mode, gcp_mode, mode, recent_alerts, recent_azure_alerts, recent_gcp_alerts
 
-    return {"quarantine_mode": mode(), "alerts": recent_alerts(), "gcp_quarantine_mode": gcp_mode(), "gcp_alerts": recent_gcp_alerts()}
+    return {
+        "quarantine_mode": mode(),
+        "alerts": recent_alerts(),
+        "gcp_quarantine_mode": gcp_mode(),
+        "gcp_alerts": recent_gcp_alerts(),
+        "azure_quarantine_mode": azure_mode(),
+        "azure_alerts": recent_azure_alerts(),
+    }
 
 
 @app.post("/api/gcp/alerts")
@@ -1882,6 +1969,26 @@ async def ingest_gcp_alert(request: Request, x_aispm_token: str | None = Header(
     inputs = _live_inputs
     try:
         return handle_gcp_alert(payload, (inputs or {}).get("gcp_data"), cfg=(inputs or {}).get("cfg"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/azure/alerts")
+async def ingest_azure_alert(request: Request, x_aispm_token: str | None = Header(default=None)) -> dict:
+    """CNAPP / Defender / SIEM alert webhook for Azure. Fail-closed (AZURE_ALERT_TOKEN). Defaults to dry_run."""
+    from integrations.alerts import handle_azure_alert
+
+    expected = os.getenv("AZURE_ALERT_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Azure alert webhook is disabled (set AZURE_ALERT_TOKEN).")
+    if not x_aispm_token or not hmac.compare_digest(x_aispm_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid alert token.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Alert must be a JSON object.")
+    inputs = _live_inputs
+    try:
+        return handle_azure_alert(payload, (inputs or {}).get("arm_data"), cfg=(inputs or {}).get("cfg"))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

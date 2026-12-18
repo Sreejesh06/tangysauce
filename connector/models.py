@@ -432,6 +432,18 @@ class AWSBedrockPosture(BaseModel):
     guardrails: list[dict[str, Any]] = Field(default_factory=list)
     knowledge_bases: list[dict[str, Any]] = Field(default_factory=list)
     provisioned_throughputs: list[dict[str, Any]] = Field(default_factory=list)
+    custom_models: list[dict[str, Any]] = Field(default_factory=list)
+    custom_model_deployments: list[dict[str, Any]] = Field(default_factory=list)
+    imported_models: list[dict[str, Any]] = Field(default_factory=list)
+    inference_profiles: list[dict[str, Any]] = Field(default_factory=list)
+    marketplace_endpoints: list[dict[str, Any]] = Field(default_factory=list)
+    prompt_routers: list[dict[str, Any]] = Field(default_factory=list)
+    automated_reasoning_policies: list[dict[str, Any]] = Field(default_factory=list)
+    customization_jobs: list[dict[str, Any]] = Field(default_factory=list)
+    invocation_jobs: list[dict[str, Any]] = Field(default_factory=list)
+    evaluation_jobs: list[dict[str, Any]] = Field(default_factory=list)
+    flows: list[dict[str, Any]] = Field(default_factory=list)
+    prompts: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class AWSSageMakerPosture(BaseModel):
@@ -450,6 +462,13 @@ class AWSSageMakerPosture(BaseModel):
     model_packages: list[dict[str, Any]] = Field(default_factory=list)
     monitoring_schedules: list[dict[str, Any]] = Field(default_factory=list)
     lineage: list[dict[str, Any]] = Field(default_factory=list)
+    inference_components: list[dict[str, Any]] = Field(default_factory=list)
+    transform_jobs: list[dict[str, Any]] = Field(default_factory=list)
+    tuning_jobs: list[dict[str, Any]] = Field(default_factory=list)
+    automl_jobs: list[dict[str, Any]] = Field(default_factory=list)
+    hyperpod_clusters: list[dict[str, Any]] = Field(default_factory=list)
+    feature_groups: list[dict[str, Any]] = Field(default_factory=list)
+    partner_apps: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class AWSComputePosture(BaseModel):
@@ -464,6 +483,15 @@ class AWSComputePosture(BaseModel):
     eks_clusters: list[dict[str, Any]] = Field(default_factory=list)
     s3_buckets_count: int = 0
     s3_buckets: list[dict[str, Any]] = Field(default_factory=list)
+    gpu_hosts_count: int = 0
+    lambda_details: list[dict[str, Any]] = Field(default_factory=list)
+    state_machines: list[dict[str, Any]] = Field(default_factory=list)
+    app_runner_services: list[dict[str, Any]] = Field(default_factory=list)
+    ecr_repositories: list[dict[str, Any]] = Field(default_factory=list)
+    ecs_task_definitions: list[dict[str, Any]] = Field(default_factory=list)
+    eks_nodegroups: list[dict[str, Any]] = Field(default_factory=list)
+    batch_compute_environments: list[dict[str, Any]] = Field(default_factory=list)
+    batch_job_definitions: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class AWSRuntimeNetworkPosture(BaseModel):
@@ -493,6 +521,13 @@ class AWSAgentCorePosture(BaseModel):
     memories: list[dict[str, Any]] = Field(default_factory=list)
     workload_identities: list[dict[str, Any]] = Field(default_factory=list)
     policy_engines: list[dict[str, Any]] = Field(default_factory=list)
+    browsers: list[dict[str, Any]] = Field(default_factory=list)
+    code_interpreters: list[dict[str, Any]] = Field(default_factory=list)
+    evaluators: list[dict[str, Any]] = Field(default_factory=list)
+    harnesses: list[dict[str, Any]] = Field(default_factory=list)
+    registries: list[dict[str, Any]] = Field(default_factory=list)
+    registry_records: list[dict[str, Any]] = Field(default_factory=list)
+    data_automation_projects: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class AWSManagedAIPosture(BaseModel):
@@ -502,6 +537,44 @@ class AWSManagedAIPosture(BaseModel):
     q_applications: list[dict[str, Any]] = Field(default_factory=list)
     identity_center_instances: list[dict[str, Any]] = Field(default_factory=list)
     marketplace: list[dict[str, Any]] = Field(default_factory=list)
+    usage_jobs: list[dict[str, Any]] = Field(default_factory=list)  # managed-AI jobs / insights (usage proof, not workloads)
+    q_apps: list[dict[str, Any]] = Field(default_factory=list)
+    qconnect_assistants: list[dict[str, Any]] = Field(default_factory=list)
+    qconnect_ai_agents: list[dict[str, Any]] = Field(default_factory=list)
+    sso_applications: list[dict[str, Any]] = Field(default_factory=list)
+    sso_application_assignments: list[dict[str, Any]] = Field(default_factory=list)
+    s3_vector_buckets: list[dict[str, Any]] = Field(default_factory=list)
+    opensearch_vector_collections: list[dict[str, Any]] = Field(default_factory=list)
+    quicksight_agents: list[dict[str, Any]] = Field(default_factory=list)
+    quicksight_topics: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AWSCrossServicePosture(BaseModel):
+    """Playbook CS-01..CS-08 / TL-01 / TL-05 / OL-01 catchers. Secret entries are NAMES only (`value_read` is always False)."""
+
+    region_scope: dict[str, Any] = Field(default_factory=dict)
+    uncorrelated_ai_resources: list[dict[str, Any]] = Field(default_factory=list)
+    securityhub_ai_resources: list[dict[str, Any]] = Field(default_factory=list)
+    securityhub_ai_findings: list[dict[str, Any]] = Field(default_factory=list)
+    resource_explorer: list[dict[str, Any]] = Field(default_factory=list)
+    config_aggregate: list[dict[str, Any]] = Field(default_factory=list)
+    tagged_ai_resources: list[dict[str, Any]] = Field(default_factory=list)
+    inspector_coverage: list[dict[str, Any]] = Field(default_factory=list)
+    inspector_sbom_exports: list[dict[str, Any]] = Field(default_factory=list)
+    sbom_ai_packages: list[dict[str, Any]] = Field(default_factory=list)
+    latent_ai_permissions: list[dict[str, Any]] = Field(default_factory=list)
+    simulated_ai_permissions: list[dict[str, Any]] = Field(default_factory=list)
+    ssm_ai_packages: list[dict[str, Any]] = Field(default_factory=list)
+    secret_names: list[dict[str, Any]] = Field(default_factory=list)
+    cost_services: list[dict[str, Any]] = Field(default_factory=list)
+    cost_resources: list[dict[str, Any]] = Field(default_factory=list)
+    cost_exports: list[dict[str, Any]] = Field(default_factory=list)
+    cloudtrail_lake_stores: list[dict[str, Any]] = Field(default_factory=list)
+    cloudtrail_lake_invocations: list[dict[str, Any]] = Field(default_factory=list)
+    trace_dependencies: list[dict[str, Any]] = Field(default_factory=list)
+    non_aws_destinations: list[dict[str, Any]] = Field(default_factory=list)
+    ai_spend_14d: float = 0.0
+    counts: dict[str, int] = Field(default_factory=dict)
 
 
 class AWSPosture(BaseModel):
@@ -514,6 +587,7 @@ class AWSPosture(BaseModel):
     compute: AWSComputePosture = Field(default_factory=AWSComputePosture)
     agentcore: AWSAgentCorePosture = Field(default_factory=AWSAgentCorePosture)
     managed_ai: AWSManagedAIPosture = Field(default_factory=AWSManagedAIPosture)
+    cross_service: AWSCrossServicePosture = Field(default_factory=AWSCrossServicePosture)
     accounts: list[dict[str, Any]] = Field(default_factory=list)
     iac: dict[str, Any] = Field(default_factory=dict)
     integrations: dict[str, Any] = Field(default_factory=dict)  # CNAPP cross-check, SIEM summary, telemetry assurance

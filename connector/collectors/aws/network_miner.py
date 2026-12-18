@@ -746,3 +746,84 @@ def collect_network(
         "egress_by_workload": dict(egress), "component_states": components,
         "visibility_status": visibility, "missing_sources": missing, "log_groups": log_groups_found, "log_groups_by_region": log_groups_by_region,
     }
+
+
+# --------------------------------------------------------------------------- OL-01 AWS ip-ranges.json correlation
+
+AWS_IP_RANGES_URL = "https://ip-ranges.amazonaws.com/ip-ranges.json"
+_IP_RANGES_CACHE: dict[str, Any] = {}
+
+
+def _default_ip_ranges_fetch() -> dict[str, Any]:
+    import urllib.request
+
+    req = urllib.request.Request(AWS_IP_RANGES_URL, headers={"User-Agent": "aispm-connector"})
+    with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 - fixed public AWS URL
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def load_aws_ip_ranges(errors: list[dict[str, str]], *, fetch: Any = None) -> list[tuple[Any, str]]:
+    """Public AWS IP ranges as [(network, service)], fetched once per process. A fetch failure is recorded, never raised."""
+    if fetch is None and "ranges" in _IP_RANGES_CACHE:
+        return _IP_RANGES_CACHE["ranges"]
+    try:
+        doc = (fetch or _default_ip_ranges_fetch)()
+    except Exception as exc:  # noqa: BLE001
+        record_collector_error(errors, "aws.network.ip_ranges", AWS_IP_RANGES_URL, exc)
+        return []
+    out: list[tuple[Any, str]] = []
+    for p in (doc or {}).get("prefixes") or []:
+        try:
+            out.append((ipaddress.ip_network(str(p.get("ip_prefix")), strict=False), str(p.get("service") or "AMAZON")))
+        except ValueError:
+            continue
+    for p in (doc or {}).get("ipv6_prefixes") or []:
+        try:
+            out.append((ipaddress.ip_network(str(p.get("ipv6_prefix")), strict=False), str(p.get("service") or "AMAZON")))
+        except ValueError:
+            continue
+    if fetch is None:
+        _IP_RANGES_CACHE["ranges"] = out
+    return out
+
+
+def aws_ip_service(ip: str, ranges: list[tuple[Any, str]]) -> str | None:
+    """Most specific AWS service tag for `ip` (e.g. EC2, CLOUDFRONT), "" when AWS-owned without a tag, None when not AWS."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    best: tuple[int, str] | None = None
+    for net, svc in ranges:
+        if addr.version == net.version and addr in net:
+            score = net.prefixlen + (0 if svc == "AMAZON" else 1)
+            if best is None or score > best[0]:
+                best = (score, svc)
+    return best[1] if best else None
+
+
+def annotate_non_aws_destinations(destinations: list[dict[str, Any]], ranges: list[tuple[Any, str]]) -> list[dict[str, Any]]:
+    """Tag IP-literal destinations as AWS-owned or not. Non-AWS, non-private IPs with no DNS name are returned as the
+    candidate set for third-party AI correlation (e.g. hard-coded OpenAI/Anthropic IPs). Classification is never raised
+    above `suspected`: an IP alone cannot prove an AI payload."""
+    if not ranges:
+        return []
+    out: list[dict[str, Any]] = []
+    for d in destinations:
+        dest = str(d.get("destination") or "")
+        try:
+            addr = ipaddress.ip_address(dest)
+        except ValueError:
+            continue
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_reserved:
+            d["aws_owned"] = None
+            continue
+        svc = aws_ip_service(dest, ranges)
+        d["aws_owned"] = svc is not None
+        d["aws_service"] = svc or ""
+        if svc is None:
+            d["non_aws"] = True
+            out.append({"destination": dest, "destination_id": d.get("destination_id"), "total_bytes": d.get("total_bytes", 0),
+                        "connection_count": d.get("connection_count", 0), "workload_ids": list(d.get("workload_ids") or []),
+                        "classification": d.get("classification") or "unknown_endpoint"})
+    return out

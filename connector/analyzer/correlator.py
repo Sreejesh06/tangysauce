@@ -1613,10 +1613,41 @@ _AWS_RESOURCE_TYPES: dict[tuple[str, str], str] = {
     ("agentcore", "gateway"): "AWS::BedrockAgentCore::Gateway",
     ("managed_ai", "service"): "AWS::ManagedAI::Resource",
     ("qbusiness", "application"): "AWS::QBusiness::Application",
+    # playbook delta
+    ("bedrock", "custom_model"): "AWS::Bedrock::CustomModel",
+    ("bedrock", "imported_model"): "AWS::Bedrock::ImportedModel",
+    ("bedrock", "custom_model_deployment"): "AWS::Bedrock::CustomModelDeployment",
+    ("bedrock", "inference_profile"): "AWS::Bedrock::ApplicationInferenceProfile",
+    ("bedrock", "marketplace_endpoint"): "AWS::Bedrock::MarketplaceModelEndpoint",
+    ("bedrock", "prompt_router"): "AWS::Bedrock::PromptRouter",
+    ("bedrock", "flow"): "AWS::Bedrock::Flow",
+    ("agentcore", "browser"): "AWS::BedrockAgentCore::BrowserCustom",
+    ("agentcore", "code_interpreter"): "AWS::BedrockAgentCore::CodeInterpreterCustom",
+    ("agentcore", "harness"): "AWS::BedrockAgentCore::Harness",
+    ("sagemaker", "inference_component"): "AWS::SageMaker::InferenceComponent",
+    ("sagemaker", "transform_job"): "AWS::SageMaker::TransformJob",
+    ("sagemaker", "tuning_job"): "AWS::SageMaker::HyperParameterTuningJob",
+    ("sagemaker", "automl_job"): "AWS::SageMaker::AutoMLJob",
+    ("sagemaker", "hyperpod_cluster"): "AWS::SageMaker::Cluster",
+    ("stepfunctions", "state_machine"): "AWS::StepFunctions::StateMachine",
+    ("apprunner", "service"): "AWS::AppRunner::Service",
+    ("ecs", "task_definition"): "AWS::ECS::TaskDefinition",
+    ("eks", "nodegroup"): "AWS::EKS::Nodegroup",
+    ("batch", "job_definition"): "AWS::Batch::JobDefinition",
+    ("s3vectors", "vector_bucket"): "AWS::S3Vectors::VectorBucket",
+    ("aoss", "vector_collection"): "AWS::OpenSearchServerless::Collection",
+    ("qapps", "app"): "AWS::QApps::QApp",
+    ("qconnect", "assistant"): "AWS::Wisdom::Assistant",
+    ("cross_service", "ai_resource"): "AWS::CrossService::AIResource",
 }
 _AWS_NATIVE = {("sagemaker", "endpoint"), ("sagemaker", "notebook_instance"), ("sagemaker", "training_job"),
                ("sagemaker", "processing_job"), ("bedrock", "provisioned_throughput"),
-               ("managed_ai", "service"), ("qbusiness", "application")}
+               ("managed_ai", "service"), ("qbusiness", "application"),
+               ("bedrock", "custom_model"), ("bedrock", "imported_model"), ("bedrock", "custom_model_deployment"),
+               ("bedrock", "inference_profile"), ("bedrock", "marketplace_endpoint"), ("bedrock", "prompt_router"), ("bedrock", "flow"),
+               ("sagemaker", "inference_component"), ("sagemaker", "transform_job"), ("sagemaker", "tuning_job"),
+               ("sagemaker", "automl_job"), ("sagemaker", "hyperpod_cluster"),
+               ("s3vectors", "vector_bucket"), ("aoss", "vector_collection"), ("qapps", "app"), ("qconnect", "assistant")}
 
 
 def correlate_aws_inventory(aws_data: dict[str, Any]) -> list[DiscoveredWorkload]:
@@ -1690,6 +1721,8 @@ def correlate_aws_inventory(aws_data: dict[str, Any]) -> list[DiscoveredWorkload
                 providers.add("aws.sagemaker")
             elif sig == "ai_provider_sdk_log":
                 providers.add(str((e.get("details") or {}).get("matched_indicator") or "external").lower() + ".external")
+            elif sig == "trace_ai_dependency" and (e.get("details") or {}).get("external"):
+                providers.add(str((e.get("details") or {}).get("provider") or "external").lower().replace(" ", "-") + ".external")
         if svc == "bedrock":
             providers.add("aws.bedrock")
         if svc == "sagemaker":
@@ -1758,6 +1791,12 @@ def correlate_aws_inventory(aws_data: dict[str, Any]) -> list[DiscoveredWorkload
             sources.append("CloudTrail")
         if flows:
             sources.append("VPC Flow / Route 53 Logs")
+        sigs = {str(e.get("signal_type") or "") for e in evidence}
+        for sig, label in (("cloudtrail_lake_invoke", "CloudTrail Lake"), ("trace_ai_dependency", "X-Ray / Application Signals"),
+                           ("securityhub_ai_inventory", "Security Hub AI Inventory"), ("cross_service_ai_inventory", "Cross-Service Search"),
+                           ("ai_billing_attributed", "Cost Explorer"), ("ai_package_detected", "SBOM / Package Inventory")):
+            if sig in sigs and label not in sources:
+                sources.append(label)
 
         incomplete = not (cov.get("resource_config_inspected") and cov.get("application_telemetry_inspected")
                           and cov.get("aws_audit_inspected") and not cov.get("partial_failures"))

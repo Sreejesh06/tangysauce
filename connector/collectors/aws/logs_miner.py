@@ -454,3 +454,197 @@ def mine_insights(
                 continue
             out.setdefault(kind, []).extend(rows)
     return out
+
+
+# --------------------------------------------------------------------------- TL-01 CloudTrail Lake data events
+
+LAKE_INVOKE_EVENTS: tuple[str, ...] = (
+    "InvokeModel", "InvokeModelWithResponseStream", "Converse", "ConverseStream", "InvokeAgent", "InvokeAgentRuntime",
+    "InvokeEndpoint", "InvokeEndpointAsync", "Invoke",
+)
+LAKE_EVENT_SOURCES: tuple[str, ...] = (
+    "bedrock.amazonaws.com", "bedrock-agentcore.amazonaws.com", "sagemaker.amazonaws.com", "lambda.amazonaws.com",
+)
+MAX_EVENT_DATA_STORES = 3
+
+
+def _principal_role(arn: str) -> str:
+    """Role name from an IAM role ARN or an STS `assumed-role/<role>/<session>` ARN (the session name is not the role)."""
+    if ":assumed-role/" in arn:
+        parts = arn.split(":assumed-role/", 1)[1].split("/")
+        return parts[0] if parts else ""
+    return _role_name(arn)
+
+
+def build_lake_query(eds_id: str, start: datetime) -> str:
+    """Aggregate-only SQL: event source/name, caller ARN and region. Request/response payload fields are never selected."""
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", eds_id):
+        raise ValueError("invalid event data store id")
+    names = ", ".join(f"'{n}'" for n in LAKE_INVOKE_EVENTS)
+    sources = ", ".join(f"'{s}'" for s in LAKE_EVENT_SOURCES)
+    ts = start.strftime("%Y-%m-%d %H:%M:%S")
+    return (
+        f"SELECT eventSource, eventName, userIdentity.arn AS principal, awsRegion, COUNT(*) AS calls FROM {eds_id} "
+        f"WHERE eventTime > '{ts}' AND eventSource IN ({sources}) AND eventName IN ({names}) "
+        "GROUP BY eventSource, eventName, userIdentity.arn, awsRegion ORDER BY calls DESC LIMIT 200"
+    )
+
+
+def mine_cloudtrail_lake(
+    sm: AWSSessionManager, cands: list[dict[str, Any]], regions: list[str], *, lookback_hours: int, coverage: dict[str, TelemetryCoverage],
+    errors: list[dict[str, str]], perms: list[dict[str, str]] | None = None, sleep_fn: Any = None, max_polls: int = 30,
+) -> dict[str, Any]:
+    """`ListEventDataStores` -> `StartQuery` / `GetQueryResults`: actual InvokeModel / Converse / InvokeEndpoint / Lambda Invoke
+    data events. Attribution is by explicit caller-role match only."""
+    import time as _time
+
+    from collectors.aws.common import get_op, list_op
+
+    perms = perms if perms is not None else []
+    sleeper = sleep_fn or _time.sleep
+    start = datetime.now(timezone.utc) - timedelta(hours=max(1, lookback_hours))
+    stores: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    evidence: list[EvidenceItem] = []
+    for region in regions:
+        ct = sm.get_client("cloudtrail", region)
+        for s in list_op(ct, "cloudtrail", "list_event_data_stores", "EventDataStores", region, errors, perms, token="NextToken", max_pages=2):
+            arn = str(s.get("EventDataStoreArn") or "")
+            if not arn or str(s.get("Status") or "ENABLED") not in ("ENABLED", "CREATED", "STARTING_INGESTION"):
+                continue
+            stores.append({"arn": arn, "name": s.get("Name") or "", "region": region, "multi_region": bool(s.get("MultiRegionEnabled")),
+                           "organization": bool(s.get("OrganizationEnabled"))})
+    for st in stores[:MAX_EVENT_DATA_STORES]:
+        region, eds_id = st["region"], st["arn"].rsplit("/", 1)[-1]
+        ct = sm.get_client("cloudtrail", region)
+        try:
+            query = build_lake_query(eds_id, start)
+        except ValueError as exc:
+            record_collector_error(errors, "aws.cloudtrail.StartQuery", region, exc)
+            continue
+        started = get_op(ct, "cloudtrail", "start_query", region, errors, perms, QueryStatement=query)
+        qid = str(started.get("QueryId") or "")
+        if not qid:
+            continue
+        result: dict[str, Any] = {}
+        for _ in range(max_polls):
+            result = get_op(ct, "cloudtrail", "get_query_results", region, errors, perms, QueryId=qid)
+            status = str(result.get("QueryStatus") or "")
+            if status == "FINISHED" or not result:
+                break
+            if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+                record_collector_error(errors, "aws.cloudtrail.GetQueryResults", region, f"CloudTrail Lake query {status}")
+                result = {}
+                break
+            sleeper(1.0)
+        for raw in result.get("QueryResultRows") or []:
+            row: dict[str, str] = {}
+            for cell in raw or []:
+                row.update({str(k): str(v) for k, v in as_dict(cell).items()})
+            if row:
+                rows.append({"event_source": row.get("eventSource", ""), "event_name": row.get("eventName", ""), "principal": row.get("principal", ""),
+                             "region": row.get("awsRegion", region), "calls": int(row.get("calls") or 0), "event_data_store": st["name"] or eds_id})
+    by_role: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        role = _principal_role(r["principal"])
+        if role:
+            by_role[role].append(r)
+    for c in cands:
+        if stores:
+            coverage.setdefault(c["workload_id"], TelemetryCoverage()).aws_audit_inspected = True
+        hits = by_role.get(_principal_role(str(c.get("role_arn") or "")), []) if c.get("role_arn") else []
+        for h in hits[:5]:
+            evidence.append(EvidenceItem(
+                evidence_id=make_evidence_id(c["workload_id"], EvidenceSource.AWS_AUDIT, "cloudtrail_lake_invoke", f"{h['event_source']}:{h['event_name']}:{h['region']}"),
+                workload_id=c["workload_id"], resource_id=c["resource_id"], source=EvidenceSource.AWS_AUDIT, signal_type="cloudtrail_lake_invoke",
+                strength=EvidenceStrength.STRONG,
+                summary=f"CloudTrail Lake recorded {h['calls']} {h['event_source']}:{h['event_name']} data event(s) by the workload's execution role.",
+                details={"event_name": h["event_name"], "event_source": h["event_source"], "calls": h["calls"]},
+            ))
+    return {"event_data_stores": stores, "invocations": rows[:200], "evidence": evidence, "available": bool(stores)}
+
+
+# --------------------------------------------------------------------------- TL-05 X-Ray + Application Signals
+
+def _ai_target(name: str, kind: str = "") -> dict[str, Any] | None:
+    """Map an X-Ray node / App Signals dependency name to an AI provider (AWS-native or external)."""
+    from collectors.aws.network_miner import match_provider
+
+    clean = str(name or "").strip().lower()
+    if not clean:
+        return None
+    for host in (clean, clean.split("://")[-1].split("/")[0].split(":")[0]):
+        m = match_provider(host)
+        if m:
+            return {"provider": str(m.get("provider_name") or m.get("provider_id")), "external": not str(m.get("provider_id", "")).startswith("aws-")}
+    joined = f"{clean} {kind.lower()}"
+    if "bedrock" in joined:
+        return {"provider": "AWS Bedrock", "external": False}
+    if "sagemaker" in joined:
+        return {"provider": "Amazon SageMaker", "external": False}
+    return None
+
+
+def mine_xray_app_signals(
+    sm: AWSSessionManager, cands: list[dict[str, Any]], regions: list[str], *, lookback_hours: int,
+    errors: list[dict[str, str]], perms: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Runtime outbound AI dependencies from traces: catches non-VPC Lambdas calling OpenAI / Anthropic / Bedrock.
+
+    Only service-graph node names and dependency names are kept; trace segments / HTTP bodies are never read.
+    """
+    from collectors.aws.common import get_op, list_op
+
+    perms = perms if perms is not None else []
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(hours=min(max(1, lookback_hours), 24))  # X-Ray graph windows are bounded to 24h here
+    deps: list[dict[str, Any]] = []
+    trace_counts: list[dict[str, Any]] = []
+    for region in regions:
+        xr = sm.get_client("xray", region)
+        services = list_op(xr, "xray", "get_service_graph", "Services", region, errors, perms, token="NextToken", max_pages=3, StartTime=start, EndTime=end)
+        by_ref = {s.get("ReferenceId"): s for s in services}
+        ai_nodes: set[str] = set()
+        for s in services:
+            for e in s.get("Edges") or []:
+                tgt = as_dict(by_ref.get(e.get("ReferenceId")))
+                hit = _ai_target(str(tgt.get("Name") or ""), str(tgt.get("Type") or ""))
+                if hit:
+                    ai_nodes.add(str(tgt.get("Name")))
+                    deps.append({"source": "xray", "service": s.get("Name") or "", "service_type": s.get("Type") or "", "dependency": tgt.get("Name") or "",
+                                 "provider": hit["provider"], "external": hit["external"], "region": region})
+        if ai_nodes:
+            expr = " OR ".join(f'service("{n}")' for n in sorted(ai_nodes)[:10] if re.fullmatch(r"[A-Za-z0-9._:\-/ ]{1,200}", n))
+            if expr:
+                summaries = list_op(xr, "xray", "get_trace_summaries", "TraceSummaries", region, errors, perms, token="NextToken", max_pages=1,
+                                    StartTime=start, EndTime=end, FilterExpression=expr)
+                trace_counts.append({"region": region, "ai_nodes": sorted(ai_nodes), "traces": len(summaries),
+                                     "with_fault": sum(1 for t in summaries if t.get("HasFault")), "with_error": sum(1 for t in summaries if t.get("HasError"))})
+        sig = sm.get_client("application-signals", region)
+        for svc in list_op(sig, "application-signals", "list_services", "ServiceSummaries", region, errors, perms, token="NextToken", max_pages=2,
+                           StartTime=start, EndTime=end)[:25]:
+            key = {str(k): str(v) for k, v in as_dict(svc.get("KeyAttributes")).items()}
+            if not key:
+                continue
+            for d in list_op(sig, "application-signals", "list_service_dependencies", "ServiceDependencies", region, errors, perms, token="NextToken",
+                             max_pages=2, StartTime=start, EndTime=end, KeyAttributes=key):
+                dk = {str(k): str(v) for k, v in as_dict(d.get("DependencyKeyAttributes")).items()}
+                dep_name = dk.get("Identifier") or dk.get("Name") or dk.get("ResourceIdentifier") or ""
+                hit = _ai_target(dep_name, f"{dk.get('Type', '')} {dk.get('ResourceType', '')}")
+                if hit:
+                    deps.append({"source": "application_signals", "service": key.get("Name", ""), "service_type": key.get("Type", ""), "dependency": dep_name,
+                                 "operation": d.get("DependencyOperationName") or "", "provider": hit["provider"], "external": hit["external"], "region": region})
+    evidence: list[EvidenceItem] = []
+    by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for dp in deps:
+        by_name[str(dp["service"]).lower()].append(dp)
+    for c in cands:
+        for dp in by_name.get(str(c["name"]).lower(), [])[:5]:
+            evidence.append(EvidenceItem(
+                evidence_id=make_evidence_id(c["workload_id"], EvidenceSource.APPLICATION_TELEMETRY, "trace_ai_dependency", f"{dp['source']}:{dp['dependency']}"),
+                workload_id=c["workload_id"], resource_id=c["resource_id"], source=EvidenceSource.APPLICATION_TELEMETRY, signal_type="trace_ai_dependency",
+                strength=EvidenceStrength.STRONG,
+                summary=f"{'X-Ray' if dp['source'] == 'xray' else 'Application Signals'} shows runtime calls from '{c['name']}' to {dp['provider']} ({dp['dependency']}).",
+                details={"dependency": dp["dependency"], "provider": dp["provider"], "external": dp["external"], "matched_indicator": dp["provider"]},
+            ))
+    return {"dependencies": deps[:300], "trace_counts": trace_counts, "evidence": evidence}
