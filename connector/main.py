@@ -60,6 +60,7 @@ from config import (
     ConnectorConfig,
     DEFAULT_DATA_DIR,
     GCPConfig,
+    NotificationConfig,
     ROOT_DIR,
     SCMConfig,
     get_local_repo_path,
@@ -67,6 +68,11 @@ from config import (
     is_aws_configured,
     is_gcp_configured,
     is_scm_configured,
+)
+from notifications import (
+    NotificationDispatcher,
+    NotificationStore,
+    evaluate_triggers,
 )
 from declared_registry_store import (
     DeclaredRegistryStore,
@@ -152,6 +158,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         _stop_rescan_scheduler()
+        _stop_notification_dispatchers()
 
 
 app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0", lifespan=_lifespan)
@@ -1366,6 +1373,16 @@ def _build_normalized_context_with_reconciliation(
         "items": recon["items"],
     }
 
+    _evaluate_notifications_for_scan(
+        summary=summary,
+        registry_records=registry_records,
+        reconciliation_items=recon["items"],
+        match_records=match_records,
+        active_entries=active_entries,
+        demo=use_demo,
+        now=now,
+    )
+
     assets = normalize_posture(
         summary,
         drift=drift,
@@ -1555,6 +1572,172 @@ def get_declared_registry_store(demo: bool | None = None) -> DeclaredRegistrySto
                 store = DeclaredRegistryStore(reg)
                 reg._declared_registry_store = store  # type: ignore[attr-defined]
     return store
+
+
+_notification_dispatchers: list[NotificationDispatcher] = []
+
+
+def get_notification_store(demo: bool | None = None) -> NotificationStore:
+    """Notification event/settings store lives in the same database as the (demo or live) registry."""
+    reg = get_registry_store(demo=demo)
+    store = getattr(reg, "_notification_store", None)
+    if store is None:
+        with _store_lock:
+            store = getattr(reg, "_notification_store", None)
+            if store is None:
+                store = NotificationStore(reg)
+                reg._notification_store = store  # type: ignore[attr-defined]
+    return store
+
+
+def get_notification_dispatcher(demo: bool | None = None) -> NotificationDispatcher:
+    """Background notification worker scoped to the active (demo or live) registry store."""
+    reg = get_registry_store(demo=demo)
+    disp = getattr(reg, "_notification_dispatcher", None)
+    if disp is None:
+        store = get_notification_store(demo=demo)
+        with _store_lock:
+            disp = getattr(reg, "_notification_dispatcher", None)
+            if disp is None:
+                disp = NotificationDispatcher(store, clock=lambda: _utc_now())
+                reg._notification_dispatcher = disp  # type: ignore[attr-defined]
+                _notification_dispatchers.append(disp)
+    return disp
+
+
+def _stop_notification_dispatchers() -> None:
+    with _store_lock:
+        active = list(_notification_dispatchers)
+        _notification_dispatchers.clear()
+    for disp in active:
+        try:
+            disp.stop(timeout=2.0)
+        except Exception:  # noqa: BLE001 — shutdown cleanup must not fail
+            pass
+
+
+def _evaluate_notifications_for_scan(
+    *,
+    summary: PostureSummary,
+    registry_records: list[RegistryRecord],
+    reconciliation_items: list[dict[str, Any]],
+    match_records: list[dict[str, Any]],
+    active_entries: list[dict[str, Any]],
+    demo: bool,
+    now: datetime,
+) -> None:
+    """Evaluate stakeholder notification triggers at most once per distinct `summary.scanned_at`."""
+    scanned_at = str(summary.scanned_at or "").strip()
+    if not scanned_at:
+        return
+    workloads_meta = {
+        str(r["asset_id"]): {
+            "cloud": str(r.get("cloud") or ""),
+            "account_ref": str(r.get("account_ref") or ""),
+            "region": str(r.get("region") or ""),
+            "has_active_traffic": bool(r.get("has_active_traffic", False)),
+        }
+        for r in match_records
+        if r.get("asset_id")
+    }
+    entries_by_id = {
+        str(e["entry_id"]): e
+        for e in active_entries
+        if e.get("entry_id")
+    }
+    try:
+        get_notification_dispatcher(demo=demo).evaluate_scan(
+            registry_records,
+            reconciliation_items,
+            scanned_at=scanned_at,
+            demo=demo,
+            workloads_meta=workloads_meta,
+            declared_entries_by_id=entries_by_id,
+            now=now,
+        )
+    except Exception:  # noqa: BLE001 — notification evaluation must never break posture/registry APIs
+        pass
+
+
+class NotificationTriggersUpdateRequest(BaseModel):
+    triggers: dict[str, bool]
+    actor: str = Field(default=_REGISTRY_ACTOR_DEFAULT, max_length=_REGISTRY_ACTOR_MAX_LEN)
+
+
+class NotificationTestRequest(BaseModel):
+    channel: str = Field(..., max_length=32)
+    actor: str = Field(default=_REGISTRY_ACTOR_DEFAULT, max_length=_REGISTRY_ACTOR_MAX_LEN)
+
+
+def _build_notification_status(demo: bool) -> dict[str, Any]:
+    cfg = NotificationConfig.from_env()
+    store = get_notification_store(demo=demo)
+    dispatcher = get_notification_dispatcher(demo=demo)
+    return {
+        "enabled": cfg.enabled,
+        "demo": demo,
+        "channels": cfg.channel_status(),
+        "triggers": store.get_trigger_settings(),
+        "cooldown_hours": cfg.cooldown_hours,
+        "queue": dispatcher.queue_stats(),
+    }
+
+
+@app.get("/api/notifications/status")
+def get_notifications_status() -> dict[str, Any]:
+    """Return opt-in notification configuration status (never any URL, address list, or secret)."""
+    demo = demo_replay.is_demo_mode()
+    return _build_notification_status(demo)
+
+
+@app.put("/api/notifications/triggers")
+def update_notification_triggers(
+    req: NotificationTriggersUpdateRequest,
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Enable or disable individual notification triggers in the registry database."""
+    demo = demo_replay.is_demo_mode()
+    _require_registry_admin_token(x_registry_admin_token, demo=demo)
+    actor = _normalize_registry_actor(req.actor)
+    try:
+        get_notification_store(demo=demo).set_trigger_settings(
+            req.triggers,
+            actor=actor,
+            now=_utc_now(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _build_notification_status(demo)
+
+
+@app.get("/api/notifications/events")
+def list_notification_events(limit: int = 100) -> dict[str, Any]:
+    """Return recent notification delivery/suppression history ordered newest first."""
+    demo = demo_replay.is_demo_mode()
+    bounded = max(1, min(int(limit), 500))
+    return {
+        "events": get_notification_store(demo=demo).list_events(limit=bounded),
+    }
+
+
+@app.post("/api/notifications/test")
+def test_notification_channel(
+    req: NotificationTestRequest,
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Send a fixed sample notification to one configured channel (suppressed_demo in demo mode)."""
+    demo = demo_replay.is_demo_mode()
+    _require_registry_admin_token(x_registry_admin_token, demo=demo)
+    actor = _normalize_registry_actor(req.actor)
+    try:
+        return get_notification_dispatcher(demo=demo).send_test(
+            req.channel,
+            demo=demo,
+            actor=actor,
+            now=_utc_now(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.get("/api/registry")
