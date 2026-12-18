@@ -1108,7 +1108,8 @@ class _FakePgDeclaredConn:
         norm = " ".join(sql.split()).lower()
 
         if "information_schema.columns" in norm:
-            cols = self._inner.execute("PRAGMA table_info(ai_registry)").fetchall()
+            tbl = "registry_entries" if "registry_entries" in norm else "ai_registry"
+            cols = self._inner.execute(f"PRAGMA table_info({tbl})").fetchall()
             return _FakePgCursor([{"column_name": r["name"]} for r in cols])
 
         if "information_schema.tables" in norm:
@@ -1117,7 +1118,7 @@ class _FakePgDeclaredConn:
             ).fetchone()
             return _FakePgCursor([{"table_name": tbl["name"]}] if tbl else [])
 
-        if norm.startswith("alter table ai_registry add column if not exists"):
+        if norm.startswith("alter table ") and "add column if not exists" in norm:
             # Translate PG IF NOT EXISTS clause for the in-memory SQLite engine
             sql = sql.replace("ADD COLUMN IF NOT EXISTS", "ADD COLUMN")
 
@@ -1615,3 +1616,316 @@ def test_confirm_and_reject_link_require_active_entry(tmp_path: Path) -> None:
     # Prior confirmed link from before rollback remains preserved
     assert store.confirmed_links() == {eid: "azure:sub-reg-001:wl-1"}
     assert store.rejected_pairs() == set()
+
+
+# ---------------------------------------------------------------------------
+# 11. Re-import supersede-on-commit, rollback reactivation, superseding_map, and 20-preview cap
+# ---------------------------------------------------------------------------
+
+
+def test_reimport_supersedes_and_keeps_single_active_entry_and_registered_governance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-importing the same register entry supersedes the prior active entry so no duplicate conflict occurs."""
+    monkeypatch.setenv("AISPM_OWNER_TAG_REGISTERS", "false")
+    reg, store = _make_stores(tmp_path, "reimport_supersede.sqlite3")
+    w = _make_workload("bot", tags={})
+    summary = _make_summary([w], scanned_at=T0)
+
+    # First import: commit "bot, azure, approved, a@x.com"
+    b1 = store.create_preview_batch(
+        source="csv:r.csv",
+        filename="r.csv",
+        fmt="csv",
+        rows=[{"name": "bot", "cloud": "azure", "declared_status": "approved", "owner": "a@x.com"}],
+        actor="admin",
+        reference_now=T0,
+    )
+    e1_id = b1["entries"][0]["entry_id"]
+    assert store.superseding_map(b1["batch_id"]) == {}
+    store.commit_batch(b1["batch_id"], actor="admin", reference_now=T0)
+
+    active_1 = store.list_entries(active_only=True)
+    assert [e["entry_id"] for e in active_1] == [e1_id]
+    r1 = reg.reconcile_posture(
+        summary,
+        reference_now=T0,
+        root_dir=tmp_path,
+        declared_by_asset={"azure:sub-reg-001:bot": active_1[0]},
+    )[0]
+    assert r1.governance_state == "REGISTERED"
+    assert r1.owner == "a@x.com"
+
+    # Second import of the same register (updated owner b@x.com): preview detects superseding map
+    t2 = T0 + timedelta(hours=1)
+    b2 = store.create_preview_batch(
+        source="csv:r-v2.csv",
+        filename="r-v2.csv",
+        fmt="csv",
+        rows=[{"name": "bot", "cloud": "azure", "declared_status": "approved", "owner": "b@x.com"}],
+        actor="admin",
+        reference_now=t2,
+    )
+    e2_id = b2["entries"][0]["entry_id"]
+    assert store.superseding_map(b2["batch_id"]) == {e2_id: [e1_id]}
+
+    # Unknown preview batch id raises KeyError
+    with pytest.raises(KeyError):
+        store.superseding_map("nonexistent-batch")
+
+    # Commit second import: e1 becomes inactive with superseded_by_batch=b2; only e2 is active
+    c2 = store.commit_batch(b2["batch_id"], actor="admin", reference_now=t2)
+    assert c2["status"] == "committed"
+
+    active_2 = store.list_entries(active_only=True)
+    assert [e["entry_id"] for e in active_2] == [e2_id]
+    assert active_2[0]["owner"] == "b@x.com"
+    assert active_2[0]["superseded_by_batch"] == ""
+
+    old_entry = store.get_entry(e1_id)
+    assert old_entry is not None
+    assert old_entry["active"] is False
+    assert old_entry["superseded_by_batch"] == b2["batch_id"]
+
+    # Audit log records entry_superseded for e1 under b2
+    superseded_events = [r for r in store.list_audit() if r["event_type"] == "entry_superseded"]
+    assert len(superseded_events) == 1
+    assert superseded_events[0]["entry_id"] == e1_id
+    assert superseded_events[0]["batch_id"] == b2["batch_id"]
+
+    # Reconciling governance with the single active entry keeps REGISTERED (never drops to grace)
+    r2 = reg.reconcile_posture(
+        summary,
+        reference_now=t2,
+        root_dir=tmp_path,
+        declared_by_asset={"azure:sub-reg-001:bot": active_2[0]},
+    )[0]
+    assert r2.governance_state == "REGISTERED"
+    assert r2.owner == "b@x.com"
+    assert r2.owner_source == "registry"
+
+
+def test_rollback_second_import_restores_superseded_entries_and_audits(tmp_path: Path) -> None:
+    """Rolling back a superseding batch deactivates its entries and reactivates entries it superseded."""
+    _reg, store = _make_stores(tmp_path, "rollback_restore.sqlite3")
+
+    b1 = store.create_preview_batch(
+        source="csv:v1.csv",
+        filename="v1.csv",
+        fmt="csv",
+        rows=[{"name": "bot", "cloud": "azure", "declared_status": "approved", "owner": "v1@x.com"}],
+        actor="a1",
+        reference_now=T0,
+    )
+    e1_id = b1["entries"][0]["entry_id"]
+    store.commit_batch(b1["batch_id"], actor="a1", reference_now=T0)
+
+    t2 = T0 + timedelta(minutes=10)
+    b2 = store.create_preview_batch(
+        source="csv:v2.csv",
+        filename="v2.csv",
+        fmt="csv",
+        rows=[{"name": "bot", "cloud": "azure", "declared_status": "approved", "owner": "v2@x.com"}],
+        actor="a2",
+        reference_now=t2,
+    )
+    e2_id = b2["entries"][0]["entry_id"]
+    store.commit_batch(b2["batch_id"], actor="a2", reference_now=t2)
+
+    t3 = T0 + timedelta(minutes=20)
+    b3 = store.create_preview_batch(
+        source="csv:v3.csv",
+        filename="v3.csv",
+        fmt="csv",
+        rows=[{"name": "bot", "cloud": "azure", "declared_status": "approved", "owner": "v3@x.com"}],
+        actor="a3",
+        reference_now=t3,
+    )
+    e3_id = b3["entries"][0]["entry_id"]
+    store.commit_batch(b3["batch_id"], actor="a3", reference_now=t3)
+
+    assert [e["entry_id"] for e in store.list_entries(active_only=True)] == [e3_id]
+    assert store.get_entry(e2_id)["superseded_by_batch"] == b3["batch_id"]  # type: ignore[index]
+    assert store.get_entry(e1_id)["superseded_by_batch"] == b2["batch_id"]  # type: ignore[index]
+
+    # Rollback v3 -> restores v2 (v1 remains superseded by v2)
+    store.rollback_batch(b3["batch_id"], actor="admin", reference_now=T0 + timedelta(minutes=30))
+    assert [e["entry_id"] for e in store.list_entries(active_only=True)] == [e2_id]
+    assert store.get_entry(e2_id)["superseded_by_batch"] == ""  # type: ignore[index]
+    assert store.get_entry(e1_id)["active"] is False  # type: ignore[index]
+
+    # Rollback v2 -> restores v1
+    store.rollback_batch(b2["batch_id"], actor="admin", reference_now=T0 + timedelta(minutes=40))
+    active_final = store.list_entries(active_only=True)
+    assert [e["entry_id"] for e in active_final] == [e1_id]
+    assert active_final[0]["owner"] == "v1@x.com"
+    assert active_final[0]["superseded_by_batch"] == ""
+
+    restored_events = [r for r in store.list_audit() if r["event_type"] == "entry_restored"]
+    assert [(r["entry_id"], r["batch_id"]) for r in restored_events] == [
+        (e2_id, b3["batch_id"]),
+        (e1_id, b2["batch_id"]),
+    ]
+
+
+def test_supersede_identity_by_external_id_and_by_name_cloud_account_and_migration(tmp_path: Path) -> None:
+    """Identity matches by external_id when both have one, else normalized name+cloud+account_ref; migrates old DBs."""
+    db_path = tmp_path / "identity_and_migrate.sqlite3"
+    reg = AIRegistryStore(db_path=db_path)
+
+    # Simulate an existing DB created before superseded_by_batch existed
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE registry_entries (
+                entry_id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                external_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                cloud TEXT NOT NULL DEFAULT '',
+                account_ref TEXT NOT NULL DEFAULT '',
+                resource_id TEXT NOT NULL DEFAULT '',
+                resource_type TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT '',
+                environment TEXT NOT NULL DEFAULT '',
+                owner TEXT NOT NULL DEFAULT '',
+                team TEXT NOT NULL DEFAULT '',
+                declared_status TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                business_purpose TEXT NOT NULL DEFAULT '',
+                criticality TEXT NOT NULL DEFAULT '',
+                data_classification TEXT NOT NULL DEFAULT '',
+                cost_center TEXT NOT NULL DEFAULT '',
+                external_ticket_ref TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0,
+                last_matched_at TEXT NOT NULL DEFAULT '',
+                missed_scans INTEGER NOT NULL DEFAULT 0,
+                first_missed_at TEXT NOT NULL DEFAULT '',
+                last_counted_scan_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.commit()
+
+    # Opening DeclaredRegistryStore twice must idempotently migrate superseded_by_batch
+    store = DeclaredRegistryStore(reg)
+    DeclaredRegistryStore(reg)
+    with sqlite3.connect(db_path) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(registry_entries)").fetchall()}
+    assert "superseded_by_batch" in cols
+
+    # Seed Batch 1 with:
+    # - ext-match: external_id="EXT-1", name="Old Name", cloud="azure", account_ref="sub-1"
+    # - ext-distinct: external_id="EXT-2", name="Shared Name", cloud="azure", account_ref="sub-1"
+    # - nca-match: external_id="", name="Support-Bot", cloud="azure", account_ref="Sub-A"
+    # - nca-diff-acct: external_id="", name="Support-Bot", cloud="azure", account_ref="Sub-B"
+    # - nca-diff-cloud: external_id="", name="Support-Bot", cloud="aws", account_ref="Sub-A"
+    b1 = store.create_preview_batch(
+        source="csv:seed.csv",
+        filename="seed.csv",
+        fmt="csv",
+        rows=[
+            {"external_id": "EXT-1", "name": "Old Name", "cloud": "azure", "account_ref": "sub-1"},
+            {"external_id": "EXT-2", "name": "Shared Name", "cloud": "azure", "account_ref": "sub-1"},
+            {"external_id": "", "name": "Support-Bot", "cloud": "azure", "account_ref": "Sub-A"},
+            {"external_id": "", "name": "Support-Bot", "cloud": "azure", "account_ref": "Sub-B"},
+            {"external_id": "", "name": "Support-Bot", "cloud": "aws", "account_ref": "Sub-A"},
+        ],
+        actor="seed",
+        reference_now=T0,
+    )
+    store.commit_batch(b1["batch_id"], actor="seed", reference_now=T0)
+    b1_by_key = {
+        (e["external_id"], e["name"], e["cloud"], e["account_ref"]): e["entry_id"]
+        for e in b1["entries"]
+    }
+    e_ext1 = b1_by_key[("EXT-1", "Old Name", "azure", "sub-1")]
+    e_ext2 = b1_by_key[("EXT-2", "Shared Name", "azure", "sub-1")]
+    e_nca_a = b1_by_key[("", "Support-Bot", "azure", "Sub-A")]
+    e_nca_b = b1_by_key[("", "Support-Bot", "azure", "Sub-B")]
+    e_nca_aws = b1_by_key[("", "Support-Bot", "aws", "Sub-A")]
+
+    # Batch 2:
+    # - Same external_id ("ext-1", case-insensitive) with renamed name -> supersedes e_ext1
+    # - Different external_id ("EXT-99") with same name+cloud+account as e_ext2 -> MUST NOT supersede e_ext2
+    # - Normalized name ("support bot") + cloud "azure" + account "sub-a" -> supersedes ONLY e_nca_a
+    b2 = store.create_preview_batch(
+        source="csv:update.csv",
+        filename="update.csv",
+        fmt="csv",
+        rows=[
+            {"external_id": "ext-1", "name": "Renamed System", "cloud": "azure", "account_ref": "sub-1"},
+            {"external_id": "EXT-99", "name": "Shared Name", "cloud": "azure", "account_ref": "sub-1"},
+            {"external_id": "", "name": "support bot", "cloud": "azure", "account_ref": "sub-a"},
+        ],
+        actor="updater",
+        reference_now=T0 + timedelta(minutes=5),
+    )
+    e2_renamed = b2["entries"][0]["entry_id"]
+    e2_ext99 = b2["entries"][1]["entry_id"]
+    e2_nca = b2["entries"][2]["entry_id"]
+
+    smap = store.superseding_map(b2["batch_id"])
+    assert smap == {
+        e2_renamed: [e_ext1],
+        e2_nca: [e_nca_a],
+    }
+    assert e2_ext99 not in smap
+
+    store.commit_batch(b2["batch_id"], actor="updater", reference_now=T0 + timedelta(minutes=5))
+    active_ids = {e["entry_id"] for e in store.list_entries(active_only=True)}
+    assert active_ids == {e2_renamed, e_ext2, e2_ext99, e2_nca, e_nca_b, e_nca_aws}
+    assert store.get_entry(e_ext1)["active"] is False  # type: ignore[index]
+    assert store.get_entry(e_nca_a)["active"] is False  # type: ignore[index]
+
+
+def test_open_previews_capped_at_20_purges_oldest(tmp_path: Path) -> None:
+    """At most 20 batches stay in status 'preview'; creating a 21st+ purges the oldest previews and entries."""
+    _reg, store = _make_stores(tmp_path, "preview_cap.sqlite3")
+
+    # Seed committed batch and manual entry that must NEVER be purged by the preview cap
+    committed = store.create_preview_batch(
+        source="csv:keep.csv",
+        filename="keep.csv",
+        fmt="csv",
+        rows=[{"name": "Committed Keeper", "cloud": "azure"}],
+        actor="admin",
+        reference_now=T0,
+    )
+    store.commit_batch(committed["batch_id"], actor="admin", reference_now=T0)
+    manual = store.add_manual_entry({"name": "Manual Keeper", "platform": "OpenAI"}, actor="admin", reference_now=T0)
+
+    # Create 25 open previews within 25 minutes (well under 24h TTL so only the 20-preview cap triggers)
+    created_ids: list[str] = []
+    for i in range(25):
+        b = store.create_preview_batch(
+            source=f"csv:p{i}.csv",
+            filename=f"p{i}.csv",
+            fmt="csv",
+            rows=[{"name": f"Preview App {i}", "cloud": "azure"}],
+            actor="importer",
+            reference_now=T0 + timedelta(minutes=i + 1),
+        )
+        created_ids.append(b["batch_id"])
+
+    open_previews = [b for b in store.list_batches() if b["status"] == "preview"]
+    assert len(open_previews) == 20
+    remaining_ids = {b["batch_id"] for b in open_previews}
+    # Oldest 5 (indices 0..4) purged; newest 20 (indices 5..24) kept
+    assert remaining_ids == set(created_ids[5:])
+    for old_bid in created_ids[:5]:
+        assert store.get_batch(old_bid) is None
+        assert store.list_entries(active_only=False, batch_id=old_bid) == []
+    for kept_bid in created_ids[5:]:
+        assert len(store.list_entries(active_only=False, batch_id=kept_bid)) == 1
+
+    # Committed batch, manual entry, and append-only audit rows survive intact
+    assert store.get_batch(committed["batch_id"]) is not None
+    assert len(store.list_entries(active_only=True, batch_id=committed["batch_id"])) == 1
+    assert store.get_entry(manual["entry_id"]) is not None
+    preview_audits = [r for r in store.list_audit() if r["event_type"] == "import_preview"]
+    assert len(preview_audits) == 26  # 1 committed + 25 previews

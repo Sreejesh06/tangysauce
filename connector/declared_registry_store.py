@@ -10,6 +10,7 @@ absence tracking, and an append-only audit log in the SAME database as `AIRegist
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import unicodedata
@@ -25,7 +26,12 @@ from registry_store import AIRegistryStore
 ENTRY_MAX_LENGTH = 512
 BUSINESS_PURPOSE_MAX_LENGTH = 2000
 STALE_PREVIEW_TTL_HOURS = 24
+MAX_OPEN_PREVIEWS = 20
 _AUDIT_SEQ_MAX_RETRIES = 8
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_ENTRY_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("superseded_by_batch", "TEXT NOT NULL DEFAULT ''"),
+)
 
 # User-supplied entry fields from the contract (strict allowlist; nothing else is ever stored).
 ENTRY_DATA_FIELDS: tuple[str, ...] = (
@@ -71,6 +77,8 @@ AUDIT_EVENT_TYPES: frozenset[str] = frozenset(
         "import_commit",
         "import_rollback",
         "entry_add",
+        "entry_superseded",
+        "entry_restored",
         "link_confirm",
         "link_reject",
     }
@@ -148,6 +156,40 @@ def _is_unique_violation(exc: Exception) -> bool:
     return False
 
 
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def _normalize_name(name: str) -> str:
+    """Normalize a register entry name for cross-batch identity matching."""
+    return _NON_ALNUM_RE.sub(" ", str(name or "").strip().lower()).strip()
+
+
+def _match_identity(new_entry: Any, old_entry: Any) -> str | None:
+    """Return the identity match reason if two entries represent the same register record.
+
+    Rule: external_id (case-insensitive) when both have one, else normalized name + cloud + account_ref.
+    """
+    new_ext = str(new_entry["external_id"] or "").strip().lower()
+    old_ext = str(old_entry["external_id"] or "").strip().lower()
+    if new_ext and old_ext:
+        return "external_id" if new_ext == old_ext else None
+    new_name = _normalize_name(str(new_entry["name"] or ""))
+    old_name = _normalize_name(str(old_entry["name"] or ""))
+    if not new_name or new_name != old_name:
+        return None
+    new_cloud = str(new_entry["cloud"] or "").strip().lower()
+    old_cloud = str(old_entry["cloud"] or "").strip().lower()
+    new_acct = str(new_entry["account_ref"] or "").strip().lower()
+    old_acct = str(old_entry["account_ref"] or "").strip().lower()
+    if new_cloud == old_cloud and new_acct == old_acct:
+        return "name_cloud_account"
+    return None
+
+
 def _row_to_entry_dict(row: Any) -> dict[str, Any]:
     out: dict[str, Any] = {col: str(row[col]) for col in ENTRY_FIELDS}
     out["active"] = bool(row["active"])
@@ -155,6 +197,7 @@ def _row_to_entry_dict(row: Any) -> dict[str, Any]:
     out["missed_scans"] = int(row["missed_scans"])
     out["first_missed_at"] = str(row["first_missed_at"])
     out["last_counted_scan_at"] = str(row["last_counted_scan_at"])
+    out["superseded_by_batch"] = str(_row_get(row, "superseded_by_batch", "") or "")
     return out
 
 
@@ -250,10 +293,12 @@ class DeclaredRegistryStore:
                     last_matched_at TEXT NOT NULL DEFAULT '',
                     missed_scans INTEGER NOT NULL DEFAULT 0,
                     first_missed_at TEXT NOT NULL DEFAULT '',
-                    last_counted_scan_at TEXT NOT NULL DEFAULT ''
+                    last_counted_scan_at TEXT NOT NULL DEFAULT '',
+                    superseded_by_batch TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            self._migrate_schema(conn)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS registry_import_batches (
@@ -308,6 +353,9 @@ class DeclaredRegistryStore:
                 "CREATE INDEX IF NOT EXISTS idx_registry_entries_active ON registry_entries (active)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_registry_entries_superseded ON registry_entries (superseded_by_batch)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_registry_links_entry ON registry_links (entry_id)"
             )
             conn.execute(
@@ -317,6 +365,29 @@ class DeclaredRegistryStore:
                 "CREATE INDEX IF NOT EXISTS idx_registry_audit_batch ON registry_audit (batch_id)"
             )
             conn.commit()
+
+    def _migrate_schema(self, conn: Any) -> None:
+        """Idempotently add newer columns (e.g. `superseded_by_batch`) to existing tables."""
+        if self.backend == "sqlite":
+            col_rows = conn.execute("PRAGMA table_info(registry_entries)").fetchall()
+            existing_cols = {str(r["name"]).lower() for r in col_rows}
+        else:
+            col_rows = conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'registry_entries' AND table_schema = current_schema()"
+            ).fetchall()
+            existing_cols = {str(r["column_name"]).lower() for r in col_rows}
+
+        for col_name, col_ddl in _ENTRY_MIGRATION_COLUMNS:
+            if col_name not in existing_cols:
+                if self.backend == "postgresql":
+                    conn.execute(f"ALTER TABLE registry_entries ADD COLUMN IF NOT EXISTS {col_name} {col_ddl}")
+                else:
+                    try:
+                        conn.execute(f"ALTER TABLE registry_entries ADD COLUMN {col_name} {col_ddl}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
 
     # ------------------------------------------------------------------ internal audit helper
 
@@ -430,6 +501,7 @@ class DeclaredRegistryStore:
             0,
             "",
             "",
+            "",
         )
         conn.execute(
             self._sql(
@@ -440,14 +512,14 @@ class DeclaredRegistryStore:
                     declared_status, model, business_purpose, criticality,
                     data_classification, cost_center, external_ticket_ref, platform,
                     created_at, updated_at, active, last_matched_at, missed_scans,
-                    first_missed_at, last_counted_scan_at
+                    first_missed_at, last_counted_scan_at, superseded_by_batch
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
-                    ?, ?
+                    ?, ?, ?
                 )
                 """
             ),
@@ -465,33 +537,19 @@ class DeclaredRegistryStore:
             "missed_scans": 0,
             "first_missed_at": "",
             "last_counted_scan_at": "",
+            "superseded_by_batch": "",
         }
 
     # ------------------------------------------------------------------ import batches
 
-    def _purge_stale_previews_locked(
-        self,
-        conn: Any,
-        ref_now: datetime,
-        *,
-        max_age_hours: int = STALE_PREVIEW_TTL_HOURS,
-    ) -> int:
-        """Delete abandoned preview batches and their inactive entries strictly older than `max_age_hours`."""
-        cutoff = ref_now - timedelta(hours=max(1, int(max_age_hours)))
-        rows = conn.execute(
-            self._sql("SELECT batch_id, created_at FROM registry_import_batches WHERE status = 'preview'")
-        ).fetchall()
-        stale_ids: list[str] = []
-        for r in rows:
-            created_dt = _parse_utc(str(r["created_at"]))
-            if created_dt is not None and created_dt < cutoff:
-                stale_ids.append(str(r["batch_id"]))
-        if not stale_ids:
+    def _delete_preview_batches_locked(self, conn: Any, batch_ids: Sequence[str]) -> int:
+        """Delete given preview batches and their inactive entries (never touches audit rows)."""
+        ids = [str(bid) for bid in batch_ids if bid]
+        if not ids:
             return 0
-
         chunk_size = 200
-        for start in range(0, len(stale_ids), chunk_size):
-            chunk = stale_ids[start : start + chunk_size]
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start : start + chunk_size]
             marks = ", ".join("?" for _ in chunk)
             params = tuple(chunk)
             conn.execute(
@@ -510,7 +568,108 @@ class DeclaredRegistryStore:
                 self._sql(f"DELETE FROM registry_import_batches WHERE batch_id IN ({marks}) AND status = 'preview'"),
                 params,
             )
-        return len(stale_ids)
+        return len(ids)
+
+    def _purge_stale_previews_locked(
+        self,
+        conn: Any,
+        ref_now: datetime,
+        *,
+        max_age_hours: int = STALE_PREVIEW_TTL_HOURS,
+    ) -> int:
+        """Delete abandoned preview batches and their inactive entries strictly older than `max_age_hours`."""
+        cutoff = ref_now - timedelta(hours=max(1, int(max_age_hours)))
+        rows = conn.execute(
+            self._sql("SELECT batch_id, created_at FROM registry_import_batches WHERE status = 'preview'")
+        ).fetchall()
+        stale_ids: list[str] = []
+        for r in rows:
+            created_dt = _parse_utc(str(r["created_at"]))
+            if created_dt is not None and created_dt < cutoff:
+                stale_ids.append(str(r["batch_id"]))
+        return self._delete_preview_batches_locked(conn, stale_ids)
+
+    def _enforce_open_preview_cap_locked(
+        self,
+        conn: Any,
+        *,
+        max_open: int = MAX_OPEN_PREVIEWS,
+        reserve: int = 1,
+    ) -> int:
+        """Purge oldest open preview batches when open previews would exceed `max_open`."""
+        keep_limit = max(0, int(max_open) - max(0, int(reserve)))
+        rows = conn.execute(
+            self._sql("SELECT batch_id, created_at FROM registry_import_batches WHERE status = 'preview'")
+        ).fetchall()
+        if len(rows) <= keep_limit:
+            return 0
+        min_dt = datetime.min.replace(tzinfo=timezone.utc)
+        ordered = sorted(
+            rows,
+            key=lambda r: (_parse_utc(str(r["created_at"])) or min_dt, str(r["batch_id"])),
+        )
+        excess = len(ordered) - keep_limit
+        to_delete = [str(r["batch_id"]) for r in ordered[:excess]]
+        return self._delete_preview_batches_locked(conn, to_delete)
+
+    def _compute_superseding_locked(
+        self,
+        conn: Any,
+        batch_id: str,
+    ) -> dict[str, list[dict[str, str]]]:
+        """Compute `{new_entry_id: [{entry_id, batch_id, match_by}, ...]}` against active entries of other batches."""
+        batch_rows = conn.execute(
+            self._sql(
+                "SELECT entry_id, batch_id, external_id, name, cloud, account_ref "
+                "FROM registry_entries WHERE batch_id = ? ORDER BY created_at ASC, name ASC, entry_id ASC"
+            ),
+            (batch_id,),
+        ).fetchall()
+        if not batch_rows:
+            return {}
+        active_rows = conn.execute(
+            self._sql(
+                "SELECT entry_id, batch_id, external_id, name, cloud, account_ref "
+                "FROM registry_entries WHERE active = 1 AND batch_id != ? "
+                "ORDER BY created_at ASC, name ASC, entry_id ASC"
+            ),
+            (batch_id,),
+        ).fetchall()
+        if not active_rows:
+            return {}
+
+        mapping: dict[str, list[dict[str, str]]] = {}
+        for new_row in batch_rows:
+            matches: list[dict[str, str]] = []
+            for old_row in active_rows:
+                reason = _match_identity(new_row, old_row)
+                if reason is not None:
+                    matches.append(
+                        {
+                            "entry_id": str(old_row["entry_id"]),
+                            "batch_id": str(old_row["batch_id"]),
+                            "match_by": reason,
+                        }
+                    )
+            if matches:
+                mapping[str(new_row["entry_id"])] = matches
+        return mapping
+
+    def superseding_map(self, preview_batch_id: str) -> dict[str, list[str]]:
+        """Return `{new_entry_id: [old_entry_id, ...]}` for active entries that committing `preview_batch_id` supersedes."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                self._sql("SELECT batch_id FROM registry_import_batches WHERE batch_id = ?"),
+                (preview_batch_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Import batch '{preview_batch_id}' not found")
+            detailed = self._compute_superseding_locked(conn, preview_batch_id)
+        return {
+            new_id: [item["entry_id"] for item in old_items]
+            for new_id, old_items in detailed.items()
+            if old_items
+        }
 
     def purge_stale_previews(
         self,
@@ -591,6 +750,7 @@ class DeclaredRegistryStore:
         stored_entries: list[dict[str, Any]] = []
         with self._lock, self._connect() as conn:
             self._purge_stale_previews_locked(conn, ref_now)
+            self._enforce_open_preview_cap_locked(conn, max_open=MAX_OPEN_PREVIEWS, reserve=1)
             conn.execute(
                 self._sql(
                     """
@@ -699,8 +859,33 @@ class DeclaredRegistryStore:
                     f"Cannot commit batch '{batch_id}'; status is no longer 'preview'"
                 )
 
+            superseding = self._compute_superseding_locked(conn, batch_id)
+            superseded_records: list[tuple[str, str, str, str]] = []
+            seen_old: set[str] = set()
+            for new_id, old_items in superseding.items():
+                for item in old_items:
+                    old_id = item["entry_id"]
+                    if old_id in seen_old:
+                        continue
+                    seen_old.add(old_id)
+                    superseded_records.append((old_id, item["batch_id"], new_id, item["match_by"]))
+
+            for old_id, _old_batch, _new_id, _reason in superseded_records:
+                conn.execute(
+                    self._sql(
+                        "UPDATE registry_entries "
+                        "SET active = 0, superseded_by_batch = ?, updated_at = ? "
+                        "WHERE entry_id = ? AND active = 1"
+                    ),
+                    (batch_id, now_iso, old_id),
+                )
+
             conn.execute(
-                self._sql("UPDATE registry_entries SET active = 1, updated_at = ? WHERE batch_id = ?"),
+                self._sql(
+                    "UPDATE registry_entries "
+                    "SET active = 1, superseded_by_batch = '', updated_at = ? "
+                    "WHERE batch_id = ?"
+                ),
                 (now_iso, batch_id),
             )
             self._append_audit_locked(
@@ -712,15 +897,31 @@ class DeclaredRegistryStore:
                     "row_count": batch["row_count"],
                     "accepted_count": activated_count,
                     "rejected_count": batch["rejected_count"],
+                    "superseded_count": len(superseded_records),
                 },
                 now_iso=now_iso,
             )
+            for old_id, old_batch, new_id, reason in superseded_records:
+                self._append_audit_locked(
+                    conn,
+                    event_type="entry_superseded",
+                    actor=clean_actor,
+                    batch_id=batch_id,
+                    entry_id=old_id,
+                    detail={
+                        "replaced_by_entry_id": new_id,
+                        "previous_batch_id": old_batch,
+                        "match_by": reason,
+                    },
+                    now_iso=now_iso,
+                )
             conn.commit()
 
         batch["status"] = "committed"
         batch["accepted_count"] = activated_count
         batch["committed_at"] = now_iso
         batch["actor"] = final_actor
+        batch["superseded_count"] = len(superseded_records)
         return batch
 
     def rollback_batch(
@@ -788,6 +989,73 @@ class DeclaredRegistryStore:
                 ),
                 (batch_id, batch_id),
             )
+
+            # Reactivate entries previously superseded by this batch (if their own batch is still committed/manual
+            # and no newer active entry currently holds the same identity).
+            superseded_rows = conn.execute(
+                self._sql(
+                    "SELECT entry_id, batch_id, external_id, name, cloud, account_ref "
+                    "FROM registry_entries WHERE superseded_by_batch = ? "
+                    "ORDER BY created_at ASC, name ASC, entry_id ASC"
+                ),
+                (batch_id,),
+            ).fetchall()
+            restored_records: list[tuple[str, str]] = []
+            if superseded_rows:
+                batch_statuses = {
+                    str(b["batch_id"]): str(b["status"])
+                    for b in conn.execute(
+                        self._sql("SELECT batch_id, status FROM registry_import_batches")
+                    ).fetchall()
+                }
+                active_rows = list(
+                    conn.execute(
+                        self._sql(
+                            "SELECT entry_id, batch_id, external_id, name, cloud, account_ref "
+                            "FROM registry_entries WHERE active = 1"
+                        )
+                    ).fetchall()
+                )
+                for sr in superseded_rows:
+                    sr_id = str(sr["entry_id"])
+                    sr_batch = str(sr["batch_id"])
+                    if sr_batch and batch_statuses.get(sr_batch) != "committed":
+                        conn.execute(
+                            self._sql(
+                                "UPDATE registry_entries SET superseded_by_batch = '', updated_at = ? "
+                                "WHERE entry_id = ?"
+                            ),
+                            (now_iso, sr_id),
+                        )
+                        continue
+                    newer_active = next(
+                        (
+                            ar
+                            for ar in active_rows
+                            if str(ar["entry_id"]) != sr_id and _match_identity(ar, sr) is not None
+                        ),
+                        None,
+                    )
+                    if newer_active is not None:
+                        conn.execute(
+                            self._sql(
+                                "UPDATE registry_entries SET superseded_by_batch = ?, updated_at = ? "
+                                "WHERE entry_id = ?"
+                            ),
+                            (str(newer_active["batch_id"]), now_iso, sr_id),
+                        )
+                        continue
+                    conn.execute(
+                        self._sql(
+                            "UPDATE registry_entries "
+                            "SET active = 1, superseded_by_batch = '', updated_at = ? "
+                            "WHERE entry_id = ?"
+                        ),
+                        (now_iso, sr_id),
+                    )
+                    active_rows.append(sr)
+                    restored_records.append((sr_id, sr_batch))
+
             self._append_audit_locked(
                 conn,
                 event_type="import_rollback",
@@ -796,14 +1064,26 @@ class DeclaredRegistryStore:
                 detail={
                     "deactivated_count": deactivated_count,
                     "removed_auto_links": removed_auto_links,
+                    "restored_count": len(restored_records),
                 },
                 now_iso=now_iso,
             )
+            for sr_id, sr_batch in restored_records:
+                self._append_audit_locked(
+                    conn,
+                    event_type="entry_restored",
+                    actor=clean_actor,
+                    batch_id=batch_id,
+                    entry_id=sr_id,
+                    detail={"original_batch_id": sr_batch},
+                    now_iso=now_iso,
+                )
             conn.commit()
 
         batch["status"] = "rolled_back"
         batch["rolled_back_at"] = now_iso
         batch["deactivated_count"] = deactivated_count
+        batch["restored_count"] = len(restored_records)
         return batch
 
     def get_batch(self, batch_id: str) -> dict[str, Any] | None:
