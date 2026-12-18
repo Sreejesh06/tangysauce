@@ -8,20 +8,23 @@ holds the latest live scan only in memory, and serves the React UI.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import copy
 import hmac
 import inspect
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
 
-from fastapi import BackgroundTasks, Body, FastAPI, Header, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -50,6 +53,7 @@ from collectors.code_cicd import (
     scan_code_and_cicd,
     slim_code_cicd_posture,
 )
+from collectors.iac_core import match_declarations
 from collectors.network_flow_miner import mine_network_flows
 from collectors.repo_scanner import empty_repo_scan_result, scan_repository_ai_inventory
 from collectors.scm.base import scrub_secrets
@@ -64,12 +68,23 @@ from config import (
     SCMConfig,
     SiemPushConfig,
     get_local_repo_path,
+    get_rescan_cloud,
+    get_rescan_interval_minutes,
     is_aws_configured,
     is_gcp_configured,
     is_scm_configured,
 )
 import demo_replay
-from eventgrid_handler import EventGridEventStore, verify_webhook_secret
+from eventgrid_handler import (
+    EventGridEventStore,
+    RescanCoordinator,
+    auto_rescan_enabled,
+    cloudevents_options_response,
+    handle_eventgrid_payload,
+    verify_webhook_secret,
+)
+from gcp_auth_verifier import verify_gcp_readonly_access
+from gcp_config import GCPConnectorConfig
 from history_store import ScanHistoryStore
 from models import (
     AssistedRemediationRequest,
@@ -85,6 +100,8 @@ from normalizer import (
     build_passports,
     normalize_posture,
 )
+from provider_contract import GCPProviderAdapter
+from redactor import install_access_log_redaction, sanitize_evidence_payload
 from registry import WORKLOAD_ENV_HINTS
 from registry_store import (
     AIRegistryStore,
@@ -92,27 +109,17 @@ from registry_store import (
     RegistryRecord,
     RegistryTriageRequest,
     _extract_asset_id,
+    _format_extra_iac_source,
     _parse_utc,
 )
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from fastapi.responses import FileResponse, Response
-from config import ConnectorConfig, ROOT_DIR
-from eventgrid_handler import (
-    EventGridEventStore,
-    RescanCoordinator,
-    auto_rescan_enabled,
-    cloudevents_options_response,
-    handle_eventgrid_payload,
-    verify_webhook_secret,
-)
-from gcp_auth_verifier import verify_gcp_readonly_access
-from gcp_config import GCPConnectorConfig
-from models import AssistedRemediationRequest, PostureDriftReport, PostureSummary
-from provider_contract import GCPProviderAdapter
-from redactor import install_access_log_redaction, sanitize_evidence_payload
-from config import get_rescan_cloud, get_rescan_interval_minutes
 from rescan_scheduler import RescanScheduler
+from routers.setup_router import (
+    configure_setup_router,
+    require_loopback_or_token,
+    require_setup_auth,
+    router as setup_router,
+)
+from runtime_setup import get_active_runtime_secrets, has_runtime_siem_overrides
 
 # Query-string secrets (e.g. Event Grid `?code=`) must never reach the access log.
 install_access_log_redaction()
@@ -132,7 +139,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Azure AI-SPM Reader Connector & Benchmark API", version="1.0.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -328,6 +335,145 @@ def _allow_insecure_local_siem() -> bool:
     return bool(getattr(app.state, "allow_insecure_local_siem_for_tests", False))
 
 
+def _allow_insecure_local_scm() -> bool:
+    return bool(
+        getattr(app.state, "allow_insecure_local_scm_for_tests", False)
+        or getattr(app.state, "allow_insecure_local_siem_for_tests", False)
+    )
+
+
+def _build_runtime_siem_sinks(
+    target_sinks: dict[str, bool],
+    *,
+    allow_local: bool,
+) -> list[tuple[str, Any]]:
+    """Return `(sink_name, factory)` pairs built from merged env + runtime_setup.json config."""
+    from integrations.siem_push import SentinelDcrSink, SplunkHecSink, WebhookSink
+
+    cfg = SiemPushConfig.from_env()
+    specs: list[tuple[str, Any]] = []
+    if target_sinks.get("webhook") and cfg.webhook_url and cfg.webhook_secret:
+        specs.append(
+            (
+                "webhook",
+                lambda: WebhookSink(
+                    url=cfg.webhook_url,
+                    secret=cfg.webhook_secret,
+                    allow_insecure_local_for_tests=allow_local,
+                ),
+            )
+        )
+    if (
+        target_sinks.get("sentinel_dcr")
+        and cfg.sentinel_dce_url
+        and cfg.sentinel_dcr_immutable_id
+        and cfg.sentinel_push_tenant_id
+        and cfg.sentinel_push_client_id
+        and cfg.sentinel_push_client_secret
+    ):
+        specs.append(
+            (
+                "sentinel_dcr",
+                lambda: SentinelDcrSink(
+                    dce_url=cfg.sentinel_dce_url,
+                    dcr_immutable_id=cfg.sentinel_dcr_immutable_id,
+                    stream_name=cfg.sentinel_stream_name,
+                    tenant_id=cfg.sentinel_push_tenant_id,
+                    client_id=cfg.sentinel_push_client_id,
+                    client_secret=cfg.sentinel_push_client_secret,
+                    connector_client_id=cfg.connector_client_id,
+                    allow_insecure_local_for_tests=allow_local,
+                ),
+            )
+        )
+    if target_sinks.get("splunk_hec") and cfg.splunk_hec_url and cfg.splunk_hec_token:
+        specs.append(
+            (
+                "splunk_hec",
+                lambda: SplunkHecSink(
+                    url=cfg.splunk_hec_url,
+                    token=cfg.splunk_hec_token,
+                    index=cfg.splunk_hec_index,
+                    source=cfg.splunk_hec_source,
+                    sourcetype=cfg.splunk_hec_sourcetype,
+                    allow_insecure_local_for_tests=allow_local,
+                ),
+            )
+        )
+    return specs
+
+
+def _dispatch_events_to_sink_specs(
+    events: list[dict[str, Any]],
+    sink_specs: list[tuple[str, Any]],
+    *,
+    watermark_store: Any,
+    runtime_secrets: tuple[str, ...],
+) -> dict[str, Any]:
+    from integrations.siem_push import SiemPushError, _scrub_secret_values_in_text
+
+    results: list[dict[str, Any]] = []
+    for sink_name, factory in sink_specs:
+        try:
+            sink = factory()
+            res = sink.push(events, watermark_store=watermark_store)
+            if runtime_secrets and isinstance(res, dict) and res.get("errors"):
+                res["errors"] = [_scrub_secret_values_in_text(str(e), runtime_secrets) for e in res["errors"]]
+            results.append(res)
+        except SiemPushError as exc:
+            results.append(
+                {
+                    "sink": sink_name,
+                    "pushed": 0,
+                    "skipped": 0,
+                    "failed": 1,
+                    "status_codes": [],
+                    "errors": [_scrub_secret_values_in_text(str(exc), runtime_secrets)],
+                }
+            )
+    return {"events_count": len(events), "results": results}
+
+
+def _push_siem_with_runtime_config(
+    summary: PostureSummary,
+    *,
+    target_sinks: dict[str, bool],
+    wm_store: Any,
+    allow_local: bool,
+) -> dict[str, Any]:
+    """Push OCSF 1.3 posture findings using merged env + runtime_setup.json config and secret scrubbing."""
+    from integrations.siem_push import (
+        extract_pushable_findings,
+        push_summary_to_siem,
+        sanitize_ocsf_event,
+    )
+
+    runtime_secrets = get_active_runtime_secrets()
+    if not has_runtime_siem_overrides():
+        kwargs: dict[str, Any] = {
+            "enabled_sinks": target_sinks,
+            "watermark_store": wm_store,
+            "allow_insecure_local_for_tests": allow_local,
+        }
+        if "extra_secrets" in inspect.signature(push_summary_to_siem).parameters:
+            kwargs["extra_secrets"] = runtime_secrets
+        return push_summary_to_siem(summary, **kwargs)
+
+    events = extract_pushable_findings(summary, extra_secrets=runtime_secrets)
+    clean_events = (
+        [sanitize_ocsf_event(ev, extra_secrets=runtime_secrets) for ev in events]
+        if runtime_secrets
+        else list(events)
+    )
+    sink_specs = _build_runtime_siem_sinks(target_sinks, allow_local=allow_local)
+    return _dispatch_events_to_sink_specs(
+        clean_events,
+        sink_specs,
+        watermark_store=wm_store,
+        runtime_secrets=runtime_secrets,
+    )
+
+
 def _maybe_dispatch_post_scan_siem(summary: PostureSummary) -> None:
     """Dispatch OCSF 1.3 findings asynchronously outside `_scan_lock` when opt-in push is enabled."""
     if demo_replay.is_demo_mode():
@@ -353,13 +499,11 @@ def _maybe_dispatch_post_scan_siem(summary: PostureSummary) -> None:
 
     def _run() -> None:
         try:
-            from integrations.siem_push import push_summary_to_siem
-
-            push_summary_to_siem(
+            _push_siem_with_runtime_config(
                 summary,
-                enabled_sinks=target_sinks,
-                watermark_store=wm_store,
-                allow_insecure_local_for_tests=allow_local,
+                target_sinks=target_sinks,
+                wm_store=wm_store,
+                allow_local=allow_local,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -853,7 +997,10 @@ def get_runtime_mode() -> dict:
 
 
 @app.post("/api/mode")
-def set_runtime_mode(req: ModeSwitchRequest) -> dict:
+def set_runtime_mode(
+    req: ModeSwitchRequest,
+    _auth: None = Depends(require_loopback_or_token),
+) -> dict:
     demo_replay.set_demo_mode(req.mode == "demo")
     if req.mode == "demo":
         load_or_scan()
@@ -1535,7 +1682,7 @@ def _persist_code_cicd_cache(payload: dict[str, Any]) -> None:
 
 def _code_cicd_cache_matches_config(cached: dict[str, Any]) -> bool:
     """A cached result is only valid for the org/group configuration that produced it."""
-    cfg = SCMConfig.from_env()
+    cfg = SCMConfig.from_env(allow_insecure_local_for_tests=_allow_insecure_local_scm())
     if not (cfg.is_configured or cfg.config_errors):
         return False
     return str(cached.get("config_fingerprint") or "") == config_fingerprint(cfg)
@@ -1659,19 +1806,38 @@ def _is_code_cicd_cache_stale(cached: dict[str, Any] | None) -> bool:
 def _run_code_cicd_refresh_worker() -> None:
     global _code_cicd_cache, _code_cicd_cache_loaded
     t0 = time.perf_counter()
+    allow_local_scm = _allow_insecure_local_scm()
+    runtime_secrets = get_active_runtime_secrets()
     try:
         try:
-            result = scan_code_and_cicd()
+            sig = inspect.signature(scan_code_and_cicd)
+            scan_kwargs: dict[str, Any] = {}
+            if "cfg" in sig.parameters:
+                scan_kwargs["cfg"] = SCMConfig.from_env(allow_insecure_local_for_tests=allow_local_scm)
+            if "allow_insecure_local_for_tests" in sig.parameters:
+                scan_kwargs["allow_insecure_local_for_tests"] = allow_local_scm
+            if "extra_secrets" in sig.parameters:
+                scan_kwargs["extra_secrets"] = runtime_secrets
+            result = scan_code_and_cicd(**scan_kwargs)
         except Exception as exc:  # noqa: BLE001 — background refresh must never crash process
+            bb_user = os.getenv("BITBUCKET_USERNAME", "").strip()
+            bb_pw = os.getenv("BITBUCKET_APP_PASSWORD", "").strip()
+            bb_pair = f"{bb_user}:{bb_pw}" if (bb_user and bb_pw) else ""
             scm_secrets = tuple(
-                val
-                for val in (
-                    os.getenv("GITHUB_TOKEN", "").strip(),
-                    os.getenv("GITLAB_TOKEN", "").strip(),
-                    os.getenv("ADO_PAT", "").strip(),
-                    os.getenv("ADO_BEARER_TOKEN", "").strip(),
+                dict.fromkeys(
+                    val
+                    for val in (
+                        os.getenv("GITHUB_TOKEN", "").strip(),
+                        os.getenv("GITLAB_TOKEN", "").strip(),
+                        os.getenv("ADO_PAT", "").strip(),
+                        os.getenv("ADO_BEARER_TOKEN", "").strip(),
+                        os.getenv("BITBUCKET_TOKEN", "").strip(),
+                        bb_pw,
+                        bb_pair,
+                        *runtime_secrets,
+                    )
+                    if val
                 )
-                if val
             )
             result = empty_code_cicd_result(status="error")
             result["errors"] = [
@@ -1685,7 +1851,9 @@ def _run_code_cicd_refresh_worker() -> None:
             ]
 
         result_copy = copy.deepcopy(result)
-        result_copy["config_fingerprint"] = config_fingerprint(SCMConfig.from_env())
+        result_copy["config_fingerprint"] = config_fingerprint(
+            SCMConfig.from_env(allow_insecure_local_for_tests=allow_local_scm)
+        )
         cicd_status = str(result_copy.get("status") or "not_configured")
         if cicd_status == "scanned":
             tel_status = "ok"
@@ -1702,7 +1870,7 @@ def _run_code_cicd_refresh_worker() -> None:
         result_copy["telemetry"] = {
             "stage": "code_cicd",
             "collector": "code_cicd",
-            "api_or_table": "github+gitlab+ado",
+            "api_or_table": "github+gitlab+ado+bitbucket",
             "status": tel_status,
             "duration_ms": round(max(0.0, (time.perf_counter() - t0) * 1000.0), 2),
             "row_count": repos_count,
@@ -1730,7 +1898,8 @@ def refresh_code_and_cicd() -> dict[str, str]:
     global _code_cicd_thread
     if demo_replay.is_demo_mode():
         return {"status": "demo"}
-    if not is_scm_configured():
+    scm_cfg = SCMConfig.from_env(allow_insecure_local_for_tests=_allow_insecure_local_scm())
+    if not (scm_cfg.is_configured or scm_cfg.config_errors):
         return {"status": "not_configured"}
     if not _code_cicd_run_lock.acquire(blocking=False):
         return {"status": "already_running"}
@@ -1748,8 +1917,122 @@ def refresh_code_and_cicd() -> dict[str, str]:
     return {"status": "started"}
 
 
+def _safe_pattern_fullmatch(pattern: str, text: str) -> bool:
+    if not pattern or not text:
+        return False
+    try:
+        return bool(re.fullmatch(pattern, text))
+    except re.error:
+        return False
+
+
+def _load_current_registry_records_for_cicd(payload: dict[str, Any]) -> list[RegistryRecord]:
+    """Fetch current registry records without triggering a live cloud scan."""
+    reg_store = get_registry_store()
+    if _live_posture is not None and not demo_replay.is_demo_mode():
+        return reg_store.reconcile_posture(
+            _live_posture,
+            reference_now=_utc_now(),
+            extra_declarations=_extract_code_cicd_iac_declarations(payload),
+        )
+    ref_now = _utc_now()
+    try:
+        with reg_store._lock, reg_store._connect() as conn:
+            rows = conn.execute("SELECT * FROM ai_registry").fetchall()
+        return [reg_store._row_to_record(r, ref_now) for r in rows]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _annotate_cicd_posture_registry_matches(payload: dict[str, Any]) -> dict[str, Any]:
+    """Annotate every `iac_declarations` item with `registry_match` using current registry records."""
+    repos = payload.get("repositories")
+    if not isinstance(repos, list) or not repos:
+        return payload
+
+    has_any_decls = any(
+        isinstance(r, dict) and isinstance(r.get("iac_declarations"), list) and r["iac_declarations"]
+        for r in repos
+    )
+    if not has_any_decls:
+        return payload
+
+    records = _load_current_registry_records_for_cicd(payload)
+    record_by_asset = {r.asset_id: r for r in records}
+    workload_entries: list[tuple[Any, str, RegistryRecord]] = []
+    if _live_posture is not None and not demo_replay.is_demo_mode():
+        for w in _live_posture.workloads:
+            asset_id = _extract_asset_id(w, _live_posture.subscription_id)
+            rec = record_by_asset.get(asset_id)
+            if rec is None:
+                continue
+            w_cloud = str(getattr(w, "cloud", "") or "").strip().lower()
+            if not w_cloud:
+                w_cloud = asset_id.split(":", 1)[0].lower() if ":" in asset_id else "azure"
+            workload_entries.append((w, w_cloud, rec))
+
+    def _find_match(decl: dict[str, Any]) -> RegistryRecord | None:
+        for w, w_cloud, rec in workload_entries:
+            if match_declarations([decl], cloud=w_cloud, resource_type=w.resource_type, name=w.name):
+                return rec
+
+        decl_src = _format_extra_iac_source(decl)
+        decl_cloud = str(decl.get("cloud") or "").strip().lower()
+        decl_name = str(decl.get("name") or "").strip()
+        decl_pattern = str(decl.get("name_pattern") or "").strip()
+        is_resolved = decl.get("resolved") is True
+
+        for rec in records:
+            rec_cloud = rec.asset_id.split(":", 1)[0].lower() if ":" in rec.asset_id else "azure"
+            name_ok = bool(
+                (is_resolved and decl_name and decl_name == rec.name)
+                or (decl_pattern and _safe_pattern_fullmatch(decl_pattern, rec.name))
+            )
+            src_ok = bool(
+                decl_src and (rec.iac_source == decl_src or f"iac:{decl_src}" in rec.registry_evidence)
+            )
+            if src_ok and (name_ok or not decl_name):
+                return rec
+            if decl_cloud and rec_cloud == decl_cloud and name_ok:
+                return rec
+        return None
+
+    for repo in repos:
+        if not isinstance(repo, dict):
+            continue
+        decls = repo.get("iac_declarations")
+        if not isinstance(decls, list):
+            continue
+        annotated: list[dict[str, Any]] = []
+        for decl in decls:
+            if not isinstance(decl, dict):
+                continue
+            decl_copy = dict(decl)
+            matched_rec = _find_match(decl_copy)
+            decl_copy["registry_match"] = (
+                {
+                    "matched": True,
+                    "workload_id": matched_rec.workload_id,
+                    "workload_name": matched_rec.name,
+                    "governance_state": matched_rec.governance_state,
+                }
+                if matched_rec is not None
+                else {
+                    "matched": False,
+                    "workload_id": None,
+                    "workload_name": None,
+                    "governance_state": None,
+                }
+            )
+            annotated.append(decl_copy)
+        repo["iac_declarations"] = annotated
+    return payload
+
+
 @app.post("/api/cicd-posture/refresh")
-def trigger_cicd_posture_refresh() -> dict[str, str]:
+def trigger_cicd_posture_refresh(
+    _auth: None = Depends(require_setup_auth),
+) -> dict[str, str]:
     """Trigger a background Code & CI/CD scan (non-blocking; never runs two at once)."""
     return refresh_code_and_cicd()
 
@@ -1771,6 +2054,7 @@ def get_cicd_posture(
         payload = filter_code_and_cicd(cached, rule=rule, repo=repo)
     else:
         payload = filter_code_and_cicd(empty_code_cicd_result(status="not_configured"), rule=rule, repo=repo)
+    payload = _annotate_cicd_posture_registry_matches(payload)
     payload["refresh_in_progress"] = _is_code_cicd_refresh_in_progress()
     return payload
 
@@ -1992,6 +2276,8 @@ def _apply_integration_toggles_update(
     x_aispm_token: str | None,
 ) -> dict[str, Any]:
     _control_auth(x_aispm_token, "AISPM_INTEGRATION_TOKEN")
+    if demo_replay.is_demo_mode():
+        raise HTTPException(status_code=409, detail="Integration settings updates are unavailable in demo mode.")
     updates = req.model_dump(exclude_none=True)
     if not updates:
         raise HTTPException(
@@ -2041,10 +2327,29 @@ def patch_integration_config(
     x_aispm_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Alias for PATCH /api/integrations/settings (fails closed in demo mode if configured)."""
-    if demo_replay.is_demo_mode():
-        _control_auth(x_aispm_token, "AISPM_INTEGRATION_TOKEN")
-        raise HTTPException(status_code=409, detail="Integration config updates are unavailable in demo mode.")
     return _apply_integration_toggles_update(req, x_aispm_token)
+
+
+def _merge_unique_records(*collections: Iterable[Any]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for group in collections:
+        for item in group or ():
+            if not isinstance(item, dict):
+                continue
+            sig = json.dumps(item, sort_keys=True, default=str)
+            if sig not in seen:
+                seen.add(sig)
+                merged.append(dict(item))
+    return merged
+
+
+def _collect_posture_defender_alerts(summary: PostureSummary) -> list[dict[str, Any]]:
+    sec_ops = summary.security_ops_posture
+    return _merge_unique_records(
+        sec_ops.defender_alerts or [],
+        *(w.security_alerts or [] for w in summary.workloads),
+    )
 
 
 def _collect_posture_security_alerts(
@@ -2056,24 +2361,16 @@ def _collect_posture_security_alerts(
     raw_incidents: list[dict[str, Any]] = []
 
     if toggles.get("defender_alerts_pull_enabled", False):
-        sec_ops = summary.security_ops_posture
-        if sec_ops.defender_alerts:
-            raw_alerts.extend(dict(a) for a in sec_ops.defender_alerts if isinstance(a, dict))
-        else:
-            for w in summary.workloads:
-                for a in w.security_alerts or []:
-                    if isinstance(a, dict):
-                        raw_alerts.append(dict(a))
+        raw_alerts.extend(_collect_posture_defender_alerts(summary))
 
     if toggles.get("sentinel_alerts_pull_enabled", False):
         sec_ops = summary.security_ops_posture
-        if sec_ops.sentinel_incidents:
-            raw_incidents.extend(dict(i) for i in sec_ops.sentinel_incidents if isinstance(i, dict))
-        else:
-            for w in summary.workloads:
-                for inc in w.sentinel_incidents or []:
-                    if isinstance(inc, dict):
-                        raw_incidents.append(dict(inc))
+        raw_incidents.extend(
+            _merge_unique_records(
+                sec_ops.sentinel_incidents or [],
+                *(w.sentinel_incidents or [] for w in summary.workloads),
+            )
+        )
 
     if toggles.get("guardduty_alerts_pull_enabled", False):
         aws_live = (_live_inputs or {}).get("aws_data") if isinstance(_live_inputs, dict) else None
@@ -2142,12 +2439,46 @@ def get_security_alerts() -> dict[str, Any]:
 
     summary = load_or_scan()
     raw_alerts, raw_incidents = _collect_posture_security_alerts(summary, toggles)
-    filtered = filter_ai_security_alerts(
-        raw_alerts,
-        raw_incidents,
-        summary.workloads,
-        lookback_hours=push_cfg.alert_lookback_hours,
-    )
+    if (
+        toggles.get("sentinel_alerts_pull_enabled", False)
+        and not toggles.get("defender_alerts_pull_enabled", False)
+        and raw_incidents
+    ):
+        posture_defender_alerts = _collect_posture_defender_alerts(summary)
+        filtered_alerts_only = filter_ai_security_alerts(
+            raw_alerts,
+            [],
+            summary.workloads,
+            lookback_hours=push_cfg.alert_lookback_hours,
+        )
+        filtered_incidents = filter_ai_security_alerts(
+            [*posture_defender_alerts, *raw_alerts],
+            raw_incidents,
+            summary.workloads,
+            lookback_hours=push_cfg.alert_lookback_hours,
+        )
+        merged_drop_reasons = dict(filtered_alerts_only["drop_reasons"])
+        for k, v in filtered_incidents["drop_reasons"].items():
+            if "incident" in k:
+                merged_drop_reasons[k] = merged_drop_reasons.get(k, 0) + v
+        filtered = {
+            "alerts": filtered_alerts_only["alerts"],
+            "incidents": filtered_incidents["incidents"],
+            "filtered_out_alerts_count": filtered_alerts_only["filtered_out_alerts_count"],
+            "filtered_out_incidents_count": filtered_incidents["filtered_out_incidents_count"],
+            "filtered_out_count": (
+                filtered_alerts_only["filtered_out_alerts_count"]
+                + filtered_incidents["filtered_out_incidents_count"]
+            ),
+            "drop_reasons": merged_drop_reasons,
+        }
+    else:
+        filtered = filter_ai_security_alerts(
+            raw_alerts,
+            raw_incidents,
+            summary.workloads,
+            lookback_hours=push_cfg.alert_lookback_hours,
+        )
     correlated = dedupe_and_correlate_alerts(
         filtered["alerts"],
         filtered["incidents"],
@@ -2181,8 +2512,6 @@ def get_security_alerts() -> dict[str, Any]:
 
 
 def _resolve_siem_push_targets(req: SiemPushRequest | None) -> dict[str, bool]:
-    from integrations.siem_push import get_siem_sink_configuration
-
     toggles = get_integration_settings_store().get_toggles()
     sink_toggles = {
         "webhook": bool(toggles.get("siem_push_webhook_enabled", False)),
@@ -2208,7 +2537,7 @@ def _resolve_siem_push_targets(req: SiemPushRequest | None) -> dict[str, bool]:
             )
         target_sinks = sink_toggles
 
-    sink_cfg = get_siem_sink_configuration()
+    sink_cfg = SiemPushConfig.from_env().public_summary()
     active_sinks = [name for name, enabled in target_sinks.items() if enabled]
     configured_active = [name for name in active_sinks if (sink_cfg.get(name) or {}).get("configured")]
     if not configured_active:
@@ -2233,19 +2562,17 @@ def push_siem_findings(
     x_aispm_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Push current failing posture findings as OCSF 1.3 events to enabled SIEM sinks."""
-    from integrations.siem_push import push_summary_to_siem
-
     _control_auth(x_aispm_token, "AISPM_INTEGRATION_TOKEN")
     if demo_replay.is_demo_mode():
         raise HTTPException(status_code=409, detail="SIEM push is unavailable in demo mode.")
     target_sinks = _resolve_siem_push_targets(req)
     summary = load_or_scan()
     wm_store = get_siem_watermark_store()
-    delivery = push_summary_to_siem(
+    delivery = _push_siem_with_runtime_config(
         summary,
-        enabled_sinks=target_sinks,
-        watermark_store=wm_store,
-        allow_insecure_local_for_tests=_allow_insecure_local_siem(),
+        target_sinks=target_sinks,
+        wm_store=wm_store,
+        allow_local=_allow_insecure_local_siem(),
     )
     sanitized, _ = sanitize_evidence_payload({**delivery, "watermark_summary": wm_store.summary()})
     return sanitized
@@ -2255,16 +2582,31 @@ def _execute_siem_test_push(
     req: SiemPushRequest | None,
     x_aispm_token: str | None,
 ) -> dict[str, Any]:
-    from integrations.siem_push import dispatch_test_finding
+    from integrations.siem_push import build_test_ocsf_finding, dispatch_test_finding
 
     _control_auth(x_aispm_token, "AISPM_INTEGRATION_TOKEN")
     if demo_replay.is_demo_mode():
         raise HTTPException(status_code=409, detail="SIEM test push is unavailable in demo mode.")
     target_sinks = _resolve_siem_push_targets(req)
-    delivery = dispatch_test_finding(
-        enabled_sinks=target_sinks,
-        allow_insecure_local_for_tests=_allow_insecure_local_siem(),
-    )
+    runtime_secrets = get_active_runtime_secrets()
+    allow_local = _allow_insecure_local_siem()
+    if not has_runtime_siem_overrides():
+        kwargs: dict[str, Any] = {
+            "enabled_sinks": target_sinks,
+            "allow_insecure_local_for_tests": allow_local,
+        }
+        if "extra_secrets" in inspect.signature(dispatch_test_finding).parameters:
+            kwargs["extra_secrets"] = runtime_secrets
+        delivery = dispatch_test_finding(**kwargs)
+    else:
+        ev = build_test_ocsf_finding(extra_secrets=runtime_secrets)
+        sink_specs = _build_runtime_siem_sinks(target_sinks, allow_local=allow_local)
+        delivery = _dispatch_events_to_sink_specs(
+            [ev],
+            sink_specs,
+            watermark_store=None,
+            runtime_secrets=runtime_secrets,
+        )
     sanitized, _ = sanitize_evidence_payload({**delivery, "is_test": True})
     return sanitized
 
@@ -2513,6 +2855,23 @@ def trigger_live_testcases() -> dict:
             detail="Demo lab workload runner is not included in standalone package installs.",
         ) from exc
     return run_testcases.run_all()
+
+
+def _on_setup_settings_changed() -> None:
+    _invalidate_normalized_cache()
+
+
+configure_setup_router(
+    is_demo_mode=lambda: demo_replay.is_demo_mode(),
+    get_settings_store=get_integration_settings_store,
+    get_watermark_store=get_siem_watermark_store,
+    get_data_dir=lambda: DEFAULT_DATA_DIR,
+    allow_insecure_local_siem=_allow_insecure_local_siem,
+    allow_insecure_local_scm=_allow_insecure_local_scm,
+    on_scm_scan_trigger=refresh_code_and_cicd,
+    on_settings_changed=_on_setup_settings_changed,
+)
+app.include_router(setup_router)
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"

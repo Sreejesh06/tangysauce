@@ -14,9 +14,15 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
-from urllib.parse import urlsplit
 
 from azure.identity import ClientSecretCredential
+
+try:
+    from net_guard import is_valid_scm_base_url
+    from runtime_setup import RuntimeSetupError, load_runtime_setup
+except ImportError:  # pragma: no cover
+    from .net_guard import is_valid_scm_base_url
+    from .runtime_setup import RuntimeSetupError, load_runtime_setup
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -146,16 +152,35 @@ def validate_scm_org_name(name: str) -> str | None:
     return None
 
 
-def is_valid_gitlab_base_url(url: str) -> bool:
-    """Return True iff `url` uses `https` and has a non-empty host."""
-    cleaned = (url or "").strip()
-    if not cleaned:
-        return False
+def _load_runtime_setup_section(
+    section: str,
+    *,
+    errors: list[dict[str, Any]] | None = None,
+    provider: str = "scm",
+) -> dict[str, Any]:
+    """Safely load a section from `runtime_setup.json`, recording errors cleanly if malformed."""
     try:
-        parts = urlsplit(cleaned)
-    except ValueError:
-        return False
-    return parts.scheme.lower() == "https" and bool(parts.hostname)
+        data = load_runtime_setup()
+    except RuntimeSetupError as exc:
+        if errors is not None:
+            errors.append(_make_scm_config_error(provider, "", f"config:runtime_setup.{section}", str(exc)))
+        return {}
+    sec = data.get(section)
+    return dict(sec) if isinstance(sec, dict) else {}
+
+
+def is_valid_gitlab_base_url(
+    url: str,
+    *,
+    allow_insecure_local_for_tests: bool = False,
+    dns_resolver: Callable[..., Any] | None = None,
+) -> bool:
+    """Return True iff `url` is a safe HTTPS GitLab base URL (or loopback in test mode)."""
+    return is_valid_scm_base_url(
+        url,
+        allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        dns_resolver=dns_resolver,
+    )
 
 
 def validate_bitbucket_workspace(name: str) -> str | None:
@@ -174,28 +199,14 @@ def is_valid_bitbucket_base_url(
     url: str,
     *,
     allow_insecure_local_for_tests: bool = False,
+    dns_resolver: Callable[..., Any] | None = None,
 ) -> bool:
-    """Return True iff `url` uses `https` with a valid host, or local HTTP when allowed for tests."""
-    cleaned = (url or "").strip()
-    if not cleaned:
-        return False
-    try:
-        parts = urlsplit(cleaned)
-    except ValueError:
-        return False
-    if parts.username is not None or parts.password is not None:
-        return False
-    if parts.query or parts.fragment:
-        return False
-    scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
-    if not host:
-        return False
-    if scheme == "https":
-        return True
-    if allow_insecure_local_for_tests and scheme == "http" and host in ("127.0.0.1", "localhost"):
-        return True
-    return False
+    """Return True iff `url` is a safe HTTPS Bitbucket base URL (or loopback in test mode)."""
+    return is_valid_scm_base_url(
+        url,
+        allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+        dns_resolver=dns_resolver,
+    )
 
 
 def _make_scm_config_error(provider: str, org: str, scope: str, message: str) -> dict[str, Any]:
@@ -293,19 +304,31 @@ class SCMConfig:
         )
 
     @classmethod
-    def from_env(cls) -> "SCMConfig":
-        """Load SCM configuration from environment variables (loading `.env` first if present)."""
+    def from_env(cls, *, allow_insecure_local_for_tests: bool = False) -> "SCMConfig":
+        """Load SCM configuration from `.env`/env vars merged with `runtime_setup.json` overrides."""
         load_env()
         config_errors: list[dict[str, Any]] = []
+        rt_scm = _load_runtime_setup_section("scm", errors=config_errors, provider="scm")
 
+        raw_github = (
+            ",".join(str(x) for x in rt_scm["github_orgs"])
+            if "github_orgs" in rt_scm and isinstance(rt_scm["github_orgs"], list)
+            else os.getenv("CONNECTOR_GITHUB_ORGS", "")
+        )
         github_orgs = _parse_validated_csv(
-            os.getenv("CONNECTOR_GITHUB_ORGS", ""),
+            raw_github,
             provider="github",
             scope="config:github_orgs",
             errors=config_errors,
         )
+
+        raw_gitlab = (
+            ",".join(str(x) for x in rt_scm["gitlab_groups"])
+            if "gitlab_groups" in rt_scm and isinstance(rt_scm["gitlab_groups"], list)
+            else os.getenv("CONNECTOR_GITLAB_GROUPS", "")
+        )
         gitlab_groups = _parse_validated_csv(
-            os.getenv("CONNECTOR_GITLAB_GROUPS", ""),
+            raw_gitlab,
             provider="gitlab",
             scope="config:gitlab_groups",
             errors=config_errors,
@@ -313,7 +336,11 @@ class SCMConfig:
 
         ado_seen: set[tuple[str, str]] = set()
         ado_list: list[tuple[str, str]] = []
-        raw_ado = os.getenv("CONNECTOR_ADO_ORGS", "")
+        raw_ado = (
+            ",".join(str(x) for x in rt_scm["ado_orgs"])
+            if "ado_orgs" in rt_scm and isinstance(rt_scm["ado_orgs"], list)
+            else os.getenv("CONNECTOR_ADO_ORGS", "")
+        )
         if raw_ado.strip():
             for raw_entry in raw_ado.split(","):
                 reason = validate_scm_org_name(raw_entry)
@@ -337,9 +364,16 @@ class SCMConfig:
                     ado_seen.add(parsed)
                     ado_list.append(parsed)
 
-        raw_gitlab_url = os.getenv("GITLAB_BASE_URL", "").strip()
+        raw_gitlab_url = (
+            str(rt_scm["gitlab_base_url"]).strip()
+            if "gitlab_base_url" in rt_scm
+            else os.getenv("GITLAB_BASE_URL", "").strip()
+        )
         if raw_gitlab_url:
-            if not is_valid_gitlab_base_url(raw_gitlab_url):
+            if not is_valid_gitlab_base_url(
+                raw_gitlab_url,
+                allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+            ):
                 # Never echo raw URL in error messages in case credentials were embedded in userinfo.
                 config_errors.append(
                     _make_scm_config_error(
@@ -356,17 +390,29 @@ class SCMConfig:
         else:
             gitlab_base_url = DEFAULT_GITLAB_BASE_URL
 
+        raw_bb_ws = (
+            ",".join(str(x) for x in rt_scm["bitbucket_workspaces"])
+            if "bitbucket_workspaces" in rt_scm and isinstance(rt_scm["bitbucket_workspaces"], list)
+            else os.getenv("CONNECTOR_BITBUCKET_WORKSPACES", "")
+        )
         bitbucket_workspaces = _parse_validated_csv(
-            os.getenv("CONNECTOR_BITBUCKET_WORKSPACES", ""),
+            raw_bb_ws,
             provider="bitbucket",
             scope="config:bitbucket_workspaces",
             errors=config_errors,
             validator=validate_bitbucket_workspace,
         )
 
-        raw_bb_url = os.getenv("BITBUCKET_BASE_URL", "").strip()
+        raw_bb_url = (
+            str(rt_scm["bitbucket_base_url"]).strip()
+            if "bitbucket_base_url" in rt_scm
+            else os.getenv("BITBUCKET_BASE_URL", "").strip()
+        )
         if raw_bb_url:
-            if not is_valid_bitbucket_base_url(raw_bb_url):
+            if not is_valid_bitbucket_base_url(
+                raw_bb_url,
+                allow_insecure_local_for_tests=allow_insecure_local_for_tests,
+            ):
                 # Never echo raw URL in error messages in case credentials were embedded in userinfo.
                 config_errors.append(
                     _make_scm_config_error(
@@ -383,19 +429,29 @@ class SCMConfig:
         else:
             bitbucket_base_url = DEFAULT_BITBUCKET_BASE_URL
 
+        def _scm_secret(rt_key: str, env_key: str) -> str:
+            val = str(rt_scm.get(rt_key) or "").strip()
+            return val if val else os.getenv(env_key, "").strip()
+
+        bb_username = (
+            str(rt_scm["bitbucket_username"]).strip()
+            if "bitbucket_username" in rt_scm
+            else os.getenv("BITBUCKET_USERNAME", "").strip()
+        )
+
         return cls(
             github_orgs=github_orgs,
-            github_token=os.getenv("GITHUB_TOKEN", "").strip(),
+            github_token=_scm_secret("github_token", "GITHUB_TOKEN"),
             gitlab_groups=gitlab_groups,
-            gitlab_token=os.getenv("GITLAB_TOKEN", "").strip(),
+            gitlab_token=_scm_secret("gitlab_token", "GITLAB_TOKEN"),
             gitlab_base_url=gitlab_base_url,
             ado_orgs=tuple(ado_list),
-            ado_pat=os.getenv("ADO_PAT", "").strip(),
-            ado_bearer_token=os.getenv("ADO_BEARER_TOKEN", "").strip(),
+            ado_pat=_scm_secret("ado_pat", "ADO_PAT"),
+            ado_bearer_token=_scm_secret("ado_bearer_token", "ADO_BEARER_TOKEN"),
             bitbucket_workspaces=bitbucket_workspaces,
-            bitbucket_username=os.getenv("BITBUCKET_USERNAME", "").strip(),
-            bitbucket_app_password=os.getenv("BITBUCKET_APP_PASSWORD", "").strip(),
-            bitbucket_token=os.getenv("BITBUCKET_TOKEN", "").strip(),
+            bitbucket_username=bb_username,
+            bitbucket_app_password=_scm_secret("bitbucket_app_password", "BITBUCKET_APP_PASSWORD"),
+            bitbucket_token=_scm_secret("bitbucket_token", "BITBUCKET_TOKEN"),
             bitbucket_base_url=bitbucket_base_url,
             max_repos=_parse_positive_int(os.getenv("SCM_MAX_REPOS"), DEFAULT_SCM_MAX_REPOS),
             scan_timeout_seconds=_parse_positive_int(
@@ -603,9 +659,13 @@ RescanCloud = Literal["azure", "aws", "gcp", "all"]
 
 
 def get_local_repo_path() -> Path | None:
-    """Return the explicitly configured local repository path (`CONNECTOR_LOCAL_REPO_PATH`), or `None`."""
+    """Return the explicitly configured local repository path (`runtime_setup` or `CONNECTOR_LOCAL_REPO_PATH`), or `None`."""
     load_env()
-    raw = os.getenv(LOCAL_REPO_PATH_ENV, "").strip()
+    rt_scm = _load_runtime_setup_section("scm")
+    if "local_repo_path" in rt_scm:
+        raw = str(rt_scm.get("local_repo_path") or "").strip()
+    else:
+        raw = os.getenv(LOCAL_REPO_PATH_ENV, "").strip()
     if not raw:
         return None
     return Path(raw).expanduser()
@@ -735,39 +795,69 @@ class SiemPushConfig:
 
     @classmethod
     def from_env(cls) -> "SiemPushConfig":
-        """Load SIEM push and alert pull configuration from environment variables."""
+        """Load SIEM push and alert pull configuration from env vars merged with `runtime_setup.json`."""
         defaults = get_integration_env_defaults()
-        raw_ws = os.getenv("CONNECTOR_SENTINEL_WORKSPACE_IDS", "").strip()
-        ws_ids = tuple(part.strip() for part in raw_ws.split(",") if part.strip()) if raw_ws else ()
-        return cls(
-            webhook_url=os.getenv("CONNECTOR_WEBHOOK_URL", "").strip(),
-            webhook_secret=os.getenv("CONNECTOR_WEBHOOK_SECRET", "").strip(),
-            sentinel_dce_url=os.getenv("SENTINEL_DCE_URL", "").strip(),
-            sentinel_dcr_immutable_id=os.getenv("SENTINEL_DCR_IMMUTABLE_ID", "").strip(),
-            sentinel_stream_name=(
-                os.getenv("SENTINEL_STREAM_NAME", DEFAULT_SENTINEL_STREAM_NAME).strip()
-                or DEFAULT_SENTINEL_STREAM_NAME
-            ),
-            sentinel_push_tenant_id=(
-                os.getenv("SENTINEL_PUSH_TENANT_ID", "") or os.getenv("CONNECTOR_TENANT_ID", "")
-            ).strip(),
-            sentinel_push_client_id=os.getenv("SENTINEL_PUSH_CLIENT_ID", "").strip(),
-            sentinel_push_client_secret=os.getenv("SENTINEL_PUSH_CLIENT_SECRET", "").strip(),
-            connector_client_id=os.getenv("CONNECTOR_CLIENT_ID", "").strip(),
-            splunk_hec_url=os.getenv("SPLUNK_HEC_URL", "").strip(),
-            splunk_hec_token=os.getenv("SPLUNK_HEC_TOKEN", "").strip(),
-            splunk_hec_index=os.getenv("SPLUNK_HEC_INDEX", "").strip(),
-            splunk_hec_source=(
-                os.getenv("SPLUNK_HEC_SOURCE", DEFAULT_SPLUNK_SOURCE).strip() or DEFAULT_SPLUNK_SOURCE
-            ),
-            splunk_hec_sourcetype=(
-                os.getenv("SPLUNK_HEC_SOURCETYPE", DEFAULT_SPLUNK_SOURCETYPE).strip()
-                or DEFAULT_SPLUNK_SOURCETYPE
-            ),
-            alert_lookback_hours=_parse_positive_int(
+        rt_alerts = _load_runtime_setup_section("alerts")
+        rt_siem = _load_runtime_setup_section("siem")
+
+        if "sentinel_workspace_ids" in rt_alerts and isinstance(rt_alerts["sentinel_workspace_ids"], list):
+            ws_ids = tuple(str(part).strip() for part in rt_alerts["sentinel_workspace_ids"] if str(part).strip())
+        else:
+            raw_ws = os.getenv("CONNECTOR_SENTINEL_WORKSPACE_IDS", "").strip()
+            ws_ids = tuple(part.strip() for part in raw_ws.split(",") if part.strip()) if raw_ws else ()
+
+        raw_lookback = rt_alerts.get("alert_lookback_hours")
+        if isinstance(raw_lookback, int) and not isinstance(raw_lookback, bool) and raw_lookback > 0:
+            lookback_hours = raw_lookback
+        else:
+            lookback_hours = _parse_positive_int(
                 os.getenv("CONNECTOR_ALERT_LOOKBACK_HOURS"),
                 DEFAULT_ALERT_LOOKBACK_HOURS,
+            )
+
+        def _siem_str(rt_key: str, env_key: str, default: str = "") -> str:
+            if rt_key in rt_siem:
+                val = str(rt_siem.get(rt_key) or "").strip()
+                return val or default
+            return os.getenv(env_key, default).strip() or default
+
+        def _siem_secret(rt_key: str, env_key: str) -> str:
+            val = str(rt_siem.get(rt_key) or "").strip()
+            return val if val else os.getenv(env_key, "").strip()
+
+        if "sentinel_push_tenant_id" in rt_siem:
+            sentinel_tenant_id = str(rt_siem.get("sentinel_push_tenant_id") or "").strip()
+        else:
+            sentinel_tenant_id = (
+                os.getenv("SENTINEL_PUSH_TENANT_ID", "") or os.getenv("CONNECTOR_TENANT_ID", "")
+            ).strip()
+
+        return cls(
+            webhook_url=_siem_str("webhook_url", "CONNECTOR_WEBHOOK_URL"),
+            webhook_secret=_siem_secret("webhook_secret", "CONNECTOR_WEBHOOK_SECRET"),
+            sentinel_dce_url=_siem_str("sentinel_dce_url", "SENTINEL_DCE_URL"),
+            sentinel_dcr_immutable_id=_siem_str("sentinel_dcr_immutable_id", "SENTINEL_DCR_IMMUTABLE_ID"),
+            sentinel_stream_name=_siem_str(
+                "sentinel_stream_name",
+                "SENTINEL_STREAM_NAME",
+                DEFAULT_SENTINEL_STREAM_NAME,
             ),
+            sentinel_push_tenant_id=sentinel_tenant_id,
+            sentinel_push_client_id=_siem_str("sentinel_push_client_id", "SENTINEL_PUSH_CLIENT_ID"),
+            sentinel_push_client_secret=_siem_secret(
+                "sentinel_push_client_secret", "SENTINEL_PUSH_CLIENT_SECRET"
+            ),
+            connector_client_id=os.getenv("CONNECTOR_CLIENT_ID", "").strip(),
+            splunk_hec_url=_siem_str("splunk_hec_url", "SPLUNK_HEC_URL"),
+            splunk_hec_token=_siem_secret("splunk_hec_token", "SPLUNK_HEC_TOKEN"),
+            splunk_hec_index=_siem_str("splunk_hec_index", "SPLUNK_HEC_INDEX"),
+            splunk_hec_source=_siem_str("splunk_hec_source", "SPLUNK_HEC_SOURCE", DEFAULT_SPLUNK_SOURCE),
+            splunk_hec_sourcetype=_siem_str(
+                "splunk_hec_sourcetype",
+                "SPLUNK_HEC_SOURCETYPE",
+                DEFAULT_SPLUNK_SOURCETYPE,
+            ),
+            alert_lookback_hours=lookback_hours,
             sentinel_workspace_ids=ws_ids,
             defender_alerts_pull_enabled=defaults["defender_alerts_pull_enabled"],
             sentinel_alerts_pull_enabled=defaults["sentinel_alerts_pull_enabled"],
