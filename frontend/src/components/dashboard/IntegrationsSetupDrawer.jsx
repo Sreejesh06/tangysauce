@@ -1138,10 +1138,42 @@ export default function IntegrationsSetupDrawer({
       if (!res.ok) throw new Error(await parseErrorMessage(res))
       const data = await res.json()
       if (data?.watermark_summary) setSiemWatermarks(data.watermark_summary)
-      setSiemFeedback({
-        ok: true,
-        text: `Pushed ${data?.events_sent ?? data?.sent ?? 0} OCSF 1.3 finding events to enabled SIEM sinks.`,
-      })
+      const resultValues =
+        data?.results && typeof data.results === 'object' ? Object.values(data.results) : []
+      const hasPushedCounts = resultValues.some(
+        (r) => r && r.pushed !== undefined && r.pushed !== null
+      )
+      const pushed = hasPushedCounts
+        ? resultValues.reduce((sum, r) => sum + (Number(r?.pushed) || 0), 0)
+        : Number(data?.events_sent ?? data?.sent ?? data?.events_count ?? 0) || 0
+      const skipped = resultValues.reduce((sum, r) => sum + (Number(r?.skipped) || 0), 0)
+      const failed = resultValues.reduce((sum, r) => sum + (Number(r?.failed) || 0), 0)
+      const sinkErrors = resultValues.flatMap((r) => (Array.isArray(r?.errors) ? r.errors : []))
+      const eventsCount = Number(data?.events_count) || 0
+
+      if (pushed === 0 && failed > 0) {
+        setSiemFeedback({
+          ok: false,
+          text: `SIEM push failed (${failed} failed)${sinkErrors.length ? `: ${sinkErrors[0]}` : '.'}`,
+        })
+      } else if (pushed === 0 && eventsCount > 0) {
+        setSiemFeedback({
+          ok: true,
+          text:
+            skipped > 0 && skipped !== eventsCount
+              ? `All ${eventsCount} findings already synced (${skipped} skipped via watermark dedupe).`
+              : `All ${eventsCount} findings already synced (watermark dedupe).`,
+        })
+      } else {
+        const notes = []
+        if (skipped > 0) notes.push(`${skipped} skipped via watermark dedupe`)
+        if (failed > 0) notes.push(`${failed} failed`)
+        const suffix = notes.length ? ` (${notes.join(', ')})` : ''
+        setSiemFeedback({
+          ok: true,
+          text: `Pushed ${pushed} OCSF 1.3 finding events to enabled SIEM sinks${suffix}.`,
+        })
+      }
     } catch (err) {
       setSiemFeedback({ ok: false, text: err?.message || 'SIEM push failed.' })
     } finally {
