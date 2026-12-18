@@ -9,7 +9,7 @@ the connector never falls back to a developer's admin `az login` session.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -115,6 +115,107 @@ def is_aws_configured() -> bool:
     """Return True only when AWS_REGIONS or AWS_ROLE_ARN is configured (loads .env first if needed)."""
     load_env()
     return bool(os.getenv("AWS_REGIONS", "").strip() or os.getenv("AWS_ROLE_ARN", "").strip())
+
+
+DEFAULT_GITLAB_BASE_URL = "https://gitlab.com"
+DEFAULT_SCM_MAX_REPOS = 200
+
+
+def _parse_csv_unique(raw: str) -> tuple[str, ...]:
+    """Split a comma-separated env var into stripped, order-preserving unique entries."""
+    seen: set[str] = set()
+    items: list[str] = []
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            items.append(cleaned)
+    return tuple(items)
+
+
+def parse_ado_org_entry(entry: str) -> tuple[str, str] | None:
+    """Parse an Azure DevOps org specification (`org` or `org/project`) into `(org, project)`."""
+    cleaned = (entry or "").strip().strip("/")
+    if not cleaned:
+        return None
+    if "/" in cleaned:
+        org, project = cleaned.split("/", 1)
+        org = org.strip()
+        project = project.strip().strip("/")
+        if not org:
+            return None
+        return (org, project)
+    return (cleaned, "")
+
+
+def _parse_scm_max_repos(raw: str | None, default: int = DEFAULT_SCM_MAX_REPOS) -> int:
+    """Parse `SCM_MAX_REPOS` as a positive int, falling back to `default` when blank or invalid."""
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+@dataclass(frozen=True)
+class SCMConfig:
+    """Read-only SCM org/group configuration for Code & CI/CD posture scanning.
+
+    Secret tokens are marked `repr=False` so they never appear in `repr()` or `str()`.
+    """
+
+    github_orgs: tuple[str, ...] = ()
+    github_token: str = field(default="", repr=False)
+    gitlab_groups: tuple[str, ...] = ()
+    gitlab_token: str = field(default="", repr=False)
+    gitlab_base_url: str = DEFAULT_GITLAB_BASE_URL
+    ado_orgs: tuple[tuple[str, str], ...] = ()
+    ado_pat: str = field(default="", repr=False)
+    ado_bearer_token: str = field(default="", repr=False)
+    max_repos: int = DEFAULT_SCM_MAX_REPOS
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True when at least one GitHub org, GitLab group, or ADO org is configured."""
+        return bool(self.github_orgs or self.gitlab_groups or self.ado_orgs)
+
+    @classmethod
+    def from_env(cls) -> "SCMConfig":
+        """Load SCM configuration from environment variables (loading `.env` first if present)."""
+        load_env()
+        github_orgs = _parse_csv_unique(os.getenv("CONNECTOR_GITHUB_ORGS", ""))
+        gitlab_groups = _parse_csv_unique(os.getenv("CONNECTOR_GITLAB_GROUPS", ""))
+
+        ado_seen: set[tuple[str, str]] = set()
+        ado_list: list[tuple[str, str]] = []
+        for raw_entry in os.getenv("CONNECTOR_ADO_ORGS", "").split(","):
+            parsed = parse_ado_org_entry(raw_entry)
+            if parsed is not None and parsed not in ado_seen:
+                ado_seen.add(parsed)
+                ado_list.append(parsed)
+
+        raw_gitlab_url = os.getenv("GITLAB_BASE_URL", "").strip().rstrip("/")
+        gitlab_base_url = raw_gitlab_url or DEFAULT_GITLAB_BASE_URL
+
+        return cls(
+            github_orgs=github_orgs,
+            github_token=os.getenv("GITHUB_TOKEN", "").strip(),
+            gitlab_groups=gitlab_groups,
+            gitlab_token=os.getenv("GITLAB_TOKEN", "").strip(),
+            gitlab_base_url=gitlab_base_url,
+            ado_orgs=tuple(ado_list),
+            ado_pat=os.getenv("ADO_PAT", "").strip(),
+            ado_bearer_token=os.getenv("ADO_BEARER_TOKEN", "").strip(),
+            max_repos=_parse_scm_max_repos(os.getenv("SCM_MAX_REPOS"), DEFAULT_SCM_MAX_REPOS),
+        )
+
+
+def is_scm_configured() -> bool:
+    """Return True when any SCM org/group list is non-empty (loads `.env` first if needed)."""
+    return SCMConfig.from_env().is_configured
 
 
 @dataclass(frozen=True)
