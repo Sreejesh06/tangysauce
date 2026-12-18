@@ -100,10 +100,6 @@ _RESOURCE_TYPE_ALIASES: dict[str, str] = {
     "google_cloud_run_service": "google_cloud_run_v2_service",
 }
 
-_CLOUD_PREFIX_TOKENS: frozenset[str] = frozenset(
-    {"aws", "azure", "azurerm", "microsoft", "gcp", "google"}
-)
-
 
 def _to_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
@@ -165,29 +161,33 @@ def _norm_resource_id(resource_id: str | None) -> str:
     return str(resource_id or "").strip().rstrip("/").lower()
 
 
-def _canonical_resource_type(resource_type: str | None) -> str:
+_KNOWN_CANONICAL_RESOURCE_TYPES: frozenset[str] = frozenset(_RESOURCE_TYPE_ALIASES.values())
+_CANONICAL_CLOUD_TYPE_RE = re.compile(
+    r"^(?:aws::[a-z0-9]+::[a-z0-9]+|microsoft\.[a-z0-9]+/[a-z0-9/]+|"
+    r"[a-z0-9]+\.googleapis\.com/[a-z0-9/]+|(?:aws|azurerm|google)_[a-z0-9_]+)$"
+)
+
+
+def _known_canonical_resource_type(resource_type: str | None) -> str | None:
     low = str(resource_type or "").strip().lower()
     if not low:
-        return ""
-    return _RESOURCE_TYPE_ALIASES.get(low, low)
-
-
-def _resource_type_tokens(resource_type: str) -> tuple[str, ...]:
-    tokens = [t for t in re.findall(r"[a-z0-9]+", resource_type.lower()) if t]
-    while len(tokens) > 1 and tokens[0] in _CLOUD_PREFIX_TOKENS:
-        tokens = tokens[1:]
-    return tuple(tokens)
+        return None
+    if low in _RESOURCE_TYPE_ALIASES:
+        return _RESOURCE_TYPE_ALIASES[low]
+    if low in _KNOWN_CANONICAL_RESOURCE_TYPES:
+        return low
+    if _CANONICAL_CLOUD_TYPE_RE.match(low):
+        return low
+    return None
 
 
 def resource_types_compatible(rt_a: str | None, rt_b: str | None) -> bool:
-    """Return True when either resource type is empty or both normalize to the same type."""
-    ca = _canonical_resource_type(rt_a)
-    cb = _canonical_resource_type(rt_b)
-    if not ca or not cb:
+    """Return False only when BOTH resolve to known canonical cloud types and differ."""
+    ca = _known_canonical_resource_type(rt_a)
+    cb = _known_canonical_resource_type(rt_b)
+    if ca is None or cb is None:
         return True
-    if ca == cb:
-        return True
-    return _resource_type_tokens(ca) == _resource_type_tokens(cb)
+    return ca == cb
 
 
 def _extract_gcp_project_map_from_scope(scope: dict[str, Any] | None) -> dict[str, str]:
@@ -249,11 +249,26 @@ def _canonicalize_gcp_resource_id(rid: str, gcp_num_to_id: dict[str, str]) -> st
     return f"projects/{mapped}{m.group(3)}"
 
 
-def _canonicalize_gcp_account(account_ref: str, gcp_num_to_id: dict[str, str]) -> str:
+def _normalize_aws_account_id(account_ref: str | None) -> str:
+    low = str(account_ref or "").strip().lower()
+    if low.isdigit() and len(low) <= 12:
+        return low.zfill(12)
+    return low
+
+
+def _canonicalize_account_ref(
+    cloud: str,
+    account_ref: str | None,
+    gcp_num_to_id: dict[str, str] | None = None,
+) -> str:
     low = str(account_ref or "").strip().lower()
     if not low:
         return ""
-    return gcp_num_to_id.get(low, low)
+    if cloud == "aws":
+        return _normalize_aws_account_id(low)
+    if cloud == "gcp" and gcp_num_to_id:
+        return gcp_num_to_id.get(low, low)
+    return low
 
 
 def _infer_error_cloud(err: Any, default_cloud: str) -> str:
@@ -455,7 +470,7 @@ def entry_in_scope(entry: dict[str, Any], scope: dict[str, Any] | None) -> bool:
     if cloud == "aws":
         aws_scope = scope.get("aws") or {}
         acct_ids = {
-            str(a).strip().lower()
+            _normalize_aws_account_id(a)
             for a in (aws_scope.get("account_ids") or [])
             if str(a or "").strip()
         }
@@ -464,7 +479,8 @@ def entry_in_scope(entry: dict[str, Any], scope: dict[str, Any] | None) -> bool:
             for r in (aws_scope.get("regions") or [])
             if str(r or "").strip()
         }
-        if account_ref and account_ref not in acct_ids:
+        norm_acct = _normalize_aws_account_id(account_ref) if account_ref else ""
+        if norm_acct and norm_acct not in acct_ids:
             return False
         if region and region not in regions:
             return False
@@ -565,19 +581,21 @@ def absence_update(
         return {
             "missed_scans": 0,
             "first_missed_at": "",
-            "last_missed_scan_at": "",
+            "last_counted_scan_at": "",
         }
 
     prev_dict = dict(prev or {})
     prev_missed = int(prev_dict.get("missed_scans") or 0)
     prev_first = str(prev_dict.get("first_missed_at") or "").strip()
-    prev_last = str(prev_dict.get("last_missed_scan_at") or "").strip()
+    prev_last = str(
+        prev_dict.get("last_counted_scan_at") or prev_dict.get("last_missed_scan_at") or ""
+    ).strip()
 
     if not entry_in_scope:
         return {
             "missed_scans": prev_missed,
             "first_missed_at": prev_first,
-            "last_missed_scan_at": prev_last,
+            "last_counted_scan_at": prev_last,
         }
 
     scan_ts = str(scanned_at or "").strip()
@@ -585,7 +603,7 @@ def absence_update(
         return {
             "missed_scans": prev_missed,
             "first_missed_at": prev_first,
-            "last_missed_scan_at": prev_last,
+            "last_counted_scan_at": prev_last,
         }
 
     scan_norm = _norm_ts(scan_ts)
@@ -594,13 +612,13 @@ def absence_update(
         return {
             "missed_scans": prev_missed,
             "first_missed_at": prev_first,
-            "last_missed_scan_at": prev_last or prev_first,
+            "last_counted_scan_at": prev_last or prev_first,
         }
 
     return {
         "missed_scans": prev_missed + 1,
         "first_missed_at": prev_first or scan_ts,
-        "last_missed_scan_at": scan_ts,
+        "last_counted_scan_at": scan_ts,
     }
 
 
@@ -689,7 +707,7 @@ def reconcile(
         r_rid = _norm_resource_id(rec.get("resource_id"))
         r_gcp_rid = _canonicalize_gcp_resource_id(r_rid, gcp_num_to_id) if r_cloud == "gcp" else r_rid
         r_acct = str(rec.get("account_ref") or "").strip().lower()
-        r_canon_acct = _canonicalize_gcp_account(r_acct, gcp_num_to_id) if r_cloud == "gcp" else r_acct
+        r_canon_acct = _canonicalize_account_ref(r_cloud, r_acct, gcp_num_to_id)
         rec_meta[rkey] = {
             "asset_id": aid,
             "cloud": r_cloud,
@@ -708,7 +726,7 @@ def reconcile(
     for ekey, eid, entry in entry_keys:
         e_cloud = str(entry.get("cloud") or "").strip().lower()
         e_acct_raw = str(entry.get("account_ref") or "").strip().lower()
-        e_acct = _canonicalize_gcp_account(e_acct_raw, gcp_num_to_id) if e_cloud == "gcp" else e_acct_raw
+        e_acct = _canonicalize_account_ref(e_cloud, e_acct_raw, gcp_num_to_id)
         e_rid = _norm_resource_id(entry.get("resource_id"))
         e_gcp_rid = _canonicalize_gcp_resource_id(e_rid, gcp_num_to_id) if e_cloud in {"gcp", ""} else e_rid
         e_norm_name = normalize_name(str(entry.get("name") or ""))
@@ -832,6 +850,7 @@ def reconcile(
 
     # Phase 3: Build entry items (running Tier 4 fuzzy on remaining entries)
     entry_items: list[dict[str, Any]] = []
+    candidate_record_tiers: dict[str, int] = {}
     for ekey, eid, entry in entry_keys:
         e_name = str(entry.get("name") or "").strip()
         e_cloud = str(entry.get("cloud") or "").strip().lower()
@@ -880,6 +899,10 @@ def reconcile(
 
         if ekey in ambiguous_candidates:
             cand_tier, cands = ambiguous_candidates[ekey]
+            for cand in cands:
+                rk = aid_to_rkey.get(str(cand.get("asset_id") or ""))
+                if rk and rk not in taken_assets:
+                    candidate_record_tiers[rk] = min(cand_tier, candidate_record_tiers.get(rk, cand_tier))
             entry_items.append(
                 _make_item(
                     kind="entry",
@@ -898,6 +921,7 @@ def reconcile(
 
         # Tier 4 fuzzy matching (never auto-matches) against available unmatched records
         fuzzy_cands: list[dict[str, Any]] = []
+        fuzzy_rkeys: list[str] = []
         if e_name:
             for rkey, aid, _rec in record_keys:
                 if rkey in taken_assets or (eid, aid) in rejected:
@@ -908,9 +932,12 @@ def reconcile(
                 sim = fuzzy_name_similarity(e_name, rm["name"])
                 if sim >= FUZZY_SIMILARITY_THRESHOLD:
                     fuzzy_cands.append({"asset_id": aid, "name": rm["name"], "score": round(sim, 3)})
+                    fuzzy_rkeys.append(rkey)
 
         if fuzzy_cands:
             fuzzy_cands.sort(key=lambda c: (-float(c["score"]), str(c["asset_id"])))
+            for rk in fuzzy_rkeys:
+                candidate_record_tiers[rk] = min(4, candidate_record_tiers.get(rk, 4))
             entry_items.append(
                 _make_item(
                     kind="entry",
@@ -1003,6 +1030,20 @@ def reconcile(
                     account_ref=r_acct,
                     reconciliation_status="DUPLICATE_CONFLICT",
                     match_tier=None,
+                    governance_state=r_gov,
+                )
+            )
+        elif rkey in candidate_record_tiers:
+            record_items.append(
+                _make_item(
+                    kind="record",
+                    entry_id="",
+                    asset_id=aid,
+                    name=r_name,
+                    cloud=r_cloud,
+                    account_ref=r_acct,
+                    reconciliation_status="MATCH_CANDIDATE",
+                    match_tier=candidate_record_tiers[rkey],
                     governance_state=r_gov,
                 )
             )

@@ -390,7 +390,8 @@ def test_tier4_fuzzy_never_auto_matches() -> None:
     assert item["candidates"][0]["asset_id"] == "azure:sub-1:claims-bot-prod"
     assert item["candidates"][0]["score"] >= 0.85
     assert res["summary"]["MATCH_CANDIDATE"] == 1
-    assert _item_by_record(res, "azure:sub-1:claims-bot-prod")["reconciliation_status"] == "OURS_ONLY"
+    assert _item_by_record(res, "azure:sub-1:claims-bot-prod")["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert res["summary"]["OURS_ONLY"] == 0
 
 
 def test_status_matched_with_drift_owner_model_name_and_status_contradiction() -> None:
@@ -835,4 +836,165 @@ def test_build_scan_scope_gcp_only_and_project_number_inference_from_workloads()
     assert scope["gcp"]["project_ids"] == ["proj-prod"]
     assert scope["gcp"]["project_numbers"] == {"proj-prod": "555666777"}
     assert scope["errored_clouds"] == ["gcp"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Store-aligned absence key, free-text types, candidate records, AWS zero-pad
+# ---------------------------------------------------------------------------
+
+
+def test_absence_update_roundtrip_uses_last_counted_scan_at_without_double_counting() -> None:
+    # Simulate the storage layer persisting only missed_scans, first_missed_at, last_counted_scan_at.
+    state: dict[str, Any] = {"missed_scans": 0, "first_missed_at": "", "last_counted_scan_at": ""}
+    scans = [
+        ("2026-01-01T00:00:00+00:00", 1),
+        ("2026-01-02T00:00:00+00:00", 2),
+        ("2026-01-02T00:00:00+00:00", 2),
+        ("2026-01-02T00:00:00+00:00", 2),
+    ]
+    for scan_ts, expected_missed in scans:
+        updated = absence_update(state, entry_in_scope=True, matched=False, scanned_at=scan_ts)
+        assert "last_counted_scan_at" in updated
+        # Round-trip strictly through the 3 persisted columns
+        state = {
+            "missed_scans": updated["missed_scans"],
+            "first_missed_at": updated["first_missed_at"],
+            "last_counted_scan_at": updated["last_counted_scan_at"],
+        }
+        assert state["missed_scans"] == expected_missed
+
+    assert state["first_missed_at"] == "2026-01-01T00:00:00+00:00"
+    assert state["last_counted_scan_at"] == "2026-01-02T00:00:00+00:00"
+
+    reset = absence_update(state, entry_in_scope=True, matched=True, scanned_at="2026-01-03T00:00:00+00:00")
+    assert reset == {"missed_scans": 0, "first_missed_at": "", "last_counted_scan_at": ""}
+
+
+def test_tier2_free_text_and_cyclonedx_resource_types_are_compatible() -> None:
+    rec = _make_record(
+        "azure:sub-1:support-bot",
+        name="support-bot",
+        cloud="azure",
+        account_ref="sub-1",
+        resource_type="Microsoft.CognitiveServices/accounts",
+    )
+    # Free-text spreadsheet "Service" value ("Azure OpenAI") must not block Tier 2
+    entry_free = _make_entry(
+        "e-free",
+        name="support-bot",
+        cloud="azure",
+        account_ref="sub-1",
+        resource_type="Azure OpenAI",
+    )
+    res_free = reconcile(
+        [entry_free],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res_free["matches"] == {"e-free": {"asset_id": "azure:sub-1:support-bot", "tier": 2}}
+    assert _item_by_entry(res_free, "e-free")["reconciliation_status"] == "MATCHED"
+
+    # Unknown / CycloneDX-style type string also remains compatible at Tier 2
+    entry_cdx = _make_entry(
+        "e-cdx",
+        name="support-bot",
+        cloud="azure",
+        account_ref="sub-1",
+        resource_type="machine-learning-model",
+    )
+    res_cdx = reconcile(
+        [entry_cdx],
+        [rec],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res_cdx["matches"] == {"e-cdx": {"asset_id": "azure:sub-1:support-bot", "tier": 2}}
+
+
+def test_candidate_records_receive_match_candidate_status_not_ours_only() -> None:
+    # 1. Fuzzy (Tier 4) candidate record
+    rec_fuzzy = _make_record("azure:sub-1:support-bot", name="support-bot")
+    entry_fuzzy = _make_entry("e-fuzzy", name="support-bot-prod", cloud="azure", account_ref="")
+    res_fuzzy = reconcile(
+        [entry_fuzzy],
+        [rec_fuzzy],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert _item_by_entry(res_fuzzy, "e-fuzzy")["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert _item_by_record(res_fuzzy, "azure:sub-1:support-bot")["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert res_fuzzy["summary"]["OURS_ONLY"] == 0
+    assert res_fuzzy["summary"]["MATCH_CANDIDATE"] == 1
+
+    # 2. Ambiguous (1-to-many) candidate records
+    rec1 = _make_record("azure:sub-1:dup-bot", name="dup-bot", account_ref="sub-1")
+    rec2 = _make_record("azure:sub-2:dup-bot", name="dup-bot", account_ref="sub-2")
+    rec_unmatched = _make_record("azure:sub-1:other-bot", name="other-bot", account_ref="sub-1")
+    entry_ambig = _make_entry("e-ambig", name="dup-bot", cloud="azure", account_ref="")
+    res_ambig = reconcile(
+        [entry_ambig],
+        [rec1, rec2, rec_unmatched],
+        scope=_make_scope(azure_subs=["sub-1", "sub-2"]),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert _item_by_record(res_ambig, "azure:sub-1:dup-bot")["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert _item_by_record(res_ambig, "azure:sub-2:dup-bot")["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert _item_by_record(res_ambig, "azure:sub-1:other-bot")["reconciliation_status"] == "OURS_ONLY"
+    assert res_ambig["summary"]["OURS_ONLY"] == 1
+
+
+def test_aws_account_id_leading_zero_stripped_matches_tier2_and_scope() -> None:
+    scope = _make_scope(aws_accounts=["012345678901"], aws_regions=["us-east-1"])
+    rec = _make_record(
+        "aws:012345678901:fraud-agent",
+        name="fraud-agent",
+        cloud="aws",
+        account_ref="012345678901",
+        resource_id="arn:aws:bedrock:us-east-1:012345678901:agent/fraud",
+        resource_type="AWS::Bedrock::Agent",
+        region="us-east-1",
+    )
+    # Excel dropped the leading zero (11 digits instead of 12)
+    entry_matched = _make_entry(
+        "e-aws-pad",
+        name="fraud-agent",
+        cloud="aws",
+        account_ref="12345678901",
+        region="us-east-1",
+    )
+    # Unmatched AWS entry with stripped leading zero must still be IN SCOPE (THEIRS_ONLY, not COVERAGE_GAP)
+    entry_missing = _make_entry(
+        "e-aws-missing",
+        name="decommissioned-agent",
+        cloud="aws",
+        account_ref="12345678901",
+        region="us-east-1",
+    )
+
+    res = reconcile(
+        [entry_matched, entry_missing],
+        [rec],
+        scope=scope,
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+    assert res["matches"] == {"e-aws-pad": {"asset_id": "aws:012345678901:fraud-agent", "tier": 2}}
+    assert _item_by_entry(res, "e-aws-pad")["reconciliation_status"] == "MATCHED"
+    assert _item_by_entry(res, "e-aws-missing")["reconciliation_status"] == "THEIRS_ONLY"
+
 

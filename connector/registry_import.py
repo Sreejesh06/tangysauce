@@ -19,6 +19,9 @@ MAX_IMPORT_ROWS = 20_000
 DEFAULT_FIELD_MAX_LEN = 512
 BUSINESS_PURPOSE_MAX_LEN = 2000
 
+if csv.field_size_limit() < MAX_IMPORT_BYTES:
+    csv.field_size_limit(MAX_IMPORT_BYTES)
+
 ENTRY_FIELDS: tuple[str, ...] = (
     "external_id",
     "name",
@@ -388,28 +391,38 @@ def normalize_entry(fields: dict[str, Any]) -> tuple[dict[str, str], list[str], 
     return entry, errors, warnings
 
 
-def _detect_csv_delimiter(header_line: str) -> str:
-    comma_count = 0
-    semi_count = 0
-    in_quotes = False
-    i = 0
-    n = len(header_line)
-    while i < n:
-        ch = header_line[i]
-        if ch == '"':
-            if in_quotes and i + 1 < n and header_line[i + 1] == '"':
-                i += 2
-                continue
-            in_quotes = not in_quotes
-        elif not in_quotes:
-            if ch == ",":
-                comma_count += 1
-            elif ch == ";":
-                semi_count += 1
-        i += 1
-    if semi_count > comma_count and semi_count > 0:
-        return ";"
-    return ","
+def _first_nonempty_csv_record(text: str, delimiter: str) -> tuple[list[str] | None, int]:
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    for rec_idx, row in enumerate(reader, start=1):
+        if row and any(_clean_header_label(cell) for cell in row):
+            return row, rec_idx
+    return None, 0
+
+
+def _detect_csv_delimiter(text: str) -> str:
+    best_delim = ","
+    best_score: tuple[int, int] = (-1, -1)
+    last_err: csv.Error | None = None
+    for delim in (",", ";"):
+        try:
+            header_row, _ = _first_nonempty_csv_record(text, delim)
+        except csv.Error as exc:
+            last_err = exc
+            continue
+        if not header_row:
+            continue
+        known = sum(
+            1
+            for cell in header_row
+            if _HEADER_MAP.get(_normalize_header_key(_clean_header_label(cell))) is not None
+        )
+        score = (known, len(header_row))
+        if score > best_score:
+            best_score = score
+            best_delim = delim
+    if best_score == (-1, -1) and last_err is not None:
+        raise ImportFormatError(f"Unable to parse CSV: {last_err}") from last_err
+    return best_delim
 
 
 def _parse_csv_rows(
@@ -418,22 +431,20 @@ def _parse_csv_rows(
     if "\x00" in text:
         raise ImportFormatError("CSV content contains NUL bytes.")
 
-    first_nonempty = ""
-    for line in text.splitlines():
-        if line.strip():
-            first_nonempty = line
-            break
-    if not first_nonempty:
-        raise ImportFormatError("CSV content is empty.")
-
-    delimiter = _detect_csv_delimiter(first_nonempty)
+    delimiter = _detect_csv_delimiter(text)
     try:
         reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
-        raw_headers = next(reader, None)
+        raw_headers: list[str] | None = None
+        header_rec_num = 0
+        for rec_num, candidate in enumerate(reader, start=1):
+            if candidate and any(_clean_header_label(h) for h in candidate):
+                raw_headers = candidate
+                header_rec_num = rec_num
+                break
     except csv.Error as exc:
         raise ImportFormatError(f"Unable to parse CSV: {exc}") from exc
 
-    if not raw_headers or all(not _clean_header_label(h) for h in raw_headers):
+    if not raw_headers:
         raise ImportFormatError("CSV is missing a header row.")
 
     column_mapping: dict[str, str] = {}
@@ -459,7 +470,7 @@ def _parse_csv_rows(
     extracted: list[tuple[int, dict[str, Any]]] = []
     data_rows = 0
     try:
-        for row_num, raw_row in enumerate(reader, start=2):
+        for row_num, raw_row in enumerate(reader, start=header_rec_num + 1):
             if not raw_row or all(not str(cell or "").strip() for cell in raw_row):
                 continue
             data_rows += 1
@@ -514,9 +525,6 @@ def _parse_cyclonedx_components(
         if "description" in comp:
             column_mapping["description"] = "business_purpose"
             fields["business_purpose"] = comp.get("description")
-        if "type" in comp:
-            column_mapping["type"] = "resource_type"
-            fields["resource_type"] = comp.get("type")
 
         for key in comp:
             if key not in _CDX_KNOWN_STRUCTURAL_KEYS:
@@ -918,7 +926,7 @@ def sanitize_csv_cell(value: Any) -> str:
     if value is None:
         return ""
     text = str(value)
-    if text and text[0] in _FORMULA_PREFIXES:
+    if text and (text[0] in _FORMULA_PREFIXES or text.lstrip()[:1] in _FORMULA_PREFIXES):
         return "'" + text
     return text
 

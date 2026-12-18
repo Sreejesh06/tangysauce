@@ -613,3 +613,81 @@ def test_build_final_registry_rows_and_json_export() -> None:
     assert len(payload["rows"]) == 3
     for exported_row in payload["rows"]:
         assert tuple(exported_row.keys()) == EXPORT_COLUMNS
+
+
+# ---------------------------------------------------------------------------
+# 5. Edge-case hardening: CycloneDX type, CSV headers/limits, whitespace formulas
+# ---------------------------------------------------------------------------
+
+
+def test_cyclonedx_component_type_is_not_mapped_to_resource_type() -> None:
+    cdx = json.dumps(
+        {
+            "components": [
+                {
+                    "type": "machine-learning-model",
+                    "name": "support-bot",
+                    "bom-ref": "m1",
+                    "properties": [
+                        {"name": "aispm:cloud", "value": "azure"},
+                        {"name": "aispm:account_ref", "value": "sub-1"},
+                    ],
+                }
+            ]
+        }
+    )
+    res = parse_registry_import("json", cdx, filename="aibom.json")
+    assert res["accepted_count"] == 1
+    assert res["rows"][0]["entry"]["resource_type"] == ""
+    assert "type" not in res["column_mapping"]
+    assert "type" not in res["unknown_columns"]
+
+
+def test_csv_leading_blank_line_before_header() -> None:
+    res = parse_registry_import("csv", "\nname,owner\nBot,a@x\n", filename="leading-blank.csv")
+    assert res["row_count"] == 1
+    assert res["accepted_count"] == 1
+    assert res["rejected_count"] == 0
+    assert res["rows"][0]["entry"]["name"] == "Bot"
+    assert res["rows"][0]["entry"]["owner"] == "a@x"
+
+
+def test_csv_large_cell_over_128kb_in_unknown_column() -> None:
+    big = "x" * 200_000
+    res = parse_registry_import("csv", f"name,prompt\nBot,{big}\n", filename="big-prompt.csv")
+    assert res["row_count"] == 1
+    assert res["accepted_count"] == 1
+    assert res["rows"][0]["entry"]["name"] == "Bot"
+    assert "prompt" in res["unknown_columns"]
+    assert "x" * 1000 not in json.dumps(res)
+
+
+def test_csv_quoted_newline_in_header_detects_semicolon_delimiter() -> None:
+    # Header with quoted newline containing a comma, semicolon-delimited
+    txt = '"Asset\nname, full";Owner;Team\nBot;o@x;Platform\n'
+    res = parse_registry_import("csv", txt, filename="quoted-nl.csv")
+    assert res["column_mapping"] == {"Owner": "owner", "Team": "team"}
+    assert res["unknown_columns"] == ["Asset name, full"]
+
+    # Quoted newline in a mapped header ("Asset\nname") accepts the row
+    txt_mapped = '"Asset\nname";Owner;Team\nBot;o@x;Platform\n'
+    res_mapped = parse_registry_import("csv", txt_mapped, filename="quoted-nl-mapped.csv")
+    assert res_mapped["accepted_count"] == 1
+    assert res_mapped["column_mapping"]["Asset name"] == "name"
+    assert res_mapped["rows"][0]["entry"]["name"] == "Bot"
+    assert res_mapped["rows"][0]["entry"]["owner"] == "o@x"
+    assert res_mapped["rows"][0]["entry"]["team"] == "Platform"
+
+
+def test_export_csv_formula_injection_with_leading_whitespace() -> None:
+    csv_out = export_final_registry(
+        [{"name": " =HYPERLINK(1)", "owner": "\n@x", "team": "  +1", "model": " -2"}],
+        "csv",
+    )
+    parsed = list(csv.reader(io.StringIO(csv_out, newline="")))
+    data_row = dict(zip(parsed[0], parsed[1]))
+    assert data_row["name"] == "' =HYPERLINK(1)"
+    assert data_row["owner"] == "'\n@x"
+    assert data_row["team"] == "'  +1"
+    assert data_row["model"] == "' -2"
+
