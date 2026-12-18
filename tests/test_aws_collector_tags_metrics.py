@@ -226,3 +226,31 @@ def test_lambda_and_sagemaker_omit_tags_key_when_list_tags_denied():
     cands = {c["name"]: c for c in build_workload_candidates(inv, ACCT)}
     assert "tags" not in cands["fn-denied"]
     assert "tags" not in cands["ep-denied"]
+
+
+def test_s3_bucket_tagging_distinguishes_no_such_tag_set_from_access_denied():
+    """S3 NoSuchTagSet through call_with_retry emits tags={}; AccessDenied omits the tags key."""
+    def fake_get_bucket_tagging(**kw):
+        bucket = kw["Bucket"]
+        if bucket == "tagged-bucket":
+            return {"TagSet": [{"Key": "owner", "Value": "ml"}]}
+        if bucket == "untagged-bucket":
+            raise client_error("NoSuchTagSet", "GetBucketTagging")
+        if bucket == "denied-bucket":
+            raise client_error("AccessDenied", "GetBucketTagging")
+        return {"TagSet": []}
+
+    sm = FakeSM({
+        "s3": FakeClient({
+            "list_buckets": {"Buckets": [{"Name": "tagged-bucket"}, {"Name": "untagged-bucket"}, {"Name": "denied-bucket"}]},
+            "get_bucket_location": {"LocationConstraint": None},
+            "get_bucket_encryption": client_error("ServerSideEncryptionConfigurationNotFoundError", "GetBucketEncryption"),
+            "get_bucket_tagging": fake_get_bucket_tagging,
+        }),
+    })
+    inv = discover_control_plane(as_sm(sm), [R], ACCT)
+    by_name = {b["name"]: b for b in inv["s3"]}
+
+    assert by_name["tagged-bucket"]["tags"] == {"owner": "ml"}
+    assert "tags" in by_name["untagged-bucket"] and by_name["untagged-bucket"]["tags"] == {}
+    assert "tags" not in by_name["denied-bucket"]

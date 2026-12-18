@@ -23,6 +23,7 @@ from collectors.aws.auth import (
     as_dict,
     call_with_retry,
     classify_error,
+    extract_error_code,
     paginate_boto3,
     paginate_manual,
     record_collector_error,
@@ -349,7 +350,7 @@ def _collect_s3(sm: AWSSessionManager, region: str, acct: str, E: list, P: list)
         try:
             tags: dict[str, str] | None = tags_to_dict(call_with_retry(c.get_bucket_tagging, service="s3", region=region, Bucket=n).get("TagSet"))
         except Exception as exc:  # noqa: BLE001 - NoSuchTagSet: no tags; denied/other: unknown
-            code = getattr(exc, "response", {}).get("Error", {}).get("Code", "") if hasattr(exc, "response") else ""
+            code = getattr(exc, "error_code", "") or extract_error_code(exc)
             tags = {} if code == "NoSuchTagSet" else None
         b_rec: dict[str, Any] = {"name": n, "arn": f"arn:aws:s3:::{n}", "region": loc or "us-east-1", "created_at": iso(b.get("CreationDate")), "encryption": enc}
         if tags is not None:
