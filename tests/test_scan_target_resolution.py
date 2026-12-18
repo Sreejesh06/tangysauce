@@ -337,3 +337,36 @@ def test_repo_scan_endpoint_live_mode_scans_once_when_no_live_scan_cached(monkey
         assert calls["count"] == 1
         assert r1.json()["ai_sdks_detected"] == ["anthropic"]
         assert r2.json()["ai_sdks_detected"] == ["anthropic"]
+
+
+def test_discover_terraform_declarations_requires_explicit_root_or_local_repo_env(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+
+    def fail_local_walk(_base):
+        raise AssertionError("discover_terraform_declarations must not walk local disk without explicit root/env")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(repo_scanner, "_iter_repo_files", fail_local_walk)
+        assert repo_scanner.discover_terraform_declarations() == {}
+        assert repo_scanner.discover_terraform_declarations("") == {}
+
+    assert not hasattr(repo_scanner, "ROOT_DIR")
+
+    env_repo = tmp_path / "env-tf"
+    env_repo.mkdir()
+    (env_repo / "main.tf").write_text(
+        'resource "azurerm_cognitive_account" "aoai" {\n  name = "aoai-from-env"\n}\n',
+        encoding="utf-8",
+    )
+    arg_repo = tmp_path / "arg-tf"
+    arg_repo.mkdir()
+    (arg_repo / "main.tf").write_text(
+        'resource "azurerm_cognitive_account" "aoai" {\n  name = "aoai-from-arg"\n}\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", str(env_repo))
+    assert set(repo_scanner.discover_terraform_declarations()) == {"aoai-from-env"}
+    assert set(repo_scanner.discover_terraform_declarations(arg_repo)) == {"aoai-from-arg"}

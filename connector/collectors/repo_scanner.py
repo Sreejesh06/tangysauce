@@ -33,7 +33,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-from config import ROOT_DIR, get_local_repo_path
+from config import get_local_repo_path
 from registry_store import parse_bicep_text, parse_terraform_hcl, parse_terraform_json
 
 MAX_FILE_BYTES = 1024 * 1024
@@ -396,15 +396,25 @@ def _iac_parse(fname: str, text: str, rel: str) -> tuple[str, dict[str, dict[str
     return "bicep", parse_bicep_text(text, rel)
 
 
-def discover_terraform_declarations(root_dir: Path = ROOT_DIR) -> dict[str, dict[str, str]]:
+def _resolve_local_repo_root(root_dir: Path | str | None) -> Path | None:
+    """Resolve an explicit root or `CONNECTOR_LOCAL_REPO_PATH`; return `None` if unconfigured."""
+    if root_dir is None:
+        return get_local_repo_path()
+    if isinstance(root_dir, str) and not root_dir.strip():
+        return None
+    return Path(root_dir)
+
+
+def discover_terraform_declarations(root_dir: Path | str | None = None) -> dict[str, dict[str, str]]:
     """Repo-wide Terraform (`.tf`, `.tf.json`) declarations, keyed by resource name.
 
     Same entry shape as `registry_store.discover_iac_declarations` (which only reads
-    `infra/` or `AISPM_IAC_MANIFEST`), plus `iac_format`.
+    `infra/` or `AISPM_IAC_MANIFEST`), plus `iac_format`. Only walks local disk when
+    `root_dir` is explicitly passed or `CONNECTOR_LOCAL_REPO_PATH` is set.
     """
-    base = Path(root_dir)
+    base = _resolve_local_repo_root(root_dir)
     out: dict[str, dict[str, str]] = {}
-    if not base.is_dir():
+    if base is None or not base.is_dir():
         return out
     stats = {"files_skipped_oversize": 0, "files_skipped_unreadable": 0}
     for fpath, rel in _iter_repo_files(base):
@@ -764,12 +774,7 @@ def scan_repository_ai_inventory(root_dir: Path | str | None = None) -> dict[str
     (`CONNECTOR_GITHUB_REPOS`) and Azure DevOps (`CONNECTOR_ADO_REPOS`) repos
     are scanned.
     """
-    if root_dir is None:
-        resolved_root = get_local_repo_path()
-    elif isinstance(root_dir, str) and not root_dir.strip():
-        resolved_root = None
-    else:
-        resolved_root = Path(root_dir)
+    resolved_root = _resolve_local_repo_root(root_dir)
 
     if resolved_root is None:
         result = empty_repo_scan_result(status="scanned", root_dir="")
