@@ -328,7 +328,7 @@ def test_cicd4_detects_ai_infra_deploy_and_gpu_runners() -> None:
         "      - run: kubectl apply -f k8s/vllm.yaml\n"
     )
 
-    result = scan_pipelines([{"path": ".github/workflows/deploy.yml", "text": wf}])
+    result = scan_pipelines([{"path": ".github/workflows/deploy.yml", "text": wf}], ai_context=True)
 
     cicd4 = [f for f in result["findings"] if f["rule_id"] == "CICD4-AI-INFRA-DEPLOY"]
     assert len(cicd4) >= 15
@@ -365,7 +365,7 @@ def test_cicd5_emits_single_finding_when_deploy_has_no_policy_gate() -> None:
         },
     ]
 
-    result = scan_pipelines(files)
+    result = scan_pipelines(files, ai_context=True)
 
     cicd5 = [f for f in result["findings"] if f["rule_id"] == "CICD5-MISSING-IAC-OPA-GATE"]
     assert len(cicd5) == 1
@@ -423,7 +423,8 @@ def test_cicd5_satisfied_by_enforcing_policy_gate_across_workflows() -> None:
             [
                 {"path": ".github/workflows/deploy.yml", "text": deploy_wf},
                 {"path": ".github/workflows/gate.yml", "text": gate_wf},
-            ]
+            ],
+            ai_context=True,
         )
         assert "CICD5-MISSING-IAC-OPA-GATE" not in _finding_ids(result), f"Gate failed for: {tool_cmd}"
 
@@ -446,7 +447,7 @@ def test_cicd5_flags_bypassed_policy_gate_with_continue_on_error_or_allow_failur
             ),
         }
     ]
-    gh_res = scan_pipelines(gh_files)
+    gh_res = scan_pipelines(gh_files, ai_context=True)
     gh_cicd5 = [f for f in gh_res["findings"] if f["rule_id"] == "CICD5-MISSING-IAC-OPA-GATE"]
     assert len(gh_cicd5) == 1
 
@@ -467,7 +468,7 @@ def test_cicd5_flags_bypassed_policy_gate_with_continue_on_error_or_allow_failur
             ),
         }
     ]
-    gl_res = scan_pipelines(gl_files)
+    gl_res = scan_pipelines(gl_files, ai_context=True)
     gl_cicd5 = [f for f in gl_res["findings"] if f["rule_id"] == "CICD5-MISSING-IAC-OPA-GATE"]
     assert len(gl_cicd5) == 1
 
@@ -990,7 +991,7 @@ def test_azure_pipelines_ado_and_pipelines_directories_and_secret_classifier() -
             ),
         },
     ]
-    result = scan_pipelines(files)
+    result = scan_pipelines(files, ai_context=True)
     by_path = {p["path"]: p for p in result["pipelines"]}
     assert set(by_path) == {".ado/eval.yml", "pipelines/deploy.yaml"}
     assert "CICD1-PIPELINE-AI-CALL" in _finding_ids(result)
@@ -1024,4 +1025,102 @@ def test_azure_pipelines_ado_and_pipelines_directories_and_secret_classifier() -
         "DATABASE_PASSWORD",
     ):
         assert not is_ai_secret_name(safe), f"Unexpected AI secret match: {safe}"
+
+
+def test_cicd4_generic_deploys_gated_by_ai_context_and_record_deploys() -> None:
+    gitlab_tf = {
+        "path": ".gitlab-ci.yml",
+        "text": (
+            "deploy:\n"
+            "  script:\n"
+            "    - terraform apply -auto-approve\n"
+        ),
+    }
+    generic_gh = {
+        "path": ".github/workflows/infra.yml",
+        "text": (
+            "name: Ordinary Infra\n"
+            "on: [push]\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: kubectl apply -f k8s/\n"
+            "      - run: helm upgrade --install app ./chart\n"
+            "      - run: cdk deploy\n"
+            "      - run: sam deploy\n"
+            "      - run: gcloud run deploy web-api\n"
+            "      - run: azd up --no-prompt\n"
+            "      - run: az deployment group create -g rg -f main.bicep\n"
+        ),
+    }
+
+    # 1. Ordinary non-AI repos: no CICD4, no CICD5, no ai_signals; recorded only in `deploys`.
+    plain_res = scan_pipelines([gitlab_tf, generic_gh])
+    assert plain_res["findings"] == []
+    by_path = {p["path"]: p for p in plain_res["pipelines"]}
+    assert by_path[".gitlab-ci.yml"]["deploys"] == ["terraform"]
+    assert by_path[".gitlab-ci.yml"]["ai_signals"] == []
+    assert by_path[".gitlab-ci.yml"]["rules"] == []
+    assert set(by_path[".github/workflows/infra.yml"]["deploys"]) == {
+        "az_deployment",
+        "azd",
+        "cdk",
+        "gcloud_run",
+        "helm",
+        "kubectl",
+        "sam",
+    }
+    assert by_path[".github/workflows/infra.yml"]["ai_signals"] == []
+    assert by_path[".github/workflows/infra.yml"]["rules"] == []
+
+    # 2. With ai_context=True, generic deploys emit CICD4 and trigger CICD5.
+    ai_ctx_res = scan_pipelines([gitlab_tf], ai_context=True)
+    assert "CICD4-AI-INFRA-DEPLOY" in _finding_ids(ai_ctx_res)
+    assert "CICD5-MISSING-IAC-OPA-GATE" in _finding_ids(ai_ctx_res)
+    assert ai_ctx_res["pipelines"][0]["deploys"] == ["terraform"]
+    assert "CICD4" in ai_ctx_res["pipelines"][0]["rules"]
+
+    # 3. Same-pipeline CICD1/2/3 evidence (even in a later job) promotes generic deploy to CICD4/CICD5.
+    same_pipe_ai = {
+        "path": ".github/workflows/ai-app.yml",
+        "text": (
+            "name: AI App\n"
+            "on: [push]\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: terraform apply -auto-approve\n"
+            "  eval:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: pip install openai\n"
+        ),
+    }
+    same_pipe_res = scan_pipelines([same_pipe_ai])
+    assert "CICD4-AI-INFRA-DEPLOY" in _finding_ids(same_pipe_res)
+    assert "CICD5-MISSING-IAC-OPA-GATE" in _finding_ids(same_pipe_res)
+
+    # 4. Inherently AI-service deploy commands emit CICD4/CICD5 even with ai_context=False.
+    ai_svc_wf = {
+        "path": ".github/workflows/ai-services.yml",
+        "text": (
+            "name: AI Services\n"
+            "on: [push]\n"
+            "jobs:\n"
+            "  deploy:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: aws sagemaker create-endpoint --endpoint-name ep\n"
+            "      - run: aws bedrock create-guardrail --name gr\n"
+            "      - run: az ml online-endpoint create -f ep.yml\n"
+            "      - run: gcloud ai endpoints deploy-model ep-1\n"
+        ),
+    }
+    ai_svc_res = scan_pipelines([ai_svc_wf])
+    cicd4 = [f for f in ai_svc_res["findings"] if f["rule_id"] == "CICD4-AI-INFRA-DEPLOY"]
+    assert len(cicd4) == 4
+    assert "CICD5-MISSING-IAC-OPA-GATE" in _finding_ids(ai_svc_res)
+
 

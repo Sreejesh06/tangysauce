@@ -396,77 +396,121 @@ _MODEL_DOWNLOAD_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     ),
 )
 
-# CICD4 IaC / AI infra deploy patterns (pattern, signal_tag, description).
-_IAC_DEPLOY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+# CICD4 IaC / AI infra deploy patterns:
+# (pattern, deploy_tool, signal_tag, description, is_ai_service_deploy)
+_IAC_DEPLOY_PATTERNS: tuple[tuple[re.Pattern[str], str, str, str, bool], ...] = (
     (
-        re.compile(r"\b(?:terraform|tofu|terragrunt)\s+(?:run-all\s+)?apply\b", re.IGNORECASE),
+        re.compile(r"\bterraform\s+apply\b", re.IGNORECASE),
+        "terraform",
         "ai_infra_deploy:terraform_apply",
-        "Step runs Terraform/OpenTofu/Terragrunt apply",
+        "Step runs Terraform apply",
+        False,
+    ),
+    (
+        re.compile(r"\btofu\s+apply\b", re.IGNORECASE),
+        "tofu",
+        "ai_infra_deploy:tofu_apply",
+        "Step runs OpenTofu apply",
+        False,
+    ),
+    (
+        re.compile(r"\bterragrunt\s+(?:run-all\s+)?apply\b", re.IGNORECASE),
+        "terragrunt",
+        "ai_infra_deploy:terragrunt_apply",
+        "Step runs Terragrunt apply",
+        False,
     ),
     (
         re.compile(r"\baz\s+deployment\b(?![^\n]*\b(?:list|show|validate|what-if)\b)", re.IGNORECASE),
+        "az_deployment",
         "ai_infra_deploy:az_deployment",
         "Step runs Azure ARM/Bicep deployment (az deployment)",
+        False,
     ),
     (
         re.compile(r"\baz\s+ml\b", re.IGNORECASE),
+        "az_ml",
         "ai_infra_deploy:az_ml",
         "Step runs Azure Machine Learning CLI (az ml)",
+        True,
     ),
     (
         re.compile(r"\baz\s+cognitiveservices\s+account\s+create\b", re.IGNORECASE),
+        "az_cognitiveservices",
         "ai_infra_deploy:az_cognitiveservices",
         "Step creates Azure Cognitive Services / AI account",
+        True,
     ),
     (
+        # Whether `azd` templates contain AI services is not knowable from the CLI invocation alone.
         re.compile(r"\bazd\s+(?:up|deploy|provision)\b", re.IGNORECASE),
+        "azd",
         "ai_infra_deploy:azd_up",
         "Step deploys Azure infrastructure via azd up/deploy",
+        False,
     ),
     (
         re.compile(r"\baws\s+sagemaker\s+(?!list-|describe-|get-)[a-z][a-z0-9-]*\b", re.IGNORECASE),
+        "aws_sagemaker",
         "ai_infra_deploy:aws_sagemaker",
         "Step deploys/modifies AWS SageMaker resources",
+        True,
     ),
     (
         re.compile(r"\baws\s+bedrock(?:-[a-z]+)?\s+(?!list-|describe-|get-)[a-z][a-z0-9-]*\b", re.IGNORECASE),
+        "aws_bedrock",
         "ai_infra_deploy:aws_bedrock",
         "Step deploys/modifies AWS Bedrock resources",
+        True,
     ),
     (
         re.compile(r"\baws\s+cloudformation\s+(?:deploy|create-stack|update-stack)\b", re.IGNORECASE),
+        "cloudformation",
         "ai_infra_deploy:aws_cloudformation",
         "Step deploys AWS CloudFormation stack",
+        False,
     ),
     (
         re.compile(r"\b(?:npx\s+)?cdk\s+deploy\b", re.IGNORECASE),
+        "cdk",
         "ai_infra_deploy:cdk_deploy",
         "Step deploys AWS CDK stack",
+        False,
     ),
     (
         re.compile(r"\bsam\s+deploy\b", re.IGNORECASE),
+        "sam",
         "ai_infra_deploy:sam_deploy",
         "Step deploys AWS SAM application",
+        False,
     ),
     (
         re.compile(r"\bgcloud\s+ai\s+(?!.*\b(?:list|describe)\b)", re.IGNORECASE),
+        "gcloud_ai",
         "ai_infra_deploy:gcloud_ai",
         "Step deploys/modifies GCP Vertex AI resources (gcloud ai)",
+        True,
     ),
     (
         re.compile(r"\bgcloud\s+run\s+(?:deploy|services\s+replace)\b", re.IGNORECASE),
+        "gcloud_run",
         "ai_infra_deploy:gcloud_run_deploy",
         "Step deploys GCP Cloud Run service",
+        False,
     ),
     (
         re.compile(r"\bhelm\s+(?:upgrade|install)\b", re.IGNORECASE),
+        "helm",
         "ai_infra_deploy:helm_deploy",
         "Step deploys Kubernetes chart via helm upgrade/install",
+        False,
     ),
     (
         re.compile(r"\bkubectl\s+apply\b", re.IGNORECASE),
+        "kubectl",
         "ai_infra_deploy:kubectl_apply",
         "Step applies Kubernetes manifests via kubectl apply",
+        False,
     ),
 )
 
@@ -985,6 +1029,19 @@ def _is_gpu_label(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _DeployCandidate:
+    """Deferred IaC/infra deploy step evaluated once pipeline-level AI evidence is known."""
+
+    tool: str
+    sig_tag: str
+    line: int | None
+    job: str | None
+    evidence: str
+    dedup_key: tuple[Any, ...]
+    is_ai_service: bool
+
+
 @dataclass
 class _PipelineState:
     provider: str
@@ -1001,13 +1058,59 @@ class _PipelineState:
     has_oidc: bool = False
     has_long_lived_key: bool = False
     has_runner_ambient: bool = False
+    deploys: set[str] = None  # type: ignore[assignment]
+    deploy_candidates: list[_DeployCandidate] = None  # type: ignore[assignment]
     iac_deploy_refs: list[tuple[str, int | None, str | None]] = None  # type: ignore[assignment]
     has_enforcing_policy_gate: bool = False
     has_bypassed_policy_gate: bool = False
 
     def __post_init__(self) -> None:
+        if self.deploys is None:
+            self.deploys = set()
+        if self.deploy_candidates is None:
+            self.deploy_candidates = []
         if self.iac_deploy_refs is None:
             self.iac_deploy_refs = []
+
+    def record_deploy(
+        self,
+        *,
+        tool: str,
+        sig_tag: str,
+        line: int | None,
+        job: str | None,
+        evidence: str,
+        dedup_key: tuple[Any, ...],
+        is_ai_service: bool,
+    ) -> None:
+        self.deploys.add(tool)
+        self.deploy_candidates.append(
+            _DeployCandidate(
+                tool=tool,
+                sig_tag=sig_tag,
+                line=line,
+                job=job,
+                evidence=evidence,
+                dedup_key=dedup_key,
+                is_ai_service=is_ai_service,
+            )
+        )
+
+    def finalize_deploys(self, *, ai_context: bool) -> None:
+        """Promote deploy steps to CICD4 only with AI context, same-pipeline AI evidence, or AI-service deploys."""
+        has_pipeline_ai = bool(self.rules & {"CICD1", "CICD2", "CICD3"})
+        for dep in self.deploy_candidates:
+            if ai_context or has_pipeline_ai or dep.is_ai_service:
+                self.ai_signals.add(dep.sig_tag)
+                self.iac_deploy_refs.append((self.path, dep.line, dep.job))
+                self.add_finding(
+                    rule_id="CICD4-AI-INFRA-DEPLOY",
+                    severity="low",
+                    line=dep.line,
+                    job=dep.job,
+                    evidence=dep.evidence,
+                    dedup_key=dep.dedup_key,
+                )
 
     def add_finding(
         self,
@@ -1090,6 +1193,7 @@ class _PipelineState:
             "jobs": self.jobs,
             "ai_signals": sorted(self.ai_signals),
             "secret_names": sorted(self.secret_names),
+            "deploys": sorted(self.deploys),
             "identity": self.compute_identity(),
             "rules": sorted(self.rules),
         }
@@ -1236,19 +1340,18 @@ def _scan_script_node(
                 dedup_key=("CICD3", job, line, sig_tag),
             )
 
-    # 5. CICD4: IaC / AI infra deploy commands.
-    for pat, sig_tag, desc in _IAC_DEPLOY_PATTERNS:
+    # 5. CICD4: IaC / AI infra deploy commands (deferred until pipeline AI evidence is known).
+    for pat, deploy_tool, sig_tag, desc, is_ai_service in _IAC_DEPLOY_PATTERNS:
         if pat.search(joined_script):
             line = _find_pattern_line(pat, script_node, state.source_lines)
-            state.ai_signals.add(sig_tag)
-            state.iac_deploy_refs.append((state.path, line, job))
-            state.add_finding(
-                rule_id="CICD4-AI-INFRA-DEPLOY",
-                severity="low",
+            state.record_deploy(
+                tool=deploy_tool,
+                sig_tag=sig_tag,
                 line=line,
                 job=job,
                 evidence=desc,
                 dedup_key=("CICD4", job, line, sig_tag),
+                is_ai_service=is_ai_service,
             )
 
     # 6. CICD5: policy gate detection.
@@ -1627,15 +1730,14 @@ def _scan_gha_uses(
 
     # CICD4: IaC deploy actions.
     if base_repo == "azure/arm-deploy":
-        state.ai_signals.add("ai_infra_deploy:azure_arm_deploy")
-        state.iac_deploy_refs.append((state.path, uses_node.line, job))
-        state.add_finding(
-            rule_id="CICD4-AI-INFRA-DEPLOY",
-            severity="low",
+        state.record_deploy(
+            tool="azure_arm",
+            sig_tag="ai_infra_deploy:azure_arm_deploy",
             line=uses_node.line,
             job=job,
             evidence="Step deploys Azure ARM/Bicep template via azure/arm-deploy",
             dedup_key=("CICD4-ARM-ACTION", job, uses_node.line),
+            is_ai_service=False,
         )
 
     # CICD5: Official policy-check actions.
@@ -1885,26 +1987,24 @@ def _scan_azure_steps(
                     _scan_script_node(state, in_node, job, is_bypassed=step_bypassed)
 
             if task_name.startswith("azureresourcemanagertemplatedeployment@"):
-                state.ai_signals.add("ai_infra_deploy:azure_arm_task")
-                state.iac_deploy_refs.append((state.path, task_node.line, job))
-                state.add_finding(
-                    rule_id="CICD4-AI-INFRA-DEPLOY",
-                    severity="low",
+                state.record_deploy(
+                    tool="azure_arm",
+                    sig_tag="ai_infra_deploy:azure_arm_task",
                     line=task_node.line,
                     job=job,
                     evidence="Step runs AzureResourceManagerTemplateDeployment task",
                     dedup_key=("CICD4-ADO-ARM", job, task_node.line),
+                    is_ai_service=False,
                 )
             elif task_name.startswith("terraformtask") and str((imap.get("command") or _YamlNode("", 1, 1)).value or "").strip().lower() == "apply":
-                state.ai_signals.add("ai_infra_deploy:terraform_apply")
-                state.iac_deploy_refs.append((state.path, task_node.line, job))
-                state.add_finding(
-                    rule_id="CICD4-AI-INFRA-DEPLOY",
-                    severity="low",
+                state.record_deploy(
+                    tool="terraform",
+                    sig_tag="ai_infra_deploy:terraform_apply",
                     line=task_node.line,
                     job=job,
                     evidence="Step runs Terraform apply task",
                     dedup_key=("CICD4-ADO-TF", job, task_node.line),
+                    is_ai_service=False,
                 )
             elif task_name.startswith("ps-rule-assert@"):
                 if step_bypassed:
@@ -2030,6 +2130,7 @@ def scan_pipelines(
     *,
     secret_names: list[str] | None = None,
     repo_url: str = "",
+    ai_context: bool = False,
 ) -> dict[str, Any]:
     """Scan repository files for CI/CD AI usage, secrets, model downloads, deploy gates, and identity posture.
 
@@ -2039,6 +2140,9 @@ def scan_pipelines(
         secret_names: Optional list of secret NAMES fetched from platform metadata APIs
             (never secret values). AI-provider secret names are flagged under `CICD2`.
         repo_url: Optional repository URL (credentials stripped if present).
+        ai_context: Set True when the repository has AI IaC resources or AI SDKs so generic
+            deploy steps (`terraform`, `kubectl`, `helm`, `cdk`, `sam`, `gcloud run`, `azd`)
+            promote to `CICD4` AI infra deploy findings.
 
     Returns:
         JSON-serializable dict:
@@ -2092,6 +2196,7 @@ def scan_pipelines(
         else:
             st = _scan_azure_pipelines(path, root, source_lines)
 
+        st.finalize_deploys(ai_context=ai_context)
         states.append(st)
         return root
 
