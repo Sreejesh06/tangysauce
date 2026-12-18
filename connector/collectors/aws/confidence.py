@@ -139,6 +139,16 @@ _SIGNAL_TO_BEHAVIOURS: dict[str, tuple[Behaviour, ...]] = {
     "agent_framework_log": (Behaviour.MULTI_STEP_EXECUTION, Behaviour.STATE_TRANSITIONS),
     "mcp_tool_event": (Behaviour.TOOL_DISCOVERY, Behaviour.TOOL_INVOCATION),
     "agent_tool_execution_log": (Behaviour.TOOL_SELECTION, Behaviour.TOOL_INVOCATION),
+    # AWS playbook delta signals
+    "bedrock_native_resource": (Behaviour.MODEL_INVOCATION,),
+    "bedrock_flow_resource": (Behaviour.MODEL_INVOCATION,),
+    "agentcore_tool_resource": (Behaviour.TOOL_INVOCATION,),
+    "agentcore_harness_resource": (Behaviour.MODEL_INVOCATION, Behaviour.MULTI_STEP_EXECUTION),
+    "stepfunctions_ai_integration": (Behaviour.MODEL_INVOCATION,),
+    "vector_store_resource": (Behaviour.DATA_ACCESS,),
+    "cross_service_ai_inventory": (Behaviour.MODEL_INVOCATION,),
+    "cloudtrail_lake_invoke": (Behaviour.MODEL_INVOCATION,),
+    "trace_ai_dependency": (Behaviour.MODEL_INVOCATION, Behaviour.EXTERNAL_API_ACCESS),
     # GCP signals (collectors/gcp/classification.py)
     "gcp_audit_model_invoke": (Behaviour.MODEL_INVOCATION,),
     "gcp_audit_agent_query": (Behaviour.MODEL_INVOCATION, Behaviour.EXTERNAL_API_ACCESS),  # a client of an agent is not itself an agent

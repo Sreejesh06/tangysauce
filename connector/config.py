@@ -352,12 +352,28 @@ class AWSConfig:
     org_max_accounts: int = 50
     # Optional local IaC paths (Terraform / plan JSON / CloudFormation / CDK synth output) for the shadow-asset cross-check.
     iac_paths: tuple[str, ...] = ()
+    # CS-01: add every region enabled for the account (account:ListRegions, incl. opt-in regions) to the scan.
+    # Turned on by AWS_REGIONS=all|auto or AWS_AUTO_REGIONS=true. When off, enabled-but-unscanned regions are reported.
+    auto_regions: bool = False
+    # CS-04: Inspector SBOM export is opt-in (it starts an export job into the operator's own bucket; never read back).
+    sbom_export_enabled: bool = False
+    sbom_export_bucket: str = ""
+    sbom_export_prefix: str = "aispm-sbom/"
+    sbom_export_kms_key: str = ""
+    # CS-07: Cost Explorer requests are billed (~USD 0.01 each); at most 2 calls per scanned account.
+    cost_explorer_enabled: bool = True
+    # OL-01: fetch the public https://ip-ranges.amazonaws.com/ip-ranges.json once per process (no account data is sent).
+    ip_ranges_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> "AWSConfig":
         load_env()
         raw_regions = os.getenv("AWS_REGIONS", "").strip() or os.getenv("AWS_DEFAULT_REGION", "").strip()
-        regions = tuple(r.strip() for r in raw_regions.split(",") if r.strip()) or ("us-east-1",)
+        tokens = [r.strip() for r in raw_regions.split(",") if r.strip()]
+        auto = any(t.lower() in ("all", "auto") for t in tokens) or _env_flag("AWS_AUTO_REGIONS", default=False)
+        regions = tuple(t for t in tokens if t.lower() not in ("all", "auto")) or (
+            (os.getenv("AWS_DEFAULT_REGION", "").strip() or "us-east-1",) if auto else ("us-east-1",)
+        )
 
         def _int(name: str, default: int) -> int:
             try:
@@ -382,6 +398,13 @@ class AWSConfig:
             org_exclude_account_ids=tuple(a.strip() for a in os.getenv("AWS_ORG_EXCLUDE_ACCOUNT_IDS", "").split(",") if a.strip()),
             org_max_accounts=_int("AWS_ORG_MAX_ACCOUNTS", 50),
             iac_paths=tuple(p.strip() for p in os.getenv("AWS_IAC_PATHS", "").split(",") if p.strip()),
+            auto_regions=auto,
+            sbom_export_enabled=_env_flag("AWS_SBOM_EXPORT_ENABLED", default=False),
+            sbom_export_bucket=os.getenv("AWS_SBOM_EXPORT_BUCKET", "").strip(),
+            sbom_export_prefix=os.getenv("AWS_SBOM_EXPORT_PREFIX", "aispm-sbom/").strip() or "aispm-sbom/",
+            sbom_export_kms_key=os.getenv("AWS_SBOM_EXPORT_KMS_KEY", "").strip(),
+            cost_explorer_enabled=_env_flag("AWS_COST_EXPLORER_ENABLED", default=True),
+            ip_ranges_enabled=_env_flag("AWS_IP_RANGES_ENABLED", default=True),
         )
         cfg.validate()
         return cfg
