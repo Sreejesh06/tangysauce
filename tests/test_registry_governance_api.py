@@ -696,3 +696,458 @@ def test_normalizer_and_policy_engine_default_to_pending_review_without_registry
     assert tag_assets[0].owner is None
     assert tag_assets[0].created_by_hint == "ci-deployer@example.com"
     assert tag_assets[0].validation_status == "PENDING_REVIEW"
+
+
+# ---------------------------------------------------------------------------
+# Failed/partial Code & CI/CD refresh preserves stored IaC evidence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_status", ["error", "partial"])
+def test_failed_or_partial_code_cicd_refresh_preserves_iac_evidence(
+    bad_status: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    monkeypatch.setenv("AISPM_OWNER_TAG_REGISTERS", "false")
+    now = datetime.now(timezone.utc)
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [
+            _make_workload(
+                "ca-iac-owned",
+                resource_type="microsoft.app/containerapps",
+                tags={"owner": "o@example.com"},
+            )
+        ],
+        scanned_at=now.isoformat(),
+    )
+    _history, reg = _wire_live_stores(tmp_path, monkeypatch, summary)
+    # Seed an old grace clock so any lost IaC evidence immediately flips to SHADOW.
+    reg.reconcile_posture(summary, reference_now=now - timedelta(hours=100))
+    decl = {
+        "cloud": "azure",
+        "canonical_resource_type": "microsoft.app/containerapps",
+        "name": "ca-iac-owned",
+        "resolved": True,
+        "name_pattern": "^ca-iac-owned$",
+        "repo_url": "https://github.com/acme/x",
+        "commit_sha": "abc",
+        "file_path": "main.tf",
+    }
+    try:
+        with TestClient(connector_main.app) as client:
+            _stamp_code_cicd_cache(
+                monkeypatch,
+                repositories=[{"full_name": "acme/x", "iac_declarations": [decl]}],
+            )
+            before = client.get("/api/registry").json()["records"][0]
+            assert before["governance_state"] == "REGISTERED"
+            assert before["iac_matched"] is True
+            assert "iac:https://github.com/acme/x@abc:main.tf" in before["registry_evidence"]
+
+            # Simulate a failed or partial background Code & CI/CD refresh with empty repos.
+            _stamp_code_cicd_cache(monkeypatch, repositories=[])
+            connector_main._code_cicd_cache["status"] = bad_status
+
+            after = client.get("/api/registry").json()["records"][0]
+            assert after["governance_state"] == "REGISTERED"
+            assert after["shadow_reason"] == ""
+            assert after["iac_matched"] is True
+            assert "iac:https://github.com/acme/x@abc:main.tf" in after["registry_evidence"]
+    finally:
+        _clear_store_overrides()
+
+
+# ---------------------------------------------------------------------------
+# Power Platform owner_id/created_by & strict reg.owner precedence
+# ---------------------------------------------------------------------------
+
+
+def test_power_platform_owner_id_not_promoted_to_owner_and_registry_record_does_not_fallthrough(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    creator_guid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    w_pp = DiscoveredWorkload(
+        id="copilot-studio-internal-it",
+        name="Internal IT Helper",
+        resource_id="/tenants/t1/providers/Microsoft.PowerPlatform/environments/env1/bots/bot1",
+        resource_type="microsoft.powerplatform/environments/bots",
+        location="global",
+        workload_kind="SINGLE_AGENT",
+        cloud="azure",
+        is_agent=True,
+        service_kind="copilot_studio",
+        raw_evidence={
+            "power_platform_agent": {
+                "botid": "bot1",
+                "name": "Internal IT Helper",
+                "owner_id": creator_guid,
+                "created_by": creator_guid,
+            }
+        },
+    )
+    summary = _make_summary(sample_config, sample_identity, [w_pp], scanned_at=datetime.now(timezone.utc).isoformat())
+
+    # 1. Without a registry record, owner_id / created_by GUID must NOT become owner.
+    assets_no_reg = normalize_posture(summary)
+    assert assets_no_reg[0].owner is None
+    assert assets_no_reg[0].created_by_hint == creator_guid
+
+    # 2. Through the API with registry reconciliation, registry says NO_OWNER and assets/passports agree.
+    _wire_live_stores(tmp_path, monkeypatch, summary)
+    try:
+        with TestClient(connector_main.app) as client:
+            reg_rec = client.get("/api/registry").json()["records"][0]
+            assert reg_rec["owner"] is None
+            assert reg_rec["grace_reason"] == "NO_OWNER"
+            assert reg_rec["created_by_hint"] == creator_guid
+
+            asset_body = client.get("/api/assets").json()[0]
+            assert asset_body["owner"] is None
+            assert asset_body["created_by_hint"] == creator_guid
+
+            psp_body = client.get("/api/passports").json()[0]
+            assert psp_body["owner"]["owner"] is None
+            assert psp_body["owner"]["created_by_hint"] == creator_guid
+    finally:
+        _clear_store_overrides()
+
+    # 3. When a registry record exists with owner=None, normalizer must NOT fall through to tags.
+    w_tagged = _make_workload("wl-tagged", tags={"owner": "tag-owner@example.com"})
+    s_tagged = _make_summary(sample_config, sample_identity, [w_tagged])
+    reg_store = AIRegistryStore(db_path=tmp_path / "no_fallthrough.sqlite3")
+    rec = reg_store.reconcile_posture(s_tagged)[0].model_copy(update={"owner": None})
+    assets_with_reg = normalize_posture(s_tagged, registry_records=[rec])
+    assert assets_with_reg[0].owner is None
+
+
+# ---------------------------------------------------------------------------
+# Normalized context cache rebuilds after grace window expiry
+# ---------------------------------------------------------------------------
+
+
+def test_normalized_context_cache_rebuilds_after_grace_window_expires(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    import registry_store as registry_store_mod
+
+    t0 = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+    clock = {"now": t0}
+    monkeypatch.setattr(connector_main, "_utc_now", lambda: clock["now"], raising=False)
+    monkeypatch.setattr(
+        registry_store_mod,
+        "_normalize_ref_now",
+        lambda ref: ref if ref is not None else clock["now"],
+    )
+
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [_make_workload("wl-expiring")],
+        scanned_at=t0.isoformat(),
+    )
+    _wire_live_stores(tmp_path, monkeypatch, summary)
+    try:
+        with TestClient(connector_main.app) as client:
+            # Prime caches at t0 -> UNREGISTERED_IN_GRACE / PENDING_REVIEW
+            assert client.get("/api/assets").json()[0]["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert client.get("/api/passports").json()[0]["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert client.get("/api/posture").json()["workloads"][0]["governance_state"] == "UNREGISTERED_IN_GRACE"
+
+            # Move time past the 72-hour grace window without a new scan or triage.
+            clock["now"] = t0 + timedelta(hours=73)
+
+            assert client.get("/api/registry").json()["records"][0]["governance_state"] == "SHADOW"
+
+            a_after = client.get("/api/assets").json()[0]
+            assert a_after["governance_state"] == "SHADOW"
+            assert a_after["validation_status"] == "SHADOW_AI"
+
+            p_after = client.get("/api/passports").json()[0]
+            assert p_after["governance_state"] == "SHADOW"
+            assert p_after["validation_status"] == "SHADOW_AI"
+
+            bom_after = client.get("/api/aibom").json()
+            comp = next(c for c in bom_after["components"] if c["name"] == "wl-expiring")
+            props = {p["name"]: p["value"] for p in comp["properties"]}
+            assert props["aispm:governance_state"] == "SHADOW"
+            assert props["aispm:validation_status"] == "SHADOW_AI"
+
+            posture_after = client.get("/api/posture").json()
+            assert posture_after["governance_summary"]["shadow_count"] == 1
+            assert posture_after["workloads"][0]["governance_state"] == "SHADOW"
+    finally:
+        _clear_store_overrides()
+
+
+# ---------------------------------------------------------------------------
+# Consecutive GET /api/posture reuses cached reconcile & avoids deepcopy
+# ---------------------------------------------------------------------------
+
+
+def test_consecutive_posture_calls_reuse_cached_reconcile_without_deepcopying_cicd_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [_make_workload("wl-cached", tags={"owner": "owner@example.com"})],
+        scanned_at=datetime.now(timezone.utc).isoformat(),
+    )
+    _history, reg = _wire_live_stores(tmp_path, monkeypatch, summary)
+    _stamp_code_cicd_cache(
+        monkeypatch,
+        repositories=[{"full_name": "acme/repo", "iac_declarations": []}],
+    )
+
+    reconcile_calls = {"count": 0}
+    orig_reconcile = reg.reconcile_posture
+
+    def counting_reconcile(*args: Any, **kwargs: Any):
+        reconcile_calls["count"] += 1
+        return orig_reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(reg, "reconcile_posture", counting_reconcile)
+
+    deepcopy_cicd_calls = {"count": 0}
+    orig_get_cicd = connector_main._get_cached_code_cicd
+
+    def spy_get_cicd():
+        deepcopy_cicd_calls["count"] += 1
+        return orig_get_cicd()
+
+    monkeypatch.setattr(connector_main, "_get_cached_code_cicd", spy_get_cicd)
+
+    try:
+        with TestClient(connector_main.app) as client:
+            r1 = client.get("/api/posture")
+            assert r1.status_code == 200
+            assert r1.json()["governance_summary"]["registered_count"] == 1
+            assert r1.json()["workloads"][0]["governance_state"] == "REGISTERED"
+
+            calls_after_first = deepcopy_cicd_calls["count"]
+
+            r2 = client.get("/api/posture")
+            assert r2.status_code == 200
+            assert r2.json()["governance_summary"]["registered_count"] == 1
+            assert r2.json()["workloads"][0]["governance_state"] == "REGISTERED"
+
+            # Consecutive GET /api/posture calls must call reconcile_posture at most once.
+            assert reconcile_calls["count"] == 1
+            # Second call (cache hit) must not deep-copy the code/CI-CD cache.
+            assert deepcopy_cicd_calls["count"] == calls_after_first
+    finally:
+        _clear_store_overrides()
+
+
+# ---------------------------------------------------------------------------
+# Demo GET /api/posture overlays governance_summary & workload states
+# ---------------------------------------------------------------------------
+
+
+def test_demo_posture_overlays_governance_summary_and_workload_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import demo_replay as demo_mod
+
+    monkeypatch.undo()  # undo autouse lambda override of is_demo_mode so real demo toggle works
+    monkeypatch.delenv("AISPM_DEMO_INCLUDE_AWS", raising=False)
+    monkeypatch.setattr(connector_main, "DEFAULT_DATA_DIR", tmp_path / "demo-data")
+    monkeypatch.setattr(connector_main, "_demo_posture", None)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    demo_mod.set_demo_mode(None)
+    connector_main._invalidate_normalized_cache()
+
+    demo_hist = ScanHistoryStore(db_path=tmp_path / "demo_hist.sqlite3", max_history=10)
+    demo_reg = AIRegistryStore(db_path=tmp_path / "demo_reg.sqlite3")
+    connector_main.app.state.demo_history_store = demo_hist
+    connector_main.app.state.demo_registry_store = demo_reg
+    try:
+        with TestClient(connector_main.app) as client:
+            assert client.post("/api/mode", json={"mode": "demo"}).status_code == 200
+
+            posture = client.get("/api/posture").json()
+            assert set(posture["governance_summary"].keys()) == EXPECTED_SUMMARY_KEYS
+            assert posture["governance_summary"]["total"] == len(posture["workloads"])
+            assert all(w["governance_state"] for w in posture["workloads"])
+
+            az_posture = client.get("/api/posture?cloud=azure").json()
+            assert set(az_posture["governance_summary"].keys()) == EXPECTED_SUMMARY_KEYS
+            assert az_posture["governance_summary"]["total"] == len(az_posture["workloads"])
+            assert all(w["governance_state"] for w in az_posture["workloads"])
+
+            gcp_posture = client.get("/api/posture?cloud=gcp").json()
+            assert gcp_posture["governance_summary"]["total"] == 0
+
+            # Triaging a demo workload updates the demo posture overlay immediately.
+            target_id = posture["workloads"][0]["id"]
+            tr = client.post(
+                f"/api/registry/{target_id}/triage",
+                json={"action": "ASSIGN_OWNER", "owner": "demo-owner@example.com"},
+            )
+            assert tr.status_code == 200
+
+            posture_after = client.get("/api/posture").json()
+            by_id = {w["id"]: w for w in posture_after["workloads"]}
+            assert by_id[target_id]["governance_state"] == "REGISTERED"
+            assert posture_after["governance_summary"]["registered_count"] >= 1
+    finally:
+        demo_mod.set_demo_mode(None)
+        connector_main.app.state.demo_history_store = None
+        connector_main.app.state.demo_registry_store = None
+        connector_main._invalidate_normalized_cache()
+
+
+# ---------------------------------------------------------------------------
+# Workflow board() cards & describe() carry governance fields
+# ---------------------------------------------------------------------------
+
+
+def test_workflow_board_and_detail_include_governance_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    w_grace = _make_workload(
+        "wl-wf-grace",
+        raw_evidence={"arm_compute": {"name": "wl-wf-grace", "created_by": "creator@example.com", "tags": {}}},
+    )
+    w_shadow = _make_workload("wl-wf-shadow")
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [w_grace, w_shadow],
+        scanned_at=datetime.now(timezone.utc).isoformat(),
+    )
+    _history, reg = _wire_live_stores(tmp_path, monkeypatch, summary)
+    reg.reconcile_posture(summary)
+    reg.apply_triage(
+        "wl-wf-shadow",
+        RegistryTriageRequest(action="FLAG_SHADOW", notes="Flagged for review"),
+        summary,
+    )
+    try:
+        with TestClient(connector_main.app) as client:
+            board = client.get("/api/workflow/summary").json()
+            cards = {c["workload_id"]: c for lst in board["cards"].values() for c in lst}
+
+            c_grace = cards["wl-wf-grace"]
+            assert c_grace["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert c_grace["validation_status"] == "PENDING_REVIEW"
+            assert c_grace["shadow_reason"] == ""
+            assert c_grace["grace_reason"] == "NO_OWNER"
+            assert c_grace["grace_ends_at"] != ""
+            assert c_grace["created_by_hint"] == "creator@example.com"
+
+            c_shadow = cards["wl-wf-shadow"]
+            assert c_shadow["governance_state"] == "SHADOW"
+            assert c_shadow["validation_status"] == "SHADOW_AI"
+            assert c_shadow["shadow_reason"] == "MANUALLY_FLAGGED"
+            assert c_shadow["grace_reason"] == ""
+            assert c_shadow["grace_ends_at"] == ""
+            assert c_shadow["created_by_hint"] is None
+
+            d_grace = client.get("/api/workflow/wl-wf-grace").json()
+            assert d_grace["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert d_grace["validation_status"] == "PENDING_REVIEW"
+            assert d_grace["shadow_reason"] == ""
+            assert d_grace["grace_reason"] == "NO_OWNER"
+            assert d_grace["grace_ends_at"] != ""
+            assert d_grace["created_by_hint"] == "creator@example.com"
+
+            d_shadow = client.get("/api/workflow/wl-wf-shadow").json()
+            assert d_shadow["governance_state"] == "SHADOW"
+            assert d_shadow["validation_status"] == "SHADOW_AI"
+            assert d_shadow["shadow_reason"] == "MANUALLY_FLAGGED"
+            assert d_shadow["grace_reason"] == ""
+            assert d_shadow["grace_ends_at"] == ""
+            assert d_shadow["created_by_hint"] is None
+    finally:
+        _clear_store_overrides()
+
+
+# ---------------------------------------------------------------------------
+# AmbiguousWorkloadError (subclass of ValueError) -> HTTP 409
+# ---------------------------------------------------------------------------
+
+
+def test_ambiguous_workload_id_raises_dedicated_error_and_maps_to_409(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_config: Any,
+    sample_identity: Any,
+) -> None:
+    import registry_store as registry_store_mod
+
+    w_az = _make_workload("shared-chat", cloud="azure")
+    w_gcp = _make_workload(
+        "shared-chat",
+        cloud="gcp",
+        resource_type="run.googleapis.com/service",
+        raw_evidence={"project_id": "proj-gov"},
+    )
+    summary = _make_summary(
+        sample_config,
+        sample_identity,
+        [w_az, w_gcp],
+        scanned_at=datetime.now(timezone.utc).isoformat(),
+    )
+    _history, reg = _wire_live_stores(tmp_path, monkeypatch, summary)
+    reg.reconcile_posture(summary)
+    try:
+        with TestClient(connector_main.app) as client:
+            # Unqualified colliding bare ID -> 409 Conflict (not 422 owner validation error)
+            amb = client.post(
+                "/api/registry/shared-chat/triage",
+                json={"action": "ASSIGN_OWNER", "owner": "sec@example.com"},
+            )
+            assert amb.status_code == 409
+
+            # Qualified ID with empty owner -> still 422
+            bad_owner = client.post(
+                "/api/registry/azure:shared-chat/triage",
+                json={"action": "ASSIGN_OWNER", "owner": ""},
+            )
+            assert bad_owner.status_code == 422
+
+            # Qualified ID with owner -> 200
+            ok = client.post(
+                "/api/registry/azure:shared-chat/triage",
+                json={"action": "ASSIGN_OWNER", "owner": "sec@example.com"},
+            )
+            assert ok.status_code == 200
+
+        # Direct store call raises AmbiguousWorkloadError, which subclasses ValueError.
+        amb_err_cls = getattr(registry_store_mod, "AmbiguousWorkloadError", None)
+        assert amb_err_cls is not None and issubclass(amb_err_cls, ValueError)
+        with pytest.raises(amb_err_cls):
+            reg.apply_triage(
+                "shared-chat",
+                RegistryTriageRequest(action="ASSIGN_OWNER", owner="sec@example.com"),
+                summary,
+            )
+        # Also verify DB-level ambiguity (empty summary, 2 rows in DB with same bare ID).
+        empty_summary = _make_summary(sample_config, sample_identity, [], scanned_at=summary.scanned_at)
+        with pytest.raises(amb_err_cls):
+            reg.apply_triage(
+                "shared-chat",
+                RegistryTriageRequest(action="ASSIGN_OWNER", owner="sec@example.com"),
+                empty_summary,
+            )
+    finally:
+        _clear_store_overrides()

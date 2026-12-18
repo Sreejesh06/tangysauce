@@ -525,7 +525,8 @@ def test_full_power_platform_copilot_studio_and_agent365_collection(
     assert assets_by_name["Public HR Assistant"].owner is None
     assert len(assets_by_name["Public HR Assistant"].knowledge_sources) == 1
     assert assets_by_name["Public HR Assistant"].knowledge_sources[0].name == "HR SharePoint Policies"
-    assert assets_by_name["Internal IT Helper"].owner == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    assert assets_by_name["Internal IT Helper"].owner is None
+    assert assets_by_name["Internal IT Helper"].created_by_hint == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     assert assets_by_name["Contoso Sales Copilot Agent"].asset_type == "workflow_agent"
     assert assets_by_name["Contoso Sales Copilot Agent"].service_kind == "m365_agent"
 
