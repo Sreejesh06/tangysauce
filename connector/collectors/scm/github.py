@@ -428,55 +428,6 @@ def fetch_github_org(
             secret_names: list[str] = []
             skipped_files = 0
 
-            meta_resp = safe_get(
-                http,
-                f"{GITHUB_API_BASE}/repos/{repo_path}",
-                scope=f"repo:{full_name}:metadata",
-                errors=repo_errors,
-                headers=headers,
-                wait_budget=wait_budget,
-                github_rate_limit=True,
-                secrets=secrets,
-                now_fn=clock,
-            )
-            if meta_resp is None:
-                if wait_budget.stopped:
-                    truncated = True
-                    break
-                errors.extend(dict(e) for e in repo_errors)
-                snap = make_repo_snapshot(
-                    full_name=full_name,
-                    url=html_url,
-                    default_branch=default_branch,
-                    commit_sha="",
-                    archived=False,
-                    files=[],
-                    secret_names=[],
-                    skipped_files=0,
-                    errors=repo_errors,
-                )
-                snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
-                continue
-
-            meta = decode_json(meta_resp, scope=f"repo:{full_name}:metadata", errors=repo_errors, secrets=secrets)
-            if isinstance(meta, dict):
-                default_branch = str(meta.get("default_branch") or default_branch)
-                html_url = str(meta.get("html_url") or html_url)
-                if bool(meta.get("archived", False)):
-                    snap = make_repo_snapshot(
-                        full_name=full_name,
-                        url=html_url,
-                        default_branch=default_branch,
-                        commit_sha="",
-                        archived=True,
-                        files=[],
-                        secret_names=[],
-                        skipped_files=0,
-                        errors=repo_errors,
-                    )
-                    snapshots.append(finalize_repo_snapshot(snap, on_repo=on_repo, errors=errors, secrets=secrets))
-                    continue
-
             if default_branch and not wait_budget.should_stop():
                 commit_sha, tree_ref = _resolve_branch_commit(
                     http,
