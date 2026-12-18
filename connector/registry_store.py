@@ -1351,7 +1351,9 @@ class AIRegistryStore:
                     owner_source: OwnerSource = "tag" if tag_owner else ""
                     team = tag_team
                     first_seen_at = seed_iso
-                    grace_started_at = first_seen_at
+                    # The clock starts when the registry learns of the workload, not when an
+                    # (possibly old, cached) scan observed it: nobody could act before this.
+                    grace_started_at = now_iso
                     sla_hours = self.sla_hours
                     notes = ""
                     triage_action = "PENDING_TRIAGE"

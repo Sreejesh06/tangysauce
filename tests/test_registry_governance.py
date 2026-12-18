@@ -1280,3 +1280,17 @@ def test_upgrade_rewrites_workflow_rejected_flag_shadow_to_reject(tmp_path: Path
     assert reopened.triage_action == "FLAG_SHADOW"
     assert reopened.governance_state == "SHADOW"
     assert reopened.shadow_reason == "MANUALLY_FLAGGED"
+
+
+def test_grace_clock_starts_when_the_registry_first_sees_an_old_scan(tmp_path: Path) -> None:
+    """A workload first learned about from a scan taken 10 days ago still gets its full 72h grace window."""
+    store = AIRegistryStore(db_path=tmp_path / "old_scan.sqlite3")
+    old_scan_time = T0 - timedelta(days=10)
+    summary = _make_summary([_make_azure_workload("wl-old-scan")], scanned_at=old_scan_time)
+
+    (rec,) = store.reconcile_posture(summary, reference_now=T0, root_dir=tmp_path)
+
+    assert rec.first_seen_at == old_scan_time.isoformat()  # when it was observed
+    assert rec.grace_started_at == T0.isoformat()  # when the registry learned of it
+    assert rec.governance_state == "UNREGISTERED_IN_GRACE"
+    assert rec.is_sla_overdue is False

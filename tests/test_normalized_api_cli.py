@@ -131,7 +131,8 @@ def test_registry_triage_and_runtime_policy_evaluation_api(isolated_normalized_s
         assert reg_body["summary"]["total"] == 6
         records_by_id = {r["workload_id"]: r for r in reg_body["records"]}
         target_id = "ca-stealth-shadow-bot"
-        assert records_by_id[target_id]["validation_status"] == "SHADOW_AI"
+        # A fresh registry gives every workload its 72h window, even on an old captured scan.
+        assert records_by_id[target_id]["validation_status"] == "PENDING_REVIEW"
         initial_overdue = reg_body["summary"]["sla_overdue_count"]
 
         # ASSIGN_OWNER clears SLA overdue flag and assigns owner/team
@@ -414,7 +415,8 @@ def test_registry_triage_and_runtime_policy_evaluation_api_multicloud(isolated_d
         assert reg_body["summary"]["total"] == 6
         records_by_id = {r["workload_id"]: r for r in reg_body["records"]}
         target_id = "ca-stealth-shadow-bot"
-        assert records_by_id[target_id]["validation_status"] == "SHADOW_AI"
+        # A fresh registry gives every workload its 72h window, even on an old captured scan.
+        assert records_by_id[target_id]["validation_status"] == "PENDING_REVIEW"
         initial_overdue = reg_body["summary"]["sla_overdue_count"]
 
         # ASSIGN_OWNER clears SLA overdue flag and assigns owner/team

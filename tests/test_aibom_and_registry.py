@@ -93,7 +93,7 @@ def test_registry_step2_validation_sla_and_triage_workflow(
     assert by_id["app-contract-shadow-a1b2c3"].validation_status == "PENDING_REVIEW"
 
     # Past 72h SLA -> unassigned workloads expire to SHADOW / SHADOW_AI with is_sla_overdue=True
-    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=80))
+    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=86))
     late_by_id = {r.workload_id: r for r in records_late}
     assert late_by_id["ca-stealth-shadow-bot"].governance_state == "SHADOW"
     assert late_by_id["ca-stealth-shadow-bot"].validation_status == "SHADOW_AI"
@@ -105,7 +105,7 @@ def test_registry_step2_validation_sla_and_triage_workflow(
         "ca-stealth-shadow-bot",
         RegistryTriageRequest(action="ASSIGN_OWNER", owner="secops@example.com", team="platform-sec"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert assigned.owner == "secops@example.com"
     assert assigned.team == "platform-sec"
@@ -116,7 +116,7 @@ def test_registry_step2_validation_sla_and_triage_workflow(
         "app-contract-shadow-a1b2c3",
         RegistryTriageRequest(action="APPROVE", owner="legal-ai@example.com", notes="Allowlisted for NDA review"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert approved.validation_status == "APPROVED_AI"
     assert approved.is_sla_overdue is False
@@ -126,7 +126,7 @@ def test_registry_step2_validation_sla_and_triage_workflow(
         "ca-ops-triage-crew",
         RegistryTriageRequest(action="RETIRE", owner="sre@example.com", notes="Decommission pending"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert retired.validation_status == "RETIRED"
     assert retired.retired_with_active_traffic is True
@@ -237,7 +237,7 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
     assert by_id["app-contract-shadow-a1b2c3"].validation_status == "PENDING_REVIEW"
 
     # Past 72h SLA -> unassigned workloads expire to SHADOW / SHADOW_AI with is_sla_overdue=True
-    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=80))
+    records_late = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=86))
     late_by_id = {r.workload_id: r for r in records_late}
     assert late_by_id["ca-stealth-shadow-bot"].governance_state == "SHADOW"
     assert late_by_id["ca-stealth-shadow-bot"].validation_status == "SHADOW_AI"
@@ -249,7 +249,7 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
         "ca-stealth-shadow-bot",
         RegistryTriageRequest(action="ASSIGN_OWNER", owner="secops@example.com", team="platform-sec"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert assigned.owner == "secops@example.com"
     assert assigned.team == "platform-sec"
@@ -260,7 +260,7 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
         "app-contract-shadow-a1b2c3",
         RegistryTriageRequest(action="APPROVE", owner="legal-ai@example.com", notes="Allowlisted for NDA review"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert approved.validation_status == "APPROVED_AI"
     assert approved.is_sla_overdue is False
@@ -270,7 +270,7 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
         "ca-ops-triage-crew",
         RegistryTriageRequest(action="RETIRE", owner="sre@example.com", notes="Decommission pending"),
         summary,
-        reference_now=scan_dt + timedelta(hours=80),
+        reference_now=scan_dt + timedelta(hours=86),
     )
     assert retired.validation_status == "RETIRED"
     assert retired.retired_with_active_traffic is True
