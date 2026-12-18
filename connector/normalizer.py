@@ -468,12 +468,21 @@ def _safe_risk_level(risk_level: str) -> RiskLevel:
     return mapping.get(str(risk_level or "").upper(), "SAFE")
 
 
+# AWS playbook-delta service kinds (`<service>:<resource_type>` from `correlate_aws_inventory`).
+_AWS_MODEL_KINDS = frozenset({"bedrock:custom_model", "bedrock:imported_model", "bedrock:custom_model_deployment"})
+_AWS_TRAINING_KINDS = frozenset({"sagemaker:transform_job", "sagemaker:tuning_job",
+                                 "sagemaker:automl_job"})
+_AWS_WORKFLOW_KINDS = frozenset({"stepfunctions:state_machine", "bedrock:flow"})
+
+
 def _asset_type_from_workload(w: DiscoveredWorkload) -> AssetType:
     sk = str(w.service_kind or "").strip()
-    if sk in ("AMLModel", "VertexModel") or w.workload_kind == "ML_MODEL":
+    if sk in ("AMLModel", "VertexModel") or w.workload_kind == "ML_MODEL" or sk in _AWS_MODEL_KINDS:
         return "model"
-    if w.workload_kind == "ML_TRAINING_JOB":
+    if w.workload_kind == "ML_TRAINING_JOB" or sk in _AWS_TRAINING_KINDS:
         return "training_job"
+    if sk in _AWS_WORKFLOW_KINDS:
+        return "workflow_agent"
     if sk in ("AzureBot", "copilot_studio"):
         return "bot_service"
     if sk in ("LogicApp", "m365_agent"):

@@ -30,6 +30,7 @@ const SECTION_FILTERS = [
   { key: 'classification', label: 'Classification' },
   { key: 'tags', label: 'Tag Hygiene' },
   { key: 'audit', label: 'CloudTrail' },
+  { key: 'catchers', label: 'Cross-Service Catchers' },
 ]
 
 const CLASS_META = {
@@ -200,6 +201,29 @@ function XrayButton({ workloadId, onOpenXray }) {
 }
 
 const yesNo = (v) => (v === true ? 'Yes' : v === false ? 'No' : '—')
+const arr = (v) => (Array.isArray(v) ? v : [])
+const joinList = (v, n = 6) => (arr(v).length ? arr(v).slice(0, n).join(', ') + (arr(v).length > n ? ` +${arr(v).length - n}` : '') : '—')
+
+// Renders a titled table only when it has rows (playbook-delta surfaces are often empty).
+function SubTable({ title, rows, columns }) {
+  const list = arr(rows)
+  if (!list.length) return null
+  return (
+    <div className="mt-4">
+      <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-[#9B9A97]">
+        <span>{title}</span>
+        <span className="tabular-nums">{list.length}</span>
+      </div>
+      <Table empty="" rows={list.slice(0, 100)} columns={columns} />
+    </div>
+  )
+}
+
+const NAME_COLS = [
+  { key: 'name', label: 'Name', render: (r) => r.name || r.id || '—' },
+  { key: 'status', label: 'Status', render: (r) => r.status || '—' },
+  { key: 'region', label: 'Region', render: (r) => r.region || '—' },
+]
 
 export default function AWSSurfaceView({
   posture,
@@ -217,6 +241,8 @@ export default function AWSSurfaceView({
   const sm = aws?.sagemaker || {}
   const managedAi = aws?.managed_ai || {}
   const compute = aws?.compute || {}
+  const cross = aws?.cross_service || {}
+  const scope = cross.region_scope || {}
   const net = aws?.runtime_network || {}
   const counts = aws?.classification_counts || {}
   const unknowns = Array.isArray(aws?.unknown_workloads) ? aws.unknown_workloads : []
@@ -530,6 +556,37 @@ export default function AWSSurfaceView({
               />
             </div>
           )}
+          <SubTable title="Custom models (fine-tuned / distilled)" rows={bedrock.custom_models}
+            columns={[...NAME_COLS, { key: 'customization_type', label: 'Customization' }, { key: 'base_model_arn', label: 'Base model' }]} />
+          <SubTable title="Imported models (custom weights)" rows={bedrock.imported_models}
+            columns={[...NAME_COLS, { key: 'architecture', label: 'Architecture' }]} />
+          <SubTable title="Custom model deployments" rows={bedrock.custom_model_deployments}
+            columns={[...NAME_COLS, { key: 'model_arn', label: 'Model' }]} />
+          <SubTable title="Application inference profiles" rows={bedrock.inference_profiles}
+            columns={[...NAME_COLS, { key: 'models', label: 'Models', render: (r) => joinList(r.models, 2) }]} />
+          <SubTable title="Marketplace model endpoints" rows={bedrock.marketplace_endpoints}
+            columns={[...NAME_COLS, { key: 'model_source', label: 'Model source' }]} />
+          <SubTable title="Custom prompt routers" rows={bedrock.prompt_routers}
+            columns={[...NAME_COLS, { key: 'models', label: 'Routed models', render: (r) => joinList(r.models, 2) }]} />
+          <SubTable title="Bedrock Flows" rows={bedrock.flows} columns={[...NAME_COLS, { key: 'version', label: 'Version' }]} />
+          <SubTable title="Prompt Management (template text never fetched)" rows={bedrock.prompts}
+            columns={[{ key: 'name', label: 'Prompt' }, { key: 'version', label: 'Version' }, { key: 'region', label: 'Region' }, { key: 'prompts_ref', label: 'Description ref (hash)' }]} />
+          <SubTable title="Automated Reasoning policies" rows={bedrock.automated_reasoning_policies}
+            columns={[{ key: 'name', label: 'Policy' }, { key: 'version', label: 'Version' }, { key: 'region', label: 'Region' }]} />
+          <SubTable title="Customization / batch inference / evaluation jobs"
+            rows={[...arr(bedrock.customization_jobs).map((r) => ({ ...r, kind: 'customization' })), ...arr(bedrock.invocation_jobs).map((r) => ({ ...r, kind: 'batch inference' })),
+              ...arr(bedrock.evaluation_jobs).map((r) => ({ ...r, kind: 'evaluation' }))]}
+            columns={[{ key: 'kind', label: 'Job type' }, ...NAME_COLS]} />
+          <SubTable title="AgentCore built-in tools (browsers / code interpreters)"
+            rows={[...arr(agentcore.browsers).map((r) => ({ ...r, kind: 'browser' })), ...arr(agentcore.code_interpreters).map((r) => ({ ...r, kind: 'code interpreter' }))]}
+            columns={[{ key: 'kind', label: 'Tool' }, ...NAME_COLS]} />
+          <SubTable title="AgentCore harnesses" rows={agentcore.harnesses} columns={[...NAME_COLS, { key: 'version', label: 'Version' }]} />
+          <SubTable title="AgentCore custom evaluators" rows={agentcore.evaluators}
+            columns={[...NAME_COLS, { key: 'evaluator_type', label: 'Type' }, { key: 'level', label: 'Level' }]} />
+          <SubTable title="Agent registry records (MCP / agents / skills)" rows={agentcore.registry_records}
+            columns={[...NAME_COLS, { key: 'record_type', label: 'Record type' }, { key: 'registry_id', label: 'Registry' }]} />
+          <SubTable title="Bedrock Data Automation projects" rows={agentcore.data_automation_projects}
+            columns={[{ key: 'name', label: 'Project' }, { key: 'stage', label: 'Stage' }, { key: 'project_type', label: 'Type' }, { key: 'region', label: 'Region' }]} />
         </SectionCard>
       )}
 
@@ -638,10 +695,19 @@ export default function AWSSurfaceView({
               />
             </div>
           )}
+          <SubTable title="Inference components" rows={sm.inference_components} columns={[...NAME_COLS, { key: 'endpoint', label: 'Endpoint' }]} />
+          <SubTable title="HyperPod clusters" rows={sm.hyperpod_clusters} columns={NAME_COLS} />
+          <SubTable title="Transform / tuning / AutoML jobs"
+            rows={[...arr(sm.transform_jobs).map((r) => ({ ...r, kind: 'transform' })), ...arr(sm.tuning_jobs).map((r) => ({ ...r, kind: 'tuning' })),
+              ...arr(sm.automl_jobs).map((r) => ({ ...r, kind: 'AutoML' }))]}
+            columns={[{ key: 'kind', label: 'Job type' }, ...NAME_COLS]} />
+          <SubTable title="Feature groups" rows={sm.feature_groups} columns={NAME_COLS} />
+          <SubTable title="Partner AI apps" rows={sm.partner_apps} columns={[...NAME_COLS, { key: 'app_type', label: 'App' }]} />
         </SectionCard>
       )}
 
-      {section === 'ALL' && (managedAi.resources || []).length > 0 && (
+      {section === 'ALL' && [managedAi.resources, managedAi.usage_jobs, managedAi.q_apps, managedAi.qconnect_assistants, managedAi.s3_vector_buckets,
+        managedAi.opensearch_vector_collections, managedAi.quicksight_agents, managedAi.quicksight_topics].some((x) => arr(x).length > 0) && (
         <SectionCard
           id="aws-managed-ai"
           title="Managed AI Services & Amazon Q"
@@ -664,6 +730,19 @@ export default function AWSSurfaceView({
                 : []),
             ]}
           />
+          <SubTable title="Usage proof: managed AI jobs & insights (not workloads)" rows={managedAi.usage_jobs}
+            columns={[{ key: 'service', label: 'Service' }, { key: 'resource_type', label: 'Type' }, ...NAME_COLS]} />
+          <SubTable title="Amazon Q Apps" rows={managedAi.q_apps} columns={[...NAME_COLS, { key: 'verified', label: 'Verified', render: (r) => yesNo(r.verified) }]} />
+          <SubTable title="Amazon Q in Connect assistants" rows={managedAi.qconnect_assistants} columns={[...NAME_COLS, { key: 'type', label: 'Type' }]} />
+          <SubTable title="Q in Connect custom AI agents" rows={managedAi.qconnect_ai_agents} columns={[...NAME_COLS, { key: 'type', label: 'Type' }]} />
+          <SubTable title="Workforce assignments to Q / Studio apps (counts only)" rows={managedAi.sso_application_assignments}
+            columns={[{ key: 'application_arn', label: 'Application' }, { key: 'users', label: 'Users' }, { key: 'groups', label: 'Groups' }]} />
+          <SubTable title="Vector stores"
+            rows={[...arr(managedAi.s3_vector_buckets).map((r) => ({ ...r, kind: 'S3 Vectors' })), ...arr(managedAi.opensearch_vector_collections).map((r) => ({ ...r, kind: 'OpenSearch VECTORSEARCH' }))]}
+            columns={[{ key: 'kind', label: 'Store' }, ...NAME_COLS]} />
+          <SubTable title="QuickSight AI agents & Q topics"
+            rows={[...arr(managedAi.quicksight_agents).map((r) => ({ ...r, kind: 'agent' })), ...arr(managedAi.quicksight_topics).map((r) => ({ ...r, kind: 'topic' }))]}
+            columns={[{ key: 'kind', label: 'Kind' }, ...NAME_COLS]} />
         </SectionCard>
       )}
 
@@ -862,6 +941,30 @@ export default function AWSSurfaceView({
                 ]}
               />
             </div>
+
+            <SubTable title="Lambda layers / images with AI packages (names only; code never downloaded)"
+              rows={arr(compute.lambda_details).filter((r) => arr(r.ai_hints).length)}
+              columns={[{ key: 'name', label: 'Function' }, { key: 'layers', label: 'Layers', render: (r) => joinList(arr(r.layers).map((l) => l.name), 4) },
+                { key: 'ai_hints', label: 'AI packages', render: (r) => joinList(r.ai_hints) }]} />
+            <SubTable title="Step Functions invoking Bedrock / SageMaker" rows={arr(compute.state_machines).filter((r) => r.invokes_ai)}
+              columns={[{ key: 'name', label: 'State machine' }, { key: 'ai_integrations', label: 'AI integrations', render: (r) => joinList(r.ai_integrations, 3) },
+                { key: 'logging_level', label: 'Logging', render: (r) => r.logging_level || 'OFF' }, { key: 'region', label: 'Region' }]} />
+            <SubTable title="App Runner services" rows={compute.app_runner_services}
+              columns={[...NAME_COLS, { key: 'publicly_accessible', label: 'Public', render: (r) => yesNo(r.publicly_accessible) },
+                { key: 'env', label: 'Env / secret names', render: (r) => joinList([...arr(r.env_var_names), ...arr(r.secret_names)], 4) }]} />
+            <SubTable title="ECR repositories (scan-finding package names only)" rows={compute.ecr_repositories}
+              columns={[{ key: 'name', label: 'Repository' }, { key: 'scan_on_push', label: 'Scan on push', render: (r) => yesNo(r.scan_on_push) },
+                { key: 'ai_hints', label: 'AI packages / hints', render: (r) => joinList(r.ai_hints) }, { key: 'region', label: 'Region' }]} />
+            <SubTable title="GPU / Neuron hosts (EC2, EKS node groups, Batch)"
+              rows={[...arr(compute.ec2_instances).filter((r) => r.gpu || r.deep_learning_ami).map((r) => ({ ...r, kind: 'EC2', types: r.instance_type })),
+                ...arr(compute.eks_nodegroups).filter((r) => r.gpu).map((r) => ({ ...r, kind: 'EKS node group', types: joinList(r.instance_types, 3) })),
+                ...arr(compute.batch_compute_environments).filter((r) => r.gpu).map((r) => ({ ...r, kind: 'Batch CE', types: joinList(r.instance_types, 3) }))]}
+              columns={[{ key: 'kind', label: 'Host' }, { key: 'name', label: 'Name' }, { key: 'types', label: 'Instance types' },
+                { key: 'dlami', label: 'Deep Learning AMI', render: (r) => yesNo(r.deep_learning_ami) }, { key: 'region', label: 'Region' }]} />
+            <SubTable title="AI container hosts (ECS task definitions / Batch jobs)"
+              rows={[...arr(compute.ecs_task_definitions), ...arr(compute.batch_job_definitions)].filter((r) => r.gpu || arr(r.ai_hints).length)}
+              columns={[{ key: 'name', label: 'Definition' }, { key: 'gpu', label: 'GPU', render: (r) => yesNo(r.gpu) },
+                { key: 'ai_hints', label: 'AI image hints', render: (r) => joinList(r.ai_hints) }, { key: 'region', label: 'Region' }]} />
           </div>
         </SectionCard>
       )}
@@ -1169,6 +1272,58 @@ export default function AWSSurfaceView({
               { key: 'region', label: 'Region' },
             ]}
           />
+        </SectionCard>
+      )}
+      {show('catchers') && (
+        <SectionCard id="aws-catchers" title="Cross-Service AI Catchers" icon={ShieldCheck} iconColor="text-[#4DAB9A]"
+          subtitle="Security Hub AI inventory, Resource Explorer / Config, Inspector, IAM, secret NAMES, billing, CloudTrail Lake and traces"
+          badge={<span className="text-[11px] text-[#9B9A97] tabular-nums">AI spend (14d): {Number(cross.ai_spend_14d ?? 0).toFixed(2)}</span>}>
+          <div className="mb-3 flex flex-wrap gap-2 text-[11px]">
+            <span className="rounded-md border border-white/[0.08] bg-[#252525] px-2 py-1 text-[#E6E6E5]">
+              Region scope ({scope.source || 'not checked'}): {arr(scope.scanned).length} scanned / {arr(scope.enabled).length} enabled
+            </span>
+            {arr(scope.skipped_enabled).length > 0 && (
+              <span className="rounded-md border border-[#F2C94C]/30 bg-[#3B2E1D] px-2 py-1 text-[#F2C94C]">
+                Not scanned: {joinList(scope.skipped_enabled, 8)} (set AWS_REGIONS=all)
+              </span>
+            )}
+          </div>
+          {Object.values(cross.counts || {}).every((v) => !v) && (
+            <EmptyNotice message="No cross-service signals in this scan (services disabled, not permitted, or nothing AI-related found). Missing permissions never mean clean." />
+          )}
+          <SubTable title="AI resources missed by per-service enumeration" rows={cross.uncorrelated_ai_resources}
+            columns={[{ key: 'name', label: 'Resource' }, { key: 'resource_type', label: 'Type' }, { key: 'source', label: 'Found by' }, { key: 'region', label: 'Region' }]} />
+          <SubTable title="Security Hub AI inventory" rows={cross.securityhub_ai_resources}
+            columns={[{ key: 'name', label: 'Resource' }, { key: 'resource_type', label: 'Type' }, { key: 'sub_category', label: 'AI category' },
+              { key: 'total_findings', label: 'Findings' }, { key: 'region', label: 'Region' }]} />
+          <SubTable title="Security Hub findings on AI resources" rows={cross.securityhub_ai_findings}
+            columns={[{ key: 'title', label: 'Finding' }, { key: 'severity', label: 'Severity' }, { key: 'product', label: 'Product' }, { key: 'region', label: 'Region' }]} />
+          <SubTable title="AI credential secret / parameter NAMES (values never read)" rows={cross.secret_names}
+            columns={[{ key: 'name', label: 'Name' }, { key: 'store', label: 'Store' }, { key: 'providers', label: 'Provider hint', render: (r) => joinList(r.providers) },
+              { key: 'value_read', label: 'Value read', render: () => 'No' }, { key: 'region', label: 'Region' }]} />
+          <SubTable title="Latent AI permissions (IAM)" rows={cross.latent_ai_permissions}
+            columns={[{ key: 'name', label: 'Principal' }, { key: 'principal_type', label: 'Type' }, { key: 'ai_actions', label: 'AI actions', render: (r) => joinList(r.ai_actions, 4) },
+              { key: 'policies', label: 'Managed / broad policies', render: (r) => joinList([...arr(r.aws_managed_ai_policies), ...arr(r.privileged_policies)], 3) }]} />
+          <SubTable title="Simulated AI access (iam:SimulatePrincipalPolicy)" rows={cross.simulated_ai_permissions}
+            columns={[{ key: 'principal_arn', label: 'Principal' }, { key: 'allowed_actions', label: 'Allowed', render: (r) => joinList(r.allowed_actions, 4) }]} />
+          <SubTable title="AI packages on hosts (SSM Inventory / SBOM)"
+            rows={[...arr(cross.ssm_ai_packages).map((r) => ({ name: r.instance_id, packages: r.packages, region: r.region, source: 'SSM Inventory' })),
+              ...arr(cross.sbom_ai_packages).map((r) => ({ name: r.name, packages: [r.version], region: r.region, source: 'Inspector SBOM' }))]}
+            columns={[{ key: 'source', label: 'Source' }, { key: 'name', label: 'Host / package' }, { key: 'packages', label: 'Packages / version', render: (r) => joinList(r.packages) }, { key: 'region', label: 'Region' }]} />
+          <SubTable title="Inspector coverage (agentless SBOM scope)" rows={cross.inspector_coverage}
+            columns={[{ key: 'resource_id', label: 'Resource' }, { key: 'resource_type', label: 'Type' }, { key: 'scan_status', label: 'Scan status' }, { key: 'region', label: 'Region' }]} />
+          <SubTable title="AI spend by service (Cost Explorer, 14 days)" rows={cross.cost_services}
+            columns={[{ key: 'service', label: 'Service' }, { key: 'cost_14d', label: 'Cost', render: (r) => Number(r.cost_14d ?? 0).toFixed(2) }]} />
+          <SubTable title="AI spend by resource" rows={cross.cost_resources}
+            columns={[{ key: 'service', label: 'Service' }, { key: 'resource_id', label: 'Resource', render: (r) => r.resource_id || '(no resource id: stateless / untagged)' },
+              { key: 'cost', label: 'Cost', render: (r) => Number(r.cost ?? 0).toFixed(2) }]} />
+          <SubTable title="CloudTrail Lake AI data events" rows={cross.cloudtrail_lake_invocations}
+            columns={[{ key: 'event_name', label: 'Event' }, { key: 'event_source', label: 'Source' }, { key: 'principal', label: 'Principal' }, { key: 'calls', label: 'Calls' }, { key: 'region', label: 'Region' }]} />
+          <SubTable title="Runtime AI dependencies (X-Ray / Application Signals)" rows={cross.trace_dependencies}
+            columns={[{ key: 'service', label: 'Caller' }, { key: 'dependency', label: 'Dependency' }, { key: 'provider', label: 'Provider' },
+              { key: 'external', label: 'External', render: (r) => yesNo(r.external) }, { key: 'source', label: 'Source' }]} />
+          <SubTable title="Non-AWS destination IPs (ip-ranges.json)" rows={cross.non_aws_destinations}
+            columns={[{ key: 'destination', label: 'IP' }, { key: 'connection_count', label: 'Connections' }, { key: 'total_bytes', label: 'Bytes' }, { key: 'classification', label: 'Class' }]} />
         </SectionCard>
       )}
       {section === 'ALL' && <CloudExtrasPanel cloud="aws" data={aws} />}

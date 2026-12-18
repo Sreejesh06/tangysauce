@@ -44,7 +44,7 @@ def _collect_aws_env_and_secret_refs(meta: dict[str, Any]) -> tuple[list[str], l
     """
     secret_refs: list[str] = []
     seen_refs: set[str] = set()
-    for raw_ref in meta.get("secret_ref_env_names") or []:
+    for raw_ref in [*(meta.get("secret_ref_env_names") or []), *(meta.get("secret_names") or [])]:
         name = str(raw_ref or "").strip()
         if name and name not in seen_refs:
             seen_refs.add(name)
@@ -103,6 +103,22 @@ class AwsAdapter(CloudAdapter):
         "A06": {
             "name": "AWS IaC Cross-Check (Terraform / CloudFormation / CDK)",
             "surface": "iac",
+        },
+        "A07": {
+            "name": "AWS Cross-Service AI Catchers (Security Hub AI Inventory / Resource Explorer / Config / Tagging)",
+            "surface": "control_plane",
+        },
+        "A08": {
+            "name": "AWS Package & SBOM AI Detection (Lambda Layers / ECR Scans / Inspector / SSM Inventory)",
+            "surface": "supply_chain",
+        },
+        "A09": {
+            "name": "AWS Billing AI Spend Attribution (Cost Explorer / Data Exports)",
+            "surface": "billing",
+        },
+        "A10": {
+            "name": "AWS CloudTrail Lake Data Events & X-Ray / Application Signals Dependencies",
+            "surface": "audit",
         },
     }
     observability_fix_hints: dict[str, str] = {
@@ -278,6 +294,7 @@ class AwsAdapter(CloudAdapter):
             or str(meta.get("app_network_access") or "") == "PublicInternetOnly"
             or str(meta.get("network_mode") or "").upper() == "PUBLIC"
             or bool(meta.get("public_ip"))
+            or meta.get("publicly_accessible") is True
             or any(bool(e.get("public_ip")) for e in enis)
             or assign_public_enabled
             or bool(meta.get("is_public_subnet"))
@@ -410,6 +427,15 @@ class AwsAdapter(CloudAdapter):
             methods.append("A05")
         if iac_matched or bool(raw.get("iac_status")):
             methods.append("A06")
+        signals = {str(e.get("signal") or "") for e in evidence}
+        if signals & {"securityhub_ai_inventory", "cross_service_ai_inventory"}:
+            methods.append("A07")
+        if signals & {"ai_package_detected", "ai_container_image", "deep_learning_ami"}:
+            methods.append("A08")
+        if "ai_billing_attributed" in signals:
+            methods.append("A09")
+        if signals & {"cloudtrail_lake_invoke", "trace_ai_dependency"}:
+            methods.append("A10")
         # Strictly gated on traces so observability never falsely reports application_telemetry="on".
         if w.traces:
             methods.append("O02")
@@ -456,7 +482,7 @@ class AwsAdapter(CloudAdapter):
                 confidence,
             ),
             "models": (
-                [m for m in methods if m in {"A01", "A02", "A04", "O08"}] or ["A01"],
+                [m for m in methods if m in {"A01", "A02", "A04", "O08", "A08", "A10"}] or ["A01"],
                 confidence,
             ),
             "tools": ([m for m in methods if m in {"O02"}] or ["A01"], tools_conf),
@@ -468,7 +494,7 @@ class AwsAdapter(CloudAdapter):
                 [m for m in methods if m in {"A01", "A03", "O08", "C06"}] or ["A01"],
                 confidence,
             ),
-            "logging": ([m for m in methods if m in {"A02", "A04"}] or ["A01"], confidence),
+            "logging": ([m for m in methods if m in {"A02", "A04", "A10"}] or ["A01"], confidence),
             "iac_source": ([m for m in methods if m in {"A06"}] or ["A01"], iac_conf),
         }
 
@@ -599,6 +625,38 @@ class AwsAdapter(CloudAdapter):
                     aws_posture.runtime_network.cloudtrail.state != "unavailable"
                     or aws_posture.compute.s3_buckets_count > 0
                 ),
+            },
+            {
+                "surface": "Bedrock Custom/Imported Models, Inference Profiles, Prompt Routers, Flows & AgentCore Tools",
+                "resource_type": "AWS::Bedrock::CustomModel",
+                "active_in_scan": bool(
+                    aws_posture.bedrock.custom_models or aws_posture.bedrock.imported_models
+                    or aws_posture.bedrock.inference_profiles or aws_posture.bedrock.prompt_routers
+                    or aws_posture.bedrock.flows or aws_posture.agentcore.browsers
+                    or aws_posture.agentcore.code_interpreters or aws_posture.agentcore.harnesses
+                ),
+            },
+            {
+                "surface": "Amazon Q Apps / Q in Connect, Vector Stores (S3 Vectors, OpenSearch VECTORSEARCH) & QuickSight AI",
+                "resource_type": "AWS::S3Vectors::VectorBucket",
+                "active_in_scan": bool(
+                    aws_posture.managed_ai.q_apps or aws_posture.managed_ai.qconnect_assistants
+                    or aws_posture.managed_ai.s3_vector_buckets or aws_posture.managed_ai.opensearch_vector_collections
+                    or aws_posture.managed_ai.quicksight_agents or aws_posture.managed_ai.quicksight_topics
+                ),
+            },
+            {
+                "surface": "Serverless & Container ML Hosts (Lambda Layers, Step Functions, App Runner, ECR, GPU/Neuron EKS/Batch/EC2)",
+                "resource_type": "AWS::StepFunctions::StateMachine",
+                "active_in_scan": bool(
+                    aws_posture.compute.state_machines or aws_posture.compute.app_runner_services
+                    or aws_posture.compute.ecr_repositories or aws_posture.compute.gpu_hosts_count
+                ),
+            },
+            {
+                "surface": "Cross-Service AI Catchers (Security Hub AI Inventory, Resource Explorer, Config, Inspector, IAM, Secret Names, Billing)",
+                "resource_type": "AWS::SecurityHub::Hub",
+                "active_in_scan": aws_posture.enabled and any(v > 0 for v in aws_posture.cross_service.counts.values()),
             },
             {
                 "surface": "AWS Runtime Network (ENI, VPC Flow Logs, Route 53 Resolver, Network Firewall)",

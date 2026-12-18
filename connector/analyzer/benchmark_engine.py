@@ -20,6 +20,7 @@ from models import (
     AMLPosture,
     AzureSecurityOpsPosture,
     AWSAgentCorePosture,
+    AWSCrossServicePosture,
     AWSBedrockPosture,
     AWSManagedAIPosture,
     AWSComputePosture,
@@ -2585,6 +2586,85 @@ def _aws_enforcement_findings(inv: dict[str, Any], net: dict[str, Any]) -> list[
     return out
 
 
+_AWS_BEDROCK_DELTA = ("custom_models", "custom_model_deployments", "imported_models", "inference_profiles", "marketplace_endpoints", "prompt_routers",
+                      "automated_reasoning_policies", "customization_jobs", "invocation_jobs", "evaluation_jobs", "flows", "prompts")
+_AWS_SAGEMAKER_DELTA = ("inference_components", "transform_jobs", "tuning_jobs", "automl_jobs", "hyperpod_clusters", "feature_groups", "partner_apps")
+_AWS_SERVERLESS_DELTA = ("lambda_details", "state_machines", "app_runner_services", "ecr_repositories", "ecs_task_definitions", "eks_nodegroups",
+                         "batch_compute_environments", "batch_job_definitions")
+_AWS_AGENTCORE_DELTA = ("browsers", "code_interpreters", "evaluators", "harnesses", "registries", "registry_records", "data_automation_projects")
+_AWS_Q_DELTA = ("q_apps", "qconnect_assistants", "qconnect_ai_agents", "sso_applications", "sso_application_assignments")
+_AWS_VECTOR_BI = ("s3_vector_buckets", "opensearch_vector_collections", "quicksight_agents", "quicksight_topics")
+_AWS_CROSS_SERVICE = ("securityhub_ai_resources", "securityhub_ai_findings", "resource_explorer", "config_aggregate", "tagged_ai_resources",
+                      "inspector_coverage", "inspector_sbom_exports", "sbom_ai_packages", "latent_ai_permissions", "simulated_ai_permissions",
+                      "ssm_ai_packages", "secret_names", "cost_services", "cost_resources", "cost_exports")
+
+
+def _build_aws_cross_service(inv: dict[str, Any], aws_data: dict[str, Any]) -> AWSCrossServicePosture:
+    cs = inv.get("cross_service") or {}
+    logs = aws_data.get("logs") or {}
+    lake = logs.get("cloudtrail_lake") or {}
+    traces = logs.get("trace_dependencies") or {}
+    try:
+        from collectors.aws.aws_discovery import uncorrelated_cross_service_resources
+
+        uncorrelated = uncorrelated_cross_service_resources(inv)
+    except Exception:  # noqa: BLE001 - posture must still build from older/partial scans
+        uncorrelated = []
+    rows = {k: list(cs.get(k) or []) for k in _AWS_CROSS_SERVICE}
+    # Defence in depth: only names/metadata ever reach the posture, whatever a stored scan contains.
+    rows["secret_names"] = [{k: v for k, v in r.items() if k not in ("value", "SecretString", "Value")} | {"value_read": False} for r in rows["secret_names"]]
+    extra = {
+        "cloudtrail_lake_stores": list(lake.get("event_data_stores") or []),
+        "cloudtrail_lake_invocations": list(lake.get("invocations") or [])[:200],
+        "trace_dependencies": list(traces.get("dependencies") or [])[:200],
+        "non_aws_destinations": list((aws_data.get("network") or {}).get("non_aws_destinations") or [])[:200],
+    }
+    return AWSCrossServicePosture(
+        region_scope=dict(inv.get("region_scope") or {}),
+        uncorrelated_ai_resources=uncorrelated,
+        ai_spend_14d=round(sum(float(r.get("cost_14d") or 0.0) for r in rows["cost_services"]), 2),
+        counts={**{k: len(v) for k, v in rows.items()}, **{k: len(v) for k, v in extra.items()}, "uncorrelated_ai_resources": len(uncorrelated)},
+        **rows, **extra,
+    )
+
+
+def _aws_delta_findings(inv: dict[str, Any], aws_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Advisory findings from the playbook-delta catchers (names/metadata only)."""
+    out: list[dict[str, Any]] = []
+    cs = inv.get("cross_service") or {}
+    scope = inv.get("region_scope") or {}
+    if scope.get("skipped_enabled"):
+        out.append({"rule": "AWS-SCOPE-01", "severity": "MEDIUM", "title": "Enabled regions not scanned",
+                    "resource": ", ".join(scope["skipped_enabled"][:12]), "advisory_only": True,
+                    "detail": "account:ListRegions reports enabled (incl. opt-in) regions outside AWS_REGIONS. Set AWS_REGIONS=all to cover them."})
+    for s in cs.get("secret_names") or []:
+        ext = [p for p in s.get("providers") or [] if p not in ("aws-bedrock",)]
+        if ext:
+            out.append({"rule": "AWS-SECRET-AI-01", "severity": "MEDIUM", "title": "Third-party AI credential stored (name only)",
+                        "resource": f"{s.get('store')}:{s.get('name')}", "advisory_only": True,
+                        "detail": f"Secret/parameter NAME indicates {', '.join(ext)} credentials; value was not read."})
+    known = {str(c.get("arn") or "") for c in aws_data.get("candidates") or []} | {str(c.get("resource_id") or "") for c in aws_data.get("candidates") or []}
+    for svc in cs.get("cost_services") or []:
+        svc_res = [r for r in cs.get("cost_resources") or [] if r.get("service") == svc.get("service")]
+        attributed = [r for r in svc_res if str(r.get("resource_id") or "") in known]
+        if float(svc.get("cost_14d") or 0) > 0 and not attributed:
+            out.append({"rule": "AWS-SPEND-AI-01", "severity": "MEDIUM", "title": "AI spend without a discovered AI resource",
+                        "resource": str(svc.get("service")), "advisory_only": True,
+                        "detail": f"{svc.get('cost_14d')} spent on {svc.get('service')} in 14 days with no matching inventoried workload "
+                                  "(stateless API use, untagged or out-of-scope resource)."})
+    for p in cs.get("latent_ai_permissions") or []:
+        if p.get("wildcard") or p.get("privileged_policies"):
+            out.append({"rule": "AWS-IAM-AI-01", "severity": "LOW", "title": "Principal can invoke AI services via broad permissions",
+                        "resource": str(p.get("principal_arn")), "advisory_only": True,
+                        "detail": "Wildcard or administrator policy implicitly grants Bedrock/SageMaker invocation (latent AI capability)."})
+    for sm_ in (inv.get("serverless_ai") or {}).get("state_machines") or []:
+        if sm_.get("invokes_ai") and str(sm_.get("logging_level") or "OFF") == "OFF":
+            out.append({"rule": "AWS-SFN-AI-01", "severity": "LOW", "title": "AI workflow without execution logging",
+                        "resource": str(sm_.get("arn") or sm_.get("name")), "advisory_only": True,
+                        "detail": "Step Functions state machine invokes Bedrock/SageMaker but logging is OFF."})
+    return out[:200]
+
+
 def _build_aws_posture(aws_data: dict[str, Any] | None, scored_aws: list[DiscoveredWorkload]) -> AWSPosture:
     if not aws_data:
         return AWSPosture(enabled=False)
@@ -2611,6 +2691,8 @@ def _build_aws_posture(aws_data: dict[str, Any] | None, scored_aws: list[Discove
     eps = list(sg.get("endpoints") or [])
     jobs = [*(sg.get("training_jobs") or []), *(sg.get("processing_jobs") or [])]
     assets = list(net.get("assets") or [])
+    sv = inv.get("serverless_ai") or {}
+    managed = [r for r in inv.get("managed_ai") or [] if not r.get("usage_signal")]
 
     return AWSPosture(
         enabled=True,
@@ -2629,6 +2711,7 @@ def _build_aws_posture(aws_data: dict[str, Any] | None, scored_aws: list[Discove
             guardrails=list(br.get("guardrails") or []),
             knowledge_bases=list(br.get("knowledge_bases") or []),
             provisioned_throughputs=list(br.get("provisioned_throughputs") or []),
+            **{k: list(br.get(k) or []) for k in _AWS_BEDROCK_DELTA},
         ),
         sagemaker=AWSSageMakerPosture(
             endpoints_count=len(eps),
@@ -2640,6 +2723,7 @@ def _build_aws_posture(aws_data: dict[str, Any] | None, scored_aws: list[Discove
             pipelines=list(sg.get("pipelines") or []), domains=list(sg.get("domains") or []),
             model_package_groups=list(sg.get("model_package_groups") or []), model_packages=list(sg.get("model_packages") or []),
             monitoring_schedules=list(sg.get("monitoring_schedules") or []), lineage=list(sg.get("lineage") or []),
+            **{k: list(sg.get(k) or []) for k in _AWS_SAGEMAKER_DELTA},
         ),
         compute=AWSComputePosture(
             lambda_count=len(lambdas),
@@ -2650,6 +2734,8 @@ def _build_aws_posture(aws_data: dict[str, Any] | None, scored_aws: list[Discove
             lambda_functions=lambdas, ec2_instances=list(inv.get("ec2") or []),
             ecs_services=list(inv.get("ecs") or []), eks_clusters=list(inv.get("eks") or []),
             s3_buckets_count=len(inv.get("s3") or []), s3_buckets=list(inv.get("s3") or []),
+            gpu_hosts_count=sum(1 for x in [*(inv.get("ec2") or []), *(sv.get("eks_nodegroups") or []), *(sv.get("batch_compute_environments") or [])] if x.get("gpu")),
+            **{k: list(sv.get(k) or []) for k in _AWS_SERVERLESS_DELTA},
         ),
         runtime_network=AWSRuntimeNetworkPosture(
             vpcs_count=int(net.get("vpcs_count") or 0),
@@ -2672,17 +2758,21 @@ def _build_aws_posture(aws_data: dict[str, Any] | None, scored_aws: list[Discove
             memories_count=len(inv.get("agentcore", {}).get("memories", [])),
             workload_identities_count=len(inv.get("agentcore", {}).get("workload_identities", [])),
             policy_engines_count=len(inv.get("agentcore", {}).get("policy_engines", [])),
-            **{k: list(inv.get("agentcore", {}).get(k, [])) for k in ("runtimes", "gateways", "memories", "workload_identities", "policy_engines")},
+            **{k: list(inv.get("agentcore", {}).get(k, [])) for k in ("runtimes", "gateways", "memories", "workload_identities", "policy_engines", *_AWS_AGENTCORE_DELTA)},
         ),
         managed_ai=AWSManagedAIPosture(
-            services_count=len(inv.get("managed_ai") or []),
-            by_service=dict(Counter(str(r.get("service")) for r in inv.get("managed_ai") or [])),
-            resources=list(inv.get("managed_ai") or []),
+            services_count=len(managed),
+            by_service=dict(Counter(str(r.get("service")) for r in managed)),
+            resources=managed,
+            usage_jobs=[r for r in inv.get("managed_ai") or [] if r.get("usage_signal")][:200],
+            **{k: list((inv.get("amazon_q") or {}).get(k) or []) for k in _AWS_Q_DELTA},
+            **{k: list((inv.get("vector_bi") or {}).get(k) or []) for k in _AWS_VECTOR_BI},
             q_applications=list((inv.get("amazon_q") or {}).get("applications", [])),
             identity_center_instances=list((inv.get("amazon_q") or {}).get("identity_center_instances", [])),
             marketplace=list(inv.get("marketplace") or []),
         ),
-        enforcement_findings=[*_aws_enforcement_findings(inv, net), *list(net.get("control_findings") or []),
+        cross_service=_build_aws_cross_service(inv, aws_data),
+        enforcement_findings=[*_aws_enforcement_findings(inv, net), *_aws_delta_findings(inv, aws_data), *list(net.get("control_findings") or []),
                               *[{**f, "title": "Telemetry control configured but silent", "resource": f.get("scope", ""), "advisory_only": True}
                                 for f in (aws_data.get("integrations") or {}).get("telemetry_findings", []) if f.get("rule", "").endswith("SILENT")]],
         integrations=dict(aws_data.get("integrations") or {}),
