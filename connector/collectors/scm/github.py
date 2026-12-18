@@ -1,0 +1,507 @@
+"""Read-only GitHub REST org/repo fetcher for AI discovery (files + secret names only)."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import time
+from typing import Any, Callable
+from urllib.parse import quote
+
+import httpx
+
+from .base import (
+    DEFAULT_MAX_REPOS,
+    MAX_FILE_BYTES,
+    MAX_FILES_PER_REPO,
+    SAFETY_MAX_PAGES,
+    WaitBudget,
+    borrow_client,
+    decode_json,
+    is_relevant_path,
+    make_error,
+    make_provider_result,
+    make_repo_snapshot,
+    normalize_repo_path,
+    parse_link_next,
+    safe_get,
+)
+
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_API_VERSION = "2022-11-28"
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    headers: dict[str, str] = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _decode_github_content(payload: dict[str, Any]) -> bytes | None:
+    """Decode GitHub contents/blob payload to raw bytes, or None if content is absent."""
+    raw_content = payload.get("content")
+    if not isinstance(raw_content, str) or not raw_content:
+        return None
+    encoding = str(payload.get("encoding") or "base64").strip().lower()
+    if encoding == "none":
+        return None
+    if encoding == "utf-8":
+        return raw_content.encode("utf-8")
+    return base64.b64decode(raw_content)
+
+
+def _is_too_large_403(resp: httpx.Response) -> bool:
+    if resp.status_code != 403:
+        return False
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    errs = body.get("errors")
+    if isinstance(errs, list) and any(isinstance(e, dict) and e.get("code") == "too_large" for e in errs):
+        return True
+    msg = str(body.get("message") or "").lower()
+    return "too large" in msg
+
+
+def _list_org_repos(
+    client: httpx.Client,
+    org: str,
+    *,
+    max_repos: int,
+    headers: dict[str, str],
+    wait_budget: WaitBudget,
+    errors: list[dict[str, Any]],
+    secrets: tuple[str, ...],
+    now_fn: Callable[[], float],
+) -> tuple[list[dict[str, Any]], bool]:
+    repos: list[dict[str, Any]] = []
+    truncated = False
+    if max_repos <= 0:
+        return repos, False
+
+    next_url: str | None = f"{GITHUB_API_BASE}/orgs/{quote(org, safe='')}/repos?type=all&per_page=100"
+    seen_urls: set[str] = set()
+    pages = 0
+
+    while next_url:
+        if next_url in seen_urls or pages >= SAFETY_MAX_PAGES:
+            truncated = True
+            break
+        seen_urls.add(next_url)
+        pages += 1
+
+        resp = safe_get(
+            client,
+            next_url,
+            scope=f"org:{org}:repos",
+            errors=errors,
+            headers=headers,
+            wait_budget=wait_budget,
+            github_rate_limit=True,
+            secrets=secrets,
+            now_fn=now_fn,
+        )
+        if resp is None:
+            break
+
+        data = decode_json(resp, scope=f"org:{org}:repos", errors=errors, secrets=secrets)
+        if not isinstance(data, list):
+            if data is not None:
+                errors.append(
+                    make_error(f"org:{org}:repos", resp.status_code, "unexpected_payload: expected list", secrets=secrets)
+                )
+            break
+
+        link_next = parse_link_next(resp.headers.get("Link"), allowed_origin=GITHUB_API_BASE)
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            if len(repos) >= max_repos:
+                truncated = True
+                return repos, truncated
+            repos.append(item)
+
+        if len(repos) >= max_repos and link_next:
+            truncated = True
+            break
+        next_url = link_next
+
+    return repos, truncated
+
+
+def _fetch_secret_names(
+    client: httpx.Client,
+    repo_path: str,
+    full_name: str,
+    *,
+    headers: dict[str, str],
+    wait_budget: WaitBudget,
+    repo_errors: list[dict[str, Any]],
+    secrets: tuple[str, ...],
+    now_fn: Callable[[], float],
+) -> list[str]:
+    """Fetch GitHub Actions secret NAMES only. Never calls `/actions/variables`."""
+    names: list[str] = []
+    next_url: str | None = f"{GITHUB_API_BASE}/repos/{repo_path}/actions/secrets?per_page=100"
+    seen_urls: set[str] = set()
+    pages = 0
+
+    while next_url and next_url not in seen_urls and pages < SAFETY_MAX_PAGES:
+        seen_urls.add(next_url)
+        pages += 1
+        resp = safe_get(
+            client,
+            next_url,
+            scope=f"repo:{full_name}:secrets",
+            errors=repo_errors,
+            headers=headers,
+            wait_budget=wait_budget,
+            github_rate_limit=True,
+            secrets=secrets,
+            now_fn=now_fn,
+        )
+        if resp is None:
+            break
+        data = decode_json(resp, scope=f"repo:{full_name}:secrets", errors=repo_errors, secrets=secrets)
+        if not isinstance(data, dict):
+            break
+        for entry in data.get("secrets") or []:
+            if isinstance(entry, dict) and entry.get("name"):
+                names.append(str(entry["name"]))
+        next_url = parse_link_next(resp.headers.get("Link"), allowed_origin=GITHUB_API_BASE)
+
+    return sorted(set(names))
+
+
+def _fetch_file_bytes(
+    client: httpx.Client,
+    repo_path: str,
+    full_name: str,
+    norm_path: str,
+    *,
+    ref: str,
+    blob_sha: str,
+    headers: dict[str, str],
+    wait_budget: WaitBudget,
+    repo_errors: list[dict[str, Any]],
+    secrets: tuple[str, ...],
+    now_fn: Callable[[], float],
+) -> tuple[bytes | None, bool]:
+    """Fetch one file via `/contents/{path}` with `/git/blobs/{sha}` fallback.
+
+    Returns `(raw_bytes, skipped_oversize)`.
+    """
+    scope = f"file:{full_name}:{norm_path}"
+    encoded_path = quote(norm_path, safe="/")
+    params = {"ref": ref} if ref else None
+    resp = safe_get(
+        client,
+        f"{GITHUB_API_BASE}/repos/{repo_path}/contents/{encoded_path}",
+        scope=scope,
+        errors=repo_errors,
+        headers=headers,
+        params=params,
+        wait_budget=wait_budget,
+        github_rate_limit=True,
+        secrets=secrets,
+        now_fn=now_fn,
+        return_on_status=frozenset({403}),
+    )
+    if resp is None:
+        return None, False
+
+    need_blob_fallback = False
+    effective_blob_sha = blob_sha
+
+    if resp.status_code == 403:
+        if _is_too_large_403(resp) and effective_blob_sha:
+            need_blob_fallback = True
+        else:
+            repo_errors.append(make_error(scope, 403, "HTTP 403", secrets=secrets))
+            return None, False
+    else:
+        payload = decode_json(resp, scope=scope, errors=repo_errors, secrets=secrets)
+        if not isinstance(payload, dict):
+            return None, False
+        reported_size = payload.get("size")
+        if isinstance(reported_size, int) and reported_size > MAX_FILE_BYTES:
+            return None, True
+        if payload.get("sha") and not effective_blob_sha:
+            effective_blob_sha = str(payload["sha"])
+        try:
+            raw_bytes = _decode_github_content(payload)
+        except (ValueError, binascii.Error) as exc:
+            repo_errors.append(make_error(scope, resp.status_code, f"decode_error: {exc}", secrets=secrets))
+            return None, False
+        if raw_bytes is not None:
+            if len(raw_bytes) > MAX_FILE_BYTES:
+                return None, True
+            return raw_bytes, False
+        if effective_blob_sha:
+            need_blob_fallback = True
+
+    if not need_blob_fallback:
+        return None, False
+
+    blob_resp = safe_get(
+        client,
+        f"{GITHUB_API_BASE}/repos/{repo_path}/git/blobs/{quote(effective_blob_sha, safe='')}",
+        scope=f"{scope}:blob",
+        errors=repo_errors,
+        headers=headers,
+        wait_budget=wait_budget,
+        github_rate_limit=True,
+        secrets=secrets,
+        now_fn=now_fn,
+    )
+    if blob_resp is None:
+        return None, False
+    blob_payload = decode_json(blob_resp, scope=f"{scope}:blob", errors=repo_errors, secrets=secrets)
+    if not isinstance(blob_payload, dict):
+        return None, False
+    blob_size = blob_payload.get("size")
+    if isinstance(blob_size, int) and blob_size > MAX_FILE_BYTES:
+        return None, True
+    try:
+        raw_bytes = _decode_github_content(blob_payload)
+    except (ValueError, binascii.Error) as exc:
+        repo_errors.append(make_error(f"{scope}:blob", blob_resp.status_code, f"decode_error: {exc}", secrets=secrets))
+        return None, False
+    if raw_bytes is None:
+        return None, False
+    if len(raw_bytes) > MAX_FILE_BYTES:
+        return None, True
+    return raw_bytes, False
+
+
+def fetch_github_org(
+    org: str,
+    token: str,
+    *,
+    max_repos: int = DEFAULT_MAX_REPOS,
+    client: httpx.Client | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    now_fn: Callable[[], float] | None = None,
+) -> dict[str, Any]:
+    """Enumerate repositories in a GitHub org and fetch AI-relevant files and Actions secret names.
+
+    Top-level `errors` includes org-level errors plus a copy of per-repo errors for summary reporting.
+    """
+    org_clean = org.strip()
+    headers = _github_headers(token)
+    secrets = (token,) if token else ()
+    clock = now_fn or time.time
+    wait_budget = WaitBudget(sleep_fn=sleep_fn or time.sleep)
+
+    errors: list[dict[str, Any]] = []
+    snapshots: list[dict[str, Any]] = []
+    truncated = False
+
+    with borrow_client(client) as http:
+        raw_repos, org_truncated = _list_org_repos(
+            http,
+            org_clean,
+            max_repos=max_repos,
+            headers=headers,
+            wait_budget=wait_budget,
+            errors=errors,
+            secrets=secrets,
+            now_fn=clock,
+        )
+        truncated = truncated or org_truncated
+
+        for item in raw_repos:
+            full_name = str(item.get("full_name") or "").strip()
+            if not full_name and item.get("name"):
+                full_name = f"{org_clean}/{item['name']}"
+            if "/" not in full_name:
+                continue
+
+            html_url = str(item.get("html_url") or f"https://github.com/{full_name}")
+            default_branch = str(item.get("default_branch") or "")
+            archived = bool(item.get("archived", False))
+
+            if archived:
+                snapshots.append(
+                    make_repo_snapshot(
+                        full_name=full_name,
+                        url=html_url,
+                        default_branch=default_branch,
+                        commit_sha="",
+                        archived=True,
+                        files=[],
+                        secret_names=[],
+                        skipped_files=0,
+                        errors=[],
+                    )
+                )
+                continue
+
+            owner, repo_name = full_name.split("/", 1)
+            repo_path = f"{quote(owner, safe='')}/{quote(repo_name, safe='')}"
+            repo_errors: list[dict[str, Any]] = []
+            repo_truncated = False
+            commit_sha = ""
+            files: list[dict[str, str]] = []
+            secret_names: list[str] = []
+            skipped_files = 0
+
+            meta_resp = safe_get(
+                http,
+                f"{GITHUB_API_BASE}/repos/{repo_path}",
+                scope=f"repo:{full_name}:metadata",
+                errors=repo_errors,
+                headers=headers,
+                wait_budget=wait_budget,
+                github_rate_limit=True,
+                secrets=secrets,
+                now_fn=clock,
+            )
+            if meta_resp is None:
+                errors.extend(dict(e) for e in repo_errors)
+                snapshots.append(
+                    make_repo_snapshot(
+                        full_name=full_name,
+                        url=html_url,
+                        default_branch=default_branch,
+                        commit_sha="",
+                        archived=False,
+                        files=[],
+                        secret_names=[],
+                        skipped_files=0,
+                        errors=repo_errors,
+                    )
+                )
+                continue
+
+            meta = decode_json(meta_resp, scope=f"repo:{full_name}:metadata", errors=repo_errors, secrets=secrets)
+            if isinstance(meta, dict):
+                default_branch = str(meta.get("default_branch") or default_branch)
+                html_url = str(meta.get("html_url") or html_url)
+                if bool(meta.get("archived", False)):
+                    snapshots.append(
+                        make_repo_snapshot(
+                            full_name=full_name,
+                            url=html_url,
+                            default_branch=default_branch,
+                            commit_sha="",
+                            archived=True,
+                            files=[],
+                            secret_names=[],
+                            skipped_files=0,
+                            errors=repo_errors,
+                        )
+                    )
+                    continue
+
+            if default_branch:
+                tree_resp = safe_get(
+                    http,
+                    f"{GITHUB_API_BASE}/repos/{repo_path}/git/trees/{quote(default_branch, safe='')}",
+                    scope=f"repo:{full_name}:tree",
+                    errors=repo_errors,
+                    headers=headers,
+                    params={"recursive": "1"},
+                    wait_budget=wait_budget,
+                    github_rate_limit=True,
+                    secrets=secrets,
+                    now_fn=clock,
+                )
+                if tree_resp is not None:
+                    tree_data = decode_json(
+                        tree_resp, scope=f"repo:{full_name}:tree", errors=repo_errors, secrets=secrets
+                    )
+                    if isinstance(tree_data, dict):
+                        # Note: GitHub's /git/trees/{branch} returns the root tree SHA in `sha` (not a
+                        # commit object SHA). Live GitHub `/contents?ref=` expects a branch/tag/commit SHA,
+                        # so live callers may want to resolve `/commits/{branch}` or pass `default_branch`.
+                        commit_sha = str(tree_data.get("sha") or "")
+                        if bool(tree_data.get("truncated", False)):
+                            repo_truncated = True
+
+                        by_path: dict[str, tuple[str, int | None]] = {}
+                        for entry in tree_data.get("tree") or []:
+                            if not isinstance(entry, dict) or entry.get("type") != "blob":
+                                continue
+                            norm_path = normalize_repo_path(str(entry.get("path") or ""))
+                            if not norm_path or not is_relevant_path(norm_path):
+                                continue
+                            raw_size = entry.get("size")
+                            size_val = raw_size if isinstance(raw_size, int) else None
+                            by_path[norm_path] = (str(entry.get("sha") or ""), size_val)
+
+                        sorted_paths = sorted(by_path.keys())
+                        if len(sorted_paths) > MAX_FILES_PER_REPO:
+                            skipped_files += len(sorted_paths) - MAX_FILES_PER_REPO
+                            sorted_paths = sorted_paths[:MAX_FILES_PER_REPO]
+                            repo_truncated = True
+
+                        ref = commit_sha or default_branch
+                        for norm_path in sorted_paths:
+                            blob_sha, size_val = by_path[norm_path]
+                            if size_val is not None and size_val > MAX_FILE_BYTES:
+                                skipped_files += 1
+                                continue
+                            raw_bytes, was_oversize = _fetch_file_bytes(
+                                http,
+                                repo_path,
+                                full_name,
+                                norm_path,
+                                ref=ref,
+                                blob_sha=blob_sha,
+                                headers=headers,
+                                wait_budget=wait_budget,
+                                repo_errors=repo_errors,
+                                secrets=secrets,
+                                now_fn=clock,
+                            )
+                            if was_oversize:
+                                skipped_files += 1
+                                continue
+                            if raw_bytes is None:
+                                skipped_files += 1
+                                continue
+                            files.append({"path": norm_path, "text": raw_bytes.decode("utf-8", errors="replace")})
+
+            secret_names = _fetch_secret_names(
+                http,
+                repo_path,
+                full_name,
+                headers=headers,
+                wait_budget=wait_budget,
+                repo_errors=repo_errors,
+                secrets=secrets,
+                now_fn=clock,
+            )
+
+            truncated = truncated or repo_truncated
+            errors.extend(dict(e) for e in repo_errors)
+            snapshots.append(
+                make_repo_snapshot(
+                    full_name=full_name,
+                    url=html_url,
+                    default_branch=default_branch,
+                    commit_sha=commit_sha,
+                    archived=False,
+                    files=files,
+                    secret_names=secret_names,
+                    skipped_files=skipped_files,
+                    errors=repo_errors,
+                    truncated=repo_truncated,
+                )
+            )
+
+    return make_provider_result(
+        provider="github",
+        org=org_clean,
+        repos=snapshots,
+        errors=errors,
+        truncated=truncated,
+    )

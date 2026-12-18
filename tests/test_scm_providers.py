@@ -1,0 +1,916 @@
+"""Offline unit tests for the read-only SCM fetch layer (GitHub, GitLab, Azure DevOps)."""
+
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any
+from urllib.parse import parse_qs, unquote
+
+import httpx
+import pytest
+
+from collectors.scm import (
+    fetch_ado_org,
+    fetch_github_org,
+    fetch_gitlab_group,
+    is_relevant_path,
+)
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# Relevant-path filtering
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # CI configs
+        ".github/workflows/ci.yml",
+        ".github/workflows/deploy.yaml",
+        ".gitlab-ci.yml",
+        "azure-pipelines.yml",
+        "azure-pipelines.yaml",
+        "services/api/azure-pipelines.yml",
+        ".azure-pipelines/build.yml",
+        ".ado/release.yaml",
+        "pipelines/deploy.yml",
+        # IaC
+        "main.tf",
+        "modules/ai/bedrock.tf",
+        "infra/plan.tf.json",
+        "infra/main.bicep",
+        "cdk.out/AgentStack.template.json",
+        "infra/azuredeploy.json",
+        "deploy/stack.yaml",
+        "cloudformation/bedrock.yml",
+        "templates/arm.json",
+        "iac/vertex.yaml",
+        "arm/foundry.json",
+        # Manifests
+        "requirements.txt",
+        "requirements-dev.txt",
+        "backend/requirements_prod.txt",
+        "pyproject.toml",
+        "package.json",
+        "Pipfile",
+        "environment.yml",
+        "Dockerfile",
+        "Dockerfile.gpu",
+        "services/worker/Dockerfile-prod",
+        ".mcp.json",
+        # Leading slash / backslash normalization
+        "/infra/main.bicep",
+        r"infra\sub\main.tf",
+        "./requirements.txt",
+    ],
+)
+def test_is_relevant_path_accepts_expected_files(path: str) -> None:
+    assert is_relevant_path(path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/",
+        "infra/",
+        "README.md",
+        "src/app.py",
+        "src/index.ts",
+        "package-lock.json",
+        "tsconfig.json",
+        "locales/en.json",
+        "config/settings.yaml",
+        ".github/dependabot.yml",
+        # Privacy: never fetch .env files
+        ".env",
+        ".env.local",
+        "infra/.env",
+        "deploy/.env.json",
+        # Vendored / generated directories skipped
+        "node_modules/openai/package.json",
+        "apps/web/node_modules/pkg/package.json",
+        ".venv/lib/requirements.txt",
+        "vendor/mod/main.tf",
+        "dist/package.json",
+        "build/Dockerfile",
+        ".terraform/modules/ai/main.tf",
+        # Path traversal rejected
+        "../secrets/package.json",
+        "infra/../../requirements.txt",
+    ],
+)
+def test_is_relevant_path_rejects_irrelevant_and_vendored_files(path: str) -> None:
+    assert is_relevant_path(path) is False
+
+
+# ---------------------------------------------------------------------------
+# GitHub REST
+# ---------------------------------------------------------------------------
+
+
+def test_github_pagination_archived_headers_and_secret_names() -> None:
+    token = "ghp_PLANTED_GH_TOKEN_987654321"
+    planted_secret_val = "sk-live-PLANTED_OPENAI_SECRET_VALUE_999"
+    recorded_paths: list[str] = []
+    recorded_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raw_path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+        recorded_paths.append(raw_path)
+        recorded_headers.append(dict(request.headers))
+        path = raw_path
+        qs = parse_qs(request.url.query.decode("utf-8"))
+
+        if path == "/orgs/acme/repos":
+            assert qs.get("type") == ["all"]
+            page = qs.get("page", ["1"])[0]
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "full_name": "acme/legacy-archived",
+                            "html_url": "https://github.com/acme/legacy-archived",
+                            "default_branch": "main",
+                            "archived": True,
+                        }
+                    ],
+                    headers={
+                        "Link": '<https://api.github.com/orgs/acme/repos?type=all&per_page=100&page=2>; rel="next", '
+                        '<https://api.github.com/orgs/acme/repos?type=all&per_page=100&page=2>; rel="last"'
+                    },
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "full_name": "acme/ai-service",
+                        "html_url": "https://github.com/acme/ai-service",
+                        "default_branch": "main",
+                        "archived": False,
+                    }
+                ],
+            )
+
+        if path == "/repos/acme/ai-service":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "acme/ai-service",
+                    "html_url": "https://github.com/acme/ai-service",
+                    "default_branch": "main",
+                    "archived": False,
+                },
+            )
+
+        if path == "/repos/acme/ai-service/git/trees/main":
+            assert qs.get("recursive") == ["1"]
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "commitsha111",
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": ".github/workflows/ci.yml", "sha": "b1", "size": 60},
+                        {"type": "blob", "path": "infra/my stack.tf", "sha": "b2", "size": 50},
+                        {"type": "blob", "path": "requirements.txt", "sha": "b3", "size": 20},
+                        {"type": "blob", "path": "node_modules/openai/package.json", "sha": "b4", "size": 40},
+                        {"type": "blob", "path": ".env", "sha": "b5", "size": 50},
+                        {"type": "blob", "path": "src/main.py", "sha": "b6", "size": 50},
+                        {"type": "tree", "path": "infra", "sha": "t1"},
+                    ],
+                },
+            )
+
+        if path == "/repos/acme/ai-service/contents/.github/workflows/ci.yml":
+            assert qs.get("ref") == ["commitsha111"]
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64("name: ci\non: push\n")})
+
+        if path == "/repos/acme/ai-service/contents/infra/my%20stack.tf":
+            assert qs.get("ref") == ["commitsha111"]
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64('resource "aws_bedrock_guardrail" "g" {}\n')})
+
+        if path == "/repos/acme/ai-service/contents/requirements.txt":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64("openai>=1.0\n")})
+
+        if path == "/repos/acme/ai-service/actions/secrets":
+            return httpx.Response(
+                200,
+                json={
+                    "total_count": 2,
+                    "secrets": [
+                        {"name": "OPENAI_API_KEY", "value": planted_secret_val},
+                        {"name": "ANTHROPIC_API_KEY"},
+                    ],
+                },
+            )
+
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("acme", token, client=client, sleep_fn=lambda _: None)
+
+    assert result["provider"] == "github"
+    assert result["org"] == "acme"
+    assert result["truncated"] is False
+    assert result["errors"] == []
+    assert len(result["repos"]) == 2
+
+    by_name = {r["full_name"]: r for r in result["repos"]}
+
+    archived = by_name["acme/legacy-archived"]
+    assert archived["archived"] is True
+    assert archived["files"] == []
+    assert archived["secret_names"] == []
+    assert not any("legacy-archived" in p for p in recorded_paths)
+
+    active = by_name["acme/ai-service"]
+    assert active["archived"] is False
+    assert active["url"] == "https://github.com/acme/ai-service"
+    assert active["default_branch"] == "main"
+    assert active["commit_sha"] == "commitsha111"
+    assert [f["path"] for f in active["files"]] == [
+        ".github/workflows/ci.yml",
+        "infra/my stack.tf",
+        "requirements.txt",
+    ]
+    assert active["secret_names"] == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    assert active["skipped_files"] == 0
+    assert active["errors"] == []
+
+    # Verify required GitHub REST headers on every request
+    for hdrs in recorded_headers:
+        lower = {k.lower(): v for k, v in hdrs.items()}
+        assert lower["accept"] == "application/vnd.github+json"
+        assert lower["x-github-api-version"] == "2022-11-28"
+        assert lower["authorization"] == f"Bearer {token}"
+
+    # Hard privacy assertions
+    assert not any("/actions/variables" in p for p in recorded_paths)
+    assert not any(p.endswith("/.env") for p in recorded_paths)
+    dumped = json.dumps(result)
+    assert token not in dumped
+    assert planted_secret_val not in dumped
+
+
+def test_github_truncated_tree_flagged() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/bigorg/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "full_name": "bigorg/monorepo",
+                        "html_url": "https://github.com/bigorg/monorepo",
+                        "default_branch": "main",
+                        "archived": False,
+                    }
+                ],
+            )
+        if path == "/repos/bigorg/monorepo":
+            return httpx.Response(200, json={"default_branch": "main", "html_url": "https://github.com/bigorg/monorepo"})
+        if path == "/repos/bigorg/monorepo/git/trees/main":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "sha-trunc",
+                    "truncated": True,
+                    "tree": [{"type": "blob", "path": "pyproject.toml", "sha": "b1", "size": 30}],
+                },
+            )
+        if path == "/repos/bigorg/monorepo/contents/pyproject.toml":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64('[project]\nname = "demo"\n')})
+        if path == "/repos/bigorg/monorepo/actions/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("bigorg", "tok", client=client, sleep_fn=lambda _: None)
+
+    assert result["truncated"] is True
+    assert result["repos"][0]["truncated"] is True
+    assert len(result["repos"][0]["files"]) == 1
+    assert result["errors"] == []
+
+
+def test_github_large_file_blob_fallback_and_size_and_file_caps() -> None:
+    blob_requests: list[str] = []
+    # 304 small tf files + 1 blob-fallback file + 1 oversize-in-tree file = 306 relevant
+    tree_entries: list[dict[str, Any]] = [
+        {"type": "blob", "path": "infra/a_fallback.tf", "sha": "sha-fallback", "size": 100},
+        {"type": "blob", "path": "infra/a_too_big_tree.tf", "sha": "sha-big-tree", "size": 512 * 1024 + 1},
+    ]
+    for idx in range(304):
+        tree_entries.append(
+            {"type": "blob", "path": f"infra/f_{idx:03d}.tf", "sha": f"sha-{idx}", "size": 20}
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/caporg/repos":
+            return httpx.Response(
+                200,
+                json=[{"full_name": "caporg/huge", "html_url": "https://github.com/caporg/huge", "default_branch": "main", "archived": False}],
+            )
+        if path == "/repos/caporg/huge":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/caporg/huge/git/trees/main":
+            return httpx.Response(200, json={"sha": "sha-cap", "truncated": False, "tree": tree_entries})
+        if path == "/repos/caporg/huge/contents/infra/a_fallback.tf":
+            # Simulate GitHub omitting inline content (encoding: none) -> must fall back to /git/blobs/{sha}
+            return httpx.Response(200, json={"sha": "sha-fallback", "encoding": "none", "content": "", "size": 45})
+        if path == "/repos/caporg/huge/git/blobs/sha-fallback":
+            blob_requests.append(path)
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64('resource "aws_sagemaker_model" "m" {}\n')})
+        if path.startswith("/repos/caporg/huge/contents/infra/f_"):
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64("# ok\n")})
+        if path == "/repos/caporg/huge/actions/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("caporg", "tok", client=client, sleep_fn=lambda _: None)
+
+    repo = result["repos"][0]
+    assert blob_requests == ["/repos/caporg/huge/git/blobs/sha-fallback"]
+    fetched_paths = {f["path"]: f["text"] for f in repo["files"]}
+    assert "infra/a_fallback.tf" in fetched_paths
+    assert "aws_sagemaker_model" in fetched_paths["infra/a_fallback.tf"]
+    assert "infra/a_too_big_tree.tf" not in fetched_paths
+    # 306 total relevant entries: 6 skipped by 300-file cap + 1 skipped by 512 KB cap = 7 skipped, 299 fetched
+    assert len(repo["files"]) == 299
+    assert repo["skipped_files"] == 7
+    assert repo["truncated"] is True
+    assert result["truncated"] is True
+
+
+def test_github_403_too_large_falls_back_to_blob() -> None:
+    blob_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/tlorg/repos":
+            return httpx.Response(
+                200,
+                json=[{"full_name": "tlorg/r", "html_url": "https://github.com/tlorg/r", "default_branch": "main", "archived": False}],
+            )
+        if path == "/repos/tlorg/r":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/tlorg/r/git/trees/main":
+            return httpx.Response(
+                200,
+                json={"sha": "s1", "truncated": False, "tree": [{"type": "blob", "path": "infra/large.tf", "sha": "blob123"}]},
+            )
+        if path == "/repos/tlorg/r/contents/infra/large.tf":
+            return httpx.Response(403, json={"message": "This API returns blobs up to 1 MB in size.", "errors": [{"code": "too_large"}]})
+        if path == "/repos/tlorg/r/git/blobs/blob123":
+            blob_calls.append(path)
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64('resource "azurerm_ai_foundry" "f" {}\n')})
+        if path == "/repos/tlorg/r/actions/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("tlorg", "tok", client=client, sleep_fn=lambda _: None)
+
+    assert blob_calls == ["/repos/tlorg/r/git/blobs/blob123"]
+    assert result["errors"] == []
+    assert result["repos"][0]["files"][0]["path"] == "infra/large.tf"
+    assert "azurerm_ai_foundry" in result["repos"][0]["files"][0]["text"]
+
+
+def test_rate_limit_total_wait_budget_caps_sleep() -> None:
+    sleeps: list[float] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "9999"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("budget", "tok", client=client, sleep_fn=sleeps.append)
+
+    assert sum(sleeps) <= 60.0
+    assert sleeps == [30.0, 30.0]
+    assert result["errors"][0]["status"] == 429
+
+
+def test_github_size_cap_skips_oversize_files_within_cap() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/szorg/repos":
+            return httpx.Response(
+                200,
+                json=[{"full_name": "szorg/app", "html_url": "https://github.com/szorg/app", "default_branch": "main", "archived": False}],
+            )
+        if path == "/repos/szorg/app":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/szorg/app/git/trees/main":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "s1",
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "infra/ok.tf", "sha": "b1", "size": 100},
+                        {"type": "blob", "path": "infra/big_tree.tf", "sha": "b2", "size": 512 * 1024 + 1},
+                        {"type": "blob", "path": "infra/big_body.tf", "sha": "b3"},
+                    ],
+                },
+            )
+        if path == "/repos/szorg/app/contents/infra/ok.tf":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64("# ok\n")})
+        if path == "/repos/szorg/app/contents/infra/big_body.tf":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64("x" * (512 * 1024 + 1))})
+        if path == "/repos/szorg/app/actions/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("szorg", "tok", client=client, sleep_fn=lambda _: None)
+
+    repo = result["repos"][0]
+    assert [f["path"] for f in repo["files"]] == ["infra/ok.tf"]
+    assert repo["skipped_files"] == 2
+    assert repo["errors"] == []
+
+
+def test_github_403_and_timeout_isolated_per_repo() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/iso/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {"full_name": "iso/forbidden", "html_url": "https://github.com/iso/forbidden", "default_branch": "main", "archived": False},
+                    {"full_name": "iso/slow", "html_url": "https://github.com/iso/slow", "default_branch": "main", "archived": False},
+                    {"full_name": "iso/healthy", "html_url": "https://github.com/iso/healthy", "default_branch": "main", "archived": False},
+                ],
+            )
+        if path == "/repos/iso/forbidden":
+            return httpx.Response(403, json={"message": "Forbidden"})
+        if path == "/repos/iso/slow":
+            raise httpx.ReadTimeout("timed out reading /repos/iso/slow")
+        if path == "/repos/iso/healthy":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/iso/healthy/git/trees/main":
+            return httpx.Response(
+                200,
+                json={"sha": "oksha", "truncated": False, "tree": [{"type": "blob", "path": "package.json", "sha": "p1", "size": 30}]},
+            )
+        if path == "/repos/iso/healthy/contents/package.json":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64('{"dependencies":{"openai":"^4.0.0"}}')})
+        if path == "/repos/iso/healthy/actions/secrets":
+            return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("iso", "tok", client=client, sleep_fn=lambda _: None)
+
+    by_name = {r["full_name"]: r for r in result["repos"]}
+    assert len(by_name["iso/forbidden"]["errors"]) == 1
+    assert by_name["iso/forbidden"]["errors"][0]["status"] == 403
+    assert len(by_name["iso/slow"]["errors"]) == 1
+    assert by_name["iso/slow"]["errors"][0]["status"] is None
+    assert "timeout" in by_name["iso/slow"]["errors"][0]["message"].lower()
+
+    healthy = by_name["iso/healthy"]
+    assert len(healthy["files"]) == 1
+    assert healthy["secret_names"] == []
+    # Secrets 403 was isolated without dropping the repo's files
+    assert any(e["status"] == 403 for e in healthy["errors"])
+    assert len(result["errors"]) >= 3
+
+
+def test_github_429_retry_after_and_403_ratelimit_reset_retries() -> None:
+    attempts = {"org": 0, "tree": 0, "always_429": 0}
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/rl/repos":
+            attempts["org"] += 1
+            if attempts["org"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "2"})
+            return httpx.Response(
+                200,
+                json=[
+                    {"full_name": "rl/good", "html_url": "https://github.com/rl/good", "default_branch": "main", "archived": False},
+                    {"full_name": "rl/exhaust", "html_url": "https://github.com/rl/exhaust", "default_branch": "main", "archived": False},
+                ],
+            )
+        if path == "/repos/rl/good":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/rl/good/git/trees/main":
+            attempts["tree"] += 1
+            if attempts["tree"] == 1:
+                return httpx.Response(
+                    403,
+                    headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1005"},
+                )
+            return httpx.Response(
+                200,
+                json={"sha": "s1", "truncated": False, "tree": [{"type": "blob", "path": ".mcp.json", "sha": "m1", "size": 12}]},
+            )
+        if path == "/repos/rl/good/contents/.mcp.json":
+            return httpx.Response(200, json={"encoding": "base64", "content": _b64('{"mcpServers":{}}')})
+        if path == "/repos/rl/good/actions/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        if path == "/repos/rl/exhaust":
+            attempts["always_429"] += 1
+            return httpx.Response(429, headers={"Retry-After": "1"})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org(
+            "rl",
+            "tok",
+            client=client,
+            sleep_fn=sleeps.append,
+            now_fn=lambda: 1000.0,
+        )
+
+    assert attempts["org"] == 2
+    assert attempts["tree"] == 2
+    # At most 3 retries => 4 total attempts
+    assert attempts["always_429"] == 4
+    # First retry slept 2s (Retry-After), second slept 5s (1005 - 1000), then 3 x 1s for exhausted repo
+    assert sleeps == [2.0, 5.0, 1.0, 1.0, 1.0]
+
+    by_name = {r["full_name"]: r for r in result["repos"]}
+    assert [f["path"] for f in by_name["rl/good"]["files"]] == [".mcp.json"]
+    assert by_name["rl/exhaust"]["errors"][0]["status"] == 429
+
+
+def test_github_max_repos_sets_truncated() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/many/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {"full_name": f"many/r{i}", "html_url": f"https://github.com/many/r{i}", "default_branch": "main", "archived": True}
+                    for i in range(4)
+                ],
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_github_org("many", "tok", max_repos=2, client=client, sleep_fn=lambda _: None)
+
+    assert len(result["repos"]) == 2
+    assert result["truncated"] is True
+
+
+# ---------------------------------------------------------------------------
+# GitLab REST v4
+# ---------------------------------------------------------------------------
+
+
+def test_gitlab_subgroup_pagination_ci_config_path_and_no_variables() -> None:
+    token = "glpat-PLANTED_GL_TOKEN_554433"
+    recorded_urls: list[str] = []
+    recorded_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_urls.append(str(request.url))
+        recorded_headers.append(dict(request.headers))
+        path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+        qs = parse_qs(request.url.query.decode("utf-8"))
+
+        if path == "/api/v4/groups/acme%2Fai-team/projects":
+            assert qs.get("include_subgroups") == ["true"]
+            assert qs.get("archived") == ["false"]
+            page = qs.get("page", ["1"])[0]
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": 101,
+                            "path_with_namespace": "acme/ai-team/custom-ci-app",
+                            "web_url": "https://gitlab.example.com/acme/ai-team/custom-ci-app",
+                            "default_branch": "main",
+                            "archived": False,
+                            "ci_config_path": "ops/custom-ci.yml",
+                        }
+                    ],
+                    headers={"X-Next-Page": "2"},
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 102,
+                        "path_with_namespace": "acme/ai-team/sub/default-ci-app",
+                        "web_url": "https://gitlab.example.com/acme/ai-team/sub/default-ci-app",
+                        "default_branch": "develop",
+                        "archived": False,
+                        "ci_config_path": "",
+                    }
+                ],
+                headers={"X-Next-Page": ""},
+            )
+
+        if path == "/api/v4/projects/101/repository/tree":
+            assert qs.get("recursive") == ["true"]
+            assert qs.get("ref") == ["main"]
+            page = qs.get("page", ["1"])[0]
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"type": "blob", "path": "ops/custom-ci.yml"},
+                        {"type": "blob", "path": "vendor/dep/main.tf"},
+                    ],
+                    headers={"X-Next-Page": "2"},
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {"type": "blob", "path": "Dockerfile"},
+                    {"type": "blob", "path": "infra/oversize.tf"},
+                ],
+                headers={"X-Next-Page": ""},
+            )
+
+        if path == "/api/v4/projects/101/repository/files/ops%2Fcustom-ci.yml/raw":
+            assert qs.get("ref") == ["main"]
+            return httpx.Response(200, text="stages:\n  - deploy\n", headers={"X-Gitlab-Commit-Id": "glsha101"})
+
+        if path == "/api/v4/projects/101/repository/files/Dockerfile/raw":
+            return httpx.Response(200, text="FROM python:3.11\nRUN pip install openai\n")
+
+        if path == "/api/v4/projects/101/repository/files/infra%2Foversize.tf/raw":
+            return httpx.Response(200, text="z" * (512 * 1024 + 5))
+
+        if path == "/api/v4/projects/102/repository/tree":
+            assert qs.get("ref") == ["develop"]
+            return httpx.Response(
+                200,
+                json=[
+                    {"type": "blob", "path": ".gitlab-ci.yml"},
+                    {"type": "blob", "path": ".env"},
+                ],
+            )
+
+        if path == "/api/v4/projects/102/repository/files/.gitlab-ci.yml/raw":
+            return httpx.Response(200, text="test:\n  script:\n    - pytest\n")
+
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_gitlab_group(
+            "acme/ai-team",
+            token,
+            base_url="https://gitlab.example.com",
+            client=client,
+            sleep_fn=lambda _: None,
+        )
+
+    assert result["provider"] == "gitlab"
+    assert result["org"] == "acme/ai-team"
+    assert result["truncated"] is False
+    assert result["errors"] == []
+    assert len(result["repos"]) == 2
+
+    by_name = {r["full_name"]: r for r in result["repos"]}
+    p1 = by_name["acme/ai-team/custom-ci-app"]
+    assert p1["commit_sha"] == "glsha101"
+    assert [f["path"] for f in p1["files"]] == ["Dockerfile", "ops/custom-ci.yml"]
+    assert p1["skipped_files"] == 1
+    assert p1["secret_names"] == []
+
+    p2 = by_name["acme/ai-team/sub/default-ci-app"]
+    assert [f["path"] for f in p2["files"]] == [".gitlab-ci.yml"]
+    assert p2["secret_names"] == []
+
+    # Verify PRIVATE-TOKEN header on every request and /variables NEVER called
+    for hdrs in recorded_headers:
+        lower = {k.lower(): v for k, v in hdrs.items()}
+        assert lower["private-token"] == token
+    assert not any("/variables" in u for u in recorded_urls)
+    assert not any(".env" in u for u in recorded_urls)
+
+    dumped = json.dumps(result)
+    assert token not in dumped
+
+
+# ---------------------------------------------------------------------------
+# Azure DevOps REST 7.1
+# ---------------------------------------------------------------------------
+
+
+def test_ado_pat_auth_project_repo_enumeration_and_401_isolation() -> None:
+    pat = "ado-PLANTED_PAT_TOKEN_778899"
+    expected_b64 = base64.b64encode(f":{pat}".encode("utf-8")).decode("ascii")
+    recorded_urls: list[str] = []
+    recorded_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_urls.append(str(request.url))
+        recorded_headers.append(dict(request.headers))
+        path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+        qs = parse_qs(request.url.query.decode("utf-8"))
+
+        if path == "/contoso/_apis/projects":
+            assert qs.get("api-version") == ["7.1"]
+            return httpx.Response(
+                200,
+                json={"value": [{"id": "p1", "name": "LockedProj"}, {"id": "p2", "name": "AiProj"}]},
+            )
+
+        if path == "/contoso/LockedProj/_apis/git/repositories":
+            return httpx.Response(401, json={"message": "Unauthorized"})
+
+        if path == "/contoso/AiProj/_apis/git/repositories":
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {
+                            "id": "r-disabled",
+                            "name": "old-repo",
+                            "webUrl": "https://dev.azure.com/contoso/AiProj/_git/old-repo",
+                            "defaultBranch": "refs/heads/main",
+                            "isDisabled": True,
+                        },
+                        {
+                            "id": "r-active",
+                            "name": "ml-platform",
+                            "webUrl": "https://dev.azure.com/contoso/AiProj/_git/ml-platform",
+                            "defaultBranch": "refs/heads/main",
+                            "isDisabled": False,
+                        },
+                    ]
+                },
+            )
+
+        if path == "/contoso/AiProj/_apis/git/repositories/ml-platform/items":
+            if qs.get("recursionLevel") == ["Full"]:
+                assert qs.get("versionDescriptor.version") == ["main"]
+                return httpx.Response(
+                    200,
+                    json={
+                        "value": [
+                            {"path": "/", "isFolder": True, "commitId": "adosha999"},
+                            {"path": "/azure-pipelines.yml", "isFolder": False, "commitId": "adosha999"},
+                            {"path": "/infra/foundry.bicep", "isFolder": False, "commitId": "adosha999"},
+                            {"path": "/node_modules/x/package.json", "isFolder": False, "commitId": "adosha999"},
+                            {"path": "/src/app.py", "isFolder": False, "commitId": "adosha999"},
+                        ]
+                    },
+                )
+            item_path = unquote(qs.get("path", [""])[0])
+            assert qs.get("includeContent") == ["true"]
+            if item_path == "/azure-pipelines.yml":
+                return httpx.Response(200, json={"content": "trigger:\n  - main\n", "commitId": "adosha999"})
+            if item_path == "/infra/foundry.bicep":
+                return httpx.Response(200, json={"content": "resource ai 'Microsoft.CognitiveServices/accounts@2024-10-01' = {}\n"})
+
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_ado_org("contoso", pat=pat, client=client, sleep_fn=lambda _: None)
+
+    assert result["provider"] == "azure_devops"
+    assert result["org"] == "contoso"
+    assert result["truncated"] is False
+    # 401 on LockedProj was isolated and recorded
+    assert any(e["status"] == 401 and "LockedProj" in e["scope"] for e in result["errors"])
+
+    by_name = {r["full_name"]: r for r in result["repos"]}
+    assert by_name["contoso/AiProj/old-repo"]["archived"] is True
+    assert by_name["contoso/AiProj/old-repo"]["files"] == []
+
+    active = by_name["contoso/AiProj/ml-platform"]
+    assert active["archived"] is False
+    assert active["default_branch"] == "main"
+    assert active["commit_sha"] == "adosha999"
+    assert [f["path"] for f in active["files"]] == ["azure-pipelines.yml", "infra/foundry.bicep"]
+    assert active["secret_names"] == []
+
+    # Verify Basic PAT auth header on every call & forbidden endpoints never called
+    for hdrs in recorded_headers:
+        lower = {k.lower(): v for k, v in hdrs.items()}
+        assert lower["authorization"] == f"Basic {expected_b64}"
+    assert not any("variablegroups" in u.lower() or "securefiles" in u.lower() for u in recorded_urls)
+
+    dumped = json.dumps(result)
+    assert pat not in dumped
+    assert expected_b64 not in dumped
+
+
+def test_ado_bearer_auth_and_single_project_scope() -> None:
+    bearer = "eyJ_PLANTED_ADO_BEARER_TOKEN_12345"
+    recorded_paths: list[str] = []
+    recorded_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_paths.append(request.url.path)
+        recorded_auth.append(request.headers.get("Authorization", ""))
+        if request.url.path == "/contoso/OnlyProj/_apis/git/repositories":
+            return httpx.Response(
+                200,
+                json={"value": [{"id": "r1", "name": "svc", "defaultBranch": "refs/heads/main"}]},
+            )
+        if request.url.path == "/contoso/OnlyProj/_apis/git/repositories/svc/items":
+            qs = parse_qs(request.url.query.decode("utf-8"))
+            if qs.get("recursionLevel") == ["Full"]:
+                return httpx.Response(200, json={"value": [{"path": "/.ado/ci.yaml", "isFolder": False}]})
+            return httpx.Response(200, json={"content": "steps: []\n"})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = fetch_ado_org("contoso", bearer=bearer, project="OnlyProj", client=client, sleep_fn=lambda _: None)
+
+    assert "/contoso/_apis/projects" not in recorded_paths
+    assert all(a == f"Bearer {bearer}" for a in recorded_auth)
+    assert [f["path"] for f in result["repos"][0]["files"]] == [".ado/ci.yaml"]
+    assert bearer not in json.dumps(result)
+
+
+# ---------------------------------------------------------------------------
+# Hard privacy: token scrubbing in credentialed URLs & transport errors
+# ---------------------------------------------------------------------------
+
+
+def test_tokens_never_appear_in_urls_or_error_messages() -> None:
+    gh_token = "ghp_SUPER_SECRET_LEAK_CHECK_111"
+    gl_token = "glpat-SUPER_SECRET_LEAK_CHECK_222"
+    ado_pat = "ado_SUPER_SECRET_LEAK_CHECK_333"
+    ado_b64 = base64.b64encode(f":{ado_pat}".encode("utf-8")).decode("ascii")
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/orgs/leakorg/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "full_name": "leakorg/r1",
+                        "html_url": f"https://x-access-token:{gh_token}@github.com/leakorg/r1?token={gh_token}",
+                        "default_branch": "main",
+                        "archived": False,
+                    }
+                ],
+            )
+        raise httpx.ConnectError(f"failed with token {gh_token}")
+
+    def gl_handler(request: httpx.Request) -> httpx.Response:
+        if "/projects" in request.url.path:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "path_with_namespace": "leakgrp/r1",
+                        "web_url": f"https://oauth2:{gl_token}@gitlab.com/leakgrp/r1",
+                        "default_branch": "main",
+                        "archived": False,
+                    }
+                ],
+            )
+        raise httpx.ReadTimeout(f"timeout with {gl_token}")
+
+    def ado_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/_apis/projects"):
+            return httpx.Response(200, json={"value": [{"name": "P"}]})
+        if request.url.path.endswith("/repositories"):
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {
+                            "name": "r1",
+                            "webUrl": f"https://user:{ado_pat}@dev.azure.com/leakado/P/_git/r1",
+                            "defaultBranch": "refs/heads/main",
+                        }
+                    ]
+                },
+            )
+        raise httpx.ConnectError(f"auth header Basic {ado_b64} and raw {ado_pat}")
+
+    with httpx.Client(transport=httpx.MockTransport(gh_handler)) as c1:
+        gh_res = fetch_github_org("leakorg", gh_token, client=c1, sleep_fn=lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(gl_handler)) as c2:
+        gl_res = fetch_gitlab_group("leakgrp", gl_token, client=c2, sleep_fn=lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(ado_handler)) as c3:
+        ado_res = fetch_ado_org("leakado", pat=ado_pat, client=c3, sleep_fn=lambda _: None)
+
+    gh_dump = json.dumps(gh_res)
+    gl_dump = json.dumps(gl_res)
+    ado_dump = json.dumps(ado_res)
+
+    assert gh_token not in gh_dump
+    assert gh_res["repos"][0]["url"] == "https://github.com/leakorg/r1"
+    assert gl_token not in gl_dump
+    assert gl_res["repos"][0]["url"] == "https://gitlab.com/leakgrp/r1"
+    assert ado_pat not in ado_dump
+    assert ado_b64 not in ado_dump
+    assert ado_res["repos"][0]["url"] == "https://dev.azure.com/leakado/P/_git/r1"
