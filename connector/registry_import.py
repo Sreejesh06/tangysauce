@@ -328,6 +328,29 @@ def _clean_value(raw: Any, *, max_len: int = DEFAULT_FIELD_MAX_LEN) -> str:
     return text
 
 
+_GUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_AWS_ACCOUNT_12_RE = re.compile(r"^[0-9]{12}$")
+
+
+def _infer_cloud(resource_id: str, account_ref: str) -> tuple[str, str]:
+    rid_low = resource_id.lower()
+    if rid_low.startswith("/subscriptions/"):
+        return "azure", "resource_id"
+    if rid_low.startswith("arn:aws"):
+        return "aws", "resource_id"
+    if (rid_low.startswith("//") and "googleapis.com/" in rid_low) or rid_low.startswith("projects/"):
+        return "gcp", "resource_id"
+
+    if account_ref:
+        if _GUID_RE.match(account_ref):
+            return "azure", "account_ref"
+        if _AWS_ACCOUNT_12_RE.match(account_ref):
+            return "aws", "account_ref"
+    return "", ""
+
+
 def _normalize_lookup_phrase(text: str) -> str:
     return _HEADER_SEP_RE.sub(" ", text.lower()).strip()
 
@@ -378,6 +401,11 @@ def normalize_entry(fields: dict[str, Any]) -> tuple[dict[str, str], list[str], 
             entry["cloud"] = ""
             if not entry["platform"]:
                 entry["platform"] = raw_cloud
+    else:
+        inferred_cloud, inferred_from = _infer_cloud(entry["resource_id"], entry["account_ref"])
+        if inferred_cloud:
+            entry["cloud"] = inferred_cloud
+            warnings.append(f"cloud inferred as {inferred_cloud} from {inferred_from}")
 
     raw_status = entry["declared_status"]
     if raw_status:

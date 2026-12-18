@@ -638,6 +638,7 @@ def _make_item(
     governance_state: str = "",
     missed_scans: int = 0,
     first_missed_at: str = "",
+    reason: str = "",
 ) -> dict[str, Any]:
     return {
         "kind": kind,
@@ -654,6 +655,7 @@ def _make_item(
         "governance_state": governance_state,
         "missed_scans": missed_scans,
         "first_missed_at": first_missed_at,
+        "reason": reason,
     }
 
 
@@ -791,15 +793,16 @@ def reconcile(
                 )
                 continue
 
-        # Tier 3: same cloud + same normalized name, account_ref empty on entry, exactly one candidate
-        if e_cloud and not e_acct_raw and e_norm_name:
+        # Tier 3 / 3b: account_ref empty on entry, exact normalized name (same cloud when cloud
+        # is given, or across all clouds when cloud is also empty), exactly one candidate record.
+        if not e_acct_raw and e_norm_name:
             t3_hits: list[str] = []
             for rkey, aid, _rec in record_keys:
                 if (eid, aid) in rejected:
                     continue
                 rm = rec_meta[rkey]
                 if (
-                    rm["cloud"] == e_cloud
+                    (not e_cloud or rm["cloud"] == e_cloud)
                     and rm["norm_name"] == e_norm_name
                     and resource_types_compatible(e_rtype, rm["rtype"])
                 ):
@@ -958,11 +961,16 @@ def reconcile(
         abs_info = absence_map.get(eid) or {}
         missed_scans = int(abs_info.get("missed_scans") or 0)
         first_missed_at = str(abs_info.get("first_missed_at") or "").strip()
+        e_rid = _norm_resource_id(entry.get("resource_id"))
+        reason = ""
 
         if e_decl == "planned":
             status = "PLANNED"
-        elif not e_cloud:
+        elif not e_cloud and not e_acct and not e_rid:
             status = "DECLARED_EXTERNAL"
+        elif not e_cloud:
+            status = "COVERAGE_GAP"
+            reason = "cloud unknown"
         elif not entry_in_scope(entry, scope):
             status = "COVERAGE_GAP"
         else:
@@ -989,6 +997,7 @@ def reconcile(
                 declared_status=e_decl,
                 missed_scans=missed_scans,
                 first_missed_at=first_missed_at,
+                reason=reason,
             )
         )
 

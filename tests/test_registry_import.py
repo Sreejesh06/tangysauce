@@ -691,3 +691,91 @@ def test_export_csv_formula_injection_with_leading_whitespace() -> None:
     assert data_row["team"] == "'  +1"
     assert data_row["model"] == "' -2"
 
+
+def test_normalize_entry_infers_cloud_from_resource_id_and_account_ref() -> None:
+    # 1. resource_id inference (Azure, AWS, GCP //googleapis.com/ and projects/)
+    e_arm, err, warn = normalize_entry(
+        {
+            "name": "arm-bot",
+            "resource_id": "/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/bot",
+        }
+    )
+    assert err == []
+    assert e_arm["cloud"] == "azure"
+    assert warn == ["cloud inferred as azure from resource_id"]
+
+    e_arn, err, warn = normalize_entry(
+        {"name": "aws-bot", "resource_id": "arn:aws:bedrock:us-east-1:123456789012:agent/abc"}
+    )
+    assert err == []
+    assert e_arn["cloud"] == "aws"
+    assert warn == ["cloud inferred as aws from resource_id"]
+
+    e_gcp_uri, err, warn = normalize_entry(
+        {
+            "name": "gcp-uri-bot",
+            "resource_id": "//aiplatform.googleapis.com/projects/my-proj/locations/us-central1/endpoints/1",
+        }
+    )
+    assert err == []
+    assert e_gcp_uri["cloud"] == "gcp"
+    assert warn == ["cloud inferred as gcp from resource_id"]
+
+    e_gcp_proj, err, warn = normalize_entry(
+        {"name": "gcp-proj-bot", "resource_id": "projects/my-proj/locations/us-central1/endpoints/2"}
+    )
+    assert err == []
+    assert e_gcp_proj["cloud"] == "gcp"
+    assert warn == ["cloud inferred as gcp from resource_id"]
+
+    # 2. account_ref inference: GUID -> azure; exactly 12 digits -> aws
+    e_guid, err, warn = normalize_entry(
+        {"name": "guid-bot", "account_ref": "a1b2c3d4-0000-4000-8000-000000000001"}
+    )
+    assert err == []
+    assert e_guid["cloud"] == "azure"
+    assert warn == ["cloud inferred as azure from account_ref"]
+
+    e_aws12, err, warn = normalize_entry({"name": "aws12-bot", "account_ref": "012345678901"})
+    assert err == []
+    assert e_aws12["cloud"] == "aws"
+    assert warn == ["cloud inferred as aws from account_ref"]
+
+    # 3. Ambiguous account_ref values must NOT be inferred (11 digits, GCP-like project id)
+    e_aws11, err, warn = normalize_entry({"name": "aws11-bot", "account_ref": "12345678901"})
+    assert err == []
+    assert e_aws11["cloud"] == ""
+    assert warn == []
+
+    e_gcp_ambig, err, warn = normalize_entry({"name": "gcp-ambig", "account_ref": "my-analytics-proj-01"})
+    assert err == []
+    assert e_gcp_ambig["cloud"] == ""
+    assert warn == []
+
+    # 4. Explicit cloud is NEVER overwritten
+    e_explicit, err, warn = normalize_entry(
+        {
+            "name": "explicit-bot",
+            "cloud": "aws",
+            "account_ref": "a1b2c3d4-0000-4000-8000-000000000001",
+            "resource_id": "/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/bot",
+        }
+    )
+    assert err == []
+    assert e_explicit["cloud"] == "aws"
+    assert warn == []
+
+    # Explicit non-cloud vendor in cloud column stays off-cloud (not overwritten)
+    e_vendor, err, warn = normalize_entry(
+        {
+            "name": "vendor-bot",
+            "cloud": "ChatGPT Enterprise",
+            "account_ref": "a1b2c3d4-0000-4000-8000-000000000001",
+        }
+    )
+    assert err == []
+    assert e_vendor["cloud"] == ""
+    assert e_vendor["platform"] == "ChatGPT Enterprise"
+    assert warn == []
+
+

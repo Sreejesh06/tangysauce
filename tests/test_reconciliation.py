@@ -998,3 +998,160 @@ def test_aws_account_id_leading_zero_stripped_matches_tier2_and_scope() -> None:
     assert _item_by_entry(res, "e-aws-missing")["reconciliation_status"] == "THEIRS_ONLY"
 
 
+# ---------------------------------------------------------------------------
+# 6. Cloud-less sheet end-to-end, tier 3b cross-cloud unique name, unknown cloud
+# ---------------------------------------------------------------------------
+
+
+def test_end_to_end_sheet_without_cloud_column() -> None:
+    from registry_import import parse_registry_import
+
+    sub_guid = "a1b2c3d4-0000-4000-8000-000000000001"
+    csv_sheet = (
+        "AI System,Owner Email,Subscription,Approval Status,Model,Business Unit\n"
+        f"ca-support-refund-agent,alice@acme.com,{sub_guid},Approved,gpt-4o,Support\n"
+        f"legacy-forecast-bot,bob@acme.com,{sub_guid},Approved,gpt-4o,Finance\n"
+        "ChatGPT Enterprise,it@acme.com,,Approved,gpt-4o,IT\n"
+    )
+    parsed = parse_registry_import("csv", csv_sheet, filename="customer-sheet.csv")
+    assert parsed["accepted_count"] == 3
+
+    entries = [
+        {**row["entry"], "entry_id": f"e-{idx}"}
+        for idx, row in enumerate(parsed["rows"], start=1)
+    ]
+    assert entries[0]["cloud"] == "azure"
+    assert parsed["rows"][0]["warnings"] == ["cloud inferred as azure from account_ref"]
+    assert entries[1]["cloud"] == "azure"
+    assert entries[2]["cloud"] == ""
+
+    rec = _make_record(
+        f"azure:{sub_guid}:ca-support-refund-agent",
+        name="ca-support-refund-agent",
+        cloud="azure",
+        account_ref=sub_guid,
+        owner="alice@acme.com",
+        models=["gpt-4o"],
+    )
+    scope = _make_scope(clouds=["azure"], azure_subs=[sub_guid], aws_accounts=[], aws_regions=[], gcp_projects=[])
+
+    res = reconcile(
+        entries,
+        [rec],
+        scope=scope,
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+
+    assert res["matches"] == {
+        "e-1": {"asset_id": f"azure:{sub_guid}:ca-support-refund-agent", "tier": 2}
+    }
+    assert _item_by_entry(res, "e-1")["reconciliation_status"] == "MATCHED"
+    assert _item_by_entry(res, "e-1")["match_tier"] == 2
+    assert _item_by_entry(res, "e-2")["reconciliation_status"] == "THEIRS_ONLY"
+    assert _item_by_entry(res, "e-3")["reconciliation_status"] == "DECLARED_EXTERNAL"
+
+
+def test_tier3b_blank_cloud_name_only_unique_and_cross_cloud_ambiguous() -> None:
+    rec_unique = _make_record(
+        "gcp:proj-1:vertex-summarizer",
+        name="vertex-summarizer",
+        cloud="gcp",
+        account_ref="proj-1",
+        resource_id="projects/proj-1/locations/us-central1/endpoints/1",
+        resource_type="aiplatform.googleapis.com/Endpoint",
+        region="us-central1",
+    )
+    rec_aws = _make_record(
+        "aws:111122223333:shared-assistant",
+        name="shared-assistant",
+        cloud="aws",
+        account_ref="111122223333",
+        resource_id="arn:aws:bedrock:us-east-1:111122223333:agent/shared",
+        resource_type="AWS::Bedrock::Agent",
+        region="us-east-1",
+    )
+    rec_azure = _make_record(
+        "azure:sub-1:shared-assistant",
+        name="shared-assistant",
+        cloud="azure",
+        account_ref="sub-1",
+    )
+
+    # Name-only row equal to exactly one record across all clouds -> MATCHED tier 3
+    e_unique = _make_entry("e-t3b-one", name="Vertex Summarizer", cloud="", account_ref="")
+    # Name-only row equal to two records in different clouds -> MATCH_CANDIDATE
+    e_ambig = _make_entry("e-t3b-two", name="Shared Assistant", cloud="", account_ref="")
+
+    res = reconcile(
+        [e_unique, e_ambig],
+        [rec_unique, rec_aws, rec_azure],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+
+    assert res["matches"] == {"e-t3b-one": {"asset_id": "gcp:proj-1:vertex-summarizer", "tier": 3}}
+    assert _item_by_entry(res, "e-t3b-one")["reconciliation_status"] == "MATCHED"
+    assert _item_by_entry(res, "e-t3b-one")["match_tier"] == 3
+
+    ambig_item = _item_by_entry(res, "e-t3b-two")
+    assert ambig_item["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert {c["asset_id"] for c in ambig_item["candidates"]} == {
+        "aws:111122223333:shared-assistant",
+        "azure:sub-1:shared-assistant",
+    }
+    assert _item_by_record(res, "aws:111122223333:shared-assistant")["reconciliation_status"] == "MATCH_CANDIDATE"
+    assert _item_by_record(res, "azure:sub-1:shared-assistant")["reconciliation_status"] == "MATCH_CANDIDATE"
+
+
+def test_blank_cloud_with_uninferable_account_or_resource_is_coverage_gap_cloud_unknown() -> None:
+    e_acct = _make_entry(
+        "e-unk-acct",
+        name="mystery-proj-bot",
+        cloud="",
+        account_ref="my-gcp-project-01",
+    )
+    e_rid = _make_entry(
+        "e-unk-rid",
+        name="mystery-rid-bot",
+        cloud="",
+        account_ref="",
+        resource_id="custom://internal/ai/42",
+    )
+    e_ext = _make_entry(
+        "e-true-ext",
+        name="ChatGPT Enterprise",
+        cloud="",
+        account_ref="",
+        resource_id="",
+        platform="ChatGPT Enterprise",
+    )
+
+    res = reconcile(
+        [e_acct, e_rid, e_ext],
+        [],
+        scope=_make_scope(),
+        confirmed_links={},
+        rejected_pairs=set(),
+        absence={},
+        now=T0,
+    )
+
+    acct_item = _item_by_entry(res, "e-unk-acct")
+    assert acct_item["reconciliation_status"] == "COVERAGE_GAP"
+    assert acct_item["reason"] == "cloud unknown"
+
+    rid_item = _item_by_entry(res, "e-unk-rid")
+    assert rid_item["reconciliation_status"] == "COVERAGE_GAP"
+    assert rid_item["reason"] == "cloud unknown"
+
+    ext_item = _item_by_entry(res, "e-true-ext")
+    assert ext_item["reconciliation_status"] == "DECLARED_EXTERNAL"
+
+
+
