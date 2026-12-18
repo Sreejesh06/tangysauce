@@ -2048,3 +2048,33 @@ def test_extended_cai_bigquery_ml_artifact_image_managed_ai_and_created_by(tmp_p
     assert "R03" in by_name["vllm-server"].collected_by
     assert "managed-vision-api" in by_name
 
+
+def test_discover_gcp_control_plane_extracts_cai_artifact_image_project_and_location() -> None:
+    from collectors.gcp_discovery import discover_gcp_control_plane
+
+    cfg = GCPConnectorConfig(project_id=FAKE_GCP_PROJECT, project_ids=(FAKE_GCP_PROJECT,), access_token="ya29.fake")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "cloudasset.googleapis.com" and request.url.path.endswith(":searchAllResources"):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "name": f"//artifactregistry.googleapis.com/projects/{FAKE_GCP_PROJECT}/locations/asia-south1/repositories/aispm-workloads/dockerImages/gcp-workloads@sha256:abc",
+                            "assetType": "artifactregistry.googleapis.com/DockerImage",
+                            "displayName": "gcp-workloads",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={})
+
+    with GCPHttpClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        cp = discover_gcp_control_plane(cfg, client=client)
+
+    assert len(cp["artifact_images"]) == 1
+    assert cp["artifact_images"][0]["project_id"] == FAKE_GCP_PROJECT
+    assert cp["artifact_images"][0]["location"] == "asia-south1"
+
+
