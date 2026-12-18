@@ -15,6 +15,7 @@ import {
   getGovernanceBadgeStyle,
   normalizeGovernanceState,
   resolveRawGovernanceStatus,
+  resolveSlaHours,
 } from '../../utils/postureAdapter'
 import {
   Activity,
@@ -884,9 +885,10 @@ export default function RegistryPassportsView({
 
       const rawGovernanceState = resolveRawGovernanceStatus(reg, passport, asset)
       const governanceState = normalizeGovernanceState(rawGovernanceState)
+      const slaHours = resolveSlaHours(reg?.sla_hours ?? registryData?.summary?.sla_hours)
       const shadowReason = reg?.shadow_reason || ''
       const graceReason = reg?.grace_reason || ''
-      const reasonLabel = formatGovernanceReason(shadowReason, graceReason)
+      const reasonLabel = formatGovernanceReason(shadowReason, graceReason, slaHours)
       const graceStartedAt = reg?.grace_started_at || ''
       const graceEndsAt = reg?.grace_ends_at || ''
       const ownerSource = reg?.owner_source || ''
@@ -929,6 +931,7 @@ export default function RegistryPassportsView({
         createdByHint,
         rawGovernanceState,
         governanceState,
+        slaHours,
         shadowReason,
         graceReason,
         reasonLabel,
@@ -1248,6 +1251,14 @@ export default function RegistryPassportsView({
     ? cloudScopedItems.filter((i) => i.isSlaOverdue).length
     : summary.sla_overdue_count ?? cloudScopedItems.filter((i) => i.isSlaOverdue).length
 
+  const effectiveSlaHours = useMemo(() => {
+    if (summary?.sla_hours != null) return resolveSlaHours(summary.sla_hours)
+    const fromScoped = cloudScopedItems.find((i) => i.registry?.sla_hours != null)?.registry?.sla_hours
+    if (fromScoped != null) return resolveSlaHours(fromScoped)
+    const fromAny = (registryData?.records || []).find((r) => r?.sla_hours != null)?.sla_hours
+    return resolveSlaHours(fromAny)
+  }, [summary?.sla_hours, cloudScopedItems, registryData?.records])
+
   const methodsCount = (capabilities?.supported_methods || []).length
   const azureSurfacesCount = (capabilities?.azure_surfaces_covered || []).length
   const awsSurfacesCount = (capabilities?.aws_surfaces_covered || []).length
@@ -1415,7 +1426,7 @@ export default function RegistryPassportsView({
 
           <div className="studio-kpi studio-kpi-sky flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
             <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Unregistered (&lt;72h)</span>
+              <span>Unregistered (&lt;{effectiveSlaHours}h)</span>
               <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
                 <Clock className="h-3.5 w-3.5 text-[#529CCA]" />
               </span>
@@ -1489,7 +1500,7 @@ export default function RegistryPassportsView({
             } flex min-h-[120px] flex-col justify-between rounded-2xl p-4`}
           >
             <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>SLA overdue (&gt;72h)</span>
+              <span>SLA overdue (&gt;{effectiveSlaHours}h)</span>
               <span
                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
                   overdueCount > 0
@@ -1509,7 +1520,7 @@ export default function RegistryPassportsView({
               >
                 {overdueCount}
               </span>
-              <span className="text-[11px] text-[#9B9A97]">unowned &gt;72h</span>
+              <span className="text-[11px] text-[#9B9A97]">unowned &gt;{effectiveSlaHours}h</span>
             </div>
           </div>
         </div>
@@ -1650,6 +1661,8 @@ export default function RegistryPassportsView({
           <div className="studio-well mt-2.5 flex flex-wrap gap-1 rounded-xl p-1">
             {RAIL_FILTERS.map((f) => {
               const active = railFilter === f.key
+              const filterLabel =
+                f.key === 'GRACE' ? `Unregistered (<${effectiveSlaHours}h)` : f.label
               return (
                 <button
                   key={f.key}
@@ -1661,7 +1674,7 @@ export default function RegistryPassportsView({
                       : 'text-[#9B9A97] hover:text-[#E6E6E5]'
                   }`}
                 >
-                  {f.label} ({railCounts[f.key] ?? 0})
+                  {filterLabel} ({railCounts[f.key] ?? 0})
                 </button>
               )
             })}
@@ -1723,7 +1736,7 @@ export default function RegistryPassportsView({
                           item.rawGovernanceState
                         )}`}
                       >
-                        {formatGovernanceState(item.rawGovernanceState)}
+                        {formatGovernanceState(item.rawGovernanceState, item.slaHours)}
                       </span>
 
                       {item.governanceState === 'UNREGISTERED_IN_GRACE' && item.graceEndsAt && (
@@ -1746,7 +1759,7 @@ export default function RegistryPassportsView({
                       {item.isSlaOverdue && (
                         <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FF7369]">
                           <Clock className="h-2.5 w-2.5" />
-                          <span>Overdue &gt;72h</span>
+                          <span>Overdue &gt;{item.slaHours}h</span>
                         </span>
                       )}
                     </div>
@@ -1799,7 +1812,7 @@ export default function RegistryPassportsView({
                         selectedItem.rawGovernanceState
                       )}`}
                     >
-                      {formatGovernanceState(selectedItem.rawGovernanceState)}
+                      {formatGovernanceState(selectedItem.rawGovernanceState, selectedItem.slaHours)}
                     </span>
                     {selectedItem.reasonLabel && (
                       <span className="rounded-md border border-white/[0.10] bg-[#252525] px-2 py-0.5 text-[10.5px] font-medium text-[#E6E6E5]">
@@ -1817,7 +1830,7 @@ export default function RegistryPassportsView({
                       <span className="inline-flex items-center gap-1 rounded-md border border-[#FF7369]/35 bg-[#3D2222] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FF7369]">
                         <AlertTriangle className="h-3 w-3" />
                         <span>
-                          SLA Overdue ({Math.round(selectedItem.registry?.hours_unassigned ?? 72)}h unassigned)
+                          SLA Overdue ({Math.round(selectedItem.registry?.hours_unassigned ?? selectedItem.slaHours)}h unassigned)
                         </span>
                       </span>
                     )}
@@ -1935,7 +1948,7 @@ export default function RegistryPassportsView({
                       <div>
                         <div className="flex items-center gap-1.5 text-xs font-semibold text-[#F0F0EF]">
                           <UserCheck className="h-3.5 w-3.5 text-[#4DAB9A]" />
-                          <span>Stakeholder Governance Triage (72h SLA)</span>
+                          <span>Stakeholder Governance Triage ({selectedItem.slaHours}h SLA)</span>
                         </div>
                         <p className="mt-0.5 text-[11px] text-[#9B9A97]">
                           Assign an owner, approve into the AI Registry, reject unapproved workloads, or retire decommissioned ones.

@@ -31,7 +31,14 @@ import {
   getWorkloadCloud,
   normalizeGovernanceState,
   resolveRawGovernanceStatus,
+  resolveSlaHours,
 } from '../../utils/postureAdapter'
+
+function isManuallyFlaggedShadow(item) {
+  const gov = String(item?.governance_state || '').trim().toUpperCase()
+  const reason = String(item?.shadow_reason || '').trim().toUpperCase()
+  return gov === 'SHADOW' && reason === 'MANUALLY_FLAGGED'
+}
 
 const STATE_TONE = {
   DISCOVERED: 'text-[#9B9A97]',
@@ -207,6 +214,15 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
       ? selected
       : ''
 
+  const selectedCard = useMemo(() => {
+    if (!effectiveSelected) return null
+    for (const st of states) {
+      const hit = (cardsByState[st] || []).find((c) => c?.workload_id === effectiveSelected)
+      if (hit) return hit
+    }
+    return null
+  }, [effectiveSelected, states, cardsByState])
+
   useEffect(() => {
     loadDetail(effectiveSelected)
     return () => {
@@ -298,15 +314,37 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
   const detailAllowed = Array.isArray(detail?.allowed_transitions) ? detail.allowed_transitions : []
   const detailEvents = Array.isArray(detail?.events) ? detail.events : []
   const detailShowOverdue = Boolean(detailSla?.is_overdue ?? detail?.is_sla_overdue)
-  const detailHasGovernance = Boolean(detail?.governance_state || detail?.validation_status)
-  const detailRawGovernance = detailHasGovernance ? resolveRawGovernanceStatus(detail) : ''
+  const detailGovSource = detail
+    ? {
+        governance_state: detail.governance_state || selectedCard?.governance_state || '',
+        validation_status: detail.validation_status || selectedCard?.validation_status || '',
+        shadow_reason: detail.shadow_reason || selectedCard?.shadow_reason || '',
+        grace_reason: detail.grace_reason || selectedCard?.grace_reason || '',
+        grace_ends_at: detail.grace_ends_at || selectedCard?.grace_ends_at || '',
+        created_by_hint: detail.created_by_hint || selectedCard?.created_by_hint || '',
+      }
+    : null
+  const detailSlaHours = resolveSlaHours(
+    detailSla?.sla_hours ?? detail?.sla_hours ?? selectedCard?.sla_hours
+  )
+  const detailHasGovernance = Boolean(
+    detailGovSource?.governance_state || detailGovSource?.validation_status
+  )
+  const detailRawGovernance = detailHasGovernance
+    ? resolveRawGovernanceStatus(detailGovSource)
+    : ''
   const detailCanonicalGovernance = detailRawGovernance
     ? normalizeGovernanceState(detailRawGovernance)
     : ''
-  const detailReasonLabel = formatGovernanceReason(detail?.shadow_reason, detail?.grace_reason)
+  const detailFlaggedShadow = isManuallyFlaggedShadow(detailGovSource)
+  const detailReasonLabel = formatGovernanceReason(
+    detailGovSource?.shadow_reason,
+    detailGovSource?.grace_reason,
+    detailSlaHours
+  )
   const detailGraceLeft =
     detailCanonicalGovernance === 'UNREGISTERED_IN_GRACE'
-      ? formatGraceTimeRemaining(detail?.grace_ends_at)
+      ? formatGraceTimeRemaining(detailGovSource?.grace_ends_at)
       : ''
 
   return (
@@ -410,6 +448,8 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                         {cards.map((c) => {
                           const showOverdue = Boolean(c?.is_sla_overdue)
                           const showApprovedUnassigned = st === 'APPROVED' && !c?.owner
+                          const cardFlaggedShadow = isManuallyFlaggedShadow(c)
+                          const cardSlaHours = resolveSlaHours(c?.sla_hours)
                           const cardRawGov =
                             c?.governance_state || c?.validation_status
                               ? resolveRawGovernanceStatus(c)
@@ -421,7 +461,11 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                             cardCanonicalGov === 'UNREGISTERED_IN_GRACE'
                               ? formatGraceTimeRemaining(c?.grace_ends_at)
                               : ''
-                          const cardReason = formatGovernanceReason(c?.shadow_reason, c?.grace_reason)
+                          const cardReason = formatGovernanceReason(
+                            c?.shadow_reason,
+                            c?.grace_reason,
+                            cardSlaHours
+                          )
                           return (
                             <button
                               key={c.workload_id}
@@ -436,7 +480,9 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                             >
                               <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
                                 <CloudBadge cloud={c.cloud} />
-                                {showOverdue ? (
+                                {cardFlaggedShadow ? (
+                                  <StatusPill state="high" label="Flagged as shadow" />
+                                ) : showOverdue ? (
                                   <StatusPill state="off" label="SLA overdue" />
                                 ) : st === 'REJECTED' ? (
                                   <StatusPill state="warn" label="rejected" />
@@ -498,8 +544,16 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
             ) : (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className={`font-semibold ${STATE_TONE[detailState] || 'text-[#E6E6E5]'}`}>
-                    {detailState.replace(/_/g, ' ') || 'UNKNOWN'}
+                  <span
+                    className={`font-semibold ${
+                      detailFlaggedShadow
+                        ? 'text-[#FFA344]'
+                        : STATE_TONE[detailState] || 'text-[#E6E6E5]'
+                    }`}
+                  >
+                    {detailFlaggedShadow
+                      ? 'FLAGGED AS SHADOW'
+                      : detailState.replace(/_/g, ' ') || 'UNKNOWN'}
                   </span>
                   {detailHasGovernance && (
                     <span
@@ -507,10 +561,12 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                         detailRawGovernance
                       )}`}
                     >
-                      {formatGovernanceState(detailRawGovernance)}
+                      {formatGovernanceState(detailRawGovernance, detailSlaHours)}
                     </span>
                   )}
-                  {detailShowOverdue ? (
+                  {detailFlaggedShadow ? (
+                    <StatusPill state="high" label="Flagged as shadow" />
+                  ) : detailShowOverdue ? (
                     <StatusPill
                       state="off"
                       label={`SLA overdue ${Math.round(Number(detailSla?.hours_unassigned || 0))}h`}
@@ -531,7 +587,7 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                   ) : detailSla ? (
                     <StatusPill
                       state="built"
-                      label={`${Math.round(Number(detailSla.hours_unassigned || 0))}h of ${detailSla.sla_hours ?? 72}h`}
+                      label={`${Math.round(Number(detailSla.hours_unassigned || 0))}h of ${detailSlaHours}h`}
                     />
                   ) : (
                     <StatusPill state="pending" label="unassigned" />
@@ -542,10 +598,10 @@ function Board({ posture, activeCloud, onChangeCloudFilter, selected, onSelect }
                   <p className="text-[11px] text-[#9B9A97]">{detailReasonLabel}</p>
                 )}
 
-                {detail?.created_by_hint && (
+                {detailGovSource?.created_by_hint && (
                   <p className="text-[11px] text-[#9B9A97]">
                     <span className="font-medium text-[#E6E6E5]">Created by (hint):</span>{' '}
-                    <span className="font-mono">{detail.created_by_hint}</span>
+                    <span className="font-mono">{detailGovSource.created_by_hint}</span>
                   </p>
                 )}
 
