@@ -514,8 +514,15 @@ class ConnectorConfig:
 RESCAN_INTERVAL_ENV = "AISPM_RESCAN_INTERVAL_MINUTES"
 RESCAN_CLOUD_ENV = "AISPM_RESCAN_CLOUD"
 LOCAL_REPO_PATH_ENV = "CONNECTOR_LOCAL_REPO_PATH"
+REGISTRY_ADMIN_TOKEN_ENV = "REGISTRY_ADMIN_TOKEN"
 MIN_RESCAN_INTERVAL_MINUTES = 5
 RescanCloud = Literal["azure", "aws", "gcp", "all"]
+
+
+def get_registry_admin_token() -> str:
+    """Return configured REGISTRY_ADMIN_TOKEN, or empty string when disabled/unset."""
+    load_env()
+    return os.getenv(REGISTRY_ADMIN_TOKEN_ENV, "").strip()
 
 
 def get_local_repo_path() -> Path | None:
