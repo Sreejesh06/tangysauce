@@ -120,7 +120,7 @@ _TF_TYPE_ALIASES: dict[str, str] = {
 GovernanceState = Literal["REGISTERED", "UNREGISTERED_IN_GRACE", "SHADOW", "REJECTED", "RETIRED"]
 ShadowReason = Literal["", "MANUALLY_FLAGGED", "SLA_EXPIRED_UNREGISTERED", "SLA_EXPIRED_NO_OWNER"]
 GraceReason = Literal["", "NO_OWNER", "AWAITING_REGISTRY"]
-OwnerSource = Literal["", "tag", "triage"]
+OwnerSource = Literal["", "tag", "triage", "registry"]
 ValidationStatus = Literal["APPROVED_AI", "SHADOW_AI", "RETIRED", "REJECTED_AI", "PENDING_REVIEW"]
 TriageAction = Literal["APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW", "REJECT"]
 
@@ -150,6 +150,7 @@ _GOVERNANCE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("owner_source", "TEXT NOT NULL DEFAULT ''"),
     ("created_by_hint", "TEXT"),
     ("registry_evidence", "TEXT NOT NULL DEFAULT '[]'"),
+    ("declared_status", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -186,6 +187,7 @@ def evaluate_governance(
     sla_hours: int,
     reference_now: datetime,
     iac_matched: bool = False,
+    declared_status: str = "",
 ) -> GovernanceDecision:
     """Deterministically evaluate governance state, reasons, legacy validation_status, and SLA."""
     ref_now = (
@@ -194,8 +196,10 @@ def evaluate_governance(
         else reference_now.astimezone(timezone.utc)
     )
     action = str(triage_action or "").strip().upper()
+    has_manual_triage = action in _MANUAL_TRIAGE_ACTIONS
+    decl_status = str(declared_status or "").strip().lower()
     has_owner = bool(owner and str(owner).strip())
-    src: OwnerSource = owner_source if owner_source in {"", "tag", "triage"} else ""
+    src: OwnerSource = owner_source if owner_source in {"", "tag", "triage", "registry"} else ""
     has_evidence = bool(iac_matched) or any(str(item or "").strip() for item in (registry_evidence or ()))
     parsed_grace = _parse_utc(grace_started_at)
     grace_dt = parsed_grace if parsed_grace is not None else ref_now
@@ -219,6 +223,10 @@ def evaluate_governance(
         state = "SHADOW"
         shadow_reason = "MANUALLY_FLAGGED"
         hours_unassigned = 0.0 if has_owner else elapsed_hours
+    elif not has_manual_triage and decl_status == "rejected":
+        state = "REJECTED"
+    elif not has_manual_triage and decl_status == "retired":
+        state = "RETIRED"
     elif (
         action == "APPROVE"
         or (has_owner and (has_evidence or (src == "tag" and owner_tag_registers)))
@@ -933,7 +941,8 @@ class AIRegistryStore:
                     grace_started_at TEXT NOT NULL DEFAULT '',
                     owner_source TEXT NOT NULL DEFAULT '',
                     created_by_hint TEXT,
-                    registry_evidence TEXT NOT NULL DEFAULT '[]'
+                    registry_evidence TEXT NOT NULL DEFAULT '[]',
+                    declared_status TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -984,7 +993,8 @@ class AIRegistryStore:
 
         conn.execute(
             "UPDATE ai_registry SET triage_action = 'RETIRE' "
-            "WHERE validation_status = 'RETIRED' AND triage_action != 'RETIRE'"
+            "WHERE validation_status = 'RETIRED' AND triage_action != 'RETIRE' "
+            "AND (declared_status IS NULL OR declared_status != 'retired')"
         )
 
         # Rewrite older workflow rejections (stored as FLAG_SHADOW) to REJECT when latest workflow state is REJECTED.
@@ -1095,7 +1105,7 @@ class AIRegistryStore:
         raw_grace = str(_row_get(row, "grace_started_at", "") or "")
         grace_started_at = raw_grace or first_seen_at
         raw_owner_src = str(_row_get(row, "owner_source", "") or "")
-        if raw_owner_src in {"", "tag", "triage"}:
+        if raw_owner_src in {"", "tag", "triage", "registry"}:
             owner_source: OwnerSource = raw_owner_src  # type: ignore[assignment]
         elif raw_owner_src == "legacy":
             owner_source = "triage" if owner else ""
@@ -1106,6 +1116,7 @@ class AIRegistryStore:
         raw_hint = _row_get(row, "created_by_hint", None)
         created_by_hint = str(raw_hint) if raw_hint else None
         registry_evidence = _parse_evidence_json(_row_get(row, "registry_evidence", "[]"))
+        declared_status = str(_row_get(row, "declared_status", "") or "").strip().lower()
 
         decision = evaluate_governance(
             triage_action=triage_action,
@@ -1117,6 +1128,7 @@ class AIRegistryStore:
             sla_hours=sla_hours,
             reference_now=ref_now,
             iac_matched=iac_matched,
+            declared_status=declared_status,
         )
 
         asset_id = str(row["asset_id"])
@@ -1244,8 +1256,9 @@ class AIRegistryStore:
         reference_now: datetime | None = None,
         root_dir: Path | None = None,
         extra_declarations: list[dict[str, Any]] | None = None,
+        declared_by_asset: dict[str, dict[str, Any]] | None = None,
     ) -> list[RegistryRecord]:
-        """Reconcile current discovered workloads against IaC declarations and persisted triage state."""
+        """Reconcile current discovered workloads against IaC, imported registry, and persisted triage state."""
         ref_now = _normalize_ref_now(reference_now)
         scanned_dt = _parse_utc(summary.scanned_at)
         seed_dt = scanned_dt if (scanned_dt is not None and scanned_dt <= ref_now) else ref_now
@@ -1256,6 +1269,8 @@ class AIRegistryStore:
         declarations = discover_iac_declarations(root_dir=root_dir)
         has_extra_decls_arg = extra_declarations is not None
         extra_decls = extra_declarations if isinstance(extra_declarations, list) else []
+        has_declared_arg = declared_by_asset is not None
+        declared_map = declared_by_asset if isinstance(declared_by_asset, dict) else {}
         records: list[RegistryRecord] = []
         inserts: list[tuple[Any, ...]] = []
         updates: list[tuple[Any, ...]] = []
@@ -1348,12 +1363,38 @@ class AIRegistryStore:
                 created_by_hint = _extract_created_by_hint(w)
                 row_changed = False
 
+                raw_decl = declared_map.get(asset_id) if has_declared_arg else None
+                decl_entry = raw_decl if isinstance(raw_decl, dict) else None
+                if decl_entry is not None:
+                    decl_status_in = str(decl_entry.get("declared_status") or "").strip().lower()
+                    decl_source_in = str(decl_entry.get("source") or "").strip()
+                    decl_owner_in = str(decl_entry.get("owner") or "").strip() or None
+                    decl_team_in = str(decl_entry.get("team") or "").strip() or None
+                    decl_evidence_in = (
+                        [f"registry:{decl_source_in}" if decl_source_in else "registry"]
+                        if decl_status_in == "approved"
+                        else []
+                    )
+                else:
+                    decl_status_in = ""
+                    decl_owner_in = None
+                    decl_team_in = None
+                    decl_evidence_in = []
+
                 if existing is None:
                     iac_matched = extra_matched or (local_decl is not None)
                     iac_source = extra_src or local_src
-                    owner = tag_owner
-                    owner_source: OwnerSource = "tag" if tag_owner else ""
-                    team = tag_team
+                    declared_status = decl_status_in
+                    if decl_owner_in:
+                        owner = decl_owner_in
+                        owner_source: OwnerSource = "registry"
+                    elif tag_owner:
+                        owner = tag_owner
+                        owner_source = "tag"
+                    else:
+                        owner = None
+                        owner_source = ""
+                    team = decl_team_in or tag_team
                     first_seen_at = seed_iso
                     # The clock starts when the registry learns of the workload, not when an
                     # (possibly old, cached) scan observed it: nobody could act before this.
@@ -1361,7 +1402,9 @@ class AIRegistryStore:
                     sla_hours = self.sla_hours
                     notes = ""
                     triage_action = "PENDING_TRIAGE"
-                    registry_evidence = _dedupe_evidence([*extra_iac_evidence, *local_iac_evidence])
+                    registry_evidence = _dedupe_evidence(
+                        [*extra_iac_evidence, *local_iac_evidence, *decl_evidence_in]
+                    )
                     decision = evaluate_governance(
                         triage_action=triage_action,
                         owner=owner,
@@ -1372,6 +1415,7 @@ class AIRegistryStore:
                         sla_hours=sla_hours,
                         reference_now=ref_now,
                         iac_matched=iac_matched,
+                        declared_status=declared_status,
                     )
                     val_status = decision.validation_status
                     retired_traffic = decision.governance_state == "RETIRED" and active_traffic
@@ -1399,6 +1443,7 @@ class AIRegistryStore:
                             owner_source,
                             created_by_hint,
                             evidence_json,
+                            declared_status,
                         )
                     )
                 else:
@@ -1418,6 +1463,7 @@ class AIRegistryStore:
                     existing_hint_raw = _row_get(existing, "created_by_hint", None)
                     existing_created_by_hint = str(existing_hint_raw) if existing_hint_raw else None
                     existing_evidence = _parse_evidence_json(_row_get(existing, "registry_evidence", "[]"))
+                    existing_declared_status = str(_row_get(existing, "declared_status", "") or "").strip().lower()
                     sla_hours = int(existing["sla_hours"])
                     notes = str(existing["notes"] or "")
 
@@ -1425,14 +1471,50 @@ class AIRegistryStore:
                         triage_action = existing_action
                     else:
                         triage_action = "PENDING_TRIAGE"
+                    has_manual_triage = triage_action in _MANUAL_TRIAGE_ACTIONS
+                    declared_status = decl_status_in if has_declared_arg else existing_declared_status
 
                     grace_started_at = existing_grace_started_at
-                    if raw_osrc == "legacy":
-                        if (
-                            existing_owner
-                            and created_by_hint
-                            and existing_owner.strip().lower() == created_by_hint.strip().lower()
-                        ):
+                    restarted_grace = False
+                    if not has_declared_arg:
+                        if raw_osrc == "legacy":
+                            if (
+                                existing_owner
+                                and created_by_hint
+                                and existing_owner.strip().lower() == created_by_hint.strip().lower()
+                            ):
+                                if tag_owner:
+                                    owner = tag_owner
+                                    owner_source = "tag"
+                                    team = tag_team or existing_team
+                                else:
+                                    owner = None
+                                    owner_source = ""
+                                    grace_started_at = now_iso
+                                    restarted_grace = True
+                                    team = existing_team or tag_team
+                            elif existing_owner:
+                                owner = existing_owner
+                                owner_source = "triage"
+                                team = existing_team or tag_team
+                            elif tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = existing_team or tag_team
+                            else:
+                                owner = None
+                                owner_source = ""
+                                team = existing_team or tag_team
+                        elif raw_osrc == "triage":
+                            owner = existing_owner
+                            owner_source = "triage" if owner else ""
+                            team = existing_team or tag_team
+                        elif raw_osrc == "registry":
+                            # Caller did not supply declared_by_asset; preserve stored registry owner as-is.
+                            owner = existing_owner
+                            owner_source = "registry" if owner else ""
+                            team = existing_team or tag_team
+                        elif raw_osrc == "tag":
                             if tag_owner:
                                 owner = tag_owner
                                 owner_source = "tag"
@@ -1441,48 +1523,129 @@ class AIRegistryStore:
                                 owner = None
                                 owner_source = ""
                                 grace_started_at = now_iso
+                                restarted_grace = True
                                 team = existing_team or tag_team
-                        elif existing_owner:
-                            owner = existing_owner
-                            owner_source = "triage"
-                            team = existing_team or tag_team
-                        elif tag_owner:
-                            owner = tag_owner
-                            owner_source = "tag"
-                            team = existing_team or tag_team
                         else:
-                            owner = None
-                            owner_source = ""
-                            team = existing_team or tag_team
-                    elif raw_osrc == "triage":
-                        owner = existing_owner
-                        owner_source = "triage" if owner else ""
-                        team = existing_team or tag_team
-                    elif raw_osrc == "tag":
-                        if tag_owner:
-                            owner = tag_owner
-                            owner_source = "tag"
-                            team = tag_team or existing_team
-                        else:
-                            owner = None
-                            owner_source = ""
-                            grace_started_at = now_iso
-                            team = existing_team or tag_team
+                            if existing_owner:
+                                owner = existing_owner
+                                owner_source = "triage" if has_manual_triage else "tag"
+                                team = existing_team or tag_team
+                            elif tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = existing_team or tag_team
+                            else:
+                                owner = None
+                                owner_source = ""
+                                team = existing_team or tag_team
                     else:
-                        if existing_owner:
+                        # Precedence: Truvan triage > imported registry > cloud tags.
+                        if raw_osrc == "legacy":
+                            if (
+                                existing_owner
+                                and created_by_hint
+                                and existing_owner.strip().lower() == created_by_hint.strip().lower()
+                            ):
+                                if decl_owner_in:
+                                    owner = decl_owner_in
+                                    owner_source = "registry"
+                                    team = decl_team_in or tag_team or existing_team
+                                elif tag_owner:
+                                    owner = tag_owner
+                                    owner_source = "tag"
+                                    team = tag_team or existing_team
+                                else:
+                                    owner = None
+                                    owner_source = ""
+                                    grace_started_at = now_iso
+                                    restarted_grace = True
+                                    team = existing_team or tag_team
+                            elif existing_owner:
+                                owner = existing_owner
+                                owner_source = "triage"
+                                team = existing_team or decl_team_in or tag_team
+                            elif decl_owner_in:
+                                owner = decl_owner_in
+                                owner_source = "registry"
+                                team = decl_team_in or tag_team or existing_team
+                            elif tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = tag_team or existing_team
+                            else:
+                                owner = None
+                                owner_source = ""
+                                team = existing_team or tag_team
+                        elif raw_osrc == "triage":
                             owner = existing_owner
-                            owner_source = "triage" if triage_action in _MANUAL_TRIAGE_ACTIONS else "tag"
-                            team = existing_team or tag_team
-                        elif tag_owner:
-                            owner = tag_owner
-                            owner_source = "tag"
-                            team = existing_team or tag_team
+                            owner_source = "triage" if owner else ""
+                            team = existing_team or decl_team_in or tag_team
+                        elif raw_osrc == "registry":
+                            if decl_owner_in:
+                                owner = decl_owner_in
+                                owner_source = "registry"
+                                team = (existing_team or decl_team_in or tag_team) if has_manual_triage else (decl_team_in or tag_team)
+                            elif tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = tag_team or decl_team_in
+                            else:
+                                owner = None
+                                owner_source = ""
+                                grace_started_at = now_iso
+                                restarted_grace = True
+                                team = decl_team_in or (existing_team if has_manual_triage else tag_team)
+                        elif raw_osrc == "tag":
+                            if decl_owner_in:
+                                owner = decl_owner_in
+                                owner_source = "registry"
+                                team = decl_team_in or tag_team or existing_team
+                            elif tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = tag_team or decl_team_in or existing_team
+                            else:
+                                owner = None
+                                owner_source = ""
+                                grace_started_at = now_iso
+                                restarted_grace = True
+                                team = decl_team_in or existing_team
                         else:
-                            owner = None
-                            owner_source = ""
-                            team = existing_team or tag_team
+                            if existing_owner:
+                                if has_manual_triage:
+                                    owner = existing_owner
+                                    owner_source = "triage"
+                                    team = existing_team or decl_team_in or tag_team
+                                elif decl_owner_in:
+                                    owner = decl_owner_in
+                                    owner_source = "registry"
+                                    team = decl_team_in or tag_team or existing_team
+                                else:
+                                    owner = existing_owner
+                                    owner_source = "tag"
+                                    team = existing_team or decl_team_in or tag_team
+                            elif decl_owner_in:
+                                owner = decl_owner_in
+                                owner_source = "registry"
+                                team = decl_team_in or tag_team or existing_team
+                            elif tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = tag_team or decl_team_in or existing_team
+                            else:
+                                owner = None
+                                owner_source = ""
+                                team = decl_team_in or existing_team or tag_team
 
                     non_iac_evidence = [e for e in existing_evidence if not e.startswith("iac:") and e != "iac"]
+                    had_registry_evidence = any(
+                        e.startswith("registry:") or e == "registry" for e in non_iac_evidence
+                    )
+                    if has_declared_arg:
+                        non_iac_evidence = [
+                            e for e in non_iac_evidence if not e.startswith("registry:") and e != "registry"
+                        ]
+                        non_iac_evidence.extend(decl_evidence_in)
                     if triage_action == "APPROVE" and "triage:APPROVE" not in non_iac_evidence:
                         non_iac_evidence.append("triage:APPROVE")
                     elif triage_action == "ASSIGN_OWNER" and "triage:ASSIGN_OWNER" not in non_iac_evidence:
@@ -1507,6 +1670,22 @@ class AIRegistryStore:
                     evidence_json = json.dumps(registry_evidence)
                     existing_evidence_json = json.dumps(existing_evidence)
 
+                    if has_declared_arg and not restarted_grace and not has_manual_triage:
+                        if existing_declared_status in {"rejected", "retired"} and declared_status not in {
+                            "rejected",
+                            "retired",
+                        }:
+                            grace_started_at = now_iso
+                        elif had_registry_evidence and not decl_evidence_in:
+                            has_remaining_evidence = bool(iac_matched) or any(
+                                str(item or "").strip() for item in registry_evidence
+                            )
+                            still_registered = bool(owner and owner.strip()) and (
+                                has_remaining_evidence or (owner_source == "tag" and tag_registers)
+                            )
+                            if not still_registered:
+                                grace_started_at = now_iso
+
                     decision = evaluate_governance(
                         triage_action=triage_action,
                         owner=owner,
@@ -1517,6 +1696,7 @@ class AIRegistryStore:
                         sla_hours=sla_hours,
                         reference_now=ref_now,
                         iac_matched=iac_matched,
+                        declared_status=declared_status,
                     )
                     val_status = decision.validation_status
                     retired_traffic = decision.governance_state == "RETIRED" and active_traffic
@@ -1537,6 +1717,7 @@ class AIRegistryStore:
                         or raw_osrc != owner_source
                         or existing_created_by_hint != created_by_hint
                         or existing_evidence_json != evidence_json
+                        or existing_declared_status != declared_status
                     )
                     if row_changed:
                         updates.append(
@@ -1557,6 +1738,7 @@ class AIRegistryStore:
                                 owner_source,
                                 created_by_hint,
                                 evidence_json,
+                                declared_status,
                                 target_pk,
                             )
                         )
@@ -1605,9 +1787,10 @@ class AIRegistryStore:
                     "iac_matched, iac_source, validation_status, triage_action, "
                     "owner, team, first_seen_at, updated_at, sla_hours, "
                     "retired_with_active_traffic, notes, actor, "
-                    "grace_started_at, owner_source, created_by_hint, registry_evidence) VALUES "
+                    "grace_started_at, owner_source, created_by_hint, registry_evidence, "
+                    "declared_status) VALUES "
                 )
-                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 upsert_sql = (
                     " ON CONFLICT(workload_id) DO UPDATE SET "
                     "asset_id = excluded.asset_id, name = excluded.name, "
@@ -1633,7 +1816,7 @@ class AIRegistryStore:
                         triage_action = ?, owner = ?, team = ?,
                         updated_at = ?, retired_with_active_traffic = ?,
                         grace_started_at = ?, owner_source = ?, created_by_hint = ?,
-                        registry_evidence = ?
+                        registry_evidence = ?, declared_status = ?
                     WHERE workload_id = ?
                     """
                     ),
@@ -1730,6 +1913,7 @@ class AIRegistryStore:
             sla_hours=existing.sla_hours,
             reference_now=ref_now,
             iac_matched=existing.iac_matched,
+            declared_status=str(_row_get(existing_row, "declared_status", "") or ""),
         )
         val_status = decision.validation_status
 
