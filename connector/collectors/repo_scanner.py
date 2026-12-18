@@ -777,6 +777,8 @@ def scan_repository_ai_inventory(root_dir: Path | str | None = None) -> dict[str
     resolved_root = _resolve_local_repo_root(root_dir)
 
     if resolved_root is None:
+        if not os.getenv("CONNECTOR_GITHUB_REPOS", "").strip() and not os.getenv("CONNECTOR_ADO_REPOS", "").strip():
+            return empty_repo_scan_result(status="not_configured", root_dir="")
         result = empty_repo_scan_result(status="scanned", root_dir="")
         result["ai_sdks_detected"] = sorted(_scan_remote_repos(result))
         return result

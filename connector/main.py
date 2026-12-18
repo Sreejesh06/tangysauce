@@ -542,13 +542,24 @@ def _execute_live_scan_tracked(cloud: CloudTarget | None = None) -> PostureSumma
     assert cfg is not None and identity is not None
     repo_t0 = time.perf_counter()
     repo_scan_data = scan_repository_ai_inventory()
+    repo_status = repo_scan_data.get("status")
+    if repo_status == "scanned":
+        repo_telemetry_status = "ok"
+    elif repo_status == "not_configured":
+        repo_telemetry_status = "skipped"
+    else:
+        repo_telemetry_status = "empty"
     collector_telemetry.append(
         {
             "stage": "repo_scan",
             "collector": "repo_scanner",
-            "api_or_table": "local+github+ado" if repo_scan_data.get("root_dir") else "github+ado",
+            "api_or_table": (
+                "local+github+ado"
+                if repo_scan_data.get("root_dir")
+                else ("none" if repo_status == "not_configured" else "github+ado")
+            ),
             "api_version": "v1",
-            "status": "ok" if repo_scan_data.get("status") == "scanned" else "empty",
+            "status": repo_telemetry_status,
             "duration_ms": round(max(0.0, (time.perf_counter() - repo_t0) * 1000.0), 2),
             "row_count": (
                 len(repo_scan_data.get("ai_sdks_detected") or [])

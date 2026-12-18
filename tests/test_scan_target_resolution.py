@@ -370,3 +370,39 @@ def test_discover_terraform_declarations_requires_explicit_root_or_local_repo_en
     monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", str(env_repo))
     assert set(repo_scanner.discover_terraform_declarations()) == {"aoai-from-env"}
     assert set(repo_scanner.discover_terraform_declarations(arg_repo)) == {"aoai-from-arg"}
+
+
+def test_repo_scan_reports_not_configured_and_skipped_telemetry_when_no_source_set(
+    tmp_path, monkeypatch, sample_config, sample_identity
+) -> None:
+    monkeypatch.delenv("CONNECTOR_LOCAL_REPO_PATH", raising=False)
+    monkeypatch.delenv("CONNECTOR_GITHUB_REPOS", raising=False)
+    monkeypatch.delenv("CONNECTOR_ADO_REPOS", raising=False)
+
+    direct = repo_scanner.scan_repository_ai_inventory()
+    assert direct["status"] == "not_configured"
+    assert direct["root_dir"] == ""
+    assert direct["ai_sdks_detected"] == []
+
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    _stub_azure_collectors(monkeypatch, sample_config, sample_identity)
+    monkeypatch.setattr(connector_main, "_live_posture", None)
+    connector_main.app.state.history_store = ScanHistoryStore(db_path=tmp_path / "item1_hist.sqlite3")
+    try:
+        summary = connector_main.execute_live_scan(cloud="azure")
+        assert summary.security_ops_posture.repo_scan["status"] == "not_configured"
+        repo_tel = next(t for t in summary.collector_telemetry if t["stage"] == "repo_scan")
+        assert repo_tel["status"] == "skipped"
+
+        # When a real repo source is configured, status remains "scanned" and telemetry "ok".
+        configured_repo = tmp_path / "configured-repo"
+        configured_repo.mkdir()
+        (configured_repo / "requirements.txt").write_text("openai>=1.0\n", encoding="utf-8")
+        monkeypatch.setenv("CONNECTOR_LOCAL_REPO_PATH", str(configured_repo))
+
+        summary_cfg = connector_main.execute_live_scan(cloud="azure")
+        assert summary_cfg.security_ops_posture.repo_scan["status"] == "scanned"
+        repo_tel_cfg = next(t for t in summary_cfg.collector_telemetry if t["stage"] == "repo_scan")
+        assert repo_tel_cfg["status"] == "ok"
+    finally:
+        connector_main.app.state.history_store = None
