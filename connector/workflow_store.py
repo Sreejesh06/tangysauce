@@ -110,6 +110,15 @@ class WorkflowStore:
             rows = conn.execute(sql, (workload_id,)).fetchall()
         return [{k: r[k] for k in ("event_id", "seq", "workload_id", "at", "actor", "from_state", "to_state", "note")} for r in rows]
 
+    def _record_events(self, rec: RegistryRecord) -> list[dict[str, Any]]:
+        """Events for one record: new ones are keyed by the stable asset_id; older ones by its public id."""
+        keys = list(dict.fromkeys(k for k in (rec.asset_id, rec.workload_id) if k))
+        marks = ", ".join("?" for _ in keys)
+        sql = adapt_sql(f"SELECT * FROM ai_workflow_events WHERE workload_id IN ({marks}) ORDER BY seq ASC", self.registry.backend)
+        with self._lock, self.registry._connect() as conn:
+            rows = conn.execute(sql, tuple(keys)).fetchall()
+        return [{k: r[k] for k in ("event_id", "seq", "workload_id", "at", "actor", "from_state", "to_state", "note")} for r in rows]
+
     def _append(self, workload_id: str, from_state: str, to_state: str, actor: str, note: str, now: datetime | None = None) -> dict[str, Any]:
         at = (now or datetime.now(timezone.utc)).isoformat()
         with self._lock, self.registry._connect() as conn:
@@ -138,7 +147,7 @@ class WorkflowStore:
 
     def current_state(self, summary: PostureSummary, workload_id: str, rec: RegistryRecord | None = None) -> str:
         rec = rec or self._record(summary, workload_id)
-        ev = self.events(rec.workload_id)
+        ev = self._record_events(rec)
         # Registry changes made outside the workflow (older triage endpoint, retire from reconcile) win over a stale event.
         derived = derive_state(rec, classified=_classified(summary, rec.asset_id or workload_id))
         if not ev:
@@ -155,7 +164,7 @@ class WorkflowStore:
             "workload_id": workload_id, "asset_id": rec.asset_id, "name": rec.name, "cloud": cloud_of(rec), "state": state,
             "allowed_transitions": list(ALLOWED[state]), "owner": rec.owner, "team": rec.team,
             "sla": {"sla_hours": rec.sla_hours, "hours_unassigned": rec.hours_unassigned, "is_overdue": rec.is_sla_overdue},
-            "events": self.events(rec.workload_id),
+            "events": self._record_events(rec),
         }
 
     # ------------------------------------------------------------------ transitions
@@ -179,7 +188,7 @@ class WorkflowStore:
             action = _TRIAGE_FOR.get(to)
             if action:
                 self.registry.apply_triage(rec.asset_id or workload_id, RegistryTriageRequest(action=action, owner=owner, team=req.team, notes=req.note, actor=actor), summary)  # type: ignore[arg-type]
-            self._append(rec.workload_id, frm, to, actor, req.note)
+            self._append(rec.asset_id or rec.workload_id, frm, to, actor, req.note)
             return self.describe(summary, workload_id)
 
     def record_triage(self, summary: PostureSummary, workload_id: str, action: str, actor: str, note: str = "") -> None:
@@ -191,11 +200,11 @@ class WorkflowStore:
             rec = self._record(summary, workload_id)
         except KeyError:
             return
-        ev = self.events(rec.workload_id)
+        ev = self._record_events(rec)
         # The registry has already been updated, so the "before" state is only known if an earlier event recorded it.
         frm = ev[-1]["to_state"] if ev else "UNTRACKED"
         if frm != to:
-            self._append(rec.workload_id, frm, to, actor, note)
+            self._append(rec.asset_id or rec.workload_id, frm, to, actor, note)
 
     # ------------------------------------------------------------------ board
     def board(self, summary: PostureSummary, cloud: str | None = None) -> dict[str, Any]:
