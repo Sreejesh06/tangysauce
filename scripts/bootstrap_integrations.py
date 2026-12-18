@@ -199,6 +199,31 @@ def parse_numbered_selection(raw: str, items: Sequence[str]) -> list[str]:
     return selected
 
 
+def _normalize_gitlab_base_url(raw: str) -> str:
+    """Normalize pasted GitLab web profile/group URLs (e.g. gitlab.com/user) to host root."""
+    cleaned = str(raw or "").strip().rstrip("/")
+    if not cleaned:
+        return DEFAULT_GITLAB_BASE_URL
+    parsed = urlsplit(cleaned)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        if (parsed.hostname or "").lower() == "gitlab.com" or parsed.path.strip("/"):
+            # Keep scheme://netloc for gitlab.com or self-hosted root URLs.
+            return f"{parsed.scheme}://{parsed.netloc}"
+    return cleaned
+
+
+def _normalize_bitbucket_base_url(raw: str) -> str:
+    """Normalize pasted Bitbucket web URLs (e.g. bitbucket.org/account/workspaces) to REST API root."""
+    cleaned = str(raw or "").strip().rstrip("/")
+    if not cleaned:
+        return DEFAULT_BITBUCKET_BASE_URL
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if host in ("bitbucket.org", "www.bitbucket.org"):
+        return DEFAULT_BITBUCKET_BASE_URL
+    return cleaned
+
+
 def _select_from_discovered(
     *,
     label: str,
@@ -206,16 +231,18 @@ def _select_from_discovered(
     validator: Callable[[str], str | None],
     input_fn: Callable[[str], str] | None = None,
 ) -> list[str]:
-    """Let the user choose from discovered items by number/'all' or enter manually."""
+    """Let the user choose from discovered items by number/'all' (default Enter) or 'skip'."""
     if discovered:
         print(f"Discovered {len(discovered)} {label}:")
         for idx, item in enumerate(discovered, start=1):
             print(f"  [{idx}] {item}")
         raw = _prompt(
-            f"Select {label} by number (e.g. 1,2), 'all', or Enter to skip: ",
+            f"Select {label} by number (e.g. 1,2), 'all' [Enter = all], or 'skip': ",
             input_fn=input_fn,
         )
         if not raw:
+            raw = "all"
+        elif raw.strip().lower() in ("skip", "none", "0"):
             return []
         try:
             chosen = parse_numbered_selection(raw, discovered)
@@ -397,7 +424,13 @@ def bootstrap_gitlab(
 ) -> dict[str, Any]:
     """Configure GitLab via `glab` or browser PAT URL + group discovery."""
     print("\n--- [GitLab] ---")
-    raw_base = _prompt(f"GitLab Base URL [{default_base_url}]: ", input_fn=input_fn) or default_base_url
+    raw_base = _normalize_gitlab_base_url(
+        _prompt(
+            f"GitLab Base URL (press Enter for {default_base_url}, only change for self-hosted): ",
+            input_fn=input_fn,
+        )
+        or default_base_url
+    )
     try:
         base_url = validate_outbound_url(
             raw_base.rstrip("/"),
@@ -489,7 +522,13 @@ def bootstrap_bitbucket(
 ) -> dict[str, Any]:
     """Configure Bitbucket Cloud (Workspace Token or Username+App Password) + workspace discovery."""
     print("\n--- [Bitbucket] ---")
-    raw_base = _prompt(f"Bitbucket API Base URL [{default_base_url}]: ", input_fn=input_fn) or default_base_url
+    raw_base = _normalize_bitbucket_base_url(
+        _prompt(
+            f"Bitbucket API URL (press Enter for {default_base_url}): ",
+            input_fn=input_fn,
+        )
+        or default_base_url
+    )
     try:
         base_url = validate_outbound_url(
             raw_base.rstrip("/"),

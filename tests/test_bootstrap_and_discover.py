@@ -812,3 +812,31 @@ def test_bootstrap_cli_validation_browser_and_ssrf_guards(
         == 0
     )
     assert opened == [wizard.GITHUB_FINE_GRAINED_PAT_URL]
+
+
+def test_bootstrap_ux_defaults_enter_selects_all_and_normalizes_web_urls() -> None:
+    import bootstrap_integrations as wizard
+
+    # Blank Enter selects all discovered items; explicit 'skip' skips.
+    assert (
+        wizard._select_from_discovered(
+            label="GitHub organizations",
+            discovered=["Bit-Aura", "Acme"],
+            validator=lambda _x: None,
+            input_fn=lambda _p="": "",
+        )
+        == ["Bit-Aura", "Acme"]
+    )
+    assert (
+        wizard._select_from_discovered(
+            label="GitHub organizations",
+            discovered=["Bit-Aura"],
+            validator=lambda _x: None,
+            input_fn=lambda _p="": "skip",
+        )
+        == []
+    )
+    assert wizard._normalize_gitlab_base_url("https://gitlab.com/Sreejesh06") == "https://gitlab.com"
+    assert wizard._normalize_gitlab_base_url("https://gitlab.corp.local/team") == "https://gitlab.corp.local"
+    assert wizard._normalize_bitbucket_base_url("https://bitbucket.org/account/workspaces") == "https://api.bitbucket.org/2.0"
+    assert wizard._normalize_bitbucket_base_url("http://127.0.0.1:9999") == "http://127.0.0.1:9999"
