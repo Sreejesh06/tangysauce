@@ -25,6 +25,12 @@ TRIGGERS: tuple[str, ...] = (
     "RETIRED_OR_REJECTED_ACTIVE",
     "POSSIBLY_RETIRED",
     "APPROVED_DRIFT",
+    "PROPOSED_AWAITING_APPROVAL",
+    "SUBSTANTIAL_MODIFICATION",
+    "IAC_ORPHANED_ZOMBIE",
+    "WAIVER_EXPIRED",
+    "INVERSE_SHADOW_DETECTED",
+    "MCP_RUG_PULL",
 )
 
 CHANNEL_NAMES: tuple[str, ...] = ("slack", "teams", "webhook", "email")
@@ -35,6 +41,12 @@ TRIGGER_SEVERITY: dict[str, str] = {
     "RETIRED_OR_REJECTED_ACTIVE": "high",
     "POSSIBLY_RETIRED": "warning",
     "APPROVED_DRIFT": "warning",
+    "PROPOSED_AWAITING_APPROVAL": "info",
+    "SUBSTANTIAL_MODIFICATION": "high",
+    "IAC_ORPHANED_ZOMBIE": "high",
+    "WAIVER_EXPIRED": "warning",
+    "INVERSE_SHADOW_DETECTED": "warning",
+    "MCP_RUG_PULL": "high",
 }
 
 MAX_FIELD_LEN = 200

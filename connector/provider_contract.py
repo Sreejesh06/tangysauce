@@ -75,7 +75,10 @@ class AIRegistryRepository(Protocol):
         summary: PostureSummary,
         *,
         reference_now: datetime | None = None,
-        root_dir: Path = ROOT_DIR,
+        root_dir: Path | None = None,
+        extra_declarations: list[dict[str, Any]] | None = None,
+        declared_by_asset: dict[str, dict[str, Any]] | None = None,
+        match_outcomes: dict[str, Any] | None = None,
     ) -> list[RegistryRecord]: ...
 
     def apply_triage(
@@ -85,8 +88,26 @@ class AIRegistryRepository(Protocol):
         summary: PostureSummary,
         *,
         reference_now: datetime | None = None,
-        root_dir: Path = ROOT_DIR,
+        root_dir: Path | None = None,
+        extra_declarations: list[dict[str, Any]] | None = None,
     ) -> RegistryRecord: ...
+
+    def list_audit_events(self, *, asset_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]: ...
+
+
+@runtime_checkable
+class DeclaredRegistryRepository(Protocol):
+    """Repository protocol for customer-declared AI registers and import batches."""
+
+    def list_entries(self, *, active_only: bool = True) -> list[dict[str, Any]]: ...
+
+    def get_entry(self, entry_id: str) -> dict[str, Any] | None: ...
+
+    def confirmed_links(self) -> dict[str, list[str]]: ...
+
+    def rejected_pairs(self) -> set[tuple[str, str]]: ...
+
+    def list_batches(self) -> list[dict[str, Any]]: ...
 
 
 @runtime_checkable

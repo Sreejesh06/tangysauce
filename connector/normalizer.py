@@ -344,6 +344,14 @@ class CommonAssetRecord(BaseModel):
     # Governance summary
     validation_status: ValidationStatus = "PENDING_REVIEW"
     governance_state: str = ""
+    reconciliation_state: str = ""
+    integrity_drift_state: str = "IN_SYNC"
+    change_pending_flag: bool = False
+    match_tier: int | None = None
+    match_confidence: float = 0.0
+    coverage_level: str = "NONE"
+    reconciliation_explanation: dict[str, Any] = Field(default_factory=dict)
+    consumer_refs: list[dict[str, Any]] = Field(default_factory=list)
     created_by_hint: str | None = None
     risk_score: int = 0
     risk_level: RiskLevel = "SAFE"
@@ -1023,6 +1031,14 @@ def normalize_posture(
                 policy_compliance_state=_canonical_policy_state(w.policy_compliance_state),
                 validation_status=validation_status,
                 governance_state=governance_state,
+                reconciliation_state=(reg.reconciliation_state if reg is not None else ""),
+                integrity_drift_state=(reg.integrity_drift_state if reg is not None else "IN_SYNC"),
+                change_pending_flag=(bool(reg.change_pending_flag) if reg is not None else False),
+                match_tier=(reg.match_tier if reg is not None else None),
+                match_confidence=(float(reg.match_confidence) if reg is not None else 0.0),
+                coverage_level=(reg.coverage_level if reg is not None else "NONE"),
+                reconciliation_explanation=(dict(reg.reconciliation_explanation) if reg is not None else {}),
+                consumer_refs=(list((reg.reconciliation_explanation or {}).get("consumer_refs") or []) if reg is not None else []),
                 created_by_hint=created_by_hint,
                 risk_score=w.risk_score,
                 risk_level=_safe_risk_level(w.risk_level),

@@ -27,8 +27,12 @@ from registry_store import AIRegistryStore, RegistryTriageRequest
 EXPECTED_SUMMARY_KEYS = {
     "total",
     "registered_count",
+    "proposed_approved_count",
     "unregistered_in_grace_count",
     "shadow_count",
+    "accepted_shadow_count",
+    "coverage_gap_count",
+    "change_pending_count",
     "shadow_agent_count",
     "shadow_non_agent_count",
     "rejected_count",
@@ -232,23 +236,24 @@ def test_registry_summary_exact_fields_and_governance_counts(
         sec = body["summary"]
         assert set(sec.keys()) == EXPECTED_SUMMARY_KEYS
         assert sec["total"] == 7
-        assert sec["registered_count"] == 1
+        assert sec["registered_count"] == 0
+        assert sec["proposed_approved_count"] == 0
         assert sec["approved_count"] == sec["registered_count"]
-        assert sec["unregistered_in_grace_count"] == 1
-        assert sec["shadow_count"] == 3
+        assert sec["unregistered_in_grace_count"] == 3
+        assert sec["shadow_count"] == 2
         assert sec["shadow_agent_count"] == 1
-        assert sec["shadow_non_agent_count"] == 2
+        assert sec["shadow_non_agent_count"] == 1
         assert sec["rejected_count"] == 1
         assert sec["retired_count"] == 1
-        assert sec["sla_overdue_count"] == 1
+        assert sec["sla_overdue_count"] == 0
 
         by_id = {r["workload_id"]: r for r in body["records"]}
-        assert by_id["wl-reg"]["governance_state"] == "REGISTERED"
+        assert by_id["wl-reg"]["governance_state"] == "UNREGISTERED_IN_GRACE"
         assert by_id["wl-grace"]["governance_state"] == "UNREGISTERED_IN_GRACE"
         assert by_id["wl-shadow-agent"]["governance_state"] == "SHADOW"
         assert by_id["wl-shadow-app"]["governance_state"] == "SHADOW"
-        assert by_id["wl-overdue-app"]["governance_state"] == "SHADOW"
-        assert by_id["wl-overdue-app"]["is_sla_overdue"] is True
+        assert by_id["wl-overdue-app"]["governance_state"] == "UNREGISTERED_IN_GRACE"
+        assert by_id["wl-overdue-app"]["is_sla_overdue"] is False
         assert by_id["wl-rejected"]["governance_state"] == "REJECTED"
         assert by_id["wl-rejected"]["validation_status"] == "REJECTED_AI"
         assert by_id["wl-retired"]["governance_state"] == "RETIRED"
@@ -348,11 +353,11 @@ def test_workflow_transition_invalidates_normalized_cache(
             # Immediately verify /api/assets and /api/passports reflect REGISTERED (not stale).
             a2 = client.get("/api/assets").json()
             p2 = client.get("/api/passports").json()
-            assert a2[0]["governance_state"] == "REGISTERED"
-            assert a2[0]["validation_status"] == "APPROVED_AI"
+            assert a2[0]["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert a2[0]["validation_status"] == "PENDING_REVIEW"
             assert a2[0]["owner"] == "ml-lead@example.com"
-            assert p2[0]["governance_state"] == "REGISTERED"
-            assert p2[0]["validation_status"] == "APPROVED_AI"
+            assert p2[0]["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert p2[0]["validation_status"] == "PENDING_REVIEW"
 
             # Transition to REJECTED -> assets and passports immediately reflect REJECTED / REJECTED_AI.
             tr2 = client.post(
@@ -420,7 +425,7 @@ def test_code_cicd_cache_extra_declarations_register_owned_workload_without_scan
             rec0 = r0.json()["records"][0]
             assert rec0["iac_matched"] is False
             assert rec0["governance_state"] == "UNREGISTERED_IN_GRACE"
-            assert rec0["grace_reason"] == "AWAITING_REGISTRY"
+            assert rec0["grace_reason"] == "SCM_COVERAGE_GAP"
 
             # Also verify /api/assets warms cache with UNREGISTERED_IN_GRACE.
             assert client.get("/api/assets").json()[0]["governance_state"] == "UNREGISTERED_IN_GRACE"
@@ -456,17 +461,17 @@ def test_code_cicd_cache_extra_declarations_register_owned_workload_without_scan
             assert rec1["iac_matched"] is True
             assert rec1["iac_source"] == "https://github.com/acme/ai-infra@abc1234:infra/main.tf"
             assert "iac:https://github.com/acme/ai-infra@abc1234:infra/main.tf" in rec1["registry_evidence"]
-            assert rec1["governance_state"] == "REGISTERED"
-            assert rec1["validation_status"] == "APPROVED_AI"
+            assert rec1["governance_state"] == "PROPOSED_APPROVED"
+            assert rec1["validation_status"] == "PENDING_REVIEW"
 
-            # /api/assets & /api/posture also reflect REGISTERED from the stamped cache.
+            # /api/assets & /api/posture also reflect PROPOSED_APPROVED from the stamped cache.
             a1 = client.get("/api/assets").json()
-            assert a1[0]["governance_state"] == "REGISTERED"
+            assert a1[0]["governance_state"] == "PROPOSED_APPROVED"
             assert a1[0]["iac_source"]["iac_matched"] is True
 
             p1 = client.get("/api/posture").json()
-            assert p1["governance_summary"]["registered_count"] == 1
-            assert p1["workloads"][0]["governance_state"] == "REGISTERED"
+            assert p1["governance_summary"]["proposed_approved_count"] == 1
+            assert p1["workloads"][0]["governance_state"] == "PROPOSED_APPROVED"
     finally:
         _clear_store_overrides()
 
@@ -521,7 +526,7 @@ def test_triage_internal_reconcile_passes_extra_declarations(
             body = res.json()
             assert body["iac_matched"] is True
             assert body["iac_source"] == "https://github.com/acme/infra@def5678:main.tf"
-            assert body["governance_state"] == "REGISTERED"
+            assert body["governance_state"] == "PROPOSED_APPROVED"
     finally:
         _clear_store_overrides()
 
@@ -562,15 +567,15 @@ def test_live_posture_overlays_governance_summary_and_workload_states_without_al
 
         assert posture["governance_summary"] == reg_summary
         assert set(posture["governance_summary"].keys()) == EXPECTED_SUMMARY_KEYS
-        assert posture["governance_summary"]["registered_count"] == 1
+        assert posture["governance_summary"]["registered_count"] == 0
         assert posture["governance_summary"]["unregistered_in_grace_count"] == 1
-        assert posture["governance_summary"]["shadow_count"] == 0
+        assert posture["governance_summary"]["shadow_count"] == 1
 
         # Legacy posture shadow fields stay untouched.
         assert posture["shadow_count"] == orig_shadow_count
         wl_by_id = {w["id"]: w for w in posture["workloads"]}
-        assert wl_by_id["wl-owned"]["governance_state"] == "REGISTERED"
-        assert wl_by_id["wl-legacy-shadow"]["governance_state"] == "UNREGISTERED_IN_GRACE"
+        assert wl_by_id["wl-owned"]["governance_state"] == "UNREGISTERED_IN_GRACE"
+        assert wl_by_id["wl-legacy-shadow"]["governance_state"] == "SHADOW"
         assert wl_by_id["wl-legacy-shadow"]["is_shadow_ai"] is True
     finally:
         _clear_store_overrides()
@@ -607,7 +612,7 @@ def test_aibom_and_passport_export_include_governance_state(
                 c["name"]: c for c in bom["components"] if c["type"] in ("application", "platform")
             }
             for wl_name, expected_val, expected_gov in (
-                ("wl-owned", "APPROVED_AI", "REGISTERED"),
+                ("wl-owned", "PENDING_REVIEW", "UNREGISTERED_IN_GRACE"),
                 ("wl-unowned", "PENDING_REVIEW", "UNREGISTERED_IN_GRACE"),
             ):
                 props = comps_by_name[wl_name]["properties"]
@@ -623,8 +628,8 @@ def test_aibom_and_passport_export_include_governance_state(
 
             md_res = client.get("/api/passports/wl-owned?format=md")
             assert md_res.status_code == 200
-            assert "APPROVED_AI" in md_res.text
-            assert "REGISTERED" in md_res.text
+            assert "PENDING_REVIEW" in md_res.text
+            assert "UNREGISTERED_IN_GRACE" in md_res.text
 
             html_res = client.get("/api/passports/wl-unowned?format=html")
             assert html_res.status_code == 200
@@ -747,7 +752,7 @@ def test_failed_or_partial_code_cicd_refresh_preserves_iac_evidence(
                 repositories=[{"full_name": "acme/x", "iac_declarations": [decl]}],
             )
             before = client.get("/api/registry").json()["records"][0]
-            assert before["governance_state"] == "REGISTERED"
+            assert before["governance_state"] == "PROPOSED_APPROVED"
             assert before["iac_matched"] is True
             assert "iac:https://github.com/acme/x@abc:main.tf" in before["registry_evidence"]
 
@@ -756,7 +761,7 @@ def test_failed_or_partial_code_cicd_refresh_preserves_iac_evidence(
             connector_main._code_cicd_cache["status"] = bad_status
 
             after = client.get("/api/registry").json()["records"][0]
-            assert after["governance_state"] == "REGISTERED"
+            assert after["governance_state"] == "PROPOSED_APPROVED"
             assert after["shadow_reason"] == ""
             assert after["iac_matched"] is True
             assert "iac:https://github.com/acme/x@abc:main.tf" in after["registry_evidence"]
@@ -808,7 +813,7 @@ def test_power_platform_owner_id_not_promoted_to_owner_and_registry_record_does_
         with TestClient(connector_main.app) as client:
             reg_rec = client.get("/api/registry").json()["records"][0]
             assert reg_rec["owner"] is None
-            assert reg_rec["grace_reason"] == "NO_OWNER"
+            assert reg_rec["grace_reason"] == "SCM_COVERAGE_GAP"
             assert reg_rec["created_by_hint"] == creator_guid
 
             asset_body = client.get("/api/assets").json()[0]
@@ -869,25 +874,26 @@ def test_normalized_context_cache_rebuilds_after_grace_window_expires(
             # Move time past the 72-hour grace window without a new scan or triage.
             clock["now"] = t0 + timedelta(hours=73)
 
-            assert client.get("/api/registry").json()["records"][0]["governance_state"] == "SHADOW"
+            # Unconfigured SCM holds unmatched workload honestly as coverage gap (no false SHADOW).
+            assert client.get("/api/registry").json()["records"][0]["governance_state"] == "UNREGISTERED_IN_GRACE"
 
             a_after = client.get("/api/assets").json()[0]
-            assert a_after["governance_state"] == "SHADOW"
-            assert a_after["validation_status"] == "SHADOW_AI"
+            assert a_after["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert a_after["validation_status"] == "PENDING_REVIEW"
 
             p_after = client.get("/api/passports").json()[0]
-            assert p_after["governance_state"] == "SHADOW"
-            assert p_after["validation_status"] == "SHADOW_AI"
+            assert p_after["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert p_after["validation_status"] == "PENDING_REVIEW"
 
             bom_after = client.get("/api/aibom").json()
             comp = next(c for c in bom_after["components"] if c["name"] == "wl-expiring")
             props = {p["name"]: p["value"] for p in comp["properties"]}
-            assert props["aispm:governance_state"] == "SHADOW"
-            assert props["aispm:validation_status"] == "SHADOW_AI"
+            assert props["aispm:governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert props["aispm:validation_status"] == "PENDING_REVIEW"
 
             posture_after = client.get("/api/posture").json()
-            assert posture_after["governance_summary"]["shadow_count"] == 1
-            assert posture_after["workloads"][0]["governance_state"] == "SHADOW"
+            assert posture_after["governance_summary"]["unregistered_in_grace_count"] == 1
+            assert posture_after["workloads"][0]["governance_state"] == "UNREGISTERED_IN_GRACE"
     finally:
         _clear_store_overrides()
 
@@ -937,15 +943,15 @@ def test_consecutive_posture_calls_reuse_cached_reconcile_without_deepcopying_ci
         with TestClient(connector_main.app) as client:
             r1 = client.get("/api/posture")
             assert r1.status_code == 200
-            assert r1.json()["governance_summary"]["registered_count"] == 1
-            assert r1.json()["workloads"][0]["governance_state"] == "REGISTERED"
+            assert r1.json()["governance_summary"]["unregistered_in_grace_count"] == 1
+            assert r1.json()["workloads"][0]["governance_state"] == "UNREGISTERED_IN_GRACE"
 
             calls_after_first = deepcopy_cicd_calls["count"]
 
             r2 = client.get("/api/posture")
             assert r2.status_code == 200
-            assert r2.json()["governance_summary"]["registered_count"] == 1
-            assert r2.json()["workloads"][0]["governance_state"] == "REGISTERED"
+            assert r2.json()["governance_summary"]["unregistered_in_grace_count"] == 1
+            assert r2.json()["workloads"][0]["governance_state"] == "UNREGISTERED_IN_GRACE"
 
             # Consecutive GET /api/posture calls must call reconcile_posture at most once.
             assert reconcile_calls["count"] == 1
@@ -1005,8 +1011,8 @@ def test_demo_posture_overlays_governance_summary_and_workload_states(
 
             posture_after = client.get("/api/posture").json()
             by_id = {w["id"]: w for w in posture_after["workloads"]}
-            assert by_id[target_id]["governance_state"] == "REGISTERED"
-            assert posture_after["governance_summary"]["registered_count"] >= 1
+            assert by_id[target_id]["governance_state"] == "SHADOW"
+            assert posture_after["governance_summary"]["total"] >= 1
     finally:
         demo_mod.set_demo_mode(None)
         connector_main.app.state.demo_history_store = None
@@ -1052,8 +1058,7 @@ def test_workflow_board_and_detail_include_governance_fields(
             assert c_grace["governance_state"] == "UNREGISTERED_IN_GRACE"
             assert c_grace["validation_status"] == "PENDING_REVIEW"
             assert c_grace["shadow_reason"] == ""
-            assert c_grace["grace_reason"] == "NO_OWNER"
-            assert c_grace["grace_ends_at"] != ""
+            assert c_grace["grace_reason"] == "SCM_COVERAGE_GAP"
             assert c_grace["created_by_hint"] == "creator@example.com"
 
             c_shadow = cards["wl-wf-shadow"]
@@ -1068,8 +1073,7 @@ def test_workflow_board_and_detail_include_governance_fields(
             assert d_grace["governance_state"] == "UNREGISTERED_IN_GRACE"
             assert d_grace["validation_status"] == "PENDING_REVIEW"
             assert d_grace["shadow_reason"] == ""
-            assert d_grace["grace_reason"] == "NO_OWNER"
-            assert d_grace["grace_ends_at"] != ""
+            assert d_grace["grace_reason"] == "SCM_COVERAGE_GAP"
             assert d_grace["created_by_hint"] == "creator@example.com"
 
             d_shadow = client.get("/api/workflow/wl-wf-shadow").json()

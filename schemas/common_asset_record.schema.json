@@ -842,6 +842,54 @@
       "title": "Governance State",
       "type": "string"
     },
+    "reconciliation_state": {
+      "default": "",
+      "title": "Reconciliation State",
+      "type": "string"
+    },
+    "integrity_drift_state": {
+      "default": "IN_SYNC",
+      "title": "Integrity Drift State",
+      "type": "string"
+    },
+    "change_pending_flag": {
+      "default": false,
+      "title": "Change Pending Flag",
+      "type": "boolean"
+    },
+    "match_tier": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Match Tier"
+    },
+    "match_confidence": {
+      "default": 0.0,
+      "title": "Match Confidence",
+      "type": "number"
+    },
+    "coverage_level": {
+      "default": "NONE",
+      "title": "Coverage Level",
+      "type": "string"
+    },
+    "reconciliation_explanation": {
+      "title": "Reconciliation Explanation",
+      "type": "object"
+    },
+    "consumer_refs": {
+      "items": {
+        "type": "object"
+      },
+      "title": "Consumer Refs",
+      "type": "array"
+    },
     "created_by_hint": {
       "anyOf": [
         {

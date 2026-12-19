@@ -153,6 +153,8 @@ def build_cyclonedx_aibom(
             {"name": "aispm:asset_type", "value": asset.asset_type},
             {"name": "aispm:validation_status", "value": asset.validation_status},
             {"name": "aispm:governance_state", "value": gov_state},
+            {"name": "aispm:reconciliation_state", "value": str(getattr(asset, "reconciliation_state", "") or "")},
+            {"name": "aispm:integrity_drift_state", "value": str(getattr(asset, "integrity_drift_state", "") or "IN_SYNC")},
             {"name": "aispm:risk_level", "value": asset.risk_level},
             {"name": "aispm:risk_tier", "value": asset.risk_tier},
             {"name": "aispm:prompts_ref", "value": asset.prompts_ref},

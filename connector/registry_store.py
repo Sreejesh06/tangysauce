@@ -118,23 +118,56 @@ _TF_TYPE_ALIASES: dict[str, str] = {
     "azurerm_private_endpoint": "microsoft.network/privateendpoints",
 }
 
-GovernanceState = Literal["REGISTERED", "UNREGISTERED_IN_GRACE", "SHADOW", "REJECTED", "RETIRED"]
-ShadowReason = Literal["", "MANUALLY_FLAGGED", "SLA_EXPIRED_UNREGISTERED", "SLA_EXPIRED_NO_OWNER"]
-GraceReason = Literal["", "NO_OWNER", "AWAITING_REGISTRY"]
+GovernanceState = Literal[
+    "REGISTERED",
+    "PROPOSED_APPROVED",
+    "UNREGISTERED_IN_GRACE",
+    "SHADOW",
+    "ACCEPTED_SHADOW",
+    "REJECTED",
+    "RETIRED",
+]
+ShadowReason = Literal[
+    "",
+    "MANUALLY_FLAGGED",
+    "SLA_EXPIRED_UNREGISTERED",
+    "SLA_EXPIRED_NO_OWNER",
+    "UNMATCHED_SHADOW",
+    "WAIVER_ACCEPTED",
+]
+GraceReason = Literal["", "NO_OWNER", "AWAITING_REGISTRY", "AWAITING_APPROVAL", "SCM_COVERAGE_GAP"]
 OwnerSource = Literal["", "tag", "triage", "registry", "iac"]
 ValidationStatus = Literal["APPROVED_AI", "SHADOW_AI", "RETIRED", "REJECTED_AI", "PENDING_REVIEW"]
-TriageAction = Literal["APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW", "REJECT"]
+TriageAction = Literal[
+    "APPROVE",
+    "ASSIGN_OWNER",
+    "RETIRE",
+    "FLAG_SHADOW",
+    "REJECT",
+    "ACCEPT_SHADOW",
+    "REVOKE",
+    "REVALIDATE_DRIFT",
+]
+
+DEFAULT_PROPOSAL_SLA_HOURS = 120
+DEFAULT_WAIVER_DAYS = 30
+_BOT_ACTOR_TOKENS = ("[bot]", "github-actions", "gitlab-ci", "bitbucket-pipelines", "svc-", "service-account")
 
 VALIDATION_STATUS_FOR_STATE: dict[GovernanceState, ValidationStatus] = {
     "REGISTERED": "APPROVED_AI",
+    "PROPOSED_APPROVED": "PENDING_REVIEW",
     "RETIRED": "RETIRED",
     "REJECTED": "REJECTED_AI",
     "SHADOW": "SHADOW_AI",
+    "ACCEPTED_SHADOW": "SHADOW_AI",
     "UNREGISTERED_IN_GRACE": "PENDING_REVIEW",
 }
 
 _MANUAL_TRIAGE_ACTIONS: frozenset[str] = frozenset(
-    {"APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW", "REJECT"}
+    {"APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW", "REJECT", "ACCEPT_SHADOW", "REVOKE", "REVALIDATE_DRIFT"}
+)
+_HUMAN_DECISION_LOCK_ACTIONS: frozenset[str] = frozenset(
+    {"APPROVE", "REJECT", "RETIRE", "FLAG_SHADOW", "ACCEPT_SHADOW", "REVOKE", "REVALIDATE_DRIFT"}
 )
 _RAW_TAG_SOURCES: tuple[str, ...] = (
     "gcp_resource",
@@ -154,17 +187,42 @@ _GOVERNANCE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("declared_status", "TEXT NOT NULL DEFAULT ''"),
     ("iac_drift_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("resource_type", "TEXT NOT NULL DEFAULT ''"),
+    ("reconciliation_state", "TEXT NOT NULL DEFAULT ''"),
+    ("integrity_drift_state", "TEXT NOT NULL DEFAULT 'IN_SYNC'"),
+    ("match_tier", "INTEGER"),
+    ("match_confidence", "REAL NOT NULL DEFAULT 0.0"),
+    ("coverage_level", "TEXT NOT NULL DEFAULT 'NONE'"),
+    ("reconciliation_explanation_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("approval_basis", "TEXT NOT NULL DEFAULT ''"),
+    ("approval_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("approver", "TEXT NOT NULL DEFAULT ''"),
+    ("approved_baseline_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("change_pending_flag", "INTEGER NOT NULL DEFAULT 0"),
+    ("change_pending_reasons_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("waiver_expires_at", "TEXT NOT NULL DEFAULT ''"),
+    ("ticket_ref", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
 def owner_tag_registers_enabled() -> bool:
-    """Return True when a cloud owner tag alone satisfies registration (default True)."""
-    raw = os.getenv("AISPM_OWNER_TAG_REGISTERS", "true").strip().lower()
-    return raw not in {"false", "0", "no"}
+    """Return True only when operator explicitly opts into bare owner-tag auto-registration (default False)."""
+    raw = os.getenv("AISPM_OWNER_TAG_REGISTERS", "false").strip().lower()
+    return raw in {"true", "1", "yes"}
+
+
+def is_bot_actor(actor: str) -> bool:
+    low = str(actor or "").strip().lower()
+    if not low:
+        return True
+    return any(tok in low for tok in _BOT_ACTOR_TOKENS) or low in {"bot", "system", "ci", "automation"}
 
 
 class AmbiguousWorkloadError(ValueError):
     """Raised when an unqualified workload_id matches multiple workloads across clouds or tenants."""
+
+
+class SoDViolationError(ValueError):
+    """Raised when Separation of Duties blocks self-approval or non-human approvers in enforced mode."""
 
 
 @dataclass(frozen=True)
@@ -191,8 +249,12 @@ def evaluate_governance(
     reference_now: datetime,
     iac_matched: bool = False,
     declared_status: str = "",
+    reconciliation_state: str = "",
+    approval_basis: str = "",
+    waiver_expires_at: str = "",
+    has_positive_shadow: bool = False,
 ) -> GovernanceDecision:
-    """Deterministically evaluate governance state, reasons, legacy validation_status, and SLA."""
+    """Deterministically evaluate 3-axis governance state, reasons, legacy validation_status, and SLA."""
     ref_now = (
         reference_now.replace(tzinfo=timezone.utc)
         if reference_now.tzinfo is None
@@ -201,9 +263,14 @@ def evaluate_governance(
     action = str(triage_action or "").strip().upper()
     has_manual_triage = action in _MANUAL_TRIAGE_ACTIONS
     decl_status = str(declared_status or "").strip().lower()
+    recon = str(reconciliation_state or "").strip().upper()
+    basis = str(approval_basis or "").strip().lower()
     has_owner = bool(owner and str(owner).strip())
     src: OwnerSource = owner_source if owner_source in {"", "tag", "triage", "registry", "iac"} else ""
-    has_evidence = bool(iac_matched) or any(str(item or "").strip() for item in (registry_evidence or ()))
+    has_eng_evidence = bool(iac_matched) or any(
+        str(item or "").strip().startswith(("iac:", "registry:", "cicd:")) or str(item or "").strip() == "iac"
+        for item in (registry_evidence or ())
+    )
     parsed_grace = _parse_utc(grace_started_at)
     grace_dt = parsed_grace if parsed_grace is not None else ref_now
     grace_iso = grace_started_at if parsed_grace is not None else ref_now.isoformat()
@@ -218,24 +285,68 @@ def evaluate_governance(
     hours_unassigned = 0.0
     is_sla_overdue = False
 
+    # 1. Explicit human decisions (immutable across rescans; no rejection->shadow loop).
     if action == "RETIRE":
         state = "RETIRED"
-    elif action == "REJECT":
+    elif action in {"REJECT", "REVOKE"}:
         state = "REJECTED"
+    elif action == "ACCEPT_SHADOW":
+        exp_dt = _parse_utc(waiver_expires_at)
+        if exp_dt is not None and ref_now >= exp_dt:
+            state = "SHADOW"
+            shadow_reason = "UNMATCHED_SHADOW"
+            hours_unassigned = elapsed_hours
+            is_sla_overdue = True
+        else:
+            state = "ACCEPTED_SHADOW"
+            shadow_reason = "WAIVER_ACCEPTED"
     elif action == "FLAG_SHADOW":
         state = "SHADOW"
         shadow_reason = "MANUALLY_FLAGGED"
         hours_unassigned = 0.0 if has_owner else elapsed_hours
+    elif action in {"APPROVE", "REVALIDATE_DRIFT"}:
+        state = "REGISTERED"
+    # 2. Declared register terminal/approved states (only when no overriding human decision).
     elif not has_manual_triage and decl_status == "rejected":
         state = "REJECTED"
     elif not has_manual_triage and decl_status == "retired":
         state = "RETIRED"
-    elif (
-        action == "APPROVE"
-        or (has_owner and (has_evidence or (src == "tag" and owner_tag_registers)))
-        or (has_owner and (action == "ASSIGN_OWNER" or src == "triage"))
-    ):
+    elif basis == "policy":
         state = "REGISTERED"
+    elif (not has_manual_triage or action == "ASSIGN_OWNER") and decl_status == "approved":
+        state = "REGISTERED"
+    # 3. Opt-in legacy bare owner-tag auto-registration (default OFF per ADR-015).
+    elif owner_tag_registers and has_owner and src == "tag" and not recon:
+        state = "REGISTERED"
+    # 4. Engineering evidence (Tier-1/Tier-2 IaC/CI-CD/declared draft) -> PROPOSED_APPROVED (never auto-approved, never bypasses stealth shadow).
+    elif not has_positive_shadow and (
+        recon in {"MATCHED_ENGINEERED_DETERMINISTIC", "MATCHED_ENGINEERED_STRUCTURAL", "INHERITED_CHILD"}
+        or (recon == "MATCHED_DECLARED" and decl_status != "approved")
+        or (not recon and has_eng_evidence)
+    ):
+        state = "PROPOSED_APPROVED"
+        grace_reason = "AWAITING_APPROVAL"
+        proposal_end = grace_dt + timedelta(hours=max(effective_sla, DEFAULT_PROPOSAL_SLA_HOURS))
+        grace_ends_at = proposal_end.isoformat()
+        hours_unassigned = 0.0 if has_owner else elapsed_hours
+        is_sla_overdue = ref_now >= proposal_end
+    # 5. Provider-managed implicit defaults are governed by access policy, not shadow IaC.
+    elif recon == "PROVIDER_MANAGED_IMPLICIT":
+        state = "PROPOSED_APPROVED"
+        grace_reason = "AWAITING_APPROVAL"
+    # 6. Symmetric SCM coverage guard: pause SLA clock for coverage gaps with no positive shadow signal.
+    elif recon == "UNATTRIBUTED_COVERAGE_GAP" and not has_positive_shadow:
+        state = "UNREGISTERED_IN_GRACE"
+        grace_reason = "SCM_COVERAGE_GAP"
+        hours_unassigned = elapsed_hours
+        is_sla_overdue = False
+    # 7. Positive shadow signal under unmatched state -> immediate SHADOW.
+    elif has_positive_shadow and recon == "UNMATCHED_SHADOW":
+        state = "SHADOW"
+        shadow_reason = "UNMATCHED_SHADOW"
+        hours_unassigned = elapsed_hours
+        is_sla_overdue = True
+    # 8. Unmatched asset under grace window -> UNREGISTERED_IN_GRACE; past grace -> SHADOW.
     elif ref_now < grace_end_dt:
         state = "UNREGISTERED_IN_GRACE"
         grace_reason = "NO_OWNER" if not has_owner else "AWAITING_REGISTRY"
@@ -265,6 +376,8 @@ class RegistryTriageRequest(BaseModel):
     team: str = ""
     notes: str = ""
     actor: str = "security-reviewer"
+    ticket_ref: str = ""
+    waiver_days: int = DEFAULT_WAIVER_DAYS
 
 
 class RegistryRecord(BaseModel):
@@ -297,6 +410,20 @@ class RegistryRecord(BaseModel):
     has_iac_drift: bool = False
     iac_drift: list[dict[str, Any]] = Field(default_factory=list)
     resource_type: str = ""
+    reconciliation_state: str = ""
+    integrity_drift_state: str = "IN_SYNC"
+    match_tier: int | None = None
+    match_confidence: float = 0.0
+    coverage_level: str = "NONE"
+    reconciliation_explanation: dict[str, Any] = Field(default_factory=dict)
+    approval_basis: str = ""
+    approval_ref: str = ""
+    approver: str = ""
+    approved_baseline: dict[str, Any] = Field(default_factory=dict)
+    change_pending_flag: bool = False
+    change_pending_reasons: list[str] = Field(default_factory=list)
+    waiver_expires_at: str = ""
+    ticket_ref: str = ""
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -874,6 +1001,76 @@ def _parse_evidence_json(raw: Any) -> list[str]:
     return []
 
 
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        parsed = json.loads(str(raw or "{}"))
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _parse_json_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    try:
+        parsed = json.loads(str(raw or "[]"))
+    except ValueError:
+        return []
+    return [str(x) for x in parsed] if isinstance(parsed, list) else []
+
+
+def _risk_tier_for_workload(w: DiscoveredWorkload | None) -> str:
+    if w is None:
+        return "medium"
+    if bool(getattr(w, "is_agent", False)) and bool(getattr(w, "public_endpoint", False)):
+        return "high"
+    rid = str(getattr(w, "resource_id", "") or "").lower()
+    name = str(getattr(w, "name", "") or "").lower()
+    if any(tok in name or tok in rid for tok in ("-prod", "_prod", "/prod/", "production")):
+        return "high"
+    if any(tok in name or tok in rid for tok in ("-dev", "_dev", "sandbox", "staging", "-test")):
+        return "low"
+    return "medium"
+
+
+def _policy_matches(
+    policy: dict[str, Any],
+    *,
+    reconciliation_state: str,
+    match_tier: int | None,
+    has_owner: bool,
+    risk_tier: str,
+    cloud: str,
+    ref_now: datetime,
+) -> bool:
+    if not policy.get("enabled"):
+        return False
+    review_by = str(policy.get("review_by") or "").strip()
+    if review_by:
+        exp = _parse_utc(review_by)
+        if exp is not None and ref_now >= exp:
+            return False
+    req_tier = int(policy.get("required_match_tier") or 1)
+    if match_tier is None or match_tier > req_tier:
+        return False
+    if reconciliation_state not in {"MATCHED_ENGINEERED_DETERMINISTIC", "MATCHED_ENGINEERED_STRUCTURAL"}:
+        return False
+    if policy.get("owner_required") and not has_owner:
+        return False
+    rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+    max_risk = str(policy.get("max_risk_tier") or "medium").lower()
+    if rank.get(risk_tier.lower(), 3) > rank.get(max_risk, 2):
+        return False
+    conds = policy.get("conditions") if isinstance(policy.get("conditions"), dict) else {}
+    allowed_clouds = conds.get("clouds")
+    if isinstance(allowed_clouds, list) and allowed_clouds:
+        if cloud.lower() not in {str(c).lower() for c in allowed_clouds}:
+            return False
+    return True
+
+
 def _parse_iac_drift_json(raw: Any) -> list[dict[str, Any]]:
     if isinstance(raw, list):
         return [item for item in raw if isinstance(item, dict)]
@@ -988,6 +1185,62 @@ class AIRegistryStore:
                     scanned_at TEXT NOT NULL DEFAULT '',
                     payload_json TEXT NOT NULL DEFAULT '{}',
                     stale INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_registry_audit (
+                    event_id TEXT PRIMARY KEY,
+                    seq INTEGER NOT NULL UNIQUE,
+                    at TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT '',
+                    asset_id TEXT NOT NULL DEFAULT '',
+                    event_type TEXT NOT NULL,
+                    from_state TEXT NOT NULL DEFAULT '',
+                    to_state TEXT NOT NULL DEFAULT '',
+                    detail_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS registry_stakeholders (
+                    stakeholder_id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'approver',
+                    scope_clouds_json TEXT NOT NULL DEFAULT '[]',
+                    risk_tiers_json TEXT NOT NULL DEFAULT '[]',
+                    backup_email TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS registry_approval_policies (
+                    policy_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    conditions_json TEXT NOT NULL DEFAULT '{}',
+                    max_risk_tier TEXT NOT NULL DEFAULT 'medium',
+                    required_match_tier INTEGER NOT NULL DEFAULT 1,
+                    owner_required INTEGER NOT NULL DEFAULT 1,
+                    approved_by TEXT NOT NULL DEFAULT '',
+                    review_by TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS registry_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -1163,6 +1416,32 @@ class AIRegistryStore:
         registry_evidence = _parse_evidence_json(_row_get(row, "registry_evidence", "[]"))
         iac_drift = _parse_iac_drift_json(_row_get(row, "iac_drift_json", "[]"))
         declared_status = str(_row_get(row, "declared_status", "") or "").strip().lower()
+        reconciliation_state = str(_row_get(row, "reconciliation_state", "") or "")
+        integrity_drift_state = str(_row_get(row, "integrity_drift_state", "IN_SYNC") or "IN_SYNC")
+        raw_tier = _row_get(row, "match_tier", None)
+        match_tier = int(raw_tier) if raw_tier is not None and str(raw_tier) != "" else None
+        match_confidence = float(_row_get(row, "match_confidence", 0.0) or 0.0)
+        coverage_level = str(_row_get(row, "coverage_level", "NONE") or "NONE")
+        reconciliation_explanation = _parse_json_dict(_row_get(row, "reconciliation_explanation_json", "{}"))
+        approval_basis = str(_row_get(row, "approval_basis", "") or "")
+        approval_ref = str(_row_get(row, "approval_ref", "") or "")
+        approver = str(_row_get(row, "approver", "") or "")
+        approved_baseline = _parse_json_dict(_row_get(row, "approved_baseline_json", "{}"))
+        change_pending_flag = bool(_row_get(row, "change_pending_flag", 0))
+        change_pending_reasons = _parse_json_list(_row_get(row, "change_pending_reasons_json", "[]"))
+        waiver_expires_at = str(_row_get(row, "waiver_expires_at", "") or "")
+        ticket_ref = str(_row_get(row, "ticket_ref", "") or "")
+
+        pos_shadow = bool(
+            reconciliation_state == "UNMATCHED_SHADOW"
+            and (
+                reconciliation_explanation.get("matched_signals")
+                and any(
+                    str(s) in {"telemetry_shadow_signal", "human_clickops_principal", "untrusted_code_origin"}
+                    for s in (reconciliation_explanation.get("matched_signals") or [])
+                )
+            )
+        )
 
         decision = evaluate_governance(
             triage_action=triage_action,
@@ -1175,6 +1454,10 @@ class AIRegistryStore:
             reference_now=ref_now,
             iac_matched=iac_matched,
             declared_status=declared_status,
+            reconciliation_state=reconciliation_state,
+            approval_basis=approval_basis,
+            waiver_expires_at=waiver_expires_at,
+            has_positive_shadow=pos_shadow,
         )
 
         asset_id = str(row["asset_id"])
@@ -1212,6 +1495,20 @@ class AIRegistryStore:
             has_iac_drift=bool(iac_drift),
             iac_drift=iac_drift,
             resource_type=str(_row_get(row, "resource_type", "") or ""),
+            reconciliation_state=reconciliation_state,
+            integrity_drift_state=integrity_drift_state,
+            match_tier=match_tier,
+            match_confidence=match_confidence,
+            coverage_level=coverage_level,
+            reconciliation_explanation=reconciliation_explanation,
+            approval_basis=approval_basis,
+            approval_ref=approval_ref,
+            approver=approver,
+            approved_baseline=approved_baseline,
+            change_pending_flag=change_pending_flag,
+            change_pending_reasons=change_pending_reasons,
+            waiver_expires_at=waiver_expires_at,
+            ticket_ref=ticket_ref,
         )
 
     def _has_bare_id_collision(self, conn: Any, bare_id: str) -> bool:
@@ -1306,8 +1603,11 @@ class AIRegistryStore:
         root_dir: Path | None = None,
         extra_declarations: list[dict[str, Any]] | None = None,
         declared_by_asset: dict[str, dict[str, Any]] | None = None,
+        match_outcomes: dict[str, Any] | None = None,
     ) -> list[RegistryRecord]:
         """Reconcile current discovered workloads against IaC, imported registry, and persisted triage state."""
+        from engineering_matcher import compute_workload_baseline, diff_approval_baseline
+
         ref_now = _normalize_ref_now(reference_now)
         scanned_dt = _parse_utc(summary.scanned_at)
         seed_dt = scanned_dt if (scanned_dt is not None and scanned_dt <= ref_now) else ref_now
@@ -1320,10 +1620,13 @@ class AIRegistryStore:
         extra_decls = extra_declarations if isinstance(extra_declarations, list) else []
         has_declared_arg = declared_by_asset is not None
         declared_map = declared_by_asset if isinstance(declared_by_asset, dict) else {}
+        outcomes_map = match_outcomes if isinstance(match_outcomes, dict) else {}
+        active_policies = self.list_approval_policies()
         records: list[RegistryRecord] = []
         inserts: list[tuple[Any, ...]] = []
         updates: list[tuple[Any, ...]] = []
         key_migrations: list[tuple[str, str]] = []
+        audit_events: list[dict[str, Any]] = []
 
         with self._lock, self._connect() as conn:
             existing_rows = conn.execute("SELECT * FROM ai_registry").fetchall()
@@ -1469,6 +1772,76 @@ class AIRegistryStore:
                     registry_evidence = _dedupe_evidence(
                         [*extra_iac_evidence, *local_iac_evidence, *decl_evidence_in]
                     )
+                    iac_drift = (
+                        list(outcome.iac_drift)
+                        if (outcome := outcomes_map.get(asset_id)) is not None and outcome.iac_drift
+                        else (evaluate_iac_drift(w, matched_extra_decl) if matched_extra_decl is not None else [])
+                    )
+                    has_iac_drift = bool(iac_drift)
+                    iac_drift_json = json.dumps(iac_drift, sort_keys=True)
+                    recon_state = outcome.reconciliation_state if outcome is not None else ""
+                    m_tier = outcome.match_tier if outcome is not None else None
+                    m_conf = float(outcome.match_confidence) if outcome is not None else 0.0
+                    cov_level = outcome.coverage_level if outcome is not None else "NONE"
+                    expl_dict = dict(outcome.explanation) if outcome is not None else {}
+                    pos_shadow = (bool(outcome.has_positive_shadow) if outcome is not None else False) or bool(getattr(w, "is_shadow_ai", False))
+                    if outcome is not None and outcome.iac_matched:
+                        iac_matched = True
+                        if outcome.iac_source:
+                            iac_source = outcome.iac_source
+                            registry_evidence = _dedupe_evidence([*registry_evidence, f"iac:{iac_source}"])
+                    evidence_json = json.dumps(registry_evidence)
+
+                    approval_basis = ""
+                    approval_ref = ""
+                    approver_val = ""
+                    approved_baseline_dict: dict[str, Any] = {}
+                    risk_tier = _risk_tier_for_workload(w)
+                    if declared_status == "approved":
+                        approval_basis = "client_registry"
+                        approval_ref = str(decl_entry.get("entry_id") or "") if decl_entry else ""
+                        approved_baseline_dict = compute_workload_baseline(
+                            w,
+                            matched_decl=(outcome.matched_declaration if outcome is not None else matched_extra_decl),
+                            mcp_manifest_sha256=(outcome.mcp_manifest_sha256 if outcome is not None else ""),
+                            risk_tier=risk_tier,
+                            approver="client_registry",
+                            approval_basis="client_registry",
+                            approved_at=now_iso,
+                        )
+                    else:
+                        for pol in active_policies:
+                            if _policy_matches(
+                                pol,
+                                reconciliation_state=recon_state,
+                                match_tier=m_tier,
+                                has_owner=bool(owner),
+                                risk_tier=risk_tier,
+                                cloud=w_cloud,
+                                ref_now=ref_now,
+                            ):
+                                approval_basis = "policy"
+                                approval_ref = str(pol.get("policy_id") or "")
+                                approver_val = f"policy:{approval_ref}"
+                                approved_baseline_dict = compute_workload_baseline(
+                                    w,
+                                    matched_decl=(outcome.matched_declaration if outcome is not None else matched_extra_decl),
+                                    mcp_manifest_sha256=(outcome.mcp_manifest_sha256 if outcome is not None else ""),
+                                    risk_tier=risk_tier,
+                                    approver=approver_val,
+                                    approval_basis="policy",
+                                    approved_at=now_iso,
+                                )
+                                audit_events.append({
+                                    "actor": approver_val,
+                                    "asset_id": asset_id,
+                                    "event_type": "policy_approved",
+                                    "from_state": "PROPOSED_APPROVED",
+                                    "to_state": "REGISTERED",
+                                    "detail": {"policy_id": approval_ref, "match_tier": m_tier, "risk_tier": risk_tier},
+                                })
+                                break
+
                     decision = evaluate_governance(
                         triage_action=triage_action,
                         owner=owner,
@@ -1480,13 +1853,28 @@ class AIRegistryStore:
                         reference_now=ref_now,
                         iac_matched=iac_matched,
                         declared_status=declared_status,
+                        reconciliation_state=recon_state,
+                        approval_basis=approval_basis,
+                        has_positive_shadow=pos_shadow,
                     )
                     val_status = decision.validation_status
                     retired_traffic = decision.governance_state == "RETIRED" and active_traffic
-                    evidence_json = json.dumps(registry_evidence)
-                    iac_drift = evaluate_iac_drift(w, matched_extra_decl) if matched_extra_decl is not None else []
-                    has_iac_drift = bool(iac_drift)
-                    iac_drift_json = json.dumps(iac_drift, sort_keys=True)
+                    integrity_state = "IN_SYNC"
+                    change_pending = False
+                    change_reasons: list[str] = []
+                    if decision.governance_state == "REJECTED":
+                        integrity_state = "POLICY_VIOLATION_ACTIVE"
+                    elif decision.governance_state == "RETIRED" and active_traffic:
+                        integrity_state = "RESURRECTED"
+                        change_pending = True
+                        change_reasons = ["retired_workload_active_traffic"]
+                    elif has_iac_drift:
+                        integrity_state = "SUBSTANTIAL_MODIFICATION"
+                        change_pending = True
+                        change_reasons = [str(d.get("control") or "iac_drift") for d in iac_drift]
+                    approved_baseline_json = json.dumps(approved_baseline_dict, sort_keys=True)
+                    expl_json = json.dumps(expl_dict, sort_keys=True)
+                    change_reasons_json = json.dumps(change_reasons)
                     inserts.append(
                         (
                             db_key,
@@ -1513,6 +1901,20 @@ class AIRegistryStore:
                             declared_status,
                             iac_drift_json,
                             str(w.resource_type or ""),
+                            recon_state,
+                            integrity_state,
+                            m_tier,
+                            m_conf,
+                            cov_level,
+                            expl_json,
+                            approval_basis,
+                            approval_ref,
+                            approver_val,
+                            approved_baseline_json,
+                            int(change_pending),
+                            change_reasons_json,
+                            "",
+                            "",
                         )
                     )
                 else:
@@ -1536,6 +1938,21 @@ class AIRegistryStore:
                     existing_iac_drift_json = json.dumps(existing_iac_drift, sort_keys=True)
                     existing_declared_status = str(_row_get(existing, "declared_status", "") or "").strip().lower()
                     existing_resource_type = str(_row_get(existing, "resource_type", "") or "")
+                    existing_recon_state = str(_row_get(existing, "reconciliation_state", "") or "")
+                    existing_integrity_state = str(_row_get(existing, "integrity_drift_state", "IN_SYNC") or "IN_SYNC")
+                    existing_match_tier = _row_get(existing, "match_tier", None)
+                    existing_match_conf = float(_row_get(existing, "match_confidence", 0.0) or 0.0)
+                    existing_cov_level = str(_row_get(existing, "coverage_level", "NONE") or "NONE")
+                    existing_expl_json = str(_row_get(existing, "reconciliation_explanation_json", "{}") or "{}")
+                    existing_approval_basis = str(_row_get(existing, "approval_basis", "") or "")
+                    existing_approval_ref = str(_row_get(existing, "approval_ref", "") or "")
+                    existing_approver = str(_row_get(existing, "approver", "") or "")
+                    existing_baseline_dict = _parse_json_dict(_row_get(existing, "approved_baseline_json", "{}"))
+                    existing_baseline_json = json.dumps(existing_baseline_dict, sort_keys=True)
+                    existing_change_pending = bool(_row_get(existing, "change_pending_flag", 0))
+                    existing_change_reasons_json = str(_row_get(existing, "change_pending_reasons_json", "[]") or "[]")
+                    existing_waiver_exp = str(_row_get(existing, "waiver_expires_at", "") or "")
+                    existing_ticket_ref = str(_row_get(existing, "ticket_ref", "") or "")
                     sla_hours = int(existing["sla_hours"])
                     notes = str(existing["notes"] or "")
 
@@ -1846,6 +2263,98 @@ class AIRegistryStore:
                             if not still_registered:
                                 grace_started_at = now_iso
 
+                    outcome = outcomes_map.get(asset_id)
+                    if outcome is not None:
+                        recon_state = outcome.reconciliation_state
+                        m_tier = outcome.match_tier
+                        m_conf = float(outcome.match_confidence)
+                        cov_level = outcome.coverage_level
+                        expl_dict = dict(outcome.explanation)
+                        pos_shadow = bool(outcome.has_positive_shadow) or bool(getattr(w, "is_shadow_ai", False))
+                        preserve_stored_iac = (
+                            not outcome.iac_matched
+                            and cov_level == "NONE"
+                            and bool(existing["iac_matched"])
+                        )
+                        if preserve_stored_iac:
+                            iac_matched = True
+                            iac_source = str(existing["iac_source"] or "") or local_src
+                            stored_iac_ev = [e for e in existing_evidence if e.startswith("iac:") or e == "iac"]
+                            registry_evidence = _dedupe_evidence([*non_iac_evidence, *stored_iac_ev, *local_iac_evidence])
+                            evidence_json = json.dumps(registry_evidence)
+                            iac_drift = existing_iac_drift
+                            has_iac_drift = bool(iac_drift)
+                            iac_drift_json = json.dumps(iac_drift, sort_keys=True)
+                            if existing_recon_state:
+                                recon_state = existing_recon_state
+                                m_tier = int(existing_match_tier) if existing_match_tier is not None and str(existing_match_tier) != "" else None
+                                m_conf = existing_match_conf
+                                expl_dict = _parse_json_dict(existing_expl_json)
+                        else:
+                            iac_matched = bool(outcome.iac_matched) or (local_decl is not None)
+                            if outcome.iac_matched and outcome.iac_source:
+                                iac_source = outcome.iac_source
+                                registry_evidence = _dedupe_evidence([*non_iac_evidence, f"iac:{iac_source}", *local_iac_evidence])
+                                evidence_json = json.dumps(registry_evidence)
+                            elif not outcome.iac_matched and local_decl is None:
+                                iac_source = ""
+                                registry_evidence = _dedupe_evidence(non_iac_evidence)
+                                evidence_json = json.dumps(registry_evidence)
+                            iac_drift = list(outcome.iac_drift) if outcome.iac_drift else []
+                            has_iac_drift = bool(iac_drift)
+                            iac_drift_json = json.dumps(iac_drift, sort_keys=True)
+                    else:
+                        recon_state = existing_recon_state
+                        m_tier = int(existing_match_tier) if existing_match_tier is not None and str(existing_match_tier) != "" else None
+                        m_conf = existing_match_conf
+                        cov_level = existing_cov_level
+                        expl_dict = _parse_json_dict(existing_expl_json)
+                        pos_shadow = bool(getattr(w, "is_shadow_ai", False))
+
+                    approval_basis = existing_approval_basis
+                    approval_ref = existing_approval_ref
+                    approver_val = existing_approver
+                    approved_baseline_dict = dict(existing_baseline_dict)
+                    risk_tier = _risk_tier_for_workload(w)
+                    # Human decision immutability: only apply policy/declared auto-basis when unlocked.
+                    if triage_action not in _HUMAN_DECISION_LOCK_ACTIONS:
+                        if declared_status == "approved" and not approval_basis:
+                            approval_basis = "client_registry"
+                            approval_ref = str(decl_entry.get("entry_id") or "") if decl_entry else ""
+                            approved_baseline_dict = compute_workload_baseline(
+                                w,
+                                matched_decl=(outcome.matched_declaration if outcome is not None else matched_extra_decl),
+                                mcp_manifest_sha256=(outcome.mcp_manifest_sha256 if outcome is not None else ""),
+                                risk_tier=risk_tier,
+                                approver="client_registry",
+                                approval_basis="client_registry",
+                                approved_at=now_iso,
+                            )
+                        elif not approval_basis:
+                            for pol in active_policies:
+                                if _policy_matches(
+                                    pol,
+                                    reconciliation_state=recon_state,
+                                    match_tier=m_tier,
+                                    has_owner=bool(owner),
+                                    risk_tier=risk_tier,
+                                    cloud=w_cloud,
+                                    ref_now=ref_now,
+                                ):
+                                    approval_basis = "policy"
+                                    approval_ref = str(pol.get("policy_id") or "")
+                                    approver_val = f"policy:{approval_ref}"
+                                    approved_baseline_dict = compute_workload_baseline(
+                                        w,
+                                        matched_decl=(outcome.matched_declaration if outcome is not None else matched_extra_decl),
+                                        mcp_manifest_sha256=(outcome.mcp_manifest_sha256 if outcome is not None else ""),
+                                        risk_tier=risk_tier,
+                                        approver=approver_val,
+                                        approval_basis="policy",
+                                        approved_at=now_iso,
+                                    )
+                                    break
+
                     decision = evaluate_governance(
                         triage_action=triage_action,
                         owner=owner,
@@ -1857,9 +2366,54 @@ class AIRegistryStore:
                         reference_now=ref_now,
                         iac_matched=iac_matched,
                         declared_status=declared_status,
+                        reconciliation_state=recon_state,
+                        approval_basis=approval_basis,
+                        waiver_expires_at=existing_waiver_exp,
+                        has_positive_shadow=pos_shadow,
                     )
                     val_status = decision.validation_status
                     retired_traffic = decision.governance_state == "RETIRED" and active_traffic
+
+                    # Compute Axis 3 integrity / drift overlay
+                    integrity_state = "IN_SYNC"
+                    change_pending = False
+                    change_reasons: list[str] = []
+                    if decision.governance_state == "REJECTED":
+                        integrity_state = "POLICY_VIOLATION_ACTIVE"
+                    elif decision.governance_state == "RETIRED" and active_traffic:
+                        integrity_state = "RESURRECTED"
+                        change_pending = True
+                        change_reasons = ["retired_workload_active_traffic"]
+                    elif triage_action == "ACCEPT_SHADOW" and existing_waiver_exp:
+                        exp_dt = _parse_utc(existing_waiver_exp)
+                        if exp_dt is not None and ref_now >= exp_dt:
+                            integrity_state = "WAIVER_EXPIRED"
+                            change_pending = True
+                            change_reasons = ["shadow_waiver_expired"]
+                    elif decision.governance_state == "REGISTERED":
+                        curr_baseline = compute_workload_baseline(
+                            w,
+                            matched_decl=(outcome.matched_declaration if outcome is not None else matched_extra_decl),
+                            mcp_manifest_sha256=(outcome.mcp_manifest_sha256 if outcome is not None else ""),
+                            risk_tier=risk_tier,
+                        )
+                        was_iac_matched = bool(existing["iac_matched"])
+                        integrity_state, change_pending, change_reasons = diff_approval_baseline(
+                            approved_baseline_dict if approved_baseline_dict else None,
+                            curr_baseline,
+                            iac_drift=iac_drift,
+                            iac_was_matched=was_iac_matched,
+                            iac_currently_matched=iac_matched,
+                            coverage_complete=(cov_level == "COMPLETE"),
+                        )
+                    elif has_iac_drift:
+                        integrity_state = "SUBSTANTIAL_MODIFICATION"
+                        change_pending = True
+                        change_reasons = [str(d.get("control") or "iac_drift") for d in iac_drift]
+
+                    expl_json = json.dumps(expl_dict, sort_keys=True)
+                    approved_baseline_json = json.dumps(approved_baseline_dict, sort_keys=True)
+                    change_reasons_json = json.dumps(change_reasons)
 
                     row_changed = (
                         str(existing["asset_id"]) != asset_id
@@ -1880,6 +2434,18 @@ class AIRegistryStore:
                         or existing_declared_status != declared_status
                         or existing_iac_drift_json != iac_drift_json
                         or existing_resource_type != str(w.resource_type or "")
+                        or existing_recon_state != recon_state
+                        or existing_integrity_state != integrity_state
+                        or existing_match_tier != m_tier
+                        or existing_match_conf != m_conf
+                        or existing_cov_level != cov_level
+                        or existing_expl_json != expl_json
+                        or existing_approval_basis != approval_basis
+                        or existing_approval_ref != approval_ref
+                        or existing_approver != approver_val
+                        or existing_baseline_json != approved_baseline_json
+                        or existing_change_pending != change_pending
+                        or existing_change_reasons_json != change_reasons_json
                     )
                     if row_changed:
                         updates.append(
@@ -1903,6 +2469,20 @@ class AIRegistryStore:
                                 declared_status,
                                 iac_drift_json,
                                 str(w.resource_type or ""),
+                                recon_state,
+                                integrity_state,
+                                m_tier,
+                                m_conf,
+                                cov_level,
+                                expl_json,
+                                approval_basis,
+                                approval_ref,
+                                approver_val,
+                                approved_baseline_json,
+                                int(change_pending),
+                                change_reasons_json,
+                                existing_waiver_exp,
+                                existing_ticket_ref,
                                 target_pk,
                             )
                         )
@@ -1938,6 +2518,20 @@ class AIRegistryStore:
                         has_iac_drift=has_iac_drift,
                         iac_drift=iac_drift,
                         resource_type=str(w.resource_type or ""),
+                        reconciliation_state=recon_state,
+                        integrity_drift_state=integrity_state,
+                        match_tier=m_tier,
+                        match_confidence=m_conf,
+                        coverage_level=cov_level,
+                        reconciliation_explanation=expl_dict,
+                        approval_basis=approval_basis,
+                        approval_ref=approval_ref,
+                        approver=approver_val,
+                        approved_baseline=approved_baseline_dict,
+                        change_pending_flag=change_pending,
+                        change_pending_reasons=change_reasons,
+                        waiver_expires_at=(existing_waiver_exp if existing is not None else ""),
+                        ticket_ref=(existing_ticket_ref if existing is not None else ""),
                     )
                 )
 
@@ -1955,9 +2549,13 @@ class AIRegistryStore:
                     "owner, team, first_seen_at, updated_at, sla_hours, "
                     "retired_with_active_traffic, notes, actor, "
                     "grace_started_at, owner_source, created_by_hint, registry_evidence, "
-                    "declared_status, iac_drift_json, resource_type) VALUES "
+                    "declared_status, iac_drift_json, resource_type, "
+                    "reconciliation_state, integrity_drift_state, match_tier, match_confidence, "
+                    "coverage_level, reconciliation_explanation_json, approval_basis, approval_ref, "
+                    "approver, approved_baseline_json, change_pending_flag, change_pending_reasons_json, "
+                    "waiver_expires_at, ticket_ref) VALUES "
                 )
-                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                row_placeholder = "(" + ", ".join("?" for _ in range(38)) + ")"
                 upsert_sql = (
                     " ON CONFLICT(workload_id) DO UPDATE SET "
                     "asset_id = excluded.asset_id, name = excluded.name, "
@@ -1966,7 +2564,15 @@ class AIRegistryStore:
                     "updated_at = excluded.updated_at, "
                     "created_by_hint = excluded.created_by_hint, "
                     "iac_drift_json = excluded.iac_drift_json, "
-                    "resource_type = excluded.resource_type"
+                    "resource_type = excluded.resource_type, "
+                    "reconciliation_state = excluded.reconciliation_state, "
+                    "integrity_drift_state = excluded.integrity_drift_state, "
+                    "match_tier = excluded.match_tier, "
+                    "match_confidence = excluded.match_confidence, "
+                    "coverage_level = excluded.coverage_level, "
+                    "reconciliation_explanation_json = excluded.reconciliation_explanation_json, "
+                    "change_pending_flag = excluded.change_pending_flag, "
+                    "change_pending_reasons_json = excluded.change_pending_reasons_json"
                 )
                 chunk_size = 50
                 for start in range(0, len(inserts), chunk_size):
@@ -1986,7 +2592,11 @@ class AIRegistryStore:
                         updated_at = ?, retired_with_active_traffic = ?,
                         grace_started_at = ?, owner_source = ?, created_by_hint = ?,
                         registry_evidence = ?, declared_status = ?, iac_drift_json = ?,
-                        resource_type = ?
+                        resource_type = ?, reconciliation_state = ?, integrity_drift_state = ?,
+                        match_tier = ?, match_confidence = ?, coverage_level = ?,
+                        reconciliation_explanation_json = ?, approval_basis = ?, approval_ref = ?,
+                        approver = ?, approved_baseline_json = ?, change_pending_flag = ?,
+                        change_pending_reasons_json = ?, waiver_expires_at = ?, ticket_ref = ?
                     WHERE workload_id = ?
                     """
                     ),
@@ -1994,6 +2604,17 @@ class AIRegistryStore:
                 )
             if key_migrations or inserts or updates:
                 conn.commit()
+
+        for ev in audit_events:
+            self.append_audit_event(
+                actor=ev["actor"],
+                asset_id=ev["asset_id"],
+                event_type=ev["event_type"],
+                from_state=ev["from_state"],
+                to_state=ev["to_state"],
+                detail=ev["detail"],
+                reference_now=ref_now,
+            )
 
         return records
 
@@ -2142,6 +2763,250 @@ class AIRegistryStore:
             out.append(payload)
         return out
 
+    def append_audit_event(
+        self,
+        *,
+        actor: str,
+        asset_id: str,
+        event_type: str,
+        from_state: str = "",
+        to_state: str = "",
+        detail: dict[str, Any] | None = None,
+        reference_now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Append an immutable audit log entry to `ai_registry_audit`."""
+        import uuid as _uuid
+
+        at = _normalize_ref_now(reference_now).isoformat()
+        event_id = _uuid.uuid4().hex
+        detail_json = json.dumps(detail or {}, sort_keys=True)
+        clean_actor = (actor or "system").strip()[:128]
+        with self._lock, self._connect() as conn:
+            row = conn.execute(self._sql("SELECT COALESCE(MAX(seq), 0) AS m FROM ai_registry_audit")).fetchone()
+            seq = int(row["m"]) + 1
+            conn.execute(
+                self._sql(
+                    """
+                    INSERT INTO ai_registry_audit (
+                        event_id, seq, at, actor, asset_id, event_type, from_state, to_state, detail_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """
+                ),
+                (event_id, seq, at, clean_actor, asset_id, event_type, from_state, to_state, detail_json),
+            )
+            conn.commit()
+        return {
+            "event_id": event_id,
+            "seq": seq,
+            "at": at,
+            "actor": clean_actor,
+            "asset_id": asset_id,
+            "event_type": event_type,
+            "from_state": from_state,
+            "to_state": to_state,
+            "detail": detail or {},
+        }
+
+    def list_audit_events(self, *, asset_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        """List append-only registry audit events newest-first."""
+        cap = max(1, min(int(limit), 500))
+        with self._lock, self._connect() as conn:
+            if asset_id:
+                rows = conn.execute(
+                    self._sql("SELECT * FROM ai_registry_audit WHERE asset_id = ? ORDER BY seq DESC LIMIT ?"),
+                    (asset_id, cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    self._sql("SELECT * FROM ai_registry_audit ORDER BY seq DESC LIMIT ?"),
+                    (cap,),
+                ).fetchall()
+        return [
+            {
+                "event_id": str(r["event_id"]),
+                "seq": int(r["seq"]),
+                "at": str(r["at"]),
+                "actor": str(r["actor"]),
+                "asset_id": str(r["asset_id"]),
+                "event_type": str(r["event_type"]),
+                "from_state": str(r["from_state"]),
+                "to_state": str(r["to_state"]),
+                "detail": _parse_json_dict(r["detail_json"]),
+            }
+            for r in rows
+        ]
+
+    def get_enforcement_mode(self) -> Literal["advisory", "enforced"]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                self._sql("SELECT value FROM registry_settings WHERE key = ?"),
+                ("enforcement_mode",),
+            ).fetchone()
+        val = str(row["value"]).strip().lower() if row is not None else "advisory"
+        return "enforced" if val == "enforced" else "advisory"
+
+    def set_enforcement_mode(self, mode: str) -> Literal["advisory", "enforced"]:
+        clean = str(mode or "").strip().lower()
+        if clean not in {"advisory", "enforced"}:
+            raise ValueError("enforcement_mode must be 'advisory' or 'enforced'")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                self._sql(
+                    """
+                    INSERT INTO registry_settings (key, value, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    """
+                ),
+                ("enforcement_mode", clean, now_iso),
+            )
+            conn.commit()
+        return clean  # type: ignore[return-value]
+
+    def list_stakeholders(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                self._sql("SELECT * FROM registry_stakeholders ORDER BY role ASC, email ASC")
+            ).fetchall()
+        return [
+            {
+                "stakeholder_id": str(r["stakeholder_id"]),
+                "email": str(r["email"]),
+                "display_name": str(r["display_name"]),
+                "role": str(r["role"]),
+                "scope_clouds": _parse_json_list(r["scope_clouds_json"]),
+                "risk_tiers": _parse_json_list(r["risk_tiers_json"]),
+                "backup_email": str(r["backup_email"]),
+                "active": bool(r["active"]),
+                "updated_at": str(r["updated_at"]),
+            }
+            for r in rows
+        ]
+
+    def replace_stakeholders(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        import uuid as _uuid
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(self._sql("DELETE FROM registry_stakeholders"))
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                email = str(item.get("email") or "").strip()
+                if not email:
+                    continue
+                sid = str(item.get("stakeholder_id") or _uuid.uuid4().hex).strip()
+                conn.execute(
+                    self._sql(
+                        """
+                        INSERT INTO registry_stakeholders (
+                            stakeholder_id, email, display_name, role,
+                            scope_clouds_json, risk_tiers_json, backup_email, active, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """
+                    ),
+                    (
+                        sid,
+                        email,
+                        str(item.get("display_name") or "").strip(),
+                        str(item.get("role") or "approver").strip().lower(),
+                        json.dumps(list(item.get("scope_clouds") or [])),
+                        json.dumps(list(item.get("risk_tiers") or [])),
+                        str(item.get("backup_email") or "").strip(),
+                        1 if item.get("active", True) else 0,
+                        now_iso,
+                    ),
+                )
+            conn.commit()
+        return self.list_stakeholders()
+
+    def list_approval_policies(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                self._sql("SELECT * FROM registry_approval_policies ORDER BY name ASC")
+            ).fetchall()
+        return [
+            {
+                "policy_id": str(r["policy_id"]),
+                "name": str(r["name"]),
+                "conditions": _parse_json_dict(r["conditions_json"]),
+                "max_risk_tier": str(r["max_risk_tier"]),
+                "required_match_tier": int(r["required_match_tier"]),
+                "owner_required": bool(r["owner_required"]),
+                "approved_by": str(r["approved_by"]),
+                "review_by": str(r["review_by"]),
+                "enabled": bool(r["enabled"]),
+                "created_at": str(r["created_at"]),
+                "updated_at": str(r["updated_at"]),
+            }
+            for r in rows
+        ]
+
+    def replace_approval_policies(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        import uuid as _uuid
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(self._sql("DELETE FROM registry_approval_policies"))
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                pid = str(item.get("policy_id") or _uuid.uuid4().hex).strip()
+                conn.execute(
+                    self._sql(
+                        """
+                        INSERT INTO registry_approval_policies (
+                            policy_id, name, conditions_json, max_risk_tier,
+                            required_match_tier, owner_required, approved_by,
+                            review_by, enabled, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """
+                    ),
+                    (
+                        pid,
+                        name,
+                        json.dumps(item.get("conditions") or {}, sort_keys=True),
+                        str(item.get("max_risk_tier") or "medium").strip().lower(),
+                        max(1, min(int(item.get("required_match_tier") or 1), 2)),
+                        1 if item.get("owner_required", True) else 0,
+                        str(item.get("approved_by") or "").strip(),
+                        str(item.get("review_by") or "").strip(),
+                        1 if item.get("enabled", True) else 0,
+                        str(item.get("created_at") or now_iso),
+                        now_iso,
+                    ),
+                )
+            conn.commit()
+        return self.list_approval_policies()
+
+    def _check_sod_and_approver(self, actor: str, owner: str | None) -> bool:
+        """Validate actor against SoD rules. Returns True when an advisory SoD warning applies."""
+        mode = self.get_enforcement_mode()
+        clean_actor = str(actor or "").strip()
+        clean_owner = str(owner or "").strip()
+        stakeholders = self.list_stakeholders()
+        backup_hint = ""
+        for st in stakeholders:
+            if st.get("active") and st.get("backup_email"):
+                backup_hint = str(st["backup_email"])
+                break
+        is_bot = is_bot_actor(clean_actor)
+        is_self = bool(clean_owner and clean_actor.lower() == clean_owner.lower())
+        if mode == "enforced":
+            if is_bot:
+                raise SoDViolationError(
+                    f"Approver '{clean_actor}' appears to be a bot or service account; a human approver is required."
+                )
+            if is_self:
+                suffix = f" Escalate to backup approver '{backup_hint}'." if backup_hint else ""
+                raise SoDViolationError(
+                    f"Separation of Duties violation: owner '{clean_owner}' cannot self-approve.{suffix}"
+                )
+        return is_bot or is_self
+
     def apply_triage(
         self,
         workload_id: str,
@@ -2152,7 +3017,9 @@ class AIRegistryStore:
         root_dir: Path | None = None,
         extra_declarations: list[dict[str, Any]] | None = None,
     ) -> RegistryRecord:
-        """Apply stakeholder triage decision (`APPROVE`, `ASSIGN_OWNER`, `RETIRE`, `FLAG_SHADOW`, `REJECT`)."""
+        """Apply stakeholder triage decision with baseline pinning, waiver TTL, SoD, and audit logging."""
+        from engineering_matcher import compute_workload_baseline
+
         ref_now = _normalize_ref_now(reference_now)
         workload, summary_ambiguous = _match_workload_in_summary(summary, workload_id)
         if summary_ambiguous:
@@ -2183,7 +3050,8 @@ class AIRegistryStore:
                 raise KeyError(f"Workload '{workload_id}' not found")
 
         db_pk = str(existing_row["workload_id"])
-        _, bare = _parse_asset_id(str(existing_row["asset_id"]), db_pk)
+        asset_id = str(existing_row["asset_id"])
+        _, bare = _parse_asset_id(asset_id, db_pk)
         summary_colliding = len(
             {_extract_asset_id(w, summary.subscription_id) for w in summary.workloads if w.id == bare}
         ) > 1
@@ -2193,15 +3061,29 @@ class AIRegistryStore:
         owner_in = req.owner.strip()
         team_in = req.team.strip()
         notes_in = req.notes.strip()
+        ticket_in = req.ticket_ref.strip()
+        actor = req.actor.strip() or "security-reviewer"
 
         if req.action == "ASSIGN_OWNER" and not owner_in:
             raise ValueError("owner is required when action is ASSIGN_OWNER")
 
         owner = owner_in or existing.owner
-        if req.action == "APPROVE" and not owner:
-            raise ValueError("owner is required when action is APPROVE")
+        if req.action in {"APPROVE", "REVALIDATE_DRIFT"} and not owner:
+            raise ValueError(f"owner is required when action is {req.action}")
 
-        if req.action in {"APPROVE", "ASSIGN_OWNER"} and owner:
+        if req.action == "ACCEPT_SHADOW":
+            if not owner:
+                raise ValueError("owner is required when action is ACCEPT_SHADOW")
+            if not notes_in:
+                raise ValueError("notes (justification) are required when action is ACCEPT_SHADOW")
+            if not ticket_in:
+                raise ValueError("ticket_ref is required when action is ACCEPT_SHADOW")
+
+        sod_warning = False
+        if req.action in {"APPROVE", "REVALIDATE_DRIFT", "ACCEPT_SHADOW"}:
+            sod_warning = self._check_sod_and_approver(actor, owner)
+
+        if req.action in {"APPROVE", "ASSIGN_OWNER", "ACCEPT_SHADOW", "REVALIDATE_DRIFT"} and owner:
             owner_source: OwnerSource = "triage"
         elif owner_in:
             owner_source = "triage"
@@ -2209,14 +3091,57 @@ class AIRegistryStore:
             owner_source = existing.owner_source
         team = team_in or existing.team
         notes = notes_in if notes_in else existing.notes
+        ticket_ref = ticket_in if ticket_in else existing.ticket_ref
+
+        waiver_expires_at = existing.waiver_expires_at
+        if req.action == "ACCEPT_SHADOW":
+            waiver_days = max(1, min(int(req.waiver_days or DEFAULT_WAIVER_DAYS), 365))
+            waiver_expires_at = (ref_now + timedelta(days=waiver_days)).isoformat()
+        elif req.action in {"APPROVE", "REJECT", "REVOKE", "RETIRE"}:
+            waiver_expires_at = ""
 
         base_evidence = [e for e in existing.registry_evidence if not e.startswith("triage:")]
-        if req.action == "APPROVE":
-            registry_evidence = _dedupe_evidence([*base_evidence, "triage:APPROVE"])
-        elif req.action == "ASSIGN_OWNER":
-            registry_evidence = _dedupe_evidence([*base_evidence, "triage:ASSIGN_OWNER"])
+        if req.action in {"APPROVE", "ASSIGN_OWNER", "ACCEPT_SHADOW", "REVALIDATE_DRIFT"}:
+            registry_evidence = _dedupe_evidence([*base_evidence, f"triage:{req.action}"])
         else:
             registry_evidence = _dedupe_evidence(base_evidence)
+
+        approval_basis = existing.approval_basis
+        approval_ref = existing.approval_ref
+        approver_val = existing.approver
+        approved_baseline_dict = dict(existing.approved_baseline)
+        integrity_state = existing.integrity_drift_state
+        change_pending = existing.change_pending_flag
+        change_reasons = list(existing.change_pending_reasons)
+
+        now_iso = ref_now.isoformat()
+        if req.action in {"APPROVE", "REVALIDATE_DRIFT"}:
+            from engineering_matcher import _extract_runtime_mcp_sha256
+
+            approval_basis = "human"
+            approval_ref = ticket_ref or approval_ref
+            approver_val = actor
+            if workload is not None:
+                approved_baseline_dict = compute_workload_baseline(
+                    workload,
+                    mcp_manifest_sha256=_extract_runtime_mcp_sha256(workload),
+                    risk_tier=_risk_tier_for_workload(workload),
+                    approver=actor,
+                    approval_basis="human",
+                    approved_at=now_iso,
+                )
+            integrity_state = "IN_SYNC"
+            change_pending = False
+            change_reasons = []
+        elif req.action in {"REJECT", "REVOKE"}:
+            approval_basis = ""
+            integrity_state = "POLICY_VIOLATION_ACTIVE"
+            change_pending = False
+            change_reasons = []
+        elif req.action == "ACCEPT_SHADOW":
+            integrity_state = "IN_SYNC"
+            change_pending = False
+            change_reasons = []
 
         decision = evaluate_governance(
             triage_action=req.action,
@@ -2229,12 +3154,16 @@ class AIRegistryStore:
             reference_now=ref_now,
             iac_matched=existing.iac_matched,
             declared_status=str(_row_get(existing_row, "declared_status", "") or ""),
+            reconciliation_state=existing.reconciliation_state,
+            approval_basis=approval_basis,
+            waiver_expires_at=waiver_expires_at,
         )
         val_status = decision.validation_status
 
         active_traffic = _has_active_traffic(workload) if workload is not None else existing.retired_with_active_traffic
         retired_traffic = decision.governance_state == "RETIRED" and active_traffic
-        now_iso = ref_now.isoformat()
+        if decision.governance_state == "RETIRED" and active_traffic:
+            integrity_state = "RESURRECTED"
 
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -2243,7 +3172,10 @@ class AIRegistryStore:
                 UPDATE ai_registry
                 SET validation_status = ?, triage_action = ?, owner = ?, team = ?,
                     updated_at = ?, retired_with_active_traffic = ?, notes = ?, actor = ?,
-                    owner_source = ?, registry_evidence = ?
+                    owner_source = ?, registry_evidence = ?, integrity_drift_state = ?,
+                    approval_basis = ?, approval_ref = ?, approver = ?,
+                    approved_baseline_json = ?, change_pending_flag = ?,
+                    change_pending_reasons_json = ?, waiver_expires_at = ?, ticket_ref = ?
                 WHERE workload_id = ?
                 """
                 ),
@@ -2255,9 +3187,18 @@ class AIRegistryStore:
                     now_iso,
                     int(retired_traffic),
                     notes,
-                    req.actor.strip() or "security-reviewer",
+                    actor,
                     owner_source,
                     json.dumps(registry_evidence),
+                    integrity_state,
+                    approval_basis,
+                    approval_ref,
+                    approver_val,
+                    json.dumps(approved_baseline_dict, sort_keys=True),
+                    int(change_pending),
+                    json.dumps(change_reasons),
+                    waiver_expires_at,
+                    ticket_ref,
                     db_pk,
                 ),
             )
@@ -2267,5 +3208,73 @@ class AIRegistryStore:
                 (db_pk,),
             ).fetchone()
 
+        self.append_audit_event(
+            actor=actor,
+            asset_id=asset_id,
+            event_type=f"triage:{req.action.lower()}",
+            from_state=existing.governance_state,
+            to_state=decision.governance_state,
+            detail={
+                "owner": owner or "",
+                "ticket_ref": ticket_ref,
+                "waiver_expires_at": waiver_expires_at,
+                "sod_warning": sod_warning,
+                "notes": notes[:240],
+            },
+            reference_now=ref_now,
+        )
+
         assert row is not None
         return self._row_to_record(row, ref_now, public_workload_id=public_wid)
+
+    def bulk_approve(
+        self,
+        asset_ids: list[str],
+        summary: PostureSummary,
+        *,
+        actor: str,
+        notes: str = "",
+        reference_now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Bulk-approve eligible Tier-1 (>=0.90) low/medium-risk assets only."""
+        ref_now = _normalize_ref_now(reference_now)
+        approved: list[str] = []
+        skipped: list[dict[str, str]] = []
+
+        for raw_id in asset_ids:
+            aid = str(raw_id or "").strip()
+            if not aid:
+                continue
+            rec = self.get_record(aid)
+            if rec is None:
+                skipped.append({"asset_id": aid, "reason": "not_found"})
+                continue
+            workload, _ = _match_workload_in_summary(summary, aid)
+            risk_tier = _risk_tier_for_workload(workload)
+            if rec.match_tier != 1 or rec.match_confidence < 0.90:
+                skipped.append({"asset_id": aid, "reason": "requires_tier_1_match_ge_0_90"})
+                continue
+            if risk_tier not in {"low", "medium"}:
+                skipped.append({"asset_id": aid, "reason": f"risk_tier_{risk_tier}_requires_individual_review"})
+                continue
+            if not rec.owner:
+                skipped.append({"asset_id": aid, "reason": "owner_required"})
+                continue
+            try:
+                self.apply_triage(
+                    aid,
+                    RegistryTriageRequest(
+                        action="APPROVE",
+                        owner=rec.owner,
+                        team=rec.team or "",
+                        notes=notes or "Bulk approved Tier-1 engineered match",
+                        actor=actor,
+                    ),
+                    summary,
+                    reference_now=ref_now,
+                )
+                approved.append(aid)
+            except (SoDViolationError, ValueError, AmbiguousWorkloadError) as exc:
+                skipped.append({"asset_id": aid, "reason": str(exc)})
+
+        return {"approved": approved, "skipped": skipped}

@@ -76,14 +76,14 @@ def test_registry_step2_validation_sla_and_triage_workflow(
     records_early = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=12))
     by_id = {r.workload_id: r for r in records_early}
 
-    # Within 72h grace window without an owner -> UNREGISTERED_IN_GRACE (legacy PENDING_REVIEW), never auto-approved or SHADOW at first sight
+    # Within 72h grace window with IaC match -> PROPOSED_APPROVED (legacy PENDING_REVIEW), never auto-approved or SHADOW at first sight
     assert by_id["ca-hr-policy-chat"].iac_matched is True
-    assert by_id["ca-hr-policy-chat"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_id["ca-hr-policy-chat"].governance_state == "PROPOSED_APPROVED"
     assert by_id["ca-hr-policy-chat"].validation_status == "PENDING_REVIEW"
     assert by_id["ca-hr-policy-chat"].is_sla_overdue is False
 
     assert by_id["aoai-aispm-a1b2c3"].iac_matched is True
-    assert by_id["aoai-aispm-a1b2c3"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_id["aoai-aispm-a1b2c3"].governance_state == "PROPOSED_APPROVED"
     assert by_id["aoai-aispm-a1b2c3"].validation_status == "PENDING_REVIEW"
 
     # Unowned workloads stay in grace (<72h) instead of starting as SHADOW_AI
@@ -220,14 +220,14 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
     records_early = store.reconcile_posture(summary, reference_now=scan_dt + timedelta(hours=12))
     by_id = {r.workload_id: r for r in records_early}
 
-    # Within 72h grace window without an owner -> UNREGISTERED_IN_GRACE (legacy PENDING_REVIEW), never auto-approved or SHADOW at first sight
+    # Within 72h grace window with IaC match -> PROPOSED_APPROVED (legacy PENDING_REVIEW), never auto-approved or SHADOW at first sight
     assert by_id["ca-hr-policy-chat"].iac_matched is True
-    assert by_id["ca-hr-policy-chat"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_id["ca-hr-policy-chat"].governance_state == "PROPOSED_APPROVED"
     assert by_id["ca-hr-policy-chat"].validation_status == "PENDING_REVIEW"
     assert by_id["ca-hr-policy-chat"].is_sla_overdue is False
 
     assert by_id["aoai-aispm-a1b2c3"].iac_matched is True
-    assert by_id["aoai-aispm-a1b2c3"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert by_id["aoai-aispm-a1b2c3"].governance_state == "PROPOSED_APPROVED"
     assert by_id["aoai-aispm-a1b2c3"].validation_status == "PENDING_REVIEW"
 
     # Unowned workloads stay in grace (<72h) instead of starting as SHADOW_AI

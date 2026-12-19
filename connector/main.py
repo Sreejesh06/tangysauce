@@ -100,6 +100,7 @@ from eventgrid_handler import (
 from gcp_auth_verifier import verify_gcp_readonly_access
 from gcp_config import GCPConnectorConfig
 from history_store import ScanHistoryStore
+from engineering_matcher import build_scm_coverage_scope, match_engineered_assets
 from models import (
     AssistedRemediationRequest,
     DiscoveredWorkload,
@@ -1640,11 +1641,36 @@ def _build_normalized_context_with_reconciliation(
 
     extra_declarations = None if use_demo else _cached_code_cicd_iac_declarations(demo=use_demo)
     drift = _resolve_drift_for_summary(summary, demo=use_demo)
+    snapshots: list[dict[str, Any]] = []
+    cached_cicd_raw: dict[str, Any] | None = None
+    if not use_demo:
+        try:
+            snapshots = reg_store.load_scm_repo_snapshots()
+        except Exception:
+            snapshots = []
+        with _code_cicd_cache_lock:
+            cached_cicd_raw = _get_cached_code_cicd_unlocked()
+            if not snapshots and isinstance(cached_cicd_raw, dict):
+                cached_repos = cached_cicd_raw.get("repositories")
+                if isinstance(cached_repos, list):
+                    snapshots = [
+                        dict(r) for r in cached_repos
+                        if isinstance(r, dict) and not r.get("errors")
+                    ]
+    coverage_by_cloud = build_scm_coverage_scope(cached_cicd_raw, snapshots)
+    hybrid = match_engineered_assets(
+        summary.workloads,
+        asset_id_fn=lambda w: _extract_asset_id(w, summary.subscription_id),
+        snapshots=snapshots,
+        declared_by_asset=declared_by_asset,
+        coverage_by_cloud=coverage_by_cloud,
+    )
     registry_records = reg_store.reconcile_posture(
         summary,
         reference_now=now,
         extra_declarations=extra_declarations,
         declared_by_asset=declared_by_asset,
+        match_outcomes=hybrid.outcomes_by_asset,
     )
 
     gov_by_asset = {r.asset_id: r.governance_state for r in registry_records}
@@ -1657,6 +1683,10 @@ def _build_normalized_context_with_reconciliation(
         "summary": recon["summary"],
         "has_imports": has_imports,
         "items": recon["items"],
+        "scm_coverage": {c: sc.to_dict() for c, sc in coverage_by_cloud.items()},
+        "declared_not_deployed": hybrid.declared_not_deployed,
+        "external_saas_code_only": hybrid.external_saas_code_only,
+        "duplicate_conflicts": hybrid.duplicate_conflicts,
     }
 
     _evaluate_notifications_for_scan(
@@ -1705,13 +1735,21 @@ def _build_normalized_context(
 
 def _summarize_registry_records(records: list[RegistryRecord]) -> dict[str, int]:
     registered_count = sum(1 for r in records if r.governance_state == "REGISTERED")
+    proposed_approved_count = sum(1 for r in records if r.governance_state == "PROPOSED_APPROVED")
+    accepted_shadow_count = sum(1 for r in records if r.governance_state == "ACCEPTED_SHADOW")
+    coverage_gap_count = sum(1 for r in records if r.reconciliation_state == "UNATTRIBUTED_COVERAGE_GAP")
+    change_pending_count = sum(1 for r in records if r.change_pending_flag)
     shadow_agent_count = sum(1 for r in records if r.governance_state == "SHADOW" and r.is_agent)
     shadow_non_agent_count = sum(1 for r in records if r.governance_state == "SHADOW" and not r.is_agent)
     return {
         "total": len(records),
         "registered_count": registered_count,
+        "proposed_approved_count": proposed_approved_count,
         "unregistered_in_grace_count": sum(1 for r in records if r.governance_state == "UNREGISTERED_IN_GRACE"),
         "shadow_count": shadow_agent_count + shadow_non_agent_count,
+        "accepted_shadow_count": accepted_shadow_count,
+        "coverage_gap_count": coverage_gap_count,
+        "change_pending_count": change_pending_count,
         "shadow_agent_count": shadow_agent_count,
         "shadow_non_agent_count": shadow_non_agent_count,
         "rejected_count": sum(1 for r in records if r.governance_state == "REJECTED"),

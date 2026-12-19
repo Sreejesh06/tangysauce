@@ -386,6 +386,7 @@ def test_imported_governance_effects_precedence_and_rollback_restores_grace(
             # Truvan REJECT on wl-truvan-rejected before import
             tr = client.post(
                 "/api/registry/wl-truvan-rejected/triage",
+                headers={"X-Registry-Admin-Token": TEST_ADMIN_TOKEN},
                 json={"action": "REJECT", "notes": "Blocked by security review"},
             )
             assert tr.status_code == 200
