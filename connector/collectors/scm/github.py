@@ -75,6 +75,43 @@ def _is_too_large_403(resp: httpx.Response) -> bool:
     return "too large" in msg
 
 
+def _resolve_user_repos_url(
+    client: httpx.Client,
+    org: str,
+    encoded_org: str,
+    *,
+    api_base: str,
+    headers: dict[str, str],
+    wait_budget: WaitBudget,
+    secrets: tuple[str, ...],
+    now_fn: Callable[[], float],
+) -> str:
+    public_fallback = (
+        f"{api_base}/users/{encoded_org}/repos?type=owner&sort=pushed&direction=desc&per_page=100&page=1"
+    )
+    if "Authorization" not in headers or wait_budget.should_stop():
+        return public_fallback
+    probe_errors: list[dict[str, Any]] = []
+    user_resp = safe_get(
+        client,
+        f"{api_base}/user",
+        scope=f"org:{org}:user_probe",
+        errors=probe_errors,
+        headers=headers,
+        wait_budget=wait_budget,
+        github_rate_limit=True,
+        secrets=secrets,
+        now_fn=now_fn,
+        return_on_status=frozenset({401, 403, 404}),
+    )
+    if user_resp is None or user_resp.status_code != 200:
+        return public_fallback
+    user_doc = decode_json(user_resp, scope=f"org:{org}:user_probe", errors=probe_errors, secrets=secrets)
+    if isinstance(user_doc, dict) and str(user_doc.get("login") or "").strip().lower() == org.strip().lower():
+        return f"{api_base}/user/repos?affiliation=owner&sort=pushed&direction=desc&per_page=100&page=1"
+    return public_fallback
+
+
 def _list_org_repos(
     client: httpx.Client,
     org: str,
@@ -93,7 +130,7 @@ def _list_org_repos(
         return repos, False
 
     encoded_org = quote(org, safe="")
-    next_url: str | None = f"{api_base}/orgs/{encoded_org}/repos?type=all&per_page=100&page=1"
+    next_url: str | None = f"{api_base}/orgs/{encoded_org}/repos?type=all&sort=pushed&direction=desc&per_page=100&page=1"
     seen_urls: set[str] = set()
     pages = 0
     probed_user_fallback = False
@@ -124,7 +161,16 @@ def _list_org_repos(
             )
             if resp is not None and resp.status_code == 404:
                 probed_user_fallback = True
-                next_url = f"{api_base}/users/{encoded_org}/repos?type=owner&per_page=100&page=1"
+                next_url = _resolve_user_repos_url(
+                    client,
+                    org,
+                    encoded_org,
+                    api_base=api_base,
+                    headers=headers,
+                    wait_budget=wait_budget,
+                    secrets=secrets,
+                    now_fn=now_fn,
+                )
                 pages = 0
                 continue
             errors.extend(probe_errors)
