@@ -86,24 +86,24 @@ function findStealthWorkload(workloads = []) {
 function buildAllStops() {
   return [
     {
-      id: 'reader-scope',
+      id: 'overview-triage',
       quick: true,
       mascot: 'discover',
-      shortTitle: 'Reader RBAC Scope',
-      sectionBadge: 'Identity & Telemetry Bar',
-      title: 'Zero-Trust Reader Scope & 4-Pipeline Telemetry Bar',
+      shortTitle: 'Overview Triage',
+      sectionBadge: 'Step 1 of 5: Overview',
+      title: 'Triage Risky, Shadow & Drifting AI Across Clouds',
       preferredSide: 'below-left',
       scrollToTop: true,
-      selectors: ['[data-tour="scopes-strip"]'],
-      fallbackSelectors: [],
+      selectors: ['[data-tour="cross-cloud-overview"]', '[data-tour="kpi-row"]'],
+      fallbackSelectors: ['[data-tour="triage-table"]', 'main'],
       summary:
-        'Connects strictly via an Entra ID Service Principal holding only Azure’s built-in Reader role—inventoring managed AI, Shadow AI, and agents with zero write scopes.',
+        'Start from one compact summary across Azure, AWS, and GCP. Risky workloads, Shadow AI, observability gaps, and shift-left shortcuts sit above the fold so you act immediately.',
       lookFor: [
-        'Reader SP · */read · DataActions: [] proves control-plane-only access (role GUID acdd72a7-3385-48ef-bd42-f606fba81ae7).',
-        'Live counters (ARM, OTel, App Logs, VNet :443) show how many live Azure assets each pipeline surfaced.',
+        'Use the cloud switcher and single-line Scopes disclosure to verify read-only access without cluttering triage.',
+        'Jump straight into Code & IaC or Registry & Passports from the shift-left strip.',
       ],
       underTheHood:
-        'Microsoft.OperationalInsights/workspaces/query/read is a control-plane Action covered by Reader (*/read), while secret app settings and storage blobs stay blocked.',
+        'Cloud adapters normalize inventory, OpenTelemetry traces, audit logs, and port-443 egress into one model stored locally in SQLite for scan-to-scan drift.',
       onEnter: (ctx) => {
         ctx.closeOverlays()
         ctx.navigateTab('overview')
@@ -111,394 +111,141 @@ function buildAllStops() {
       actions: (ctx) => [
         {
           id: 'toggle-rbac',
-          label: ctx.rbacOpen ? 'Hide Reader RBAC proof' : 'Inspect live Reader RBAC proof',
+          label: ctx.rbacOpen ? 'Hide Reader proof' : 'Inspect Reader proof',
           tone: 'mint',
           onClick: () => ctx.toggleRbacModal(),
         },
-      ],
-    },
-    {
-      id: 'cross-cloud-overview',
-      quick: true,
-      mascot: 'discover',
-      shortTitle: 'Three Clouds, One Model',
-      sectionBadge: 'Cross-Cloud Overview',
-      title: 'Azure, AWS and GCP Compared on One Normalised Model',
-      preferredSide: 'below-left',
-      scrollToTop: true,
-      selectors: ['[data-tour="cross-cloud-overview"]'],
-      fallbackSelectors: [],
-      summary:
-        'Every cloud is normalised through the same adapter layer, so workloads, agents, shadow AI, risk, observability and governance line up side by side.',
-      lookFor: [
-        'The comparison matrix shows the same columns for each cloud; click a cloud badge to open its detailed posture tab.',
-        'Observability counts only signals that are verifiably on. Silent and unknown signals count as gaps.',
-      ],
-      underTheHood:
-        'Per-cloud adapters (Azure, AWS, GCP) feed one CommonAssetRecord. Adding a cloud means adding one adapter, not editing the pipeline.',
-      onEnter: (ctx) => {
-        ctx.closeOverlays()
-        ctx.navigateTab('overview')
-      },
-      actions: () => [],
-    },
-    {
-      id: 'triage-drift',
-      quick: false,
-      mascot: 'discover',
-      shortTitle: 'Risky vs Safe & Drift',
-      sectionBadge: 'Executive Triage',
-      title: 'Risky vs. Safe Triage & Scan-to-Scan Posture Drift',
-      preferredSide: 'below-right',
-      scrollToTop: false,
-      scrollPinTop: true,
-      selectors: [
-        '[data-tour="triage-header"]',
-        '[data-tour="triage-thead"]',
-        '[data-tour="triage-group-risky"]',
-      ],
-      fallbackSelectors: ['[data-tour="triage-table"]'],
-      summary:
-        'Ranks risky multi-agent crews and external Shadow AI apps separately from your compliant Managed Identity baseline, while tracking posture drift across scans.',
-      lookFor: [
-        'DISCOVERY & LOG SCOPE badges reveal which pipeline flagged each workload—including Telemetry OFF → VNet Caught.',
-        'Posture Drift compares consecutive snapshots stored in local SQLite (scan_history.sqlite3) for new shadow egress or tool changes.',
-      ],
-      underTheHood:
-        'Each crawl persists a typed PostureSummary snapshot in SQLite and diffs consecutive runs deterministically without needing an external database.',
-      onEnter: (ctx) => {
-        ctx.closeOverlays()
-        ctx.navigateTab('overview')
-      },
-      actions: (ctx) => [
         {
-          id: 'jump-top-xray',
-          label: 'Inspect top risky crew in X-Ray →',
+          id: 'open-code-next',
+          label: 'Open Code & IaC',
           tone: 'apricot',
-          onClick: () => ctx.jumpToStopId('xray-otel'),
+          onClick: () => ctx.goToStep(1),
         },
       ],
     },
     {
-      id: 'xray-otel',
+      id: 'code-iac',
       quick: true,
       mascot: 'agents',
-      shortTitle: 'Agent Handoffs & OTel',
-      sectionBadge: 'Agent & Log X-Ray',
-      title: 'Multi-Agent Handoffs & OpenTelemetry GenAI Span X-Ray',
-      preferredSide: 'left',
-      scrollToTop: false,
-      selectors: ['[data-tour="xray-chain"]', '[data-tour="xray-otel-spans"]'],
-      fallbackSelectors: ['[data-tour="xray-right-pane"]'],
-      summary:
-        'Reconstructs multi-agent orchestration chains, tool arguments, model endpoints, and runaway retry loops directly from Application Insights OpenTelemetry spans.',
-      lookFor: [
-        'Agent Execution Chain maps PlannerAgent → SqlAnalystAgent → ShellExecutorAgent plus privileged Managed Identity roles.',
-        'OpenTelemetry GenAI span timeline groups invoke_agent, chat, and execute_tool spans and flags Runaway loop retries.',
-      ],
-      underTheHood:
-        'Stage 2 mines AppDependencies and AppRequests for gen_ai.* semantic spans grouped by OperationId to distinguish plain LLM calls from multi-agent crews.',
-      onEnter: (ctx) => {
-        ctx.closeOverlays()
-        const target = findMultiAgentWorkload(ctx.workloads)
-        ctx.openXray(target?.id, 'proof')
-      },
-      actions: (ctx) => {
-        const multi = findMultiAgentWorkload(ctx.workloads)
-        const single = findSingleAgentWorkload(ctx.workloads)
-        return [
-          multi && {
-            id: 'xray-multi',
-            label: 'Multi-agent (ops-triage)',
-            tone: 'apricot',
-            active: ctx.selectedId === multi.id && ctx.xraySubTab === 'proof',
-            onClick: () => ctx.openXray(multi.id, 'proof'),
-          },
-          single &&
-            single.id !== multi?.id && {
-              id: 'xray-single',
-              label: 'Single agent (refund)',
-              tone: 'sky',
-              active: ctx.selectedId === single.id && ctx.xraySubTab === 'proof',
-              onClick: () => ctx.openXray(single.id, 'proof'),
-            },
-        ].filter(Boolean)
-      },
-    },
-    {
-      id: 'xray-logs-flows',
-      quick: false,
-      mascot: 'shadow',
-      shortTitle: 'App Logs & VNet :443',
-      sectionBadge: 'Network & Console Correlation',
-      title: 'Console Log Captures & VNet Port-443 TLS SNI Flows',
-      preferredSide: 'left',
-      scrollToTop: false,
-      selectors: ['[data-tour="xray-app-logs"]', '[data-tour="xray-vnet-flows"]'],
-      fallbackSelectors: ['[data-tour="xray-right-pane"]'],
-      summary:
-        'Correlates container and App Service console logs with network-layer outbound port-443 TLS SNI flows to verify external AI egress independently of SDK instrumentation.',
-      lookFor: [
-        'Application & Console Log Captures surfaces live records from ContainerAppConsoleLogs_CL, AppServiceConsoleLogs, and AzureDiagnostics.',
-        'VNet port-443 TLS SNI flows lists source IPs, resolved external AI gateway IPs (api.groq.com:443), and TX/RX byte volumes.',
-      ],
-      underTheHood:
-        'Stage 3 resolves external AI gateway IPs (api.groq.com, api.openai.com) and queries NTANetAnalytics VNet Flow Logs (DestPort == 443) alongside NETFLOW_EGRESS SNI logs.',
-      onEnter: (ctx) => {
-        ctx.closeOverlays()
-        const target = findMultiAgentWorkload(ctx.workloads)
-        ctx.openXray(target?.id, 'proof')
-      },
-      actions: () => [],
-    },
-    {
-      id: 'stealth-raw-json',
-      quick: true,
-      mascot: 'shadow',
-      shortTitle: 'Stealth AI & Raw JSON',
-      sectionBadge: 'Telemetry Blindspot Proof',
-      title: 'Stealth Shadow AI (App Insights OFF) & Raw Azure Evidence JSON',
-      preferredSide: 'left',
-      scrollToTop: false,
-      selectors: [
-        '[data-tour="xray-verdict"]',
-        '[data-tour="xray-subtabs"]',
-        '[data-tour="xray-raw-json"]',
-      ],
-      fallbackSelectors: ['[data-tour="xray-right-pane"]'],
-      summary:
-        'Even when a container disables Application Insights (DISABLE_APP_INSIGHTS=true) and opens raw HTTPS sockets, Stage 1 + Stage 3 catch it via VNet egress and preserve raw Azure JSON.',
-      lookFor: [
-        'App Insights OFF → Caught via VNet Flow flags the observability blindspot as CRITICAL.',
-        'Raw Azure Evidence JSON exposes unmodified ARM metadata, env-var names (DISABLE_APP_INSIGHTS, GROQ_API_KEY), and port-443 records.',
-      ],
-      underTheHood:
-        'Reader inspects control-plane env-var names (never secret values) to spot missing APPLICATIONINSIGHTS_CONNECTION_STRING and pairs that gap with Stage 3 port-443 egress.',
-      onEnter: (ctx) => {
-        ctx.closeOverlays()
-        const stealth = findStealthWorkload(ctx.workloads)
-        ctx.openXray(stealth?.id, 'raw')
-      },
-      actions: (ctx) => {
-        const stealth = findStealthWorkload(ctx.workloads)
-        if (!stealth) return []
-        return [
-          {
-            id: 'subtab-raw',
-            label: 'Raw Cloud Evidence JSON',
-            tone: 'sky',
-            active: ctx.xraySubTab === 'raw',
-            onClick: () => ctx.openXray(stealth.id, 'raw'),
-          },
-          {
-            id: 'subtab-findings',
-            label: 'Workload Rules & CLI Fixes',
-            tone: 'apricot',
-            active: ctx.xraySubTab === 'findings',
-            onClick: () => ctx.openXray(stealth.id, 'findings'),
-          },
-        ]
-      },
-    },
-    {
-      id: 'mitre-owasp-matrix',
-      quick: true,
-      mascot: 'guard',
-      shortTitle: 'MITRE & OWASP Matrix',
-      sectionBadge: 'Compliance & CLI Fixes',
-      title: '5-State OWASP & MITRE Matrix + Copyable Azure CLI Remediation',
-      getPreferredSide: (ctx) =>
-        ctx.benchmarkTargetMode === 'proof' ? 'left' : 'right',
-      scrollToTop: false,
-      getSelectors: (ctx) =>
-        ctx.benchmarkTargetMode === 'proof'
-          ? ['[data-tour="benchmark-proof-card"]']
-          : ['[data-tour="benchmark-matrix-card"]'],
-      fallbackSelectors: ['[data-tour="benchmark-matrix-split"]'],
-      summary:
-        'Evaluates every workload across 32 controls spanning OWASP Agentic Top 10 (2026), OWASP LLM Top 10 (2026), and MITRE ATLAS—backing each cell with observed proof and a 1-click Azure CLI fix.',
-      lookFor: [
-        'Five honest states (FAIL, WARN, NO LOGS, PASS, N/A) avoid false passes when telemetry is off or agent-only rules do not apply.',
-        'Click any cell to inspect What it checks, What broke, and a copyable az CLI remediation command in Selected Cell Proof.',
-      ],
-      underTheHood:
-        'Binary tables create false confidence: containers with disabled logging have unverifiable prompts (NO LOGS, never PASS), while non-agent apps mark agent-handoff rules N/A.',
-      onEnter: (ctx) => {
-        ctx.closeOverlays()
-        ctx.setBenchmarkTargetMode('matrix')
-        const multi = findMultiAgentWorkload(ctx.workloads)
-        ctx.openBenchmarks(multi?.id, 'ALL')
-      },
-      actions: (ctx) => {
-        const multi = findMultiAgentWorkload(ctx.workloads)
-        const stealth = findStealthWorkload(ctx.workloads)
-        return [
-          ctx.benchmarkTargetMode === 'proof' && {
-            id: 'focus-matrix-view',
-            label: 'Highlight Matrix',
-            tone: 'sky',
-            onClick: () => ctx.setBenchmarkTargetMode('matrix'),
-          },
-          multi && {
-            id: 'focus-fail-cell',
-            label: 'Focus FAIL breach (ASI02)',
-            tone: 'rose',
-            onClick: () => {
-              ctx.setBenchmarkTargetMode('proof')
-              ctx.focusBenchmarkCell(multi.id, 'ASI02')
-            },
-          },
-          stealth && {
-            id: 'focus-nologs-cell',
-            label: 'Focus NO LOGS blindspot (LLM01)',
-            tone: 'apricot',
-            onClick: () => {
-              ctx.setBenchmarkTargetMode('proof')
-              ctx.focusBenchmarkCell(stealth.id, 'LLM01')
-            },
-          },
-        ].filter(Boolean)
-      },
-    },
-    {
-      id: 'blast-radius-topology',
-      quick: false,
-      mascot: 'agents',
-      shortTitle: 'Blast-Radius Topology',
-      sectionBadge: 'Causal Graph',
-      title: 'Cross-Cloud Causal Graph (with classic blast-radius view)',
-      preferredSide: 'right',
-      scrollToTop: false,
-      selectors: ['[data-tour="topology-graph-stage"]'],
-      fallbackSelectors: ['[data-tour="topology-canvas"]', '[data-tour="causal-graph-view"]'],
-      summary:
-        'Traces causal blast radius from your Azure subscription to Container Apps and App Services, cooperating sub-agents, SQL/shell tools, external hosts, and privileged RBAC roles.',
-      lookFor: [
-        'Four causal columns flow left-to-right: 01 Azure scope → 02 Compute & model services → 03 Autonomous agents → 04 Tools, egress & RBAC.',
-        'Animated dashed edges mark risky shadow egress and tool chains; drag nodes or click any node to inspect lateral impact.',
-      ],
-      underTheHood:
-        'The graph compiler merges ARM RBAC bindings, OpenTelemetry handoff edges, and VNet port-443 egress targets into a single deduplicated DAG.',
-      onEnter: (ctx) => {
-        ctx.closeOverlays()
-        const multi = findMultiAgentWorkload(ctx.workloads)
-        ctx.openTopology(multi?.id)
-      },
-      actions: () => [],
-    },
-    {
-      id: 'observability-coverage',
-      quick: false,
-      mascot: 'guard',
-      shortTitle: 'Observability Coverage',
-      sectionBadge: 'Can We See It?',
-      title: 'Observability Coverage: On, Silent, Off or Unknown',
+      shortTitle: 'Code & IaC',
+      sectionBadge: 'Step 2 of 5: Left of Chain',
+      title: 'Trace Repos, MCP Servers & CI/CD Findings (CICD1 to CICD7)',
       preferredSide: 'below-left',
       scrollToTop: true,
-      selectors: ['[data-tour="observability-view"]'],
-      fallbackSelectors: [],
+      selectors: ['[data-tour="lineage-stepper"]', '[data-tour="code-repos"]', '[data-tour="code-cicd-panel"]'],
+      fallbackSelectors: ['main'],
       summary:
-        'For each workload and each cloud: application telemetry, audit logs, network flow, DNS, model invocation logging, usage metrics and guardrail logging.',
+        'See what engineers declared before deployment. Scanned GitHub, GitLab, and Bitbucket repos surface AI SDKs, Terraform/Bicep resources, MCP server manifests, and pipeline risks.',
       lookFor: [
-        'Silent means deployed but nothing seen, which is not the same as safe. Unknown means it could not be read.',
-        'Hover a cell for the note and the fix hint.',
+        'Click any repository card to filter Terraform/IaC declarations and CI/CD findings together.',
+        'MCP manifest badges flag discovered tool definitions while keeping secret values scrubbed.',
+        'CI/CD rules CICD1 through CICD7 carry plain-language titles and copyable remediation guidance.',
       ],
       underTheHood:
-        'States are derived from existing collectors; missing data is always reported as unknown, never as on.',
+        'Source scanning runs read-only against configured SCM repos and links declared resources directly to live cloud workloads using deterministic name, tag, and endpoint matching.',
       onEnter: (ctx) => {
         ctx.closeOverlays()
-        ctx.navigateTab('observability')
+        ctx.navigateTab('code')
       },
-      actions: () => [],
+      actions: (ctx) => [
+        {
+          id: 'jump-drift-step',
+          label: 'Inspect IaC drift diff',
+          tone: 'apricot',
+          onClick: () => ctx.goToStep(2),
+        },
+      ],
     },
     {
-      id: 'workflow-lifecycle',
-      quick: false,
-      mascot: 'guard',
-      shortTitle: 'Governance Workflow',
-      sectionBadge: 'Lifecycle & Remediation',
-      title: 'Governance Lifecycle, Remediation Path and Scan Pipeline',
-      preferredSide: 'below-left',
-      scrollToTop: true,
-      selectors: ['[data-tour="workflow-view"]'],
-      fallbackSelectors: [],
+      id: 'iac-drift',
+      quick: true,
+      mascot: 'shadow',
+      shortTitle: 'IaC Drift Diff',
+      sectionBadge: 'Step 3 of 5: Declared vs Live',
+      title: 'Inline IaC Drift Diff: Declared Template vs Live Cloud',
+      preferredSide: 'below-right',
+      scrollToTop: false,
+      selectors: ['[data-tour="iac-drift-diff"]', '[data-tour="iac-table"]'],
+      fallbackSelectors: ['[data-tour="code-cicd-panel"]', 'main'],
       summary:
-        'Move each workload from discovered to verified with owners, approvals and an audit trail; follow the advice, plan, dry-run, confirm and verify steps; see how complete the last scan was.',
+        'No hidden hover tooltips. Expand any drifted Terraform or Bicep row inline to compare the declared configuration against live cloud posture side by side.',
       lookFor: [
-        'Cards show the 72-hour ownership SLA; the buttons show only transitions allowed from the current state.',
-        'The remediation tab never executes anything: it reports whether the server has execution enabled.',
+        'Spot mismatches such as local auth disabled in code but enabled live, or public network access enabled after deploy.',
+        'Click View in registry on a matched row to open that exact asset in Registry & Passports.',
       ],
       underTheHood:
-        'An append-only event log records who moved what and why; approval needs an owner and verification needs an evidence note.',
+        'Reconciliation compares parsed IaC attributes against the latest read-only cloud snapshot and classifies each resource as Matched, Drifted, Planned (not deployed), or External.',
       onEnter: (ctx) => {
         ctx.closeOverlays()
-        ctx.navigateTab('workflow')
+        ctx.navigateTab('code')
       },
-      actions: () => [],
+      actions: (ctx) => [
+        {
+          id: 'jump-registry-step',
+          label: 'Go to Registry approval',
+          tone: 'sky',
+          onClick: () => ctx.goToStep(3),
+        },
+      ],
+    },
+    {
+      id: 'registry-approval',
+      quick: true,
+      mascot: 'guard',
+      shortTitle: 'Registry Approval',
+      sectionBadge: 'Step 4 of 5: Right of Chain',
+      title: 'Approve, Waive & Inherit Ownership in the Unified Registry',
+      preferredSide: 'below-left',
+      scrollToTop: true,
+      selectors: ['[data-tour="unified-registry"]', '[data-tour="registry-queue"]'],
+      fallbackSelectors: ['main'],
+      summary:
+        'Work one prioritized governance queue covering Needs Approval, Shadow AI, Coverage Gaps, Drift, Not Deployed, and External Code-Only assets.',
+      lookFor: [
+        'Assets inherit owner suggestions from repository CODEOWNERS and cloud tags so triage starts pre-assigned.',
+        'Separation of duties and audit history track who approved, waived, or re-approved each asset after drift.',
+        'In Demo mode, actions stay clearly labeled as read-only while letting you inspect every workflow state.',
+      ],
+      underTheHood:
+        'Governance transitions validate owner presence and write append-only audit events so every approval decision stays defensible for security reviews.',
+      onEnter: (ctx) => {
+        ctx.closeOverlays()
+        ctx.navigateTab('registry')
+      },
+      actions: (ctx) => [
+        {
+          id: 'jump-passport-step',
+          label: 'See AI Passport export',
+          tone: 'mint',
+          onClick: () => ctx.goToStep(4),
+        },
+      ],
     },
     {
       id: 'passport-export',
       quick: true,
       mascot: 'discover',
-      shortTitle: 'AI Passport & Export',
-      sectionBadge: 'Final AI Passport',
-      title: 'Cloud-Neutral AI Passport with Export',
+      shortTitle: 'AI Passport Export',
+      sectionBadge: 'Step 5 of 5: Proof & Audit',
+      title: 'Cloud-Neutral AI Passport & Redacted Exports',
       preferredSide: 'below-left',
       scrollToTop: true,
       selectors: ['[data-tour="passport-export"]'],
-      fallbackSelectors: [],
+      fallbackSelectors: ['main'],
       summary:
-        'One passport per AI workload with 17 sections: ownership, model, permissions, data, cost, risk, classification evidence, network, observability, controls, lineage and cloud-specific facts.',
+        'Close the loop with one AI Passport per workload uniting ownership, models, permissions, lineage, IaC drift status, observability, and benchmark controls.',
       lookFor: [
-        'Export as a printable page (Print to PDF), Markdown or JSON, or as a CycloneDX AI-BOM for the cloud.',
-        'Exports are redacted: no prompts, secret values or environment values.',
+        'Export as Print to PDF, Markdown, JSON, or CycloneDX AI-BOM in one click.',
+        'Exports are redacted: no raw prompts, secret values, or environment values are ever included.',
+        'Use Jump to Code & IaC on any drifted card to return straight to its source declaration.',
       ],
       underTheHood:
-        'The first 11 sections are unchanged for existing consumers; sections 12-17 are additive and built through the cloud adapters.',
+        'Passports combine normalized cloud adapter records with CI/CD and registry lineage into a single schema safe to share with risk, audit, and platform teams.',
       onEnter: (ctx) => {
         ctx.closeOverlays()
         ctx.navigateTab('registry')
       },
       actions: () => [],
-    },
-    {
-      id: 'live-test-loop',
-      quick: false,
-      mascot: 'guard',
-      shortTitle: 'Live Scenarios & Scan',
-      sectionBadge: 'Live Verification Loop',
-      title: 'Live Adversarial Scenario Runner & Re-Crawl Loop',
-      preferredSide: 'below-left',
-      scrollToTop: true,
-      selectors: ['[data-tour="live-actions"]'],
-      fallbackSelectors: [],
-      summary:
-        'Fire real benign and adversarial HTTP traffic against deployed Azure AI workloads, then trigger a fresh Reader crawl to watch spans, findings, and drift update live.',
-      lookFor: [
-        'Run test cases opens the scenario runner (TC-01+): indirect prompt injection, PII lookup, instant refund, SQL/shell retry loop, Foundry agent tool calls, and stealth bot egress.',
-        'Crawl Azure live (POST /api/scan) re-queries ARM, Log Analytics OpenTelemetry, PolicyInsights, and VNet Flow Logs and writes a new drift snapshot.',
-      ],
-      underTheHood:
-        'The Target Lab Plane (live Azure apps) and Connector Plane (Reader-only SP) remain isolated—running scenarios exercises real endpoints and re-crawling proves live ingestion.',
-      onEnter: (ctx) => {
-        ctx.closeOverlays()
-        ctx.navigateTab('overview')
-      },
-      actions: (ctx) => [
-        {
-          id: 'open-test-runner',
-          label: ctx.simulateOpen ? 'Test Runner Open' : 'Open Scenario Test Runner',
-          tone: 'lavender',
-          onClick: () => ctx.openSimulate(),
-        },
-        {
-          id: 'run-live-crawl',
-          label: ctx.scanning ? 'Crawling Azure…' : 'Crawl Azure live',
-          tone: 'mint',
-          disabled: ctx.scanning,
-          onClick: () => ctx.triggerScan(),
-        },
-      ],
     },
   ]
 }
@@ -692,12 +439,7 @@ export default function GuidedWalkthrough({
   prefersReducedMotionRef.current = prefersReducedMotion
 
   const allStops = useMemo(() => buildAllStops(), [])
-  const quickStopsCount = useMemo(() => allStops.filter((s) => s.quick).length, [allStops])
-  const fullStopsCount = allStops.length
-  const stops = useMemo(
-    () => (tourMode === 'quick' ? allStops.filter((s) => s.quick) : allStops),
-    [allStops, tourMode]
-  )
+  const stops = allStops
 
   const safeIndex = Math.max(0, Math.min(stops.length - 1, stepIndex || 0))
   const currentStop = isOpen ? stops[safeIndex] : null
@@ -1406,10 +1148,10 @@ export default function GuidedWalkthrough({
 
               <div className="min-w-0 flex-1">
                 <h2 className="text-sm font-semibold leading-snug text-[#F0F0EF]">
-                  Hi! May I guide you through this studio?
+                  Take the 5-stop walkthrough
                 </h2>
                 <p className="mt-1 text-[11.5px] leading-relaxed text-[#9B9A97]">
-                  Take a smooth 1-minute highlight reel ({quickStopsCount} stops) or a {fullStopsCount}-stop deep-dive showing how we catch autonomous agents and stealth Shadow AI across clouds with read-only access.
+                  Follow the full chain from Overview triage to Code &amp; IaC, inline drift diffs, Registry approval, and redacted AI Passport exports.
                 </p>
               </div>
             </div>
@@ -1434,26 +1176,14 @@ export default function GuidedWalkthrough({
             <div className="mt-3.5 grid grid-cols-1 gap-2">
               <button
                 type="button"
-                onClick={() => onStartTour?.('quick', 0)}
+                onClick={() => onStartTour?.('full', 0)}
                 className="flex w-full items-center justify-between rounded-xl bg-[#FFA344] px-3.5 py-2 text-xs font-semibold text-[#191919] transition hover:brightness-110"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <Clock className="h-3.5 w-3.5" />
-                  <span>Quick 1-Min Tour ({quickStopsCount} key stops)</span>
+                  <span>Start 5-stop tour</span>
                 </span>
                 <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onStartTour?.('full', 0)}
-                className="flex w-full items-center justify-between rounded-xl border border-white/[0.12] bg-[#2B2B2A] px-3.5 py-2 text-xs font-semibold text-[#F0F0EF] transition hover:bg-[#343433]"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Layers className="h-3.5 w-3.5 text-[#529CCA]" />
-                  <span>Full Walkthrough ({fullStopsCount} stops)</span>
-                </span>
-                <ArrowRight className="h-3.5 w-3.5 text-[#9B9A97]" />
               </button>
             </div>
 
@@ -1593,38 +1323,9 @@ export default function GuidedWalkthrough({
                   {safeIndex + 1}/{stops.length}
                 </span>
 
-                {/* Quick vs Full Mode Switch */}
-                <div className="studio-well inline-flex shrink-0 items-center rounded-lg p-0.5 text-[10px]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextList = allStops.filter((s) => s.quick)
-                      const nextIdx = nextList.findIndex((s) => s.id === currentStop.id)
-                      onChangeTourMode?.('quick', nextIdx >= 0 ? nextIdx : 0)
-                    }}
-                    className={`rounded-md px-1.5 py-0.5 font-semibold transition ${
-                      tourMode === 'quick'
-                        ? 'bg-[#343433] text-[#FFA344]'
-                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                    }`}
-                  >
-                    1-Min ({quickStopsCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextIdx = allStops.findIndex((s) => s.id === currentStop.id)
-                      onChangeTourMode?.('full', nextIdx >= 0 ? nextIdx : 0)
-                    }}
-                    className={`rounded-md px-1.5 py-0.5 font-semibold transition ${
-                      tourMode === 'full'
-                        ? 'bg-[#343433] text-[#529CCA]'
-                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                    }`}
-                  >
-                    Full ({fullStopsCount})
-                  </button>
-                </div>
+                <span className="truncate text-[11px] font-medium text-[#9B9A97]">
+                  {currentStop.shortTitle}
+                </span>
               </div>
 
               <div className="flex shrink-0 items-center gap-1">
@@ -1790,7 +1491,7 @@ export default function GuidedWalkthrough({
                 <span>Back</span>
               </button>
 
-              <span className="hidden font-mono text-[9.5px] text-[#6E6D6A] sm:inline">
+              <span className="hidden font-mono text-[9.5px] text-[#9B9A97] sm:inline">
                 Drag · Resize · ←/→
               </span>
 

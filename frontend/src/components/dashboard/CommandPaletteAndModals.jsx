@@ -56,96 +56,128 @@ export function CommandPalette({
       {
         id: 'view-overview',
         group: 'Views',
-        title: '1. Risky vs Safe',
-        subtitle: 'Cross-cloud comparison and categorized risky vs safe AI workloads',
-        keywords: 'overview triage risky safe azure aws gcp',
+        title: 'Overview',
+        subtitle: 'Cross-cloud summary and prioritized risky vs safe AI triage queue',
+        keywords: 'overview triage risky safe azure aws gcp home',
         run: () => onNavigateTab('overview'),
-      },
-      {
-        id: 'view-benchmarks',
-        group: 'Views',
-        title: '2. MITRE & OWASP',
-        subtitle: 'Cross-tab controls × risky vs safe workloads with multi-cloud remediation',
-        keywords: 'benchmarks matrix owasp mitre atlas asi llm',
-        run: () => onNavigateTab('benchmarks'),
-      },
-      {
-        id: 'view-xray',
-        group: 'Views',
-        title: '3. Agent & Log X-Ray',
-        subtitle: 'OpenTelemetry spans, app/console logs, network flows & classification evidence',
-        keywords: 'xray traces logs telemetry otel spans agent',
-        run: () => onNavigateTab('xray'),
-      },
-      {
-        id: 'view-topology',
-        group: 'Views',
-        title: '4. Causal Graph',
-        subtitle: 'Multi-cloud causal dependency graph and blast-radius topology flowchart',
-        keywords: 'topology causal graph blast radius flowchart',
-        run: () => onNavigateTab('topology'),
-      },
-      {
-        id: 'view-observability',
-        group: 'Views',
-        title: '5. Observability',
-        subtitle: 'Signal coverage matrix across telemetry, audit, DNS, flow logs & Purview AI Audit',
-        keywords: 'observability coverage signals logging purview audit dns',
-        run: () => onNavigateTab('observability'),
-      },
-      {
-        id: 'view-registry',
-        group: 'Views',
-        title: '6. Registry & Passports',
-        subtitle: 'AI Passports v2, Common Asset Records, Policy-as-Code & CycloneDX AI-BOM',
-        keywords: 'registry passports aibom cyclonedx policy assets',
-        run: () => onNavigateTab('registry'),
-      },
-      {
-        id: 'view-workflow',
-        group: 'Views',
-        title: '7. Workflow',
-        subtitle: 'Lifecycle Kanban board, remediation control plans, scan pipeline & rescan schedule',
-        keywords: 'workflow lifecycle kanban remediation quarantine pipeline schedule',
-        run: () => onNavigateTab('workflow'),
-      },
-      {
-        id: 'view-surface',
-        group: 'Views',
-        title: '8. Azure Posture',
-        subtitle: 'Foundry, Azure ML, Cognitive Services, Purview AI, Power Platform, DNS & Defender',
-        keywords: 'azure surface foundry aml purview copilot power platform dns',
-        run: () => onNavigateTab('surface'),
-      },
-      {
-        id: 'view-gcp',
-        group: 'Views',
-        title: '9. GCP Posture',
-        subtitle: 'Vertex AI, Discovery Engine, Cloud Run & Functions, API Keys, SCC & Audit Logs',
-        keywords: 'gcp google vertex discovery cloud run audit scc',
-        run: () => onNavigateTab('gcp'),
-      },
-      {
-        id: 'view-aws',
-        group: 'Views',
-        title: '10. AWS Posture',
-        subtitle: 'Bedrock, SageMaker, Lambda, ECS/EKS/EC2, VPC Flow Logs, Route 53 & CloudTrail',
-        keywords: 'aws amazon bedrock sagemaker lambda ecs eks ec2 cloudtrail vpc',
-        run: () => onNavigateTab('aws'),
       },
       {
         id: 'view-code',
         group: 'Views',
-        title: '11. Code & Terraform',
-        subtitle: 'Scanned GitHub, GitLab & Bitbucket repos, Terraform/IaC AI resources & CI/CD findings',
-        keywords: 'code terraform iac cicd github gitlab bitbucket repo pipeline',
+        title: 'Code & IaC',
+        subtitle: 'Scanned GitHub, GitLab & Bitbucket repos, Terraform/IaC declarations, MCP servers & CI/CD findings',
+        keywords: 'code terraform bicep iac cicd github gitlab bitbucket repo pipeline left of chain',
         run: () => onNavigateTab('code'),
+      },
+      {
+        id: 'view-registry',
+        group: 'Views',
+        title: 'Registry & Passports',
+        subtitle: 'Unified approval queue, owner inheritance, IaC drift proof & CycloneDX AI Passport exports',
+        keywords: 'registry passports aibom cyclonedx policy assets approval right of chain',
+        run: () => onNavigateTab('registry'),
+      },
+      {
+        id: 'jump-iac-drift',
+        group: 'Shortcuts',
+        title: 'IaC Drift',
+        subtitle: 'Inspect inline Declared vs Live Terraform and Bicep configuration drift in Code & IaC',
+        keywords: 'iac drift diff declared live terraform bicep mismatch config code',
+        run: () => onNavigateTab('code'),
+      },
+      {
+        id: 'jump-needs-approval',
+        group: 'Shortcuts',
+        title: 'Needs Approval',
+        subtitle: 'Review proposed AI assets waiting for owner assignment and governance sign-off',
+        keywords: 'needs approval proposed approve governance owner queue registry',
+        run: () => onNavigateTab('registry'),
+      },
+      {
+        id: 'jump-shadow-ai',
+        group: 'Shortcuts',
+        title: 'Shadow AI',
+        subtitle: 'Triage unapproved AI apps, external egress, and waiver candidates in Registry & Passports',
+        keywords: 'shadow ai unapproved waiver egress telemetry blindspot registry',
+        run: () => onNavigateTab('registry'),
+      },
+      {
+        id: 'jump-mcp-servers',
+        group: 'Shortcuts',
+        title: 'MCP Servers',
+        subtitle: 'Audit discovered Model Context Protocol manifests and tool definitions across repos',
+        keywords: 'mcp servers manifests tools config model context protocol code',
+        run: () => onNavigateTab('code'),
+      },
+      {
+        id: 'view-xray',
+        group: 'Evidence & Graph',
+        title: 'Agent & Log X-Ray',
+        subtitle: 'OpenTelemetry spans, app/console logs, network flows & classification evidence',
+        keywords: 'xray traces logs telemetry otel spans agent evidence',
+        run: () => onNavigateTab('xray'),
+      },
+      {
+        id: 'view-topology',
+        group: 'Evidence & Graph',
+        title: 'Causal Graph',
+        subtitle: 'Multi-cloud causal dependency graph and blast-radius topology flowchart',
+        keywords: 'topology causal graph blast radius flowchart evidence',
+        run: () => onNavigateTab('topology'),
+      },
+      {
+        id: 'view-observability',
+        group: 'Evidence & Graph',
+        title: 'Observability',
+        subtitle: 'Signal coverage matrix across telemetry, audit, DNS, flow logs & Purview AI Audit',
+        keywords: 'observability coverage signals logging purview audit dns evidence',
+        run: () => onNavigateTab('observability'),
+      },
+      {
+        id: 'view-benchmarks',
+        group: 'Evidence & Graph',
+        title: 'MITRE & OWASP',
+        subtitle: 'Cross-tab controls vs risky and safe workloads with multi-cloud remediation',
+        keywords: 'benchmarks matrix owasp mitre atlas asi llm evidence',
+        run: () => onNavigateTab('benchmarks'),
+      },
+      {
+        id: 'view-workflow',
+        group: 'Cloud Posture',
+        title: 'Workflow',
+        subtitle: 'Lifecycle Kanban board, remediation control plans, scan pipeline & rescan schedule',
+        keywords: 'workflow lifecycle kanban remediation quarantine pipeline schedule posture',
+        run: () => onNavigateTab('workflow'),
+      },
+      {
+        id: 'view-surface',
+        group: 'Cloud Posture',
+        title: 'Azure Posture',
+        subtitle: 'Foundry, Azure ML, Cognitive Services, Purview AI, Power Platform, DNS & Defender',
+        keywords: 'azure surface foundry aml purview copilot power platform dns posture',
+        run: () => onNavigateTab('surface'),
+      },
+      {
+        id: 'view-gcp',
+        group: 'Cloud Posture',
+        title: 'GCP Posture',
+        subtitle: 'Vertex AI, Discovery Engine, Cloud Run & Functions, API Keys, SCC & Audit Logs',
+        keywords: 'gcp google vertex discovery cloud run audit scc posture',
+        run: () => onNavigateTab('gcp'),
+      },
+      {
+        id: 'view-aws',
+        group: 'Cloud Posture',
+        title: 'AWS Posture',
+        subtitle: 'Bedrock, SageMaker, Lambda, ECS/EKS/EC2, VPC Flow Logs, Route 53 & CloudTrail',
+        keywords: 'aws amazon bedrock sagemaker lambda ecs eks ec2 cloudtrail vpc posture',
+        run: () => onNavigateTab('aws'),
       },
       {
         id: 'view-cover',
         group: 'Views',
-        title: 'Overview cover',
-        subtitle: 'Open the executive summary & animated multi-cloud discovery stage',
+        title: 'Product cover',
+        subtitle: 'Open the executive summary & animated multi-cloud discovery cover',
         keywords: 'landing home cover',
         run: () => onOpenOverviewCover(),
       },
@@ -484,15 +516,15 @@ export function RbacProofModal({
             </div>
             <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="rounded-lg border border-white/[0.06] bg-[#161616] px-2.5 py-2">
-                <div className="text-[10px] text-[#6E6D6A]">Client ID</div>
+                <div className="text-[11px] font-medium text-[#9B9A97]">Client ID</div>
                 <div className="mt-0.5 break-all font-mono text-[11px] text-[#E6E6E5]">
-                  {idInfo.client_id || '—'}
+                  {idInfo.client_id || 'Not set'}
                 </div>
               </div>
               <div className="rounded-lg border border-white/[0.06] bg-[#161616] px-2.5 py-2">
-                <div className="text-[10px] text-[#6E6D6A]">Principal object ID</div>
+                <div className="text-[11px] font-medium text-[#9B9A97]">Principal object ID</div>
                 <div className="mt-0.5 break-all font-mono text-[11px] text-[#E6E6E5]">
-                  {idInfo.principal_object_id || '—'}
+                  {idInfo.principal_object_id || 'Not set'}
                 </div>
               </div>
             </div>
@@ -544,7 +576,7 @@ export function RbacProofModal({
 
           <div className="rounded-xl border border-[#4DAB9A]/22 bg-[#1B2825] p-3 text-xs leading-relaxed text-[#E6E6E5]">
             {idInfo.control_vs_data_plane_note ||
-              'Verified: Reader role grants control-plane */read with DataActions=[] — zero write or storage-blob access.'}
+              'Verified: Reader role grants control-plane */read with DataActions=[] and zero write or storage-blob access.'}
           </div>
 
           {(idInfo.secret_expires_at || idInfo.recommended_auth_note) && (
@@ -577,7 +609,7 @@ export function RbacProofModal({
                 </span>
               </div>
               <div className="mt-1.5 break-all font-mono text-[10.5px] text-[#F0F0EF]">
-                {awsIdentity.caller_arn || `Account ${awsIdentity.account_id || '—'}`}
+                {awsIdentity.caller_arn || `Account ${awsIdentity.account_id || 'Not set'}`}
               </div>
               {Array.isArray(awsIdentity.attached_policies) && awsIdentity.attached_policies.length > 0 && (
                 <div className="mt-1.5 flex flex-wrap gap-1">
@@ -609,7 +641,7 @@ export function RbacProofModal({
                 </span>
               </div>
               <div className="mt-1.5 break-all font-mono text-[10.5px] text-[#E6E6E5]">
-                {gcpIdentity.reader_sa || '—'}
+                {gcpIdentity.reader_sa || 'Not set'}
               </div>
               {gcpIdentity.note && <p className="mt-1 text-[#9B9A97]">{gcpIdentity.note}</p>}
             </div>
