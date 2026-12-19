@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -198,7 +199,95 @@ _GCP_CANONICAL_ALIASES: dict[str, str] = {
     "modelarmor.googleapis.com/template": "google_model_armor_template",
     "dialogflow.googleapis.com/agent": "google_dialogflow_cx_agent",
     "documentai.googleapis.com/processor": "google_document_ai_processor",
+    "notebooks.googleapis.com/instance": "google_notebooks_instance",
+    "run.googleapis.com/service": "run.googleapis.com/Service",
+    "cloudfunctions.googleapis.com/function": "cloudfunctions.googleapis.com/Function",
 }
+
+# Generic compute catalogs (used ONLY by `parse_compute_iac_files`, never `parse_iac_files`).
+_TF_COMPUTE_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    # AWS
+    "aws_lambda_function": ("aws", "AWS::Lambda::Function", ("function_name", "name")),
+    "aws_ecs_service": ("aws", "AWS::ECS::Service", ("name",)),
+    "aws_ecs_task_definition": ("aws", "AWS::ECS::TaskDefinition", ("family", "name")),
+    # Azure
+    "azurerm_container_app": ("azure", "Microsoft.App/containerApps", ("name",)),
+    "azurerm_linux_web_app": ("azure", "Microsoft.Web/sites", ("name",)),
+    "azurerm_windows_web_app": ("azure", "Microsoft.Web/sites", ("name",)),
+    "azurerm_app_service": ("azure", "Microsoft.Web/sites", ("name",)),
+    "azurerm_linux_function_app": ("azure", "Microsoft.Web/sites", ("name",)),
+    "azurerm_windows_function_app": ("azure", "Microsoft.Web/sites", ("name",)),
+    "azurerm_function_app": ("azure", "Microsoft.Web/sites", ("name",)),
+    "azurerm_kubernetes_cluster": ("azure", "Microsoft.ContainerService/managedClusters", ("name",)),
+    # GCP
+    "google_cloud_run_service": ("gcp", "run.googleapis.com/Service", ("name",)),
+    "google_cloud_run_v2_service": ("gcp", "run.googleapis.com/Service", ("name",)),
+    "google_cloudfunctions_function": ("gcp", "cloudfunctions.googleapis.com/Function", ("name",)),
+    "google_cloudfunctions2_function": ("gcp", "cloudfunctions.googleapis.com/Function", ("name",)),
+}
+
+_CFN_COMPUTE_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "AWS::Lambda::Function": ("AWS::Lambda::Function", ("FunctionName", "Name")),
+    "AWS::Serverless::Function": ("AWS::Lambda::Function", ("FunctionName", "Name")),
+    "AWS::ECS::Service": ("AWS::ECS::Service", ("ServiceName", "Name")),
+    "AWS::ECS::TaskDefinition": ("AWS::ECS::TaskDefinition", ("Family", "Name")),
+}
+
+_AZURE_COMPUTE_TYPES: dict[str, str] = {
+    "microsoft.app/containerapps": "Microsoft.App/containerApps",
+    "microsoft.web/sites": "Microsoft.Web/sites",
+    "microsoft.containerservice/managedclusters": "Microsoft.ContainerService/managedClusters",
+}
+
+# Kubernetes AI CRDs & workload classification
+_K8S_AI_CRDS: dict[str, str] = {
+    "inferenceservice": "InferenceService",
+    "servingruntime": "ServingRuntime",
+    "clusterservingruntime": "ClusterServingRuntime",
+    "trainedmodel": "TrainedModel",
+    "rayservice": "RayService",
+    "raycluster": "RayCluster",
+    "rayjob": "RayJob",
+}
+
+_K8S_WORKLOAD_KINDS: dict[str, str] = {
+    "deployment": "Deployment",
+    "statefulset": "StatefulSet",
+    "daemonset": "DaemonSet",
+    "job": "Job",
+    "cronjob": "CronJob",
+    "pod": "Pod",
+}
+
+_K8S_GPU_RESOURCE_KEYS = frozenset(
+    {"nvidia.com/gpu", "amd.com/gpu", "google.com/tpu", "habana.ai/gaudi"}
+)
+
+_K8S_AI_IMAGE_MARKERS: tuple[str, ...] = (
+    "vllm",
+    "ollama",
+    "text-generation-inference",
+    "tritonserver",
+    "litellm",
+    "sglang",
+    "bentoml",
+    "localai",
+    "llama.cpp",
+    "tabbyml",
+    "weaviate",
+    "qdrant",
+    "milvus",
+    "chromadb",
+)
+_K8S_AI_IMAGE_RE = re.compile(
+    r"(?:^|[/:_.-])(?:" + "|".join(re.escape(m) for m in _K8S_AI_IMAGE_MARKERS) + r")(?:$|[/:_.-])",
+    re.IGNORECASE,
+)
+
+# Discovery Engine live type aliases matched safely in `match_declarations`
+_GCP_DISCOVERY_ENGINE_FAMILY = frozenset(
+    {"google_discovery_engine_search_engine", "google_discovery_engine_chat_engine"}
+)
 
 _AI_MODULE_KEYWORDS: tuple[str, ...] = (
     "bedrock",
@@ -227,6 +316,14 @@ _TF_SENSITIVE_IDENT_RE = re.compile(
     r")(?:_|$)",
     re.IGNORECASE,
 )
+_TFVARS_SECRET_NAME_RE = re.compile(
+    r"(?:secret|token|password|passwd|api[_-]?key|private[_-]?key|client[_-]?secret|"
+    r"access[_-]?key|sas[_-]?token|conn[_-]?str|connection[_-]?string|credential)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_PREFIXES: tuple[str, ...] = ("sk-", "ghp_", "glpat-", "AKIA", "AIza", "-----BEGIN")
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MAX_TFVARS_ALT_VALUES = 8
 _TF_META_SKIP_KEYS = frozenset({"source", "version", "providers", "depends_on", "count", "for_each"})
 
 
@@ -264,6 +361,7 @@ def _make_declaration(
     commit_sha: str,
     tags: dict[str, str] | None = None,
     is_dynamic_collection: bool = False,
+    security_posture: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     clean_name, _ = redact_sensitive_text(name) if isinstance(name, str) else (name, 0)
     decl: dict[str, Any] = {
@@ -291,11 +389,17 @@ def _make_declaration(
         decl["team_hint"] = redact_sensitive_text(clean_tags.get("team", ""))[0]
     if is_dynamic_collection:
         decl["is_dynamic_collection"] = True
+    if security_posture:
+        clean_posture = {str(k): bool(v) for k, v in security_posture.items() if isinstance(v, bool)}
+        if clean_posture:
+            decl["security_posture"] = clean_posture
     return decl
 
 
-def _lookup_tf_spec(tf_type: str) -> tuple[str, str, tuple[str, ...]] | None:
+def _lookup_tf_spec(tf_type: str, *, compute_only: bool = False) -> tuple[str, str, tuple[str, ...]] | None:
     low = tf_type.strip().lower()
+    if compute_only:
+        return _TF_COMPUTE_SPECS.get(low)
     if low in _TF_AI_SPECS:
         return _TF_AI_SPECS[low]
     if low.startswith(_DISCOVERY_ENGINE_PREFIX):
@@ -303,42 +407,135 @@ def _lookup_tf_spec(tf_type: str) -> tuple[str, str, tuple[str, ...]] | None:
     return None
 
 
+def _lookup_cfn_spec(cfn_type: str, *, compute_only: bool = False) -> tuple[str, tuple[str, ...]] | None:
+    if compute_only:
+        return _CFN_COMPUTE_SPECS.get(cfn_type)
+    return _CFN_AI_SPECS.get(cfn_type)
+
+
+def _lookup_azure_type(full_type: str, *, compute_only: bool = False) -> str | None:
+    low = full_type.lower()
+    if compute_only:
+        return _AZURE_COMPUTE_TYPES.get(low)
+    return _AZURE_AI_TYPES.get(low)
+
+
+_K8S_API_VERSION_RE = re.compile(r"^v\d+(?:(?:alpha|beta)\d*)?$", re.IGNORECASE)
+_K8S_HOSTED_CLOUDS = frozenset({"kubernetes", "aws", "azure", "gcp"})
+
+
+def _canonicalize_k8s_api_version_kind(raw: str) -> str | None:
+    """Return `kubernetes/<CanonicalKind>` for explicit K8s `apiVersion/Kind` spellings."""
+    if not raw or "/" not in raw:
+        return None
+    low = raw.lower()
+    if low.startswith(("microsoft.", "aws::")) or ".googleapis.com/" in low:
+        return None
+    parts = [p.strip() for p in raw.split("/")]
+    if len(parts) == 2:
+        version_part, kind_part = parts
+        if not _K8S_API_VERSION_RE.fullmatch(version_part):
+            return None
+    elif len(parts) == 3:
+        group_part, version_part, kind_part = parts
+        if not group_part or not _K8S_API_VERSION_RE.fullmatch(version_part):
+            return None
+    else:
+        return None
+    kind_low = kind_part.lower()
+    if kind_low in _K8S_AI_CRDS:
+        return f"kubernetes/{_K8S_AI_CRDS[kind_low]}"
+    if kind_low in _K8S_WORKLOAD_KINDS:
+        return f"kubernetes/{_K8S_WORKLOAD_KINDS[kind_low]}"
+    return None
+
+
 def _canonicalize_resource_type(resource_type: str, *, cloud: str = "") -> str:
-    """Resolve TF, CFN, ARM/Bicep, or canonical spellings to one canonical resource type."""
+    """Resolve TF, CFN, ARM/Bicep, K8s, or canonical spellings to one canonical resource type."""
     raw = str(resource_type or "").strip()
     if not raw:
         return ""
     if raw == "terraform_module":
         return "terraform_module"
     low = raw.lower()
+    cloud_low = cloud.lower()
+
+    if cloud_low == "kubernetes" or low.startswith("kubernetes/"):
+        kind_part = raw.rsplit("/", 1)[-1]
+        kind_low = kind_part.lower()
+        if kind_low in _K8S_AI_CRDS:
+            return f"kubernetes/{_K8S_AI_CRDS[kind_low]}"
+        if kind_low in _K8S_WORKLOAD_KINDS:
+            return f"kubernetes/{_K8S_WORKLOAD_KINDS[kind_low]}"
+        return f"kubernetes/{kind_part}"
 
     if low in _AZURE_AI_TYPES:
         return _AZURE_AI_TYPES[low]
+    if low in _AZURE_COMPUTE_TYPES:
+        return _AZURE_COMPUTE_TYPES[low]
     if raw in _CFN_AI_SPECS:
         return _CFN_AI_SPECS[raw][0]
-    for cfn_key, (canon, _props) in _CFN_AI_SPECS.items():
-        if cfn_key.lower() == low:
-            return canon
-    tf_spec = _lookup_tf_spec(low)
+    if raw in _CFN_COMPUTE_SPECS:
+        return _CFN_COMPUTE_SPECS[raw][0]
+    for cfn_map in (_CFN_AI_SPECS, _CFN_COMPUTE_SPECS):
+        for cfn_key, (canon, _props) in cfn_map.items():
+            if cfn_key.lower() == low:
+                return canon
+    tf_spec = _lookup_tf_spec(low) or _lookup_tf_spec(low, compute_only=True)
     if tf_spec is not None:
         return tf_spec[1]
     if low in _GCP_CANONICAL_ALIASES:
         return _GCP_CANONICAL_ALIASES[low]
-    if cloud.lower() == "azure":
+    k8s_canon = _canonicalize_k8s_api_version_kind(raw)
+    if k8s_canon is not None:
+        return k8s_canon
+    if cloud_low == "azure":
         return low
     return raw
 
 
-def _build_template_pattern(template: str) -> str:
+def _escape_pattern_literal(text: str) -> str:
+    """Escape regex metacharacters in a literal segment while keeping plain `-` readable."""
+    return re.escape(text).replace(r"\-", "-")
+
+
+def _build_template_pattern(
+    template: str,
+    var_patterns: dict[str, list[str]] | None = None,
+) -> str:
     """Convert a string containing `${...}` / `%{...}` into an anchored regex.
 
-    Returns `""` when the template has no static literal anchor (e.g. `"${var.name}"`)
-    so an unconstrained wildcard cannot match unrelated resources.
+    When `var_patterns` supplies safe identifier choices for `${var.<name>}`,
+    those tokens compile to `(?:a|b)` alternations; other interpolations compile
+    to `_NAME_WILDCARD`. Returns `""` when the template has no static literal
+    anchor (e.g. `"${var.name}"`) so an unconstrained wildcard cannot match
+    unrelated resources.
     """
+    tokens = _INTERP_SPLIT_RE.findall(template)
     parts = _INTERP_SPLIT_RE.split(template)
     if len(parts) <= 1 or not any(parts):
         return ""
-    return "^" + _NAME_WILDCARD.join(re.escape(p) for p in parts) + "$"
+    patterns_map = var_patterns or {}
+    uses_alternation = any(
+        (rm := _TF_INTERP_REF_RE.fullmatch(tok)) is not None
+        and rm.group(1) == "var"
+        and rm.group(2) in patterns_map
+        for tok in tokens
+    )
+    esc = _escape_pattern_literal if uses_alternation else re.escape
+    out: list[str] = ["^"]
+    for idx, part in enumerate(parts):
+        out.append(esc(part))
+        if idx < len(tokens):
+            tok = tokens[idx]
+            rm = _TF_INTERP_REF_RE.fullmatch(tok)
+            if rm and rm.group(1) == "var" and rm.group(2) in patterns_map:
+                choices = patterns_map[rm.group(2)]
+                out.append("(?:" + "|".join(_escape_pattern_literal(c) for c in choices) + ")")
+            else:
+                out.append(_NAME_WILDCARD)
+    out.append("$")
+    return "".join(out)
 
 
 def _sanitize_module_source(source: str) -> str:
@@ -399,11 +596,387 @@ def _is_sensitive_tf_ident(name: str) -> bool:
     if not cleaned:
         return True
     snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", cleaned)
-    return bool(_TF_SENSITIVE_IDENT_RE.search(snake))
+    return bool(_TF_SENSITIVE_IDENT_RE.search(snake) or _TFVARS_SECRET_NAME_RE.search(cleaned))
+
+
+def _is_safe_scalar_value(val: Any) -> bool:
+    """Return True only for safe scalar strings or booleans with no secret markers."""
+    if isinstance(val, bool):
+        return True
+    if not isinstance(val, str):
+        return False
+    cleaned = val.strip()
+    if not cleaned or "${" in cleaned or "%{" in cleaned:
+        return False
+    if cleaned.startswith(_SECRET_VALUE_PREFIXES):
+        return False
+    redacted, count = redact_sensitive_text(cleaned)
+    if count > 0 or redacted != cleaned:
+        return False
+    return True
+
+
+def _unescape_hcl_quoted(raw: str) -> str:
+    return raw.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _parse_tfvars_hcl(text: str) -> dict[str, str | bool]:
+    """Parse top-level safe scalar string/boolean assignments from a `.tfvars` file."""
+    out: dict[str, str | bool] = {}
+    lines = text.splitlines()
+    i = 0
+    n = len(lines)
+    depth = 0
+    bracket_depth = 0
+    in_block_comment = False
+    heredoc_delim: str | None = None
+
+    while i < n:
+        line = lines[i]
+        if heredoc_delim is not None:
+            if line.strip() == heredoc_delim:
+                heredoc_delim = None
+            i += 1
+            continue
+        if in_block_comment:
+            _, in_block_comment = _hcl_brace_delta(line, in_block_comment)
+            i += 1
+            continue
+
+        if depth == 0 and bracket_depth == 0:
+            am = _TF_ATTR_ASSIGN_RE.match(line)
+            if am:
+                vname = am.group(1)
+                rhs_raw = _strip_hcl_line_comment(am.group(2)).strip()
+                hm = _TF_HEREDOC_RE.search(rhs_raw)
+                if hm:
+                    heredoc_delim = hm.group(1)
+                    i += 1
+                    continue
+                if not _is_sensitive_tf_ident(vname):
+                    low_rhs = rhs_raw.lower()
+                    if low_rhs in ("true", "false"):
+                        out[vname] = low_rhs == "true"
+                    else:
+                        qm = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', rhs_raw)
+                        if qm:
+                            val = _unescape_hcl_quoted(qm.group(1)).strip()
+                            if _is_safe_scalar_value(val):
+                                out[vname] = val
+
+        b_delta, in_block_comment = _hcl_brace_delta(line, in_block_comment)
+        depth = max(0, depth + b_delta)
+        stripped = _strip_hcl_line_comment(line)
+        in_str = False
+        esc = False
+        for ch in stripped:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+        i += 1
+    return out
+
+
+def _parse_tfvars_json(doc: dict[str, Any]) -> dict[str, str | bool]:
+    """Parse safe scalar string/boolean entries from a `.tfvars.json` object."""
+    out: dict[str, str | bool] = {}
+    for k, v in doc.items():
+        vname = str(k).strip()
+        if _is_sensitive_tf_ident(vname):
+            continue
+        if isinstance(v, bool):
+            out[vname] = v
+        elif isinstance(v, str):
+            val = v.strip()
+            if _is_safe_scalar_value(val):
+                out[vname] = val
+    return out
+
+
+def _classify_tfvars_filename(file_path: str) -> tuple[int, str] | None:
+    """Return `(tier, sort_key)` for tfvars files, or `None` if not a tfvars file.
+
+    Tiers:
+    - 1: `terraform.tfvars`
+    - 2: `terraform.tfvars.json`
+    - 3: `*.auto.tfvars`
+    - 4: `*.auto.tfvars.json`
+    - 5: named `<env>.tfvars` / `<env>.tfvars.json`
+    """
+    base = posixpath.basename(file_path).lower()
+    if base == "terraform.tfvars":
+        return (1, base)
+    if base == "terraform.tfvars.json":
+        return (2, base)
+    if base.endswith(".auto.tfvars"):
+        return (3, base)
+    if base.endswith(".auto.tfvars.json"):
+        return (4, base)
+    if base.endswith(".tfvars") or base.endswith(".tfvars.json"):
+        return (5, base)
+    return None
+
+
+def _parse_hcl_bool_expr(raw_expr: str, ctx_bool_vars: dict[str, bool] | None = None) -> bool | None:
+    expr = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")
+    low = expr.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    vm = _TF_VAR_REF_RE.match(expr)
+    if vm and ctx_bool_vars and vm.group(1) in ctx_bool_vars:
+        return ctx_bool_vars[vm.group(1)]
+    return None
+
+
+def _extract_tf_bool_signal(raw_expr: str) -> bool | tuple[str, str] | None:
+    """Extract a strict boolean, `("var", name)`, or `("neg_var", name)` reference without retaining raw strings."""
+    expr = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")
+    negated = False
+    while expr.startswith("!"):
+        negated = not negated
+        expr = expr[1:].strip()
+    low = expr.lower()
+    if low == "true":
+        return not negated
+    if low == "false":
+        return negated
+    vm = _TF_VAR_REF_RE.match(expr)
+    if vm and not _is_sensitive_tf_ident(vm.group(1)):
+        sig: bool | tuple[str, str] = ("var", vm.group(1))
+        return _negate_bool_signal(sig) if negated else sig
+    return None
+
+
+def _extract_tf_var_ref_ident(raw_expr: Any, *, from_hcl: bool) -> str | None:
+    """Return `<ident>` for a non-sensitive `var.<ident>` reference (HCL or JSON)."""
+    if not isinstance(raw_expr, str):
+        return None
+    if from_hcl:
+        s = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            inner_q = s[1:-1].strip()
+            if not (inner_q.startswith("${") and inner_q.endswith("}") and inner_q.count("${") == 1):
+                return None
+            s = inner_q[2:-1].strip()
+        elif s.startswith("${") and s.endswith("}") and s.count("${") == 1:
+            s = s[2:-1].strip()
+    else:
+        s = raw_expr.strip()
+        if s.startswith("${") and s.endswith("}") and s.count("${") == 1:
+            s = s[2:-1].strip()
+    vm = _TF_VAR_REF_RE.match(s)
+    if vm and not _is_sensitive_tf_ident(vm.group(1)):
+        return vm.group(1)
+    return None
+
+
+def _negate_bool_signal(sig: bool | tuple[str, str] | None) -> bool | tuple[str, str] | None:
+    if sig is None:
+        return None
+    if isinstance(sig, bool):
+        return not sig
+    kind, ident = sig
+    return ("neg_var", ident) if kind == "var" else ("var", ident)
+
+
+def _resolve_bool_signal(
+    sig: bool | tuple[str, str],
+    ctx_bool_vars: dict[str, bool],
+) -> bool | None:
+    if isinstance(sig, bool):
+        return sig
+    kind, ident = sig
+    if ident not in ctx_bool_vars:
+        return None
+    val = ctx_bool_vars[ident]
+    return (not val) if kind == "neg_var" else val
+
+
+def _extract_tf_posture_from_json(
+    attrs: dict[str, Any],
+    ctx_bool_vars: dict[str, bool] | None = None,
+) -> dict[str, bool]:
+    """Extract explicitly declared hardened/weakened boolean controls from a TF JSON/plan map."""
+    posture: dict[str, bool] = {}
+    bvars = ctx_bool_vars or {}
+
+    def _resolve_json_bool(val: Any) -> bool | None:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            s = val.strip()
+            if s.startswith("${") and s.endswith("}") and s.count("${") == 1:
+                sig = _extract_tf_bool_signal(s[2:-1].strip())
+                if sig is not None:
+                    return _resolve_bool_signal(sig, bvars)
+        return None
+
+    def _non_empty_ref(val: Any) -> bool:
+        return isinstance(val, str) and bool(val.strip())
+
+    def _unwrap_block(val: Any) -> dict[str, Any] | None:
+        if isinstance(val, dict):
+            return val
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            return val[0]
+        return None
+
+    # local_auth_disabled
+    if "local_auth_enabled" in attrs:
+        b = _resolve_json_bool(attrs["local_auth_enabled"])
+        if b is not None:
+            posture["local_auth_disabled"] = not b
+    elif "disable_local_auth" in attrs:
+        b = _resolve_json_bool(attrs["disable_local_auth"])
+        if b is not None:
+            posture["local_auth_disabled"] = b
+    elif "local_auth_disabled" in attrs:
+        b = _resolve_json_bool(attrs["local_auth_disabled"])
+        if b is not None:
+            posture["local_auth_disabled"] = b
+
+    # public_network_access_disabled
+    if "public_network_access_enabled" in attrs:
+        b = _resolve_json_bool(attrs["public_network_access_enabled"])
+        if b is not None:
+            posture["public_network_access_disabled"] = not b
+    elif isinstance(attrs.get("public_network_access"), str):
+        low = attrs["public_network_access"].strip().lower()
+        if low == "disabled":
+            posture["public_network_access_disabled"] = True
+        elif low == "enabled":
+            posture["public_network_access_disabled"] = False
+    elif isinstance(attrs.get("direct_internet_access"), str):
+        low = attrs["direct_internet_access"].strip().lower()
+        if low == "disabled":
+            posture["public_network_access_disabled"] = True
+        elif low == "enabled":
+            posture["public_network_access_disabled"] = False
+    elif isinstance(attrs.get("app_network_access_type"), str):
+        low = attrs["app_network_access_type"].strip().lower()
+        if low == "vpconly":
+            posture["public_network_access_disabled"] = True
+        elif low == "publicinternetonly":
+            posture["public_network_access_disabled"] = False
+    elif "endpoint_public_access" in attrs:
+        b = _resolve_json_bool(attrs["endpoint_public_access"])
+        if b is not None:
+            posture["public_network_access_disabled"] = not b
+    elif isinstance(attrs.get("ingress"), str):
+        low = attrs["ingress"].strip().upper()
+        if low == "INGRESS_TRAFFIC_INTERNAL_ONLY":
+            posture["public_network_access_disabled"] = True
+        elif low == "INGRESS_TRAFFIC_ALL":
+            posture["public_network_access_disabled"] = False
+    elif isinstance(attrs.get("ingress_settings"), str):
+        low = attrs["ingress_settings"].strip().upper()
+        if low == "ALLOW_INTERNAL_ONLY":
+            posture["public_network_access_disabled"] = True
+        elif low == "ALLOW_ALL":
+            posture["public_network_access_disabled"] = False
+    elif (ingress_blk := _unwrap_block(attrs.get("ingress"))) is not None and "external_enabled" in ingress_blk:
+        b = _resolve_json_bool(ingress_blk["external_enabled"])
+        if b is not None:
+            posture["public_network_access_disabled"] = not b
+
+    # guardrail_attached
+    guard_blk = _unwrap_block(attrs.get("guardrail_configuration"))
+    if guard_blk and _non_empty_ref(guard_blk.get("guardrail_identifier")):
+        posture["guardrail_attached"] = True
+    elif _non_empty_ref(attrs.get("guardrail_identifier")) or _non_empty_ref(attrs.get("rai_policy_name")):
+        posture["guardrail_attached"] = True
+
+    # network_isolated
+    vpc_cfg = _unwrap_block(attrs.get("vpc_config"))
+    if vpc_cfg and isinstance(vpc_cfg.get("subnet_ids"), list) and vpc_cfg["subnet_ids"]:
+        posture["network_isolated"] = True
+    elif _non_empty_ref(attrs.get("subnet_id")) or _non_empty_ref(attrs.get("vpc_id")):
+        posture["network_isolated"] = True
+    elif _non_empty_ref(attrs.get("network")) or _non_empty_ref(attrs.get("vpc_connector")):
+        posture["network_isolated"] = True
+    else:
+        for bkey in ("private_cluster_enabled", "enable_private_endpoint", "private_endpoint_enabled"):
+            if bkey in attrs:
+                b = _resolve_json_bool(attrs[bkey])
+                if b is not None:
+                    posture["network_isolated"] = b
+                    break
+        if "network_isolated" not in posture:
+            nacls = _unwrap_block(attrs.get("network_acls"))
+            if nacls and str(nacls.get("default_action") or "").strip().lower() == "deny":
+                posture["network_isolated"] = True
+            psc = _unwrap_block(attrs.get("private_service_connect_config"))
+            if psc and psc.get("enable_private_service_connect") is True:
+                posture["network_isolated"] = True
+            psc_if = _unwrap_block(attrs.get("psc_interface_config"))
+            if psc_if and _non_empty_ref(psc_if.get("network_attachment")):
+                posture["network_isolated"] = True
+            vpc_acc = _unwrap_block(attrs.get("vpc_access"))
+            if vpc_acc and (
+                _non_empty_ref(vpc_acc.get("connector"))
+                or (isinstance(vpc_acc.get("network_interfaces"), list) and vpc_acc["network_interfaces"])
+            ):
+                posture["network_isolated"] = True
+
+    # cmk_encrypted
+    if (
+        _non_empty_ref(attrs.get("kms_key_id"))
+        or _non_empty_ref(attrs.get("kms_key_arn"))
+        or _non_empty_ref(attrs.get("customer_encryption_key_arn"))
+        or _non_empty_ref(attrs.get("customer_managed_key_arn"))
+        or _non_empty_ref(attrs.get("kms_key_name"))
+    ):
+        posture["cmk_encrypted"] = True
+    elif _unwrap_block(attrs.get("customer_managed_key")) is not None:
+        posture["cmk_encrypted"] = True
+    else:
+        enc_blk = _unwrap_block(attrs.get("encryption"))
+        if enc_blk and _non_empty_ref(enc_blk.get("key_vault_key_id")):
+            posture["cmk_encrypted"] = True
+        enc_spec = _unwrap_block(attrs.get("encryption_spec"))
+        if enc_spec and _non_empty_ref(enc_spec.get("kms_key_name")):
+            posture["cmk_encrypted"] = True
+
+    return posture
 
 
 def _normalize_tag_key(raw_key: str) -> str:
     return raw_key.strip().strip('"').strip("'").lower().replace("-", "_")
+
+
+def _normalize_k8s_tag_key(raw_key: str) -> str:
+    cleaned = raw_key.strip().strip('"').strip("'")
+    if "/" in cleaned:
+        cleaned = cleaned.rsplit("/", 1)[-1]
+    return _normalize_tag_key(cleaned)
+
+
+def _sanitize_safe_tag_value(raw: Any) -> str | None:
+    """Return a trimmed tag value only if it passes redaction unchanged and has no secret markers."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith(_SECRET_VALUE_PREFIXES):
+        return None
+    redacted, count = redact_sensitive_text(cleaned)
+    if count > 0 or redacted != cleaned:
+        return None
+    return cleaned
 
 
 def _strip_hcl_line_comment(text: str) -> str:
@@ -569,6 +1142,7 @@ def _resolve_tf_expr_with_ctx(
     ctx_vars: dict[str, str] | None = None,
     ctx_locals: dict[str, str] | None = None,
     ctx_partial_locals: dict[str, str] | None = None,
+    ctx_var_patterns: dict[str, list[str]] | None = None,
 ) -> tuple[str, str, bool]:
     expr = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")
     if not expr:
@@ -577,6 +1151,7 @@ def _resolve_tf_expr_with_ctx(
     vars_map = ctx_vars or {}
     locals_map = ctx_locals or {}
     partial_map = ctx_partial_locals or {}
+    var_pats = ctx_var_patterns or {}
 
     vm = _TF_VAR_REF_RE.match(expr)
     if vm:
@@ -593,7 +1168,7 @@ def _resolve_tf_expr_with_ctx(
             val = locals_map[lname]
             return (val, "", True) if val else ("", "", False)
         if lname in partial_map:
-            return "", _build_template_pattern(partial_map[lname]), False
+            return "", _build_template_pattern(partial_map[lname], var_pats), False
         return "", "", False
 
     m = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', expr)
@@ -615,7 +1190,7 @@ def _resolve_tf_expr_with_ctx(
 
             substituted = _TF_INTERP_REF_RE.sub(_sub_ref, val)
             if "${" in substituted or "%{" in substituted:
-                return "", _build_template_pattern(substituted), False
+                return "", _build_template_pattern(substituted, var_pats), False
             return substituted, "", True
         return val, "", True
 
@@ -628,34 +1203,48 @@ def _resolve_tf_expr_with_ctx(
                 fmt_str = fmt_match.group(1)
                 arg_vals: list[str] = []
                 for raw_arg in args[1:]:
-                    av, _, ok = _resolve_tf_expr_with_ctx(raw_arg, vars_map, locals_map, partial_map)
-                    arg_vals.append(av if ok else "${_}")
+                    av, _, ok = _resolve_tf_expr_with_ctx(raw_arg, vars_map, locals_map, partial_map, var_pats)
+                    if ok:
+                        arg_vals.append(av)
+                    else:
+                        arg_vm = _TF_VAR_REF_RE.match(_strip_hcl_line_comment(raw_arg).strip())
+                        if arg_vm and arg_vm.group(1) in var_pats:
+                            arg_vals.append(f"${{var.{arg_vm.group(1)}}}")
+                        else:
+                            arg_vals.append("${_}")
                 idx_iter = iter(arg_vals)
                 rendered = re.sub(r"%[sdv]", lambda _m: next(idx_iter, "${_}"), fmt_str)
                 if not rendered:
                     return "", "", False
                 if "${" in rendered or "%{" in rendered:
-                    return "", _build_template_pattern(rendered), False
+                    return "", _build_template_pattern(rendered, var_pats), False
                 return rendered, "", True
 
     jm = _TF_JOIN_RE.match(expr)
     if jm:
         args = _split_hcl_delimited(jm.group(1), ",")
         if len(args) == 2:
-            delim, _, delim_ok = _resolve_tf_expr_with_ctx(args[0], vars_map, locals_map, partial_map)
+            delim, _, delim_ok = _resolve_tf_expr_with_ctx(args[0], vars_map, locals_map, partial_map, var_pats)
             list_raw = args[1].strip()
             if delim_ok and list_raw.startswith("[") and list_raw.endswith("]"):
                 items = _split_hcl_delimited(list_raw[1:-1], ",")
                 if items:
                     rendered_items: list[str] = []
                     for item in items:
-                        iv, _, iok = _resolve_tf_expr_with_ctx(item, vars_map, locals_map, partial_map)
-                        rendered_items.append(iv if iok else "${_}")
+                        iv, _, iok = _resolve_tf_expr_with_ctx(item, vars_map, locals_map, partial_map, var_pats)
+                        if iok:
+                            rendered_items.append(iv)
+                        else:
+                            item_vm = _TF_VAR_REF_RE.match(_strip_hcl_line_comment(item).strip())
+                            if item_vm and item_vm.group(1) in var_pats:
+                                rendered_items.append(f"${{var.{item_vm.group(1)}}}")
+                            else:
+                                rendered_items.append("${_}")
                     joined = delim.join(rendered_items)
                     if not joined:
                         return "", "", False
                     if "${" in joined or "%{" in joined:
-                        return "", _build_template_pattern(joined), False
+                        return "", _build_template_pattern(joined, var_pats), False
                     return joined, "", True
 
     return "", "", False
@@ -670,6 +1259,7 @@ def _resolve_tf_json_val(
     ctx_vars: dict[str, str] | None = None,
     ctx_locals: dict[str, str] | None = None,
     ctx_partial_locals: dict[str, str] | None = None,
+    ctx_var_patterns: dict[str, list[str]] | None = None,
 ) -> tuple[str, str, bool]:
     if not isinstance(val, str) or not val.strip():
         return "", "", False
@@ -678,6 +1268,7 @@ def _resolve_tf_json_val(
         vars_map = ctx_vars or {}
         locals_map = ctx_locals or {}
         partial_map = ctx_partial_locals or {}
+        var_pats = ctx_var_patterns or {}
         if s.startswith("${") and s.endswith("}") and s.count("${") == 1:
             inner = s[2:-1].strip()
             vm = _TF_VAR_REF_RE.match(inner)
@@ -692,7 +1283,7 @@ def _resolve_tf_json_val(
                 if lname in locals_map and locals_map[lname]:
                     return locals_map[lname], "", True
                 if lname in partial_map:
-                    return "", _build_template_pattern(partial_map[lname]), False
+                    return "", _build_template_pattern(partial_map[lname], var_pats), False
                 return "", "", False
 
         def _sub_ref(rm: re.Match[str]) -> str:
@@ -708,7 +1299,7 @@ def _resolve_tf_json_val(
 
         substituted = _TF_INTERP_REF_RE.sub(_sub_ref, s)
         if "${" in substituted or "%{" in substituted:
-            return "", _build_template_pattern(substituted), False
+            return "", _build_template_pattern(substituted, var_pats), False
         return (substituted, "", True) if substituted else ("", "", False)
     return s, "", True
 
@@ -721,13 +1312,14 @@ def _pick_tf_name_from_map(
     ctx_vars: dict[str, str] | None = None,
     ctx_locals: dict[str, str] | None = None,
     ctx_partial_locals: dict[str, str] | None = None,
+    ctx_var_patterns: dict[str, list[str]] | None = None,
 ) -> tuple[str, str, bool]:
     for key in preferred:
         if key in attrs:
             raw = attrs[key]
             if from_hcl and isinstance(raw, str):
-                return _resolve_tf_expr_with_ctx(raw, ctx_vars, ctx_locals, ctx_partial_locals)
-            return _resolve_tf_json_val(raw, ctx_vars, ctx_locals, ctx_partial_locals)
+                return _resolve_tf_expr_with_ctx(raw, ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns)
+            return _resolve_tf_json_val(raw, ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns)
     return "", "", False
 
 
@@ -829,13 +1421,28 @@ def _resolve_local_module_dir(caller_dir: str, raw_source: str) -> str | None:
     return norm
 
 
-def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
-    """Parse one `.tf` file into raw variables, locals, AI/module candidate blocks."""
+def _parse_hcl_file_blocks(text: str, file_path: str, *, compute_only: bool = False) -> dict[str, Any]:
+    """Parse one `.tf` file into raw variables, locals, AI/compute/module candidate blocks."""
     vars_meta: dict[str, dict[str, Any]] = {}
     raw_locals: dict[str, str] = {}
     raw_local_maps: dict[str, dict[str, str]] = {}
     resources: list[dict[str, Any]] = []
     modules: list[dict[str, Any]] = []
+
+    _posture_nested_blocks = frozenset(
+        {
+            "guardrail_configuration",
+            "vpc_config",
+            "network_acls",
+            "customer_managed_key",
+            "encryption",
+            "encryption_spec",
+            "private_service_connect_config",
+            "psc_interface_config",
+            "vpc_access",
+            "ingress",
+        }
+    )
 
     lines = text.splitlines()
     i = 0
@@ -863,6 +1470,7 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
         attrs: dict[str, str] = {}
         inline_tag_attrs: dict[str, str] = {}
         local_map_entries: dict[str, dict[str, str]] = {}
+        raw_posture: dict[str, bool | tuple[str, str]] = {}
 
         if depth <= 0:
             open_idx = line.find("{")
@@ -882,6 +1490,7 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
             heredoc_delim: str | None = None
             active_tag_block = False
             active_local_map_key: str | None = None
+            active_posture_block: str | None = None
             collecting_tag_merge = False
             tag_merge_key = ""
             tag_merge_parts: list[str] = []
@@ -909,6 +1518,40 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
                             collecting_tag_merge = False
                             tag_merge_paren_depth = 0
                     elif depth == 1:
+                        if rm:
+                            blk_m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{", cur)
+                            if blk_m and blk_m.group(1) in _posture_nested_blocks:
+                                bname = blk_m.group(1)
+                                if bname == "customer_managed_key":
+                                    raw_posture["cmk_encrypted"] = True
+                                if delta > 0:
+                                    active_posture_block = bname
+                                elif delta == 0 and "}" in cur:
+                                    inner_blk = cur[cur.find("{") + 1 : cur.rfind("}")]
+                                    for stmt in _split_hcl_delimited(inner_blk, ";"):
+                                        sam = _TF_ATTR_ASSIGN_RE.match(stmt)
+                                        if sam:
+                                            sk, srhs = sam.group(1), _strip_hcl_line_comment(sam.group(2)).strip()
+                                            if bname == "guardrail_configuration" and sk == "guardrail_identifier" and srhs not in ('""', "null"):
+                                                raw_posture["guardrail_attached"] = True
+                                            elif bname == "vpc_config" and sk == "subnet_ids" and srhs not in ("[]", "null"):
+                                                raw_posture["network_isolated"] = True
+                                            elif bname == "network_acls" and sk == "default_action" and srhs.strip('"').lower() == "deny":
+                                                raw_posture["network_isolated"] = True
+                                            elif bname == "encryption" and sk == "key_vault_key_id" and srhs not in ('""', "null"):
+                                                raw_posture["cmk_encrypted"] = True
+                                            elif bname == "encryption_spec" and sk == "kms_key_name" and srhs not in ('""', "null"):
+                                                raw_posture["cmk_encrypted"] = True
+                                            elif bname == "private_service_connect_config" and sk == "enable_private_service_connect" and srhs.lower() == "true":
+                                                raw_posture["network_isolated"] = True
+                                            elif bname == "psc_interface_config" and sk == "network_attachment" and srhs not in ('""', "null"):
+                                                raw_posture["network_isolated"] = True
+                                            elif bname == "vpc_access" and sk == "connector" and srhs not in ('""', "null"):
+                                                raw_posture["network_isolated"] = True
+                                            elif bname == "ingress" and sk == "external_enabled":
+                                                sig = _negate_bool_signal(_extract_tf_bool_signal(srhs))
+                                                if sig is not None:
+                                                    raw_posture["public_network_access_disabled"] = sig
                         am = _TF_ATTR_ASSIGN_RE.match(cur)
                         if am:
                             key, rhs = am.group(1), am.group(2)
@@ -942,6 +1585,34 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
                             if mm_tag and delta == 0:
                                 tk = mm_tag.group(1) or mm_tag.group(2)
                                 inline_tag_attrs[tk] = mm_tag.group(3).strip()
+                        elif active_posture_block and rm:
+                            pm = _TF_ATTR_ASSIGN_RE.match(_strip_hcl_line_comment(cur))
+                            if pm:
+                                pk, prhs = pm.group(1), pm.group(2).strip().rstrip(",")
+                                p_unq = prhs.strip('"').strip().lower()
+                                if active_posture_block == "guardrail_configuration" and pk == "guardrail_identifier" and prhs not in ('""', "null"):
+                                    raw_posture["guardrail_attached"] = True
+                                elif active_posture_block == "vpc_config" and pk == "subnet_ids" and prhs not in ("[]", "null"):
+                                    raw_posture["network_isolated"] = True
+                                elif active_posture_block == "network_acls" and pk == "default_action" and p_unq == "deny":
+                                    raw_posture["network_isolated"] = True
+                                elif active_posture_block == "encryption" and pk == "key_vault_key_id" and prhs not in ('""', "null"):
+                                    raw_posture["cmk_encrypted"] = True
+                                elif active_posture_block == "encryption_spec" and pk == "kms_key_name" and prhs not in ('""', "null"):
+                                    raw_posture["cmk_encrypted"] = True
+                                elif active_posture_block == "private_service_connect_config" and pk == "enable_private_service_connect":
+                                    if p_unq == "true":
+                                        raw_posture["network_isolated"] = True
+                                elif active_posture_block == "psc_interface_config" and pk == "network_attachment" and prhs not in ('""', "null"):
+                                    raw_posture["network_isolated"] = True
+                                elif active_posture_block == "vpc_access" and pk == "connector" and prhs not in ('""', "null"):
+                                    raw_posture["network_isolated"] = True
+                                elif active_posture_block == "vpc_access" and pk == "network_interfaces" and prhs not in ("[]", "null"):
+                                    raw_posture["network_isolated"] = True
+                                elif active_posture_block == "ingress" and pk == "external_enabled":
+                                    sig = _negate_bool_signal(_extract_tf_bool_signal(prhs))
+                                    if sig is not None:
+                                        raw_posture["public_network_access_disabled"] = sig
                         elif active_local_map_key and lm:
                             mm_loc = _TF_MAP_ENTRY_RE.match(_strip_hcl_line_comment(cur))
                             if mm_loc and delta == 0:
@@ -951,14 +1622,97 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
                 if next_depth <= 1:
                     active_tag_block = False
                     active_local_map_key = None
+                    active_posture_block = None
 
                 depth = next_depth
                 i += 1
 
         if rm:
             tf_type, tf_label = rm.group(1), rm.group(2)
-            spec = _lookup_tf_spec(tf_type)
+            spec = _lookup_tf_spec(tf_type, compute_only=compute_only)
             if spec is not None:
+                # Top-level posture signals (booleans or var refs only; no raw strings kept).
+                if "local_auth_enabled" in attrs:
+                    sig = _negate_bool_signal(_extract_tf_bool_signal(attrs["local_auth_enabled"]))
+                    if sig is not None:
+                        raw_posture["local_auth_disabled"] = sig
+                elif "disable_local_auth" in attrs:
+                    sig = _extract_tf_bool_signal(attrs["disable_local_auth"])
+                    if sig is not None:
+                        raw_posture["local_auth_disabled"] = sig
+                elif "local_auth_disabled" in attrs:
+                    sig = _extract_tf_bool_signal(attrs["local_auth_disabled"])
+                    if sig is not None:
+                        raw_posture["local_auth_disabled"] = sig
+
+                if "public_network_access_enabled" in attrs:
+                    sig = _negate_bool_signal(_extract_tf_bool_signal(attrs["public_network_access_enabled"]))
+                    if sig is not None:
+                        raw_posture["public_network_access_disabled"] = sig
+                elif "public_network_access" in attrs:
+                    pv = _strip_hcl_line_comment(attrs["public_network_access"]).strip().strip('"').lower()
+                    if pv == "disabled":
+                        raw_posture["public_network_access_disabled"] = True
+                    elif pv == "enabled":
+                        raw_posture["public_network_access_disabled"] = False
+                elif "direct_internet_access" in attrs:
+                    pv = _strip_hcl_line_comment(attrs["direct_internet_access"]).strip().strip('"').lower()
+                    if pv == "disabled":
+                        raw_posture["public_network_access_disabled"] = True
+                    elif pv == "enabled":
+                        raw_posture["public_network_access_disabled"] = False
+                elif "app_network_access_type" in attrs:
+                    pv = _strip_hcl_line_comment(attrs["app_network_access_type"]).strip().strip('"').lower()
+                    if pv == "vpconly":
+                        raw_posture["public_network_access_disabled"] = True
+                    elif pv == "publicinternetonly":
+                        raw_posture["public_network_access_disabled"] = False
+                elif "endpoint_public_access" in attrs:
+                    sig = _negate_bool_signal(_extract_tf_bool_signal(attrs["endpoint_public_access"]))
+                    if sig is not None:
+                        raw_posture["public_network_access_disabled"] = sig
+                elif "ingress" in attrs:
+                    pv = _strip_hcl_line_comment(attrs["ingress"]).strip().strip('"').upper()
+                    if pv == "INGRESS_TRAFFIC_INTERNAL_ONLY":
+                        raw_posture["public_network_access_disabled"] = True
+                    elif pv == "INGRESS_TRAFFIC_ALL":
+                        raw_posture["public_network_access_disabled"] = False
+                elif "ingress_settings" in attrs:
+                    pv = _strip_hcl_line_comment(attrs["ingress_settings"]).strip().strip('"').upper()
+                    if pv == "ALLOW_INTERNAL_ONLY":
+                        raw_posture["public_network_access_disabled"] = True
+                    elif pv == "ALLOW_ALL":
+                        raw_posture["public_network_access_disabled"] = False
+
+                for gkey in ("guardrail_identifier", "rai_policy_name"):
+                    if gkey in attrs:
+                        gv = _strip_hcl_line_comment(attrs[gkey]).strip()
+                        if gv and gv not in ('""', "null"):
+                            raw_posture["guardrail_attached"] = True
+
+                for nkey in ("subnet_id", "vpc_id", "network", "vpc_connector"):
+                    if nkey in attrs:
+                        nv = _strip_hcl_line_comment(attrs[nkey]).strip()
+                        if nv and nv not in ('""', "null"):
+                            raw_posture["network_isolated"] = True
+                for bkey in ("private_cluster_enabled", "enable_private_endpoint", "private_endpoint_enabled"):
+                    if bkey in attrs:
+                        sig = _extract_tf_bool_signal(attrs[bkey])
+                        if sig is not None:
+                            raw_posture["network_isolated"] = sig
+
+                for ckey in (
+                    "kms_key_id",
+                    "kms_key_arn",
+                    "customer_encryption_key_arn",
+                    "customer_managed_key_arn",
+                    "kms_key_name",
+                ):
+                    if ckey in attrs:
+                        cv = _strip_hcl_line_comment(attrs[ckey]).strip()
+                        if cv and cv not in ('""', "null"):
+                            raw_posture["cmk_encrypted"] = True
+
                 resources.append(
                     {
                         "tf_type": tf_type,
@@ -969,6 +1723,7 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
                         "inline_tag_attrs": inline_tag_attrs,
                         "is_dynamic_collection": ("count" in attrs or "for_each" in attrs),
                         "is_json": False,
+                        "raw_posture": raw_posture,
                     }
                 )
         elif mm:
@@ -987,11 +1742,16 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
             sens_raw = _strip_hcl_line_comment(attrs.get("sensitive", "")).strip().lower()
             is_sensitive = sens_raw == "true" or _is_sensitive_tf_ident(vname)
             default_val = None
+            default_bool: bool | None = None
             if not is_sensitive and "default" in attrs:
-                dv, _, dok = _resolve_tf_expr_with_ctx(attrs["default"])
-                if dok and dv:
-                    default_val = dv
-            vars_meta[vname] = {"sensitive": is_sensitive, "default": default_val}
+                db = _parse_hcl_bool_expr(attrs["default"])
+                if db is not None:
+                    default_bool = db
+                else:
+                    dv, _, dok = _resolve_tf_expr_with_ctx(attrs["default"])
+                    if dok and dv:
+                        default_val = dv
+            vars_meta[vname] = {"sensitive": is_sensitive, "default": default_val, "default_bool": default_bool}
         elif lm:
             for lk, lmap in local_map_entries.items():
                 if not _is_sensitive_tf_ident(lk):
@@ -1010,7 +1770,7 @@ def _parse_hcl_file_blocks(text: str, file_path: str) -> dict[str, Any]:
     }
 
 
-def _parse_tf_json_file_blocks(doc: dict[str, Any], file_path: str) -> dict[str, Any]:
+def _parse_tf_json_file_blocks(doc: dict[str, Any], file_path: str, *, compute_only: bool = False) -> dict[str, Any]:
     vars_meta: dict[str, dict[str, Any]] = {}
     raw_locals: dict[str, Any] = {}
     raw_local_maps: dict[str, dict[str, Any]] = {}
@@ -1032,11 +1792,20 @@ def _parse_tf_json_file_blocks(doc: dict[str, Any], file_path: str) -> dict[str,
                 sens = cfg.get("sensitive")
                 is_sensitive = sens is True or str(sens).strip().lower() == "true" or _is_sensitive_tf_ident(str(vname))
                 default_val = None
-                if not is_sensitive and isinstance(cfg.get("default"), str) and cfg["default"].strip():
-                    dv = cfg["default"].strip()
-                    if "${" not in dv and "%{" not in dv:
-                        default_val = dv
-                vars_meta[str(vname)] = {"sensitive": is_sensitive, "default": default_val}
+                default_bool: bool | None = None
+                if not is_sensitive:
+                    raw_def = cfg.get("default")
+                    if isinstance(raw_def, bool):
+                        default_bool = raw_def
+                    elif isinstance(raw_def, str) and raw_def.strip():
+                        dv = raw_def.strip()
+                        if "${" not in dv and "%{" not in dv:
+                            default_val = dv
+                vars_meta[str(vname)] = {
+                    "sensitive": is_sensitive,
+                    "default": default_val,
+                    "default_bool": default_bool,
+                }
 
     loc_blocks = doc.get("locals")
     if isinstance(loc_blocks, dict):
@@ -1061,7 +1830,7 @@ def _parse_tf_json_file_blocks(doc: dict[str, Any], file_path: str) -> dict[str,
             if not isinstance(res_block, dict):
                 continue
             for tf_type, entries in res_block.items():
-                spec = _lookup_tf_spec(str(tf_type))
+                spec = _lookup_tf_spec(str(tf_type), compute_only=compute_only)
                 if spec is None or not isinstance(entries, dict):
                     continue
                 for label, cfg in entries.items():
@@ -1119,25 +1888,114 @@ def _parse_tf_json_file_blocks(doc: dict[str, Any], file_path: str) -> dict[str,
 def _resolve_module_contexts(
     mod_data: dict[str, Any],
     input_overrides: dict[str, str] | None = None,
-) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, dict[str, str]]]:
-    """Resolve non-secret variables, locals, partial locals, and tag maps for one module."""
+    bool_overrides: dict[str, bool] | None = None,
+    pattern_overrides: dict[str, list[str]] | None = None,
+) -> tuple[
+    dict[str, str],
+    dict[str, str],
+    dict[str, str],
+    dict[str, dict[str, str]],
+    dict[str, bool],
+    dict[str, list[str]],
+]:
+    """Resolve non-secret variables (including tfvars), locals, partial locals, tag maps, bool vars, and multi-env patterns."""
     vars_meta: dict[str, dict[str, Any]] = mod_data["vars_meta"]
     ctx_vars: dict[str, str] = {}
+    ctx_bool_vars: dict[str, bool] = {}
+    ctx_var_patterns: dict[str, list[str]] = {}
+
+    def _is_blocked_var(vname: str) -> bool:
+        meta = vars_meta.get(vname)
+        return (meta is not None and bool(meta.get("sensitive"))) or _is_sensitive_tf_ident(vname)
+
+    # 1. variables.tf defaults
     for vname, meta in vars_meta.items():
-        if meta.get("sensitive") or _is_sensitive_tf_ident(vname):
+        if _is_blocked_var(vname):
             continue
-        if isinstance(meta.get("default"), str) and meta["default"]:
+        if isinstance(meta.get("default_bool"), bool):
+            ctx_bool_vars[vname] = meta["default_bool"]
+        elif isinstance(meta.get("default"), str) and meta["default"]:
             ctx_vars[vname] = meta["default"]
 
+    # 2. terraform.tfvars -> terraform.tfvars.json -> sorted *.auto.tfvars -> sorted *.auto.tfvars.json
+    auto_tfvars: list[tuple[int, str, dict[str, str | bool]]] = mod_data.get("tfvars_auto") or []
+    for _tier, _sort_key, values in sorted(auto_tfvars, key=lambda item: (item[0], item[1])):
+        for vname, val in values.items():
+            if _is_blocked_var(vname):
+                continue
+            if isinstance(val, bool):
+                ctx_bool_vars[vname] = val
+                ctx_vars.pop(vname, None)
+            elif isinstance(val, str) and _is_safe_scalar_value(val):
+                ctx_vars[vname] = val
+                ctx_bool_vars.pop(vname, None)
+
+    # 3. Named <env>.tfvars / <env>.tfvars.json (ONLY for vars with no resolved default/auto value)
+    named_tfvars: list[tuple[str, dict[str, str | bool]]] = mod_data.get("tfvars_named") or []
+    if named_tfvars:
+        collected: dict[str, list[str | bool]] = {}
+        for _fname, values in named_tfvars:
+            for vname, val in values.items():
+                if _is_blocked_var(vname) or vname in ctx_vars or vname in ctx_bool_vars:
+                    continue
+                if isinstance(val, bool) or (isinstance(val, str) and _is_safe_scalar_value(val)):
+                    collected.setdefault(vname, []).append(val)
+        for vname, vals in collected.items():
+            # Deduplicate preserving type (bool vs str) so True != "True"
+            uniq: list[str | bool] = []
+            for v in vals:
+                if not any(type(u) is type(v) and u == v for u in uniq):
+                    uniq.append(v)
+            if len(uniq) == 1:
+                only = uniq[0]
+                if isinstance(only, bool):
+                    ctx_bool_vars[vname] = only
+                elif isinstance(only, str) and only:
+                    ctx_vars[vname] = only
+            elif (
+                2 <= len(uniq) <= _MAX_TFVARS_ALT_VALUES
+                and all(isinstance(v, str) and bool(_SAFE_IDENT_RE.fullmatch(v)) for v in uniq)
+            ):
+                ctx_var_patterns[vname] = sorted(str(v) for v in uniq)
+
+    # 4. Explicit module caller input overrides
     if input_overrides:
         for k, v in input_overrides.items():
-            meta = vars_meta.get(k)
-            if meta is not None and meta.get("sensitive"):
-                continue
-            if _is_sensitive_tf_ident(k):
+            if _is_blocked_var(k):
                 continue
             if v:
                 ctx_vars[k] = v
+                ctx_bool_vars.pop(k, None)
+                ctx_var_patterns.pop(k, None)
+
+    if bool_overrides:
+        for k, bv in bool_overrides.items():
+            if _is_blocked_var(k):
+                continue
+            if isinstance(bv, bool):
+                ctx_bool_vars[k] = bv
+                ctx_vars.pop(k, None)
+                ctx_var_patterns.pop(k, None)
+
+    if pattern_overrides:
+        for k, vals in pattern_overrides.items():
+            if _is_blocked_var(k):
+                continue
+            if not isinstance(vals, list):
+                continue
+            safe_vals = sorted(
+                {
+                    v.strip()
+                    for v in vals
+                    if isinstance(v, str)
+                    and _is_safe_scalar_value(v.strip())
+                    and bool(_SAFE_IDENT_RE.fullmatch(v.strip()))
+                }
+            )
+            if 2 <= len(safe_vals) <= _MAX_TFVARS_ALT_VALUES:
+                ctx_var_patterns[k] = safe_vals
+                ctx_vars.pop(k, None)
+                ctx_bool_vars.pop(k, None)
 
     raw_locals: dict[str, Any] = mod_data["raw_locals"]
     ctx_locals: dict[str, str] = {}
@@ -1189,7 +2047,9 @@ def _resolve_module_contexts(
             if isinstance(raw_expr, str):
                 stripped_raw = _strip_hcl_line_comment(raw_expr).strip().rstrip(",")
                 if stripped_raw.startswith('"') or stripped_raw.startswith(("var.", "local.", "format(", "join(")):
-                    val, _, ok = _resolve_tf_expr_with_ctx(raw_expr, ctx_vars, ctx_locals, ctx_partial_locals)
+                    val, _, ok = _resolve_tf_expr_with_ctx(
+                        raw_expr, ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns
+                    )
                     if ok and val:
                         if ctx_locals.get(lname) != val:
                             ctx_locals[lname] = val
@@ -1212,7 +2072,9 @@ def _resolve_module_contexts(
                                 changed = True
                 else:
                     # JSON string local
-                    val, _, ok = _resolve_tf_json_val(raw_expr, ctx_vars, ctx_locals, ctx_partial_locals)
+                    val, _, ok = _resolve_tf_json_val(
+                        raw_expr, ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns
+                    )
                     if ok and val:
                         if ctx_locals.get(lname) != val:
                             ctx_locals[lname] = val
@@ -1235,15 +2097,15 @@ def _resolve_module_contexts(
             k_norm = _normalize_tag_key(str(rk))
             if k_norm not in _SAFE_TAG_KEYS or not isinstance(rv, str):
                 continue
-            val, _, ok = _resolve_tf_expr_with_ctx(rv, ctx_vars, ctx_locals, ctx_partial_locals)
+            val, _, ok = _resolve_tf_expr_with_ctx(rv, ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns)
             if not ok:
-                val, _, ok = _resolve_tf_json_val(rv, ctx_vars, ctx_locals, ctx_partial_locals)
+                val, _, ok = _resolve_tf_json_val(rv, ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns)
             if ok and val:
                 safe_map[k_norm] = val
         if safe_map:
             ctx_local_maps[lmap_name] = safe_map
 
-    return ctx_vars, ctx_locals, ctx_partial_locals, ctx_local_maps
+    return ctx_vars, ctx_locals, ctx_partial_locals, ctx_local_maps, ctx_bool_vars, ctx_var_patterns
 
 
 def _emit_tf_module_declarations(
@@ -1257,23 +2119,31 @@ def _emit_tf_module_declarations(
     skipped_dirs: set[str] | None = None,
     module_prefix: str = "",
     input_overrides: dict[str, str] | None = None,
+    bool_overrides: dict[str, bool] | None = None,
+    pattern_overrides: dict[str, list[str]] | None = None,
     depth: int = 0,
     stack: frozenset[str] = frozenset(),
     parent_dynamic: bool = False,
+    compute_only: bool = False,
 ) -> None:
     mod_data = tf_modules.get(mod_dir)
     if mod_data is None:
         return
     visited_dirs.add(mod_dir)
 
-    ctx_vars, ctx_locals, ctx_partial_locals, ctx_local_maps = _resolve_module_contexts(
-        mod_data, input_overrides=input_overrides
+    ctx_vars, ctx_locals, ctx_partial_locals, ctx_local_maps, ctx_bool_vars, ctx_var_patterns = (
+        _resolve_module_contexts(
+            mod_data,
+            input_overrides=input_overrides,
+            bool_overrides=bool_overrides,
+            pattern_overrides=pattern_overrides,
+        )
     )
 
     for res in mod_data["resources"]:
         tf_type = res["tf_type"]
         tf_label = res["tf_label"]
-        spec = _lookup_tf_spec(tf_type)
+        spec = _lookup_tf_spec(tf_type, compute_only=compute_only)
         if spec is None:
             continue
         cloud, canonical_type, name_attrs = spec
@@ -1286,6 +2156,7 @@ def _emit_tf_module_declarations(
             ctx_vars=ctx_vars,
             ctx_locals=ctx_locals,
             ctx_partial_locals=ctx_partial_locals,
+            ctx_var_patterns=ctx_var_patterns,
         )
         if is_json:
             safe_tags = _extract_safe_tags_from_json_map(
@@ -1295,6 +2166,7 @@ def _emit_tf_module_declarations(
                 ctx_partial_locals=ctx_partial_locals,
                 resolve_templates=True,
             )
+            security_posture = _extract_tf_posture_from_json(attrs, ctx_bool_vars)
         else:
             safe_tags = _extract_safe_tags_from_hcl(
                 attrs,
@@ -1304,6 +2176,11 @@ def _emit_tf_module_declarations(
                 ctx_partial_locals,
                 ctx_local_maps,
             )
+            security_posture = {}
+            for ctrl, sig in (res.get("raw_posture") or {}).items():
+                bval = _resolve_bool_signal(sig, ctx_bool_vars)
+                if bval is not None:
+                    security_posture[ctrl] = bval
         is_dyn = bool(res.get("is_dynamic_collection")) or parent_dynamic
         out.append(
             _make_declaration(
@@ -1322,6 +2199,7 @@ def _emit_tf_module_declarations(
                 commit_sha=commit_sha,
                 tags=safe_tags or None,
                 is_dynamic_collection=is_dyn,
+                security_posture=security_posture or None,
             )
         )
 
@@ -1331,11 +2209,11 @@ def _emit_tf_module_declarations(
         attrs = mod["attrs"]
         if is_json:
             src_val, _, src_ok = _resolve_tf_json_val(
-                attrs.get("source"), ctx_vars, ctx_locals, ctx_partial_locals
+                attrs.get("source"), ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns
             )
         else:
             src_val, _, src_ok = _resolve_tf_expr_with_ctx(
-                attrs.get("source", ""), ctx_vars, ctx_locals, ctx_partial_locals
+                attrs.get("source", ""), ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns
             )
         if not src_ok:
             continue
@@ -1346,13 +2224,51 @@ def _emit_tf_module_declarations(
         if target_dir is not None and target_dir in tf_modules:
             if target_dir not in stack and depth < _MAX_LOCAL_MODULE_DEPTH:
                 child_overrides: dict[str, str] = {}
+                child_bool_overrides: dict[str, bool] = {}
+                child_pattern_overrides: dict[str, list[str]] = {}
                 for ak, av in attrs.items():
                     if ak in _TF_META_SKIP_KEYS or _is_sensitive_tf_ident(ak):
                         continue
                     if is_json:
-                        rv, _, rok = _resolve_tf_json_val(av, ctx_vars, ctx_locals, ctx_partial_locals)
+                        if isinstance(av, bool):
+                            child_bool_overrides[ak] = av
+                            continue
+                        if isinstance(av, str):
+                            s_av = av.strip()
+                            if s_av.startswith("${") and s_av.endswith("}") and s_av.count("${") == 1:
+                                inner_av = s_av[2:-1].strip()
+                            else:
+                                inner_av = s_av
+                            bsig = _extract_tf_bool_signal(inner_av)
+                            if isinstance(bsig, tuple):
+                                bval = _resolve_bool_signal(bsig, ctx_bool_vars)
+                                if bval is not None:
+                                    child_bool_overrides[ak] = bval
+                                    continue
+                            elif isinstance(bsig, bool) and s_av.startswith("${") and s_av.endswith("}"):
+                                child_bool_overrides[ak] = bsig
+                                continue
+                            var_ident = _extract_tf_var_ref_ident(av, from_hcl=False)
+                            if var_ident and var_ident in ctx_var_patterns:
+                                child_pattern_overrides[ak] = list(ctx_var_patterns[var_ident])
+                                continue
+                        rv, _, rok = _resolve_tf_json_val(
+                            av, ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns
+                        )
                     elif isinstance(av, str):
-                        rv, _, rok = _resolve_tf_expr_with_ctx(av, ctx_vars, ctx_locals, ctx_partial_locals)
+                        bsig = _extract_tf_bool_signal(av)
+                        if bsig is not None:
+                            bval = _resolve_bool_signal(bsig, ctx_bool_vars)
+                            if bval is not None:
+                                child_bool_overrides[ak] = bval
+                                continue
+                        var_ident = _extract_tf_var_ref_ident(av, from_hcl=True)
+                        if var_ident and var_ident in ctx_var_patterns:
+                            child_pattern_overrides[ak] = list(ctx_var_patterns[var_ident])
+                            continue
+                        rv, _, rok = _resolve_tf_expr_with_ctx(
+                            av, ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns
+                        )
                     else:
                         rv, rok = "", False
                     if rok and rv:
@@ -1367,15 +2283,18 @@ def _emit_tf_module_declarations(
                     skipped_dirs=skipped_dirs,
                     module_prefix=f"{mod_addr}.",
                     input_overrides=child_overrides,
+                    bool_overrides=child_bool_overrides or None,
+                    pattern_overrides=child_pattern_overrides or None,
                     depth=depth + 1,
                     stack=stack | {mod_dir},
                     parent_dynamic=mod_dyn,
+                    compute_only=compute_only,
                 )
             elif skipped_dirs is not None:
                 skipped_dirs.add(target_dir)
             continue
 
-        if not any(kw in src_val.lower() for kw in _AI_MODULE_KEYWORDS):
+        if compute_only or not any(kw in src_val.lower() for kw in _AI_MODULE_KEYWORDS):
             continue
         sanitized = _sanitize_module_source(src_val)
         out.append(
@@ -1433,6 +2352,8 @@ def _walk_tf_plan_module(
     commit_sha: str,
     out: list[dict[str, Any]],
     depth: int = 0,
+    *,
+    compute_only: bool = False,
 ) -> None:
     if depth > _MAX_RECURSION_DEPTH or not isinstance(module, dict):
         return
@@ -1443,7 +2364,7 @@ def _walk_tf_plan_module(
             if not isinstance(r, dict):
                 continue
             tf_type = str(r.get("type") or "").strip()
-            spec = _lookup_tf_spec(tf_type)
+            spec = _lookup_tf_spec(tf_type, compute_only=compute_only)
             if spec is None:
                 continue
             cloud, canonical_type, name_attrs = spec
@@ -1454,6 +2375,7 @@ def _walk_tf_plan_module(
             if not address and tf_type and tf_label:
                 address = f"{mod_addr}.{tf_type}.{tf_label}" if mod_addr else f"{tf_type}.{tf_label}"
             safe_tags = _extract_safe_tags_from_json_map(values, resolve_templates=False)
+            security_posture = _extract_tf_posture_from_json(values)
             is_dyn = r.get("index") is not None or bool(re.search(r"\[[^\]]+\]$", address))
             out.append(
                 _make_declaration(
@@ -1472,24 +2394,34 @@ def _walk_tf_plan_module(
                     commit_sha=commit_sha,
                     tags=safe_tags or None,
                     is_dynamic_collection=is_dyn,
+                    security_posture=security_posture or None,
                 )
             )
     children = module.get("child_modules")
     if isinstance(children, list):
         for child in children:
             if isinstance(child, dict):
-                _walk_tf_plan_module(child, file_path, repo_url, commit_sha, out, depth + 1)
+                _walk_tf_plan_module(
+                    child, file_path, repo_url, commit_sha, out, depth + 1, compute_only=compute_only
+                )
 
 
 def _parse_terraform_plan_json(
-    doc: dict[str, Any], file_path: str, repo_url: str, commit_sha: str
+    doc: dict[str, Any],
+    file_path: str,
+    repo_url: str,
+    commit_sha: str,
+    *,
+    compute_only: bool = False,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     container = doc.get("planned_values")
     if not isinstance(container, dict) or not isinstance(container.get("root_module"), dict):
         container = doc.get("values")
     if isinstance(container, dict) and isinstance(container.get("root_module"), dict):
-        _walk_tf_plan_module(container["root_module"], file_path, repo_url, commit_sha, out)
+        _walk_tf_plan_module(
+            container["root_module"], file_path, repo_url, commit_sha, out, compute_only=compute_only
+        )
         return out
 
     # Fallback for plan JSON files containing only resource_changes
@@ -1499,7 +2431,7 @@ def _parse_terraform_plan_json(
             if not isinstance(rc, dict):
                 continue
             tf_type = str(rc.get("type") or "").strip()
-            spec = _lookup_tf_spec(tf_type)
+            spec = _lookup_tf_spec(tf_type, compute_only=compute_only)
             if spec is None:
                 continue
             cloud, canonical_type, name_attrs = spec
@@ -1509,6 +2441,7 @@ def _parse_terraform_plan_json(
             tf_label = str(rc.get("name") or "").strip()
             address = str(rc.get("address") or (f"{tf_type}.{tf_label}" if tf_label else "")).strip()
             safe_tags = _extract_safe_tags_from_json_map(after, resolve_templates=False)
+            security_posture = _extract_tf_posture_from_json(after)
             is_dyn = rc.get("index") is not None or bool(re.search(r"\[[^\]]+\]$", address))
             out.append(
                 _make_declaration(
@@ -1527,6 +2460,7 @@ def _parse_terraform_plan_json(
                     commit_sha=commit_sha,
                     tags=safe_tags or None,
                     is_dynamic_collection=is_dyn,
+                    security_posture=security_posture or None,
                 )
             )
     return out
@@ -1625,13 +2559,130 @@ def _resolve_bicep_name(raw_expr: str) -> tuple[str, str, bool]:
     return "", "", False
 
 
+_BICEP_PROP_KV_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$")
+_BICEP_TAG_KV_RE = re.compile(
+    r"^\s*(?:'([^']+)'|([A-Za-z_][A-Za-z0-9_-]*))\s*:\s*'((?:[^'\\]|\\.)*)'\s*,?\s*$"
+)
+
+
+def _extract_arm_posture(props: dict[str, Any]) -> dict[str, bool]:
+    """Extract explicitly declared security posture booleans from ARM resource properties."""
+    posture: dict[str, bool] = {}
+    if not isinstance(props, dict):
+        return posture
+
+    dla = props.get("disableLocalAuth")
+    if isinstance(dla, bool):
+        posture["local_auth_disabled"] = dla
+
+    pna = props.get("publicNetworkAccess")
+    if isinstance(pna, str):
+        low = pna.strip().lower()
+        if low == "disabled":
+            posture["public_network_access_disabled"] = True
+        elif low == "enabled":
+            posture["public_network_access_disabled"] = False
+
+    rai = props.get("raiPolicyName")
+    if isinstance(rai, str) and rai.strip():
+        posture["guardrail_attached"] = True
+
+    api_profile = props.get("apiServerAccessProfile")
+    if isinstance(api_profile, dict) and isinstance(api_profile.get("enablePrivateCluster"), bool):
+        posture["network_isolated"] = api_profile["enablePrivateCluster"]
+    else:
+        nacls = props.get("networkAcls")
+        if isinstance(nacls, dict) and str(nacls.get("defaultAction") or "").strip().lower() == "deny":
+            posture["network_isolated"] = True
+
+    enc = props.get("encryption")
+    if isinstance(enc, dict):
+        key_src = str(enc.get("keySource") or "").strip().lower()
+        kv_props = enc.get("keyVaultProperties")
+        if key_src == "microsoft.keyvault" or (isinstance(kv_props, dict) and bool(kv_props)):
+            posture["cmk_encrypted"] = True
+
+    cfg = props.get("configuration")
+    if isinstance(cfg, dict):
+        ingress = cfg.get("ingress")
+        if isinstance(ingress, dict) and isinstance(ingress.get("external"), bool):
+            posture["public_network_access_disabled"] = not ingress["external"]
+
+    return posture
+
+
+def _extract_cfn_posture(props: dict[str, Any]) -> dict[str, bool]:
+    """Extract explicitly declared security posture booleans from CloudFormation Properties."""
+    posture: dict[str, bool] = {}
+    if not isinstance(props, dict):
+        return posture
+
+    def _is_set(val: Any) -> bool:
+        if isinstance(val, str):
+            return bool(val.strip())
+        if isinstance(val, dict):
+            return bool(val)
+        return False
+
+    dla = props.get("DisableLocalAuth")
+    if isinstance(dla, bool):
+        posture["local_auth_disabled"] = dla
+
+    pna = props.get("PublicNetworkAccess")
+    if isinstance(pna, str):
+        low = pna.strip().lower()
+        if low == "disabled":
+            posture["public_network_access_disabled"] = True
+        elif low == "enabled":
+            posture["public_network_access_disabled"] = False
+    elif isinstance(props.get("DirectInternetAccess"), str):
+        low = props["DirectInternetAccess"].strip().lower()
+        if low == "disabled":
+            posture["public_network_access_disabled"] = True
+        elif low == "enabled":
+            posture["public_network_access_disabled"] = False
+    elif isinstance(props.get("AppNetworkAccessType"), str):
+        low = props["AppNetworkAccessType"].strip().lower()
+        if low == "vpconly":
+            posture["public_network_access_disabled"] = True
+        elif low == "publicinternetonly":
+            posture["public_network_access_disabled"] = False
+
+    guard_cfg = props.get("GuardrailConfiguration")
+    if isinstance(guard_cfg, dict) and _is_set(guard_cfg.get("GuardrailIdentifier")):
+        posture["guardrail_attached"] = True
+
+    vpc_cfg = props.get("VpcConfig")
+    if isinstance(vpc_cfg, dict):
+        subnets = vpc_cfg.get("SubnetIds")
+        if (isinstance(subnets, list) and bool(subnets)) or isinstance(subnets, dict):
+            posture["network_isolated"] = True
+    if "network_isolated" not in posture and (_is_set(props.get("SubnetId")) or _is_set(props.get("VpcId"))):
+        posture["network_isolated"] = True
+
+    if (
+        _is_set(props.get("KmsKeyId"))
+        or _is_set(props.get("KmsKeyArn"))
+        or _is_set(props.get("CustomerEncryptionKeyArn"))
+    ):
+        posture["cmk_encrypted"] = True
+
+    return posture
+
+
 def _emit_bicep_frame(
-    frame: dict[str, Any], file_path: str, repo_url: str, commit_sha: str, out: list[dict[str, Any]]
+    frame: dict[str, Any],
+    file_path: str,
+    repo_url: str,
+    commit_sha: str,
+    out: list[dict[str, Any]],
+    *,
+    compute_only: bool = False,
 ) -> None:
     if frame["existing"]:
         return
     full_type = str(frame["full_type"])
-    canonical = _AZURE_AI_TYPES.get(full_type.lower())
+    canonical = _lookup_azure_type(full_type, compute_only=compute_only)
     if not canonical:
         return
     name_expr = frame.get("name_expr")
@@ -1639,6 +2690,8 @@ def _emit_bicep_frame(
         name, pattern, resolved = _resolve_bicep_name(name_expr)
     else:
         name, pattern, resolved = "", "", False
+    security_posture = frame.get("security_posture") or None
+    safe_tags = frame.get("safe_tags") or None
     out.append(
         _make_declaration(
             cloud="azure",
@@ -1654,11 +2707,20 @@ def _emit_bicep_frame(
             line=int(frame["line"]),
             repo_url=repo_url,
             commit_sha=commit_sha,
+            tags=safe_tags,
+            security_posture=security_posture,
         )
     )
 
 
-def _parse_bicep(text: str, file_path: str, repo_url: str, commit_sha: str) -> list[dict[str, Any]]:
+def _parse_bicep(
+    text: str,
+    file_path: str,
+    repo_url: str,
+    commit_sha: str,
+    *,
+    compute_only: bool = False,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     lines = text.splitlines()
     depth = 0
@@ -1690,6 +2752,14 @@ def _parse_bicep(text: str, file_path: str, repo_url: str, commit_sha: str) -> l
                 "body_depth": depth if delta > 0 else prev_depth + 1,
                 "opened": delta > 0,
                 "name_expr": None,
+                "tags_depth": None,
+                "safe_tags": {},
+                "props_depth": None,
+                "nested_prop_block": None,
+                "nested_prop_depth": None,
+                "sub_nested_prop_block": None,
+                "sub_nested_prop_depth": None,
+                "security_posture": {},
             }
             if delta == 0 and "{" in line and "}" in line:
                 # Single-line resource block
@@ -1698,27 +2768,134 @@ def _parse_bicep(text: str, file_path: str, repo_url: str, commit_sha: str) -> l
                 nm = _BICEP_NAME_PROP_RE.match(line[open_i + 1 : close_i].strip())
                 if nm:
                     frame["name_expr"] = nm.group(1)
-                _emit_bicep_frame(frame, file_path, repo_url, commit_sha, out)
+                _emit_bicep_frame(frame, file_path, repo_url, commit_sha, out, compute_only=compute_only)
             else:
                 stack.append(frame)
             continue
 
+        delta, in_block_comment = _bicep_brace_delta(line, in_block_comment)
         if stack:
             top = stack[-1]
-            if not top["opened"] and "{" in _strip_bicep_line_comment(line):
+            cleaned_line = _strip_bicep_line_comment(line)
+            if not top["opened"] and "{" in cleaned_line:
                 top["opened"] = True
                 top["body_depth"] = depth + 1
-            elif top["opened"] and depth == top["body_depth"] and top["name_expr"] is None:
-                nm = _BICEP_NAME_PROP_RE.match(line)
-                if nm:
-                    top["name_expr"] = nm.group(1)
+            elif top["opened"]:
+                if depth == top["body_depth"]:
+                    if top["name_expr"] is None:
+                        nm = _BICEP_NAME_PROP_RE.match(cleaned_line)
+                        if nm:
+                            top["name_expr"] = nm.group(1)
+                    if re.match(r"^\s*tags\s*:\s*\{", cleaned_line):
+                        if delta > 0:
+                            top["tags_depth"] = depth + 1
+                        elif delta == 0 and "}" in cleaned_line:
+                            inner_tags = cleaned_line[cleaned_line.find("{") + 1 : cleaned_line.rfind("}")]
+                            for seg in inner_tags.split(","):
+                                tm = _BICEP_TAG_KV_RE.match(seg)
+                                if tm:
+                                    tk = _normalize_tag_key(tm.group(1) or tm.group(2))
+                                    tv_raw = tm.group(3)
+                                    if tk in _SAFE_TAG_KEYS and "${" not in tv_raw:
+                                        tv = _sanitize_safe_tag_value(tv_raw)
+                                        if tv is not None:
+                                            top["safe_tags"][tk] = tv
+                    elif re.match(r"^\s*properties\s*:\s*\{", cleaned_line) and delta > 0:
+                        top["props_depth"] = depth + 1
+                elif top["tags_depth"] is not None and depth == top["tags_depth"]:
+                    tm = _BICEP_TAG_KV_RE.match(cleaned_line)
+                    if tm:
+                        tk = _normalize_tag_key(tm.group(1) or tm.group(2))
+                        tv_raw = tm.group(3)
+                        if tk in _SAFE_TAG_KEYS and "${" not in tv_raw:
+                            tv = _sanitize_safe_tag_value(tv_raw)
+                            if tv is not None:
+                                top["safe_tags"][tk] = tv
+                elif top["props_depth"] is not None and depth == top["props_depth"]:
+                    pm = _BICEP_PROP_KV_RE.match(cleaned_line)
+                    if pm:
+                        pkey = pm.group(1)
+                        pval_raw = pm.group(2).strip()
+                        pval_low = pval_raw.strip("'").strip().lower()
+                        posture = top["security_posture"]
+                        if pkey == "disableLocalAuth":
+                            if pval_raw.lower() == "true":
+                                posture["local_auth_disabled"] = True
+                            elif pval_raw.lower() == "false":
+                                posture["local_auth_disabled"] = False
+                        elif pkey == "publicNetworkAccess":
+                            if pval_low == "disabled":
+                                posture["public_network_access_disabled"] = True
+                            elif pval_low == "enabled":
+                                posture["public_network_access_disabled"] = False
+                        elif pkey == "raiPolicyName" and pval_raw and pval_raw not in ("''", "null"):
+                            posture["guardrail_attached"] = True
+                        elif (
+                            pkey in ("apiServerAccessProfile", "networkAcls", "encryption", "configuration")
+                            and pval_raw.startswith("{")
+                            and delta > 0
+                        ):
+                            top["nested_prop_block"] = pkey
+                            top["nested_prop_depth"] = depth + 1
+                elif top["nested_prop_block"] and depth == top["nested_prop_depth"]:
+                    pm = _BICEP_PROP_KV_RE.match(cleaned_line)
+                    if pm:
+                        pkey = pm.group(1)
+                        pval_raw = pm.group(2).strip()
+                        pval_low = pval_raw.strip("'").strip().lower()
+                        posture = top["security_posture"]
+                        nblk = top["nested_prop_block"]
+                        if nblk == "apiServerAccessProfile" and pkey == "enablePrivateCluster":
+                            if pval_raw.lower() == "true":
+                                posture["network_isolated"] = True
+                            elif pval_raw.lower() == "false":
+                                posture["network_isolated"] = False
+                        elif nblk == "networkAcls" and pkey == "defaultAction" and pval_low == "deny":
+                            posture["network_isolated"] = True
+                        elif nblk == "encryption":
+                            if pkey == "keySource" and pval_low == "microsoft.keyvault":
+                                posture["cmk_encrypted"] = True
+                            elif pkey == "keyVaultProperties":
+                                posture["cmk_encrypted"] = True
+                        elif nblk == "configuration" and pkey == "ingress":
+                            if pval_raw.startswith("{") and delta > 0:
+                                top["sub_nested_prop_block"] = "ingress"
+                                top["sub_nested_prop_depth"] = depth + 1
+                            elif pval_raw.startswith("{") and delta == 0 and "}" in pval_raw:
+                                inner_ing = pval_raw[pval_raw.find("{") + 1 : pval_raw.rfind("}")]
+                                ext_m = re.search(r"\bexternal\s*:\s*(true|false)\b", inner_ing, re.IGNORECASE)
+                                if ext_m:
+                                    posture["public_network_access_disabled"] = ext_m.group(1).lower() == "false"
+                elif top["sub_nested_prop_block"] and depth == top["sub_nested_prop_depth"]:
+                    pm = _BICEP_PROP_KV_RE.match(cleaned_line)
+                    if pm:
+                        pkey = pm.group(1)
+                        pval_raw = pm.group(2).strip().rstrip(",")
+                        posture = top["security_posture"]
+                        if top["sub_nested_prop_block"] == "ingress" and pkey == "external":
+                            if pval_raw.lower() == "false":
+                                posture["public_network_access_disabled"] = True
+                            elif pval_raw.lower() == "true":
+                                posture["public_network_access_disabled"] = False
 
-        delta, in_block_comment = _bicep_brace_delta(line, in_block_comment)
         depth += delta
+
+        if stack:
+            top = stack[-1]
+            if top["sub_nested_prop_depth"] is not None and depth < top["sub_nested_prop_depth"]:
+                top["sub_nested_prop_block"] = None
+                top["sub_nested_prop_depth"] = None
+            if top["nested_prop_depth"] is not None and depth < top["nested_prop_depth"]:
+                top["nested_prop_block"] = None
+                top["nested_prop_depth"] = None
+            if top["props_depth"] is not None and depth < top["props_depth"]:
+                top["props_depth"] = None
+            if top["tags_depth"] is not None and depth < top["tags_depth"]:
+                top["tags_depth"] = None
 
         while stack and stack[-1]["opened"] and depth <= stack[-1]["start_depth"]:
             finished = stack.pop()
-            _emit_bicep_frame(finished, file_path, repo_url, commit_sha, out)
+            _emit_bicep_frame(finished, file_path, repo_url, commit_sha, out, compute_only=compute_only)
 
     return out
 
@@ -1829,6 +3006,8 @@ def _walk_arm_resources(
     commit_sha: str,
     out: list[dict[str, Any]],
     depth: int = 0,
+    *,
+    compute_only: bool = False,
 ) -> None:
     if depth > _MAX_RECURSION_DEPTH:
         return
@@ -1843,9 +3022,26 @@ def _walk_arm_resources(
         else:
             full_type = raw_type
 
-        canonical = _AZURE_AI_TYPES.get(full_type.lower())
+        canonical = _lookup_azure_type(full_type, compute_only=compute_only)
         if canonical:
             name, pattern, resolved = _resolve_arm_name(res.get("name"))
+            props = res.get("properties") if isinstance(res.get("properties"), dict) else {}
+            security_posture = _extract_arm_posture(props)
+            raw_tags = res.get("tags")
+            safe_tags: dict[str, str] = {}
+            if isinstance(raw_tags, dict):
+                for rk, rv in raw_tags.items():
+                    if not isinstance(rk, str) or not isinstance(rv, str):
+                        continue
+                    kn = _normalize_tag_key(rk)
+                    if kn not in _SAFE_TAG_KEYS:
+                        continue
+                    s_val = rv.strip()
+                    if not s_val or s_val.startswith("["):
+                        continue
+                    clean_val = _sanitize_safe_tag_value(s_val)
+                    if clean_val is not None:
+                        safe_tags[kn] = clean_val
             out.append(
                 _make_declaration(
                     cloud="azure",
@@ -1861,12 +3057,16 @@ def _walk_arm_resources(
                     line=None,
                     repo_url=repo_url,
                     commit_sha=commit_sha,
+                    tags=safe_tags or None,
+                    security_posture=security_posture or None,
                 )
             )
 
         nested = res.get("resources")
         if isinstance(nested, list):
-            _walk_arm_resources(nested, full_type, file_path, repo_url, commit_sha, out, depth + 1)
+            _walk_arm_resources(
+                nested, full_type, file_path, repo_url, commit_sha, out, depth + 1, compute_only=compute_only
+            )
 
         # Support inline nested Microsoft.Resources/deployments templates
         if full_type.lower() == "microsoft.resources/deployments":
@@ -1874,14 +3074,30 @@ def _walk_arm_resources(
             if isinstance(props, dict):
                 tmpl = props.get("template")
                 if isinstance(tmpl, dict) and isinstance(tmpl.get("resources"), list):
-                    _walk_arm_resources(tmpl["resources"], "", file_path, repo_url, commit_sha, out, depth + 1)
+                    _walk_arm_resources(
+                        tmpl["resources"],
+                        "",
+                        file_path,
+                        repo_url,
+                        commit_sha,
+                        out,
+                        depth + 1,
+                        compute_only=compute_only,
+                    )
 
 
-def _parse_arm_json(doc: dict[str, Any], file_path: str, repo_url: str, commit_sha: str) -> list[dict[str, Any]]:
+def _parse_arm_json(
+    doc: dict[str, Any],
+    file_path: str,
+    repo_url: str,
+    commit_sha: str,
+    *,
+    compute_only: bool = False,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     resources = doc.get("resources")
     if isinstance(resources, list):
-        _walk_arm_resources(resources, "", file_path, repo_url, commit_sha, out)
+        _walk_arm_resources(resources, "", file_path, repo_url, commit_sha, out, compute_only=compute_only)
     return out
 
 
@@ -1957,7 +3173,14 @@ def _is_cloudformation_doc(doc: dict[str, Any]) -> bool:
     return False
 
 
-def _parse_cloudformation(doc: dict[str, Any], file_path: str, repo_url: str, commit_sha: str) -> list[dict[str, Any]]:
+def _parse_cloudformation(
+    doc: dict[str, Any],
+    file_path: str,
+    repo_url: str,
+    commit_sha: str,
+    *,
+    compute_only: bool = False,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     resources = doc.get("Resources")
     if not isinstance(resources, dict):
@@ -1966,7 +3189,7 @@ def _parse_cloudformation(doc: dict[str, Any], file_path: str, repo_url: str, co
         if not isinstance(res, dict):
             continue
         cfn_type = str(res.get("Type") or "").strip()
-        spec = _CFN_AI_SPECS.get(cfn_type)
+        spec = _lookup_cfn_spec(cfn_type, compute_only=compute_only)
         if spec is None:
             continue
         canonical_type, name_props = spec
@@ -1976,6 +3199,33 @@ def _parse_cloudformation(doc: dict[str, Any], file_path: str, repo_url: str, co
             if prop in props:
                 name, pattern, resolved = _resolve_cfn_name(props[prop])
                 break
+        security_posture = _extract_cfn_posture(props)
+        raw_tags = props.get("Tags")
+        safe_tags: dict[str, str] = {}
+        if isinstance(raw_tags, list):
+            for entry in raw_tags:
+                if not isinstance(entry, dict):
+                    continue
+                rk = entry.get("Key")
+                rv = entry.get("Value")
+                if not isinstance(rk, str) or not isinstance(rv, str):
+                    continue
+                kn = _normalize_tag_key(rk)
+                if kn not in _SAFE_TAG_KEYS:
+                    continue
+                clean_val = _sanitize_safe_tag_value(rv)
+                if clean_val is not None:
+                    safe_tags[kn] = clean_val
+        elif isinstance(raw_tags, dict):
+            for rk, rv in raw_tags.items():
+                if not isinstance(rk, str) or not isinstance(rv, str):
+                    continue
+                kn = _normalize_tag_key(rk)
+                if kn not in _SAFE_TAG_KEYS:
+                    continue
+                clean_val = _sanitize_safe_tag_value(rv)
+                if clean_val is not None:
+                    safe_tags[kn] = clean_val
         out.append(
             _make_declaration(
                 cloud="aws",
@@ -1991,9 +3241,177 @@ def _parse_cloudformation(doc: dict[str, Any], file_path: str, repo_url: str, co
                 line=None,
                 repo_url=repo_url,
                 commit_sha=commit_sha,
+                tags=safe_tags or None,
+                security_posture=security_posture or None,
             )
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Kubernetes manifest parsing (YAML / JSON)
+# ---------------------------------------------------------------------------
+
+
+def _is_k8s_doc(doc: Any) -> bool:
+    return (
+        isinstance(doc, dict)
+        and isinstance(doc.get("apiVersion"), str)
+        and bool(doc["apiVersion"].strip())
+        and isinstance(doc.get("kind"), str)
+        and bool(doc["kind"].strip())
+    )
+
+
+def _extract_k8s_pod_spec(doc: dict[str, Any], kind_low: str) -> dict[str, Any]:
+    spec = doc.get("spec")
+    if not isinstance(spec, dict):
+        return {}
+    if kind_low == "pod":
+        return spec
+    if kind_low == "cronjob":
+        job_tmpl = spec.get("jobTemplate")
+        if isinstance(job_tmpl, dict):
+            jspec = job_tmpl.get("spec")
+            if isinstance(jspec, dict):
+                tmpl = jspec.get("template")
+                if isinstance(tmpl, dict) and isinstance(tmpl.get("spec"), dict):
+                    return tmpl["spec"]
+        return {}
+    tmpl = spec.get("template")
+    if isinstance(tmpl, dict) and isinstance(tmpl.get("spec"), dict):
+        return tmpl["spec"]
+    return {}
+
+
+def _k8s_positive_resource_qty(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return False
+    if isinstance(raw, (int, float)):
+        return raw > 0
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        try:
+            return float(cleaned) > 0
+        except ValueError:
+            return False
+    return False
+
+
+def _k8s_pod_spec_is_explicit_ai(pod_spec: dict[str, Any]) -> bool:
+    if not pod_spec:
+        return False
+    for list_key in ("containers", "initContainers"):
+        ctrs = pod_spec.get(list_key)
+        if not isinstance(ctrs, list):
+            continue
+        for ctr in ctrs:
+            if not isinstance(ctr, dict):
+                continue
+            image = str(ctr.get("image") or "").strip()
+            if image:
+                # Strip @digest and :tag before matching image markers
+                image_no_digest = image.split("@", 1)[0]
+                last_slash = image_no_digest.rfind("/")
+                last_colon = image_no_digest.rfind(":")
+                image_path = image_no_digest[:last_colon] if last_colon > last_slash else image_no_digest
+                if _K8S_AI_IMAGE_RE.search(image_path):
+                    return True
+            resources = ctr.get("resources")
+            if isinstance(resources, dict):
+                for section in ("limits", "requests"):
+                    rmap = resources.get(section)
+                    if not isinstance(rmap, dict):
+                        continue
+                    for rkey, rval in rmap.items():
+                        if str(rkey).strip().lower() in _K8S_GPU_RESOURCE_KEYS and _k8s_positive_resource_qty(rval):
+                            return True
+    return False
+
+
+def _parse_kubernetes_doc(
+    doc: Any,
+    file_path: str,
+    repo_url: str,
+    commit_sha: str,
+    *,
+    compute_only: bool = False,
+    depth: int = 0,
+) -> list[dict[str, Any]]:
+    if depth > _MAX_RECURSION_DEPTH or not _is_k8s_doc(doc):
+        return []
+    kind_raw = str(doc["kind"]).strip()
+    kind_low = kind_raw.lower()
+    api_version = str(doc["apiVersion"]).strip()
+
+    if kind_low == "list":
+        out: list[dict[str, Any]] = []
+        items = doc.get("items")
+        if isinstance(items, list):
+            for item in items:
+                out.extend(
+                    _parse_kubernetes_doc(
+                        item, file_path, repo_url, commit_sha, compute_only=compute_only, depth=depth + 1
+                    )
+                )
+        return out
+
+    metadata = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+    name = str(metadata.get("name") or "").strip()
+    if not name:
+        return []
+    namespace = str(metadata.get("namespace") or "").strip()
+
+    canonical_kind = ""
+    if kind_low in _K8S_AI_CRDS:
+        if compute_only:
+            return []
+        canonical_kind = _K8S_AI_CRDS[kind_low]
+    elif kind_low in _K8S_WORKLOAD_KINDS:
+        pod_spec = _extract_k8s_pod_spec(doc, kind_low)
+        is_ai = _k8s_pod_spec_is_explicit_ai(pod_spec)
+        if compute_only and is_ai:
+            return []
+        if not compute_only and not is_ai:
+            return []
+        canonical_kind = _K8S_WORKLOAD_KINDS[kind_low]
+    else:
+        return []
+
+    safe_tags: dict[str, str] = {}
+    for meta_key in ("labels", "annotations"):
+        raw_map = metadata.get(meta_key)
+        if not isinstance(raw_map, dict):
+            continue
+        for rk, rv in raw_map.items():
+            if not isinstance(rk, str) or not isinstance(rv, str):
+                continue
+            kn = _normalize_k8s_tag_key(rk)
+            if kn not in _SAFE_TAG_KEYS:
+                continue
+            clean_val = _sanitize_safe_tag_value(rv)
+            if clean_val is not None:
+                safe_tags[kn] = clean_val
+
+    address = f"{namespace}/{canonical_kind}/{name}" if namespace else f"{canonical_kind}/{name}"
+    return [
+        _make_declaration(
+            cloud="kubernetes",
+            canonical_resource_type=f"kubernetes/{canonical_kind}",
+            iac_format="kubernetes",
+            source_type=f"{api_version}/{kind_raw}",
+            name=name,
+            name_pattern="",
+            resolved=True,
+            logical_id="",
+            address=address,
+            file_path=file_path,
+            line=None,
+            repo_url=repo_url,
+            commit_sha=commit_sha,
+            tags=safe_tags or None,
+        )
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -2010,22 +3428,19 @@ def _kind_enabled(kind: str, allowed_kinds: set[str] | None) -> bool:
         return "terraform_plan" in allowed_kinds or "terraform" in allowed_kinds
     if kind == "cloudformation":
         return "cloudformation" in allowed_kinds or "cfn" in allowed_kinds
+    if kind == "kubernetes":
+        return "kubernetes" in allowed_kinds or "k8s" in allowed_kinds
     return kind in allowed_kinds
 
 
-def parse_iac_files(
+def _parse_iac_files_impl(
     files: list[dict[str, Any]],
     *,
     repo_url: str = "",
     commit_sha: str = "",
     iac_kinds: tuple[str, ...] | None = None,
+    compute_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """Parse AI resource declarations from an in-memory list of IaC files.
-
-    Each item in `files` is `{"path": "<repo-relative path>", "text": "<content>"}`.
-    When `iac_kinds` is provided (e.g. `("terraform",)`), only those IaC kinds are parsed.
-    Non-IaC files are ignored and malformed files never raise exceptions.
-    """
     declarations: list[dict[str, Any]] = []
     if not isinstance(files, list):
         return declarations
@@ -2049,6 +3464,8 @@ def parse_iac_files(
                 "raw_local_maps": {},
                 "resources": [],
                 "modules": [],
+                "tfvars_auto": [],
+                "tfvars_named": [],
             }
         return tf_modules[mod_dir]
 
@@ -2059,6 +3476,17 @@ def parse_iac_files(
         bucket["raw_local_maps"].update(blocks["raw_local_maps"])
         bucket["resources"].extend(blocks["resources"])
         bucket["modules"].extend(blocks["modules"])
+
+    def _record_tfvars(mod_dir: str, file_path: str, values: dict[str, str | bool]) -> None:
+        cls = _classify_tfvars_filename(file_path)
+        if cls is None or not values:
+            return
+        tier, sort_key = cls
+        bucket = _ensure_tf_mod(mod_dir)
+        if tier in (1, 2, 3, 4):
+            bucket["tfvars_auto"].append((tier, sort_key, values))
+        else:
+            bucket["tfvars_named"].append((sort_key, values))
 
     for item in files:
         if not isinstance(item, dict):
@@ -2072,7 +3500,19 @@ def parse_iac_files(
         low_path = file_path.lower()
 
         try:
-            if low_path.endswith(".tf.json"):
+            if low_path.endswith(".tfvars.json"):
+                if not _kind_enabled("terraform", allowed_kinds):
+                    continue
+                doc = json.loads(text)
+                if isinstance(doc, dict):
+                    mod_dir = posixpath.dirname(file_path)
+                    _record_tfvars(mod_dir, file_path, _parse_tfvars_json(doc))
+            elif low_path.endswith(".tfvars"):
+                if not _kind_enabled("terraform", allowed_kinds):
+                    continue
+                mod_dir = posixpath.dirname(file_path)
+                _record_tfvars(mod_dir, file_path, _parse_tfvars_hcl(text))
+            elif low_path.endswith(".tf.json"):
                 if not (_kind_enabled("terraform", allowed_kinds) or _kind_enabled("terraform_plan", allowed_kinds)):
                     continue
                 doc = json.loads(text)
@@ -2082,19 +3522,21 @@ def parse_iac_files(
                     isinstance(doc.get("values"), dict) and "root_module" in doc["values"]
                 ):
                     if _kind_enabled("terraform_plan", allowed_kinds):
-                        declarations.extend(_parse_terraform_plan_json(doc, file_path, repo_str, sha_str))
+                        declarations.extend(
+                            _parse_terraform_plan_json(doc, file_path, repo_str, sha_str, compute_only=compute_only)
+                        )
                 elif _kind_enabled("terraform", allowed_kinds):
                     mod_dir = posixpath.dirname(file_path)
-                    _merge_tf_blocks(mod_dir, _parse_tf_json_file_blocks(doc, file_path))
+                    _merge_tf_blocks(mod_dir, _parse_tf_json_file_blocks(doc, file_path, compute_only=compute_only))
             elif low_path.endswith(".tf"):
                 if not _kind_enabled("terraform", allowed_kinds):
                     continue
                 mod_dir = posixpath.dirname(file_path)
-                _merge_tf_blocks(mod_dir, _parse_hcl_file_blocks(text, file_path))
+                _merge_tf_blocks(mod_dir, _parse_hcl_file_blocks(text, file_path, compute_only=compute_only))
             elif low_path.endswith(".bicep"):
                 if not _kind_enabled("bicep", allowed_kinds):
                     continue
-                declarations.extend(_parse_bicep(text, file_path, repo_str, sha_str))
+                declarations.extend(_parse_bicep(text, file_path, repo_str, sha_str, compute_only=compute_only))
             elif low_path.endswith(".json"):
                 doc = json.loads(text)
                 if not isinstance(doc, dict):
@@ -2105,38 +3547,64 @@ def parse_iac_files(
                     or ("terraform_version" in doc and "resource_changes" in doc)
                 ):
                     if _kind_enabled("terraform_plan", allowed_kinds):
-                        declarations.extend(_parse_terraform_plan_json(doc, file_path, repo_str, sha_str))
+                        declarations.extend(
+                            _parse_terraform_plan_json(doc, file_path, repo_str, sha_str, compute_only=compute_only)
+                        )
                 elif "deploymenttemplate" in str(doc.get("$schema") or "").lower():
                     if _kind_enabled("arm", allowed_kinds):
-                        declarations.extend(_parse_arm_json(doc, file_path, repo_str, sha_str))
+                        declarations.extend(_parse_arm_json(doc, file_path, repo_str, sha_str, compute_only=compute_only))
                 elif _is_cloudformation_doc(doc):
                     if _kind_enabled("cloudformation", allowed_kinds):
-                        declarations.extend(_parse_cloudformation(doc, file_path, repo_str, sha_str))
+                        declarations.extend(
+                            _parse_cloudformation(doc, file_path, repo_str, sha_str, compute_only=compute_only)
+                        )
+                elif _is_k8s_doc(doc):
+                    if _kind_enabled("kubernetes", allowed_kinds):
+                        declarations.extend(
+                            _parse_kubernetes_doc(doc, file_path, repo_str, sha_str, compute_only=compute_only)
+                        )
             elif low_path.endswith((".yaml", ".yml", ".template")):
-                if not _kind_enabled("cloudformation", allowed_kinds):
+                if not (_kind_enabled("cloudformation", allowed_kinds) or _kind_enabled("kubernetes", allowed_kinds)):
                     continue
                 if text.lstrip().startswith("{"):
-                    doc = json.loads(text)
+                    docs = [json.loads(text)]
                 else:
-                    doc = yaml.load(text, Loader=_CfnLoader)  # noqa: S506 (SafeLoader subclass)
-                if isinstance(doc, dict) and _is_cloudformation_doc(doc):
-                    declarations.extend(_parse_cloudformation(doc, file_path, repo_str, sha_str))
+                    try:
+                        docs = list(yaml.safe_load_all(text))
+                    except yaml.YAMLError:
+                        if not _kind_enabled("cloudformation", allowed_kinds):
+                            continue
+                        single = yaml.load(text, Loader=_CfnLoader)  # noqa: S506 (SafeLoader subclass)
+                        docs = [single] if isinstance(single, dict) else []
+                for doc in docs:
+                    if not isinstance(doc, dict):
+                        continue
+                    if _is_cloudformation_doc(doc):
+                        if _kind_enabled("cloudformation", allowed_kinds):
+                            declarations.extend(
+                                _parse_cloudformation(doc, file_path, repo_str, sha_str, compute_only=compute_only)
+                            )
+                    elif _is_k8s_doc(doc):
+                        if _kind_enabled("kubernetes", allowed_kinds):
+                            declarations.extend(
+                                _parse_kubernetes_doc(doc, file_path, repo_str, sha_str, compute_only=compute_only)
+                            )
         except Exception:  # noqa: BLE001 — malformed IaC files must never crash parsing
             continue
 
     if tf_modules and _kind_enabled("terraform", allowed_kinds):
         child_module_dirs: set[str] = set()
         for mod_dir, mod_data in tf_modules.items():
-            ctx_vars, ctx_locals, ctx_partial_locals, _ = _resolve_module_contexts(mod_data)
+            ctx_vars, ctx_locals, ctx_partial_locals, _, _, ctx_var_patterns = _resolve_module_contexts(mod_data)
             for mod in mod_data["modules"]:
                 is_json = bool(mod["is_json"])
                 if is_json:
                     src_val, _, src_ok = _resolve_tf_json_val(
-                        mod["attrs"].get("source"), ctx_vars, ctx_locals, ctx_partial_locals
+                        mod["attrs"].get("source"), ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns
                     )
                 else:
                     src_val, _, src_ok = _resolve_tf_expr_with_ctx(
-                        mod["attrs"].get("source", ""), ctx_vars, ctx_locals, ctx_partial_locals
+                        mod["attrs"].get("source", ""), ctx_vars, ctx_locals, ctx_partial_locals, ctx_var_patterns
                     )
                 if not src_ok:
                     continue
@@ -2156,6 +3624,7 @@ def parse_iac_files(
                     out=declarations,
                     visited_dirs=visited_dirs,
                     skipped_dirs=skipped_dirs,
+                    compute_only=compute_only,
                 )
         for mod_dir in tf_modules:
             if mod_dir not in visited_dirs and mod_dir not in skipped_dirs:
@@ -2167,9 +3636,76 @@ def parse_iac_files(
                     out=declarations,
                     visited_dirs=visited_dirs,
                     skipped_dirs=skipped_dirs,
+                    compute_only=compute_only,
                 )
 
     return declarations
+
+
+def parse_iac_files(
+    files: list[dict[str, Any]],
+    *,
+    repo_url: str = "",
+    commit_sha: str = "",
+    iac_kinds: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Parse AI resource declarations from an in-memory list of IaC files.
+
+    Each item in `files` is `{"path": "<repo-relative path>", "text": "<content>"}`.
+    When `iac_kinds` is provided (e.g. `("terraform",)`), only those IaC kinds are parsed.
+    Non-IaC files are ignored and malformed files never raise exceptions.
+    Generic non-AI compute resources are never emitted here.
+    """
+    return _parse_iac_files_impl(
+        files,
+        repo_url=repo_url,
+        commit_sha=commit_sha,
+        iac_kinds=iac_kinds,
+        compute_only=False,
+    )
+
+
+def parse_compute_iac_files(
+    files: Mapping[str, str] | list[dict[str, Any]],
+    *,
+    repo_url: str = "",
+    commit_sha: str = "",
+    iac_kinds: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Parse generic (non-explicitly-AI) compute declarations across IaC formats.
+
+    Accepts either a mapping `{path: text}` or the `[{"path": ..., "text": ...}]`
+    shape used by `parse_iac_files`.
+    """
+    if isinstance(files, Mapping):
+        file_list: list[dict[str, Any]] = [
+            {"path": str(path), "text": text}
+            for path, text in files.items()
+            if isinstance(path, str) and isinstance(text, str)
+        ]
+    elif isinstance(files, list):
+        file_list = files
+    else:
+        return []
+    return _parse_iac_files_impl(
+        file_list,
+        repo_url=repo_url,
+        commit_sha=commit_sha,
+        iac_kinds=iac_kinds,
+        compute_only=True,
+    )
+
+
+def _types_match(target_type: str, decl_type: str, *, cloud: str) -> bool:
+    if decl_type == target_type:
+        return True
+    if (
+        cloud == "gcp"
+        and target_type.lower() == "discoveryengine.googleapis.com/engine"
+        and decl_type in _GCP_DISCOVERY_ENGINE_FAMILY
+    ):
+        return True
+    return False
 
 
 def match_declarations(
@@ -2179,12 +3715,14 @@ def match_declarations(
     resource_type: str,
     name: str,
 ) -> list[dict[str, Any]]:
-    """Type-safe matching of a live AI resource against parsed IaC declarations.
+    """Type-safe matching of a live AI or compute resource against parsed IaC declarations.
 
-    Matches ONLY declarations with the exact same `cloud` AND canonical
-    `resource_type`. Returns exact resolved-name matches first, followed by
-    `name_pattern` matches for interpolated names. Never falls back to
-    type-blind matching.
+    Matches declarations with the exact same `cloud` AND canonical `resource_type`
+    (or verified live Discovery Engine Engine alias). Kubernetes manifests
+    (`cloud="kubernetes"`) also match cloud-hosted K8s workloads (`aws`, `azure`,
+    `gcp`) strictly when the canonical target type is `kubernetes/<Kind>`. Returns
+    exact resolved-name matches first, followed by `name_pattern` matches for
+    interpolated names. Never falls back to type-blind matching.
     """
     target_cloud = str(cloud or "").strip().lower()
     target_type = _canonicalize_resource_type(resource_type, cloud=target_cloud)
@@ -2192,18 +3730,23 @@ def match_declarations(
     if not target_cloud or not target_type or not target_name or not isinstance(declarations, list):
         return []
 
+    is_k8s_target = target_type.startswith("kubernetes/")
     exact_matches: list[dict[str, Any]] = []
     pattern_matches: list[dict[str, Any]] = []
 
     for decl in declarations:
         if not isinstance(decl, dict):
             continue
-        if str(decl.get("cloud") or "").strip().lower() != target_cloud:
+        decl_cloud = str(decl.get("cloud") or "").strip().lower()
+        cloud_ok = decl_cloud == target_cloud or (
+            decl_cloud == "kubernetes" and is_k8s_target and target_cloud in _K8S_HOSTED_CLOUDS
+        )
+        if not cloud_ok:
             continue
         decl_type = _canonicalize_resource_type(
-            str(decl.get("canonical_resource_type") or ""), cloud=target_cloud
+            str(decl.get("canonical_resource_type") or ""), cloud=decl_cloud
         )
-        if decl_type != target_type:
+        if not _types_match(target_type, decl_type, cloud=target_cloud):
             continue
 
         decl_name = str(decl.get("name") or "")
