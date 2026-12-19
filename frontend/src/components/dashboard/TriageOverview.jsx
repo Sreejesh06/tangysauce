@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from 'react'
 import {
   Activity,
+  ArrowRight,
   Bot,
   CheckCircle2,
+  ClipboardCheck,
   EyeOff,
+  GitBranch,
   Network,
-  ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
 import { CloudBadge } from '../shared/ui'
@@ -124,6 +126,7 @@ export default function TriageOverview({
   onOpenSurface,
   onOpenGcpSurface,
   onOpenAwsSurface,
+  onOpenTab,
 }) {
   const [scopeFilter, setScopeFilter] = useState('ALL')
 
@@ -298,7 +301,7 @@ export default function TriageOverview({
         {/* 3. Runtime Behaviour */}
         <td className="px-4 py-4 align-top">
           <div className="truncate font-mono text-[11px] font-medium text-[#E6E6E5]">
-            {(Array.isArray(w.models) ? w.models : []).join(', ') || '—'}
+            {(Array.isArray(w.models) ? w.models : []).join(', ') || '-'}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
             {externalHosts.length > 0 ? (
@@ -401,255 +404,123 @@ export default function TriageOverview({
   }
 
   return (
-    <div className="space-y-5">
-      {/* Top 4 Sculpted Executive KPI Cards */}
-      <div data-tour="kpi-row" className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="studio-kpi studio-kpi-rose flex min-h-[138px] flex-col justify-between rounded-2xl p-5">
-          <div>
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Risky vs. Non-Risky Use Cases</span>
-              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
-                <ShieldAlert className="h-4 w-4 text-[#FF7369]" />
-              </span>
-            </div>
-            <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
-              <span className="font-display text-[36px] leading-none font-semibold tracking-[-0.035em] text-[#F0F0EF] tabular-nums">
-                {riskyCount}
-              </span>
-              <span className="font-sans text-sm font-medium tracking-[-0.01em] text-[#9B9A97]">
-                risky
-              </span>
-              <span className="font-sans text-xs font-medium text-[#4DAB9A] tabular-nums">
-                · {safeCount} safe (+ {nativeServiceCount} infra)
-              </span>
-            </div>
-          </div>
-          <div className="mt-4 border-t border-white/[0.06] pt-3">
-            <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[#2F2F2F]">
+    <div className="space-y-3">
+      {/* Compact Shift-Left & Triage Summary Strip (avoids double KPI wall) */}
+      <div
+        data-tour="kpi-row"
+        className="studio-well flex flex-wrap items-center justify-between gap-2.5 rounded-xl px-3.5 py-2.5 text-[11px]"
+      >
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <div className="flex h-1.5 w-20 overflow-hidden rounded-full bg-[#2F2F2F]">
               <div className="h-full bg-[#FF7369]" style={{ width: `${riskyPct}%` }} />
               <div className="h-full bg-[#4DAB9A]" style={{ width: `${safePct}%` }} />
             </div>
-          </div>
-        </div>
-
-        <div className="studio-kpi studio-kpi-sky flex min-h-[138px] flex-col justify-between rounded-2xl p-5">
-          <div>
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Agents vs. Non-Agents</span>
-              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
-                <Bot className="h-4 w-4 text-[#529CCA]" />
-              </span>
-            </div>
-            <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
-              <span className="font-display text-[36px] leading-none font-semibold tracking-[-0.035em] text-[#F0F0EF] tabular-nums">
-                {agentCount}
-              </span>
-              <span className="font-sans text-sm font-medium tracking-[-0.01em] text-[#9B9A97]">
-                agents ({multiAgentCount} multi-agent)
-              </span>
-            </div>
-          </div>
-          <p className="mt-4 border-t border-white/[0.06] pt-3 text-xs text-[#9B9A97] tabular-nums">
-            {nonAgentAppCount} plain LLM · {(posture?.total_tokens_24h ?? 0).toLocaleString()} tokens (24h)
-          </p>
-        </div>
-
-        <div className="studio-kpi studio-kpi-lavender flex min-h-[138px] flex-col justify-between rounded-2xl p-5">
-          <div>
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Non-Native AI Caught via Logs</span>
-              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
-                <Network className="h-4 w-4 text-[#9A6DD7]" />
-              </span>
-            </div>
-            <div className="mt-2.5 flex items-baseline gap-2">
-              <span className="font-display text-[36px] leading-none font-semibold tracking-[-0.035em] text-[#F0F0EF] tabular-nums">
-                {shadowCount}
-              </span>
-              <span className="font-sans text-sm font-medium tracking-[-0.01em] text-[#9B9A97]">
-                caught
-              </span>
-            </div>
-          </div>
-          <p className="mt-4 border-t border-white/[0.06] pt-3 text-xs text-[#9B9A97] tabular-nums">
-            {blindspotCount} with telemetry OFF · {egressKb} KB egress
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => onOpenBenchmarks?.()}
-          className="studio-kpi studio-kpi-mint group flex min-h-[138px] flex-col justify-between rounded-2xl p-5 text-left transition hover:border-[#4DAB9A]/35"
-        >
-          <div>
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>MITRE ATLAS & OWASP Benchmark</span>
-              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03]">
-                <ShieldCheck className="h-4 w-4 text-[#4DAB9A]" />
-              </span>
-            </div>
-            <div className="mt-2.5 flex items-baseline gap-2">
-              <span className="font-display text-[36px] leading-none font-semibold tracking-[-0.035em] text-[#F0F0EF] tabular-nums">
-                {matrix.length}
-              </span>
-              <span className="font-sans text-sm font-medium tracking-[-0.01em] text-[#9B9A97]">
-                controls
-              </span>
-            </div>
-          </div>
-          <p className="mt-4 flex items-center justify-between border-t border-white/[0.06] pt-3 text-xs text-[#9B9A97] tabular-nums">
-            <span>
-              {safeCount} baseline · {riskyCount} risky flagged
+            <span className="font-medium text-[#E6E6E5] tabular-nums">
+              {riskyCount} risky · {safeCount} safe
+              {nativeServiceCount > 0 ? ` (+${nativeServiceCount} infra)` : ''}
             </span>
-            <span className="font-semibold text-[#4DAB9A] group-hover:underline">
-              Open Matrix →
-            </span>
-          </p>
-        </button>
+          </div>
+
+          <span className="hidden h-3.5 w-px bg-white/[0.10] sm:inline-block" />
+
+          <span className="inline-flex items-center gap-1 text-[#9B9A97] tabular-nums">
+            <Bot className="h-3.5 w-3.5 text-[#529CCA]" />
+            <span>{agentCount} agents ({multiAgentCount} multi) · {nonAgentAppCount} LLM</span>
+          </span>
+
+          <span className="inline-flex items-center gap-1 text-[#9B9A97] tabular-nums">
+            <Network className="h-3.5 w-3.5 text-[#9A6DD7]" />
+            <span>{shadowCount} log-caught · {blindspotCount} silent · {egressKb} KB egress</span>
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onOpenTab && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenTab('code')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#FFA344]/35 bg-[#2B211B] px-2.5 py-1 font-semibold text-[#FFA344] transition hover:bg-[#36281F]"
+              >
+                <GitBranch className="h-3 w-3" />
+                <span>Code &amp; IaC</span>
+                <ArrowRight className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenTab('registry')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#4DAB9A]/30 bg-[#1B2825] px-2.5 py-1 font-semibold text-[#4DAB9A] transition hover:bg-[#1F352E]"
+              >
+                <ClipboardCheck className="h-3 w-3" />
+                <span>Registry &amp; Passports</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => onOpenBenchmarks?.()}
+            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.10] bg-[#252525] px-2.5 py-1 font-semibold text-[#E6E6E5] transition hover:border-white/[0.20] hover:bg-[#2F2F2F] tabular-nums"
+          >
+            <ShieldCheck className="h-3 w-3 text-[#4DAB9A]" />
+            <span>{matrix.length} controls</span>
+          </button>
+        </div>
       </div>
 
-      {/* Compact Azure 2.2 Surface Strip linking into Azure Posture view */}
-      {(cloudFilter === 'all' || cloudFilter === 'azure') &&
+      {/* Compact Cloud Posture Surface Links */}
+      {((cloudFilter === 'all' || cloudFilter === 'azure') &&
         (posture?.foundry_posture ||
           posture?.aml_posture ||
           posture?.policy_compliance ||
           posture?.tag_governance ||
-          posture?.runtime_network_posture) && (
-        <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-[#E6E6E5]">Azure Control &amp; Surface:</span>
-            <button
-              type="button"
-              onClick={() => onOpenSurface?.('foundry')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#9A6DD7]/40 hover:text-[#9A6DD7]"
-            >
-              Foundry: {posture?.foundry_posture?.projects_count ?? 0} proj / {posture?.foundry_posture?.agents_count ?? 0} agents
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenSurface?.('aml')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#529CCA]/40 hover:text-[#529CCA]"
-            >
-              AML: {posture?.aml_posture?.workspaces_count ?? 0} ws / {posture?.aml_posture?.models_count ?? 0} models
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenSurface?.('policy')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#4DAB9A]/40 hover:text-[#4DAB9A]"
-            >
-              Policy: {posture?.policy_compliance?.non_compliant_count ?? 0} non-compliant
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenSurface?.('tags')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#FFA344]/40 hover:text-[#FFA344]"
-            >
-              Tag Shadow: {posture?.tag_governance?.untagged_or_incomplete_count ?? 0}
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenSurface?.('activity')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#529CCA]/40 hover:text-[#529CCA]"
-            >
-              Activity: {(posture?.activity_feed || []).length}
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => onOpenSurface?.('ALL')}
-            className="font-semibold text-[#529CCA] hover:underline"
-          >
-            Inspect Azure Posture →
-          </button>
-        </div>
-      )}
-
-      {/* Compact GCP Surface Strip when GCP discovery is active */}
-      {(cloudFilter === 'all' || cloudFilter === 'gcp') && posture?.gcp_posture?.enabled && (
-        <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-[#E6E6E5]">GCP Control &amp; Surface:</span>
-            <button
-              type="button"
-              onClick={() => onOpenGcpSurface?.('vertex')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#529CCA]/40 hover:text-[#529CCA]"
-            >
-              Vertex: {posture.gcp_posture.vertex?.endpoints_count ?? 0} ep / {posture.gcp_posture.vertex?.models_count ?? 0} models
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenGcpSurface?.('discovery')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#9A6DD7]/40 hover:text-[#9A6DD7]"
-            >
-              Discovery: {posture.gcp_posture.discovery_engine?.engines_count ?? 0} eng / {posture.gcp_posture.discovery_engine?.data_stores_count ?? 0} stores
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenGcpSurface?.('serverless')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#4DAB9A]/40 hover:text-[#4DAB9A]"
-            >
-              Run/Fn: {(posture.gcp_posture.serverless?.cloud_run_count ?? 0) + (posture.gcp_posture.serverless?.cloud_functions_count ?? 0)}
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenGcpSurface?.('labels')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#FFA344]/40 hover:text-[#FFA344]"
-            >
-              Label Shadow: {posture.gcp_posture.tag_governance?.untagged_or_incomplete_count ?? 0}
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenGcpSurface?.('audit')}
-              className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#529CCA]/40 hover:text-[#529CCA]"
-            >
-              Audit: {(posture.gcp_posture.audit_feed || []).length}
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => onOpenGcpSurface?.('ALL')}
-            className="font-semibold text-[#529CCA] hover:underline"
-          >
-            Inspect GCP Posture →
-          </button>
-        </div>
-      )}
-
-      {/* Compact AWS Surface Strip when AWS discovery is active */}
-      {(cloudFilter === 'all' || cloudFilter === 'aws') && posture?.aws_posture?.enabled && (
-        <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[11px]">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-[#E6E6E5]">AWS Control &amp; Surface:</span>
-            {[
-              { key: 'bedrock', label: `Bedrock: ${posture.aws_posture.bedrock?.agents_count ?? 0} agents / ${posture.aws_posture.bedrock?.guardrails_count ?? 0} guardrails` },
-              { key: 'sagemaker', label: `SageMaker: ${posture.aws_posture.sagemaker?.endpoints_count ?? 0} ep` },
-              { key: 'compute', label: `Lambda AI: ${posture.aws_posture.compute?.lambda_ai_count ?? 0}` },
-              { key: 'network', label: `Network: ${posture.aws_posture.runtime_network?.visibility_status || 'unavailable'}` },
-              { key: 'classification', label: `Unknown: ${(posture.aws_posture.unknown_workloads || []).length}` },
-            ].map((b) => (
+          posture?.runtime_network_posture)) ||
+      ((cloudFilter === 'all' || cloudFilter === 'gcp') && posture?.gcp_posture?.enabled) ||
+      ((cloudFilter === 'all' || cloudFilter === 'aws') && posture?.aws_posture?.enabled) ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+          <span className="font-medium text-[#9B9A97]">Cloud posture:</span>
+          {(cloudFilter === 'all' || cloudFilter === 'azure') &&
+            (posture?.foundry_posture ||
+              posture?.aml_posture ||
+              posture?.policy_compliance ||
+              posture?.tag_governance ||
+              posture?.runtime_network_posture) && (
               <button
-                key={b.key}
                 type="button"
-                onClick={() => onOpenAwsSurface?.(b.key)}
-                className="rounded-lg border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5] transition hover:border-[#FFA344]/40 hover:text-[#FFA344]"
+                onClick={() => onOpenSurface?.('ALL')}
+                className="rounded-md border border-[#529CCA]/25 bg-[#1E3244]/70 px-2 py-0.5 font-medium text-[#E6E6E5] transition hover:border-[#529CCA]/50 tabular-nums"
               >
-                {b.label}
+                Azure: {posture?.foundry_posture?.agents_count ?? 0} agents · {posture?.policy_compliance?.non_compliant_count ?? 0} non-compliant
               </button>
-            ))}
-          </div>
-          <button type="button" onClick={() => onOpenAwsSurface?.('ALL')} className="font-semibold text-[#FFA344] hover:underline">
-            Inspect AWS Posture →
-          </button>
+            )}
+          {(cloudFilter === 'all' || cloudFilter === 'gcp') && posture?.gcp_posture?.enabled && (
+            <button
+              type="button"
+              onClick={() => onOpenGcpSurface?.('ALL')}
+              className="rounded-md border border-[#4DAB9A]/25 bg-[#1F352E]/70 px-2 py-0.5 font-medium text-[#E6E6E5] transition hover:border-[#4DAB9A]/50 tabular-nums"
+            >
+              GCP: {posture.gcp_posture.vertex?.endpoints_count ?? 0} ep · {posture.gcp_posture.tag_governance?.untagged_or_incomplete_count ?? 0} untagged
+            </button>
+          )}
+          {(cloudFilter === 'all' || cloudFilter === 'aws') && posture?.aws_posture?.enabled && (
+            <button
+              type="button"
+              onClick={() => onOpenAwsSurface?.('ALL')}
+              className="rounded-md border border-[#FFA344]/25 bg-[#3F2A1D]/70 px-2 py-0.5 font-medium text-[#E6E6E5] transition hover:border-[#FFA344]/50 tabular-nums"
+            >
+              AWS: {posture.aws_posture.bedrock?.agents_count ?? 0} agents · {posture.aws_posture.sagemaker?.endpoints_count ?? 0} ep
+            </button>
+          )}
         </div>
-      )}
+      ) : null}
 
-      {/* Main Centerpiece: Categorized AI Use Cases — Risky vs. Non-Risky (Safe) Executive Table */}
+      {/* Main Centerpiece: Categorized AI Use Cases (Risky vs. Safe) Executive Table */}
       <section data-tour="triage-table" className="studio-card overflow-hidden rounded-2xl">
         <div data-tour="triage-header" className="space-y-3 px-4 py-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-[#F0F0EF]">
-                Categorized AI Use Cases — Risky vs. Non-Risky (Safe)
+                Categorized AI Use Cases: Risky vs. Safe
               </h2>
               <p className="mt-0.5 text-xs text-[#9B9A97]">
                 Correlated live across ARM Resource Graph, AWS API &amp; CloudTrail, GCP Cloud Asset Inventory, OpenTelemetry GenAI traces, App/Console logs, and port-443 egress flows.
@@ -779,7 +650,7 @@ export default function TriageOverview({
                       colSpan={5}
                       className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#FF7369] tabular-nums"
                     >
-                      RISKY AI USE CASES — REQUIRES GOVERNANCE ({filteredRisky.length})
+                      RISKY AI USE CASES: REQUIRES GOVERNANCE ({filteredRisky.length})
                     </td>
                   </tr>
                   {filteredRisky.map((w, idx) =>

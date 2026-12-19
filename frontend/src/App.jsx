@@ -1,9 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  ChevronDown,
+  ChevronUp,
   Clock,
   Cloud,
+  ClipboardCheck,
+  GitBranch,
+  Layers,
+  LayoutDashboard,
   Loader2,
   Lock,
+  Network,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -47,19 +54,71 @@ const VALID_TABS = [
   'code',
 ]
 
-const EXEC_TABS = [
-  { id: 'overview', step: '1', label: 'Risky vs Safe' },
-  { id: 'benchmarks', step: '2', label: 'MITRE & OWASP' },
-  { id: 'xray', step: '3', label: 'Agent & Log X-Ray' },
-  { id: 'topology', step: '4', label: 'Causal Graph' },
-  { id: 'observability', step: '5', label: 'Observability' },
-  { id: 'registry', step: '6', label: 'Registry & Passports' },
-  { id: 'workflow', step: '7', label: 'Workflow' },
-  { id: 'surface', step: '8', label: 'Azure Posture' },
-  { id: 'gcp', step: '9', label: 'GCP Posture' },
-  { id: 'aws', step: '10', label: 'AWS Posture' },
-  { id: 'code', step: '11', label: 'Code & Terraform' },
+const NAV_GROUPS = [
+  {
+    id: 'overview',
+    label: 'Overview',
+    icon: LayoutDashboard,
+    defaultTab: 'overview',
+    tabs: [{ id: 'overview', label: 'Overview' }],
+  },
+  {
+    id: 'code',
+    label: 'Code & IaC',
+    icon: GitBranch,
+    defaultTab: 'code',
+    tabs: [{ id: 'code', label: 'Code & IaC' }],
+  },
+  {
+    id: 'registry',
+    label: 'Registry & Passports',
+    icon: ClipboardCheck,
+    defaultTab: 'registry',
+    tabs: [{ id: 'registry', label: 'Registry & Passports' }],
+  },
+  {
+    id: 'evidence',
+    label: 'Evidence & Graph',
+    icon: Network,
+    defaultTab: 'xray',
+    tabs: [
+      { id: 'xray', label: 'X-Ray' },
+      { id: 'topology', label: 'Causal Graph' },
+      { id: 'observability', label: 'Observability' },
+      { id: 'benchmarks', label: 'MITRE & OWASP' },
+    ],
+  },
+  {
+    id: 'posture',
+    label: 'Cloud Posture',
+    icon: Layers,
+    defaultTab: 'workflow',
+    tabs: [
+      { id: 'workflow', label: 'Workflow' },
+      { id: 'surface', label: 'Azure' },
+      { id: 'gcp', label: 'GCP' },
+      { id: 'aws', label: 'AWS' },
+    ],
+  },
 ]
+
+const TAB_LABELS = {
+  overview: 'Overview',
+  code: 'Code & IaC',
+  registry: 'Registry & Passports',
+  xray: 'Agent & Log X-Ray',
+  topology: 'Causal Graph',
+  observability: 'Observability',
+  benchmarks: 'MITRE & OWASP',
+  workflow: 'Workflow',
+  surface: 'Azure Posture',
+  gcp: 'GCP Posture',
+  aws: 'AWS Posture',
+}
+
+function getActiveNavGroup(tabId) {
+  return NAV_GROUPS.find((g) => g.tabs.some((t) => t.id === tabId)) || NAV_GROUPS[0]
+}
 
 function readInitialMode() {
   if (typeof window === 'undefined') return 'landing'
@@ -99,8 +158,7 @@ function readInitialTourStage() {
   if (typeof window === 'undefined') return 'closed'
   const params = new URLSearchParams(window.location.search)
   if (params.get('tour') === '1') return 'active'
-  if (params.has('t')) return 'closed'
-  return 'welcome'
+  return 'closed'
 }
 
 function readInitialTourMode() {
@@ -131,6 +189,9 @@ export default function App() {
   const [loadError, setLoadError] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [deepLink, setDeepLink] = useState(readInitialDeepLink)
+  const [codeRepoFilter, setCodeRepoFilter] = useState('')
+  const [registryAssetFilter, setRegistryAssetFilter] = useState(() => readInitialDeepLink().asset)
+  const [scopesExpanded, setScopesExpanded] = useState(false)
   const [xraySubTab, setXraySubTab] = useState('proof')
   const [benchmarkFocusFramework, setBenchmarkFocusFramework] = useState('ALL')
   const [scanning, setScanning] = useState(false)
@@ -344,16 +405,6 @@ export default function App() {
     [posture]
   )
 
-  // Remove any legacy localStorage dismissal keys so the tour always greets on entry
-  useEffect(() => {
-    try {
-      window.localStorage.removeItem('tangysauce_tour_welcome_v2')
-      window.localStorage.removeItem('tangysauce_walkthrough_dismissed_v1')
-    } catch {
-      // Ignore storage errors
-    }
-  }, [])
-
   const handleDismissWelcome = useCallback(() => {
     setTourStage('closed')
   }, [])
@@ -470,7 +521,8 @@ export default function App() {
     ? 'max-w-[1480px]'
     : 'max-w-[1360px]'
   const scannedTime = formatShortTime(posture?.scanned_at)
-  const activeTabMeta = EXEC_TABS.find((t) => t.id === activeTab)
+  const activeNavGroup = getActiveNavGroup(activeTab)
+  const activeTabLabel = TAB_LABELS[activeTab] || activeTab
   const schedule = rescanSchedule.data || null
   const scheduleEnabled = Boolean(schedule?.enabled)
   const scheduleNextTime = formatShortTime(schedule?.next_run_at)
@@ -505,14 +557,14 @@ export default function App() {
             <div
               className={`studio-dock relative mx-auto flex ${shellMaxW} flex-col gap-1.5 rounded-2xl px-3.5 py-2 transition-[max-width] duration-300`}
             >
-              {/* Row 1: Brand + Overview on left; compact actions on right */}
+              {/* Row 1: Brand + Cover on left; compact actions on right */}
               <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto no-scrollbar">
                 <div className="flex shrink-0 items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setMode('landing')}
                     className="inline-flex shrink-0 items-center rounded-xl border border-transparent px-1 py-0.5 transition hover:border-white/[0.08] hover:bg-white/[0.03]"
-                    aria-label="TangySauce overview"
+                    aria-label="TangySauce cover"
                   >
                     <TangyWordmark size="sm" />
                   </button>
@@ -522,7 +574,7 @@ export default function App() {
                     onClick={() => setMode('landing')}
                     className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-white/[0.10] bg-[#2F2F2F] px-2 py-0.5 text-[11px] font-medium text-[#E6E6E5] transition hover:bg-[#3A3A39]"
                   >
-                    <span>Overview</span>
+                    <span>Cover</span>
                   </button>
                 </div>
 
@@ -544,10 +596,9 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (tourStage === 'active') handleCloseTour()
-                      else if (tourStage === 'welcome') handleDismissWelcome()
-                      else setTourStage('welcome')
+                      else handleStartTour('full', 0)
                     }}
-                    data-cursor-label="Interactive mascot guide"
+                    data-cursor-label="Interactive walkthrough"
                     data-cursor-tone="apricot"
                     className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
                       tourStage !== 'closed'
@@ -562,7 +613,7 @@ export default function App() {
                     />
                     <span>
                       {tourStage === 'active'
-                        ? `Tour · ${tourStep + 1}/${tourMode === 'quick' ? 6 : 12}`
+                        ? `Tour · ${tourStep + 1}/5`
                         : 'Guided tour'}
                     </span>
                   </button>
@@ -633,55 +684,170 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Row 2: All 11 nav tabs in ONE horizontal pill strip */}
+              {/* Row 2: 5 Closed User-Job Primary Navigation Items */}
               <nav
-                aria-label="Executive studio views"
-                className="studio-well flex flex-nowrap items-center gap-0.5 overflow-x-auto no-scrollbar rounded-xl p-0.5"
+                aria-label="Primary studio navigation"
+                className="studio-well mobile-safe-scroll flex flex-nowrap items-center gap-1 rounded-xl p-1"
               >
-                {EXEC_TABS.map((tab) => {
-                  const active = activeTab === tab.id
+                {NAV_GROUPS.map((group) => {
+                  const Icon = group.icon
+                  const isActive = activeNavGroup.id === group.id
                   return (
                     <button
-                      key={tab.id}
+                      key={group.id}
                       type="button"
                       onClick={() => {
-                        if (tab.id === 'xray') setXraySubTab('proof')
-                        setActiveTab(tab.id)
+                        if (group.tabs.some((t) => t.id === activeTab)) return
+                        if (group.defaultTab === 'xray') setXraySubTab('proof')
+                        setActiveTab(group.defaultTab)
                       }}
-                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
-                        active
+                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-[12px] font-semibold transition ${
+                        isActive
                           ? 'bg-[#343433] text-[#F0F0EF] shadow-sm'
-                          : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                          : 'text-[#9B9A97] hover:bg-white/[0.04] hover:text-[#E6E6E5]'
                       }`}
                     >
-                      <span
-                        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-md text-[9.5px] font-semibold tabular-nums ${
-                          active
-                            ? 'bg-[#3F3F3E] text-[#E6E6E5]'
-                            : 'bg-[#2C2C2B] text-[#9B9A97]'
+                      <Icon
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          isActive ? 'text-[#FFA344]' : 'text-[#9B9A97]'
                         }`}
-                      >
-                        {tab.step}
-                      </span>
-                      <span>{tab.label}</span>
+                      />
+                      <span>{group.label}</span>
                     </button>
                   )
                 })}
               </nav>
+
+              {/* Contextual sub-switcher when a grouped job (Evidence & Graph / Cloud Posture) is active */}
+              {activeNavGroup.tabs.length > 1 && (
+                <div
+                  role="tablist"
+                  aria-label={`${activeNavGroup.label} views`}
+                  className="mobile-safe-scroll flex flex-nowrap items-center gap-1 px-0.5 pt-0.5"
+                >
+                  {activeNavGroup.tabs.map((tab) => {
+                    const active = activeTab === tab.id
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => {
+                          if (tab.id === 'xray') setXraySubTab('proof')
+                          setActiveTab(tab.id)
+                        }}
+                        className={`shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                          active
+                            ? 'border-[#FFA344]/40 bg-[#2B211B] text-[#FFA344]'
+                            : 'border-white/[0.06] bg-[#1F1F1E] text-[#9B9A97] hover:border-white/[0.14] hover:text-[#E6E6E5]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           </header>
 
-          {/* Single-Row Connected Scopes Strip + Rescan Schedule + Timestamp */}
+          {/* Compact Single-Line Cloud Filter & Scope Disclosure Pill */}
           {posture && (
             <div
-              className={`mx-auto ${shellMaxW} px-4 pt-3 sm:px-7 transition-[max-width] duration-300`}
+              className={`mx-auto ${shellMaxW} px-4 pt-2.5 sm:px-7 transition-[max-width] duration-300`}
             >
-              <div className="flex flex-nowrap items-center gap-2 overflow-x-auto no-scrollbar">
-                <div
-                  data-tour="scopes-strip"
-                  className="studio-well flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto no-scrollbar rounded-xl px-2.5 py-1.5 text-[11px]"
-                >
-                  {/* Azure Scope */}
+              <div
+                data-tour="scopes-strip"
+                className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Cloud Switcher */}
+                  <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#191919] p-0.5">
+                    {[
+                      { key: 'all', label: 'All' },
+                      { key: 'azure', label: 'Azure' },
+                      { key: 'aws', label: 'AWS' },
+                      { key: 'gcp', label: 'GCP' },
+                    ].map((c) => (
+                      <button
+                        key={c.key}
+                        type="button"
+                        onClick={() => setCloudFilter(c.key)}
+                        className={`whitespace-nowrap rounded-md px-2.5 py-0.5 text-[10.5px] font-semibold transition ${
+                          cloudFilter === c.key
+                            ? 'bg-[#343433] text-[#F0F0EF]'
+                            : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                        }`}
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Single-Line Scope & RBAC Disclosure Pill */}
+                  <button
+                    type="button"
+                    onClick={() => setScopesExpanded((v) => !v)}
+                    aria-expanded={scopesExpanded}
+                    className="studio-well inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium text-[#E6E6E5] transition hover:border-white/[0.16]"
+                  >
+                    <Lock className={`h-3 w-3 shrink-0 ${readerVerified ? 'text-[#4DAB9A]' : 'text-[#FFA344]'}`} />
+                    <span className={readerVerified ? 'text-[#4DAB9A]' : 'text-[#FFA344]'}>
+                      {readerVerified ? 'Reader verified' : 'Reader pending'}
+                    </span>
+                    <span className="text-[#9B9A97] tabular-nums">
+                      · {filteredPosture?.total_workloads ?? 0} assets
+                    </span>
+                    {scopesExpanded ? (
+                      <ChevronUp className="h-3 w-3 text-[#9B9A97]" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 text-[#9B9A97]" />
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Scheduled Rescan Pill (GET /api/rescan/schedule) */}
+                  {schedule && (
+                    <button
+                      type="button"
+                      onClick={() => handleEnterStudio('workflow')}
+                      title={scheduleTooltip}
+                      className={`studio-well inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition tabular-nums ${
+                        schedule.last_error
+                          ? 'border-[#FF7369]/30 text-[#FF7369] hover:border-[#FF7369]/50'
+                          : scheduleEnabled
+                            ? 'border-[#4DAB9A]/30 text-[#4DAB9A] hover:border-[#4DAB9A]/50'
+                            : 'text-[#9B9A97] hover:text-[#E6E6E5]'
+                      }`}
+                    >
+                      <Clock className="h-3 w-3 shrink-0" />
+                      <span>
+                        {scheduleEnabled
+                          ? `Rescan ${schedule.interval_minutes}m${scheduleNextTime ? ` · ${scheduleNextTime}` : ''}`
+                          : 'Manual'}
+                      </span>
+                    </button>
+                  )}
+
+                  {scannedTime && (
+                    <div className="studio-well inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium text-[#9B9A97] tabular-nums">
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          runtimeMode === 'demo' ? 'bg-[#FFA344]' : 'bg-[#4DAB9A]'
+                        }`}
+                      />
+                      <span>
+                        {runtimeMode === 'demo' ? `Replayed · ${scannedTime}` : `Crawled · ${scannedTime}`}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {scopesExpanded && (
+                <div className="studio-well mt-2 flex flex-wrap items-center gap-1.5 rounded-xl px-3 py-2 text-[11px]">
                   {posture.subscription_id && (
                     <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#529CCA]/25 bg-[#1E3244]/75 px-2 py-0.5 font-medium text-[#E6E6E5]">
                       <span className="h-1.5 w-1.5 rounded-full bg-[#529CCA]" />
@@ -690,7 +856,7 @@ export default function App() {
                       </span>
                       {posture.resource_group && (
                         <>
-                          <span className="text-[#6E6D6A]">·</span>
+                          <span className="text-[#9B9A97]">·</span>
                           <span>
                             {posture.resource_group}
                             {posture.location ? ` (${posture.location})` : ''}
@@ -700,7 +866,6 @@ export default function App() {
                     </span>
                   )}
 
-                  {/* GCP Scope (if configured) */}
                   {posture?.gcp_posture?.enabled && (
                     <button
                       type="button"
@@ -714,7 +879,6 @@ export default function App() {
                     </button>
                   )}
 
-                  {/* AWS Scope (if configured) */}
                   {posture?.aws_posture?.enabled && (
                     <button
                       type="button"
@@ -728,47 +892,18 @@ export default function App() {
                     </button>
                   )}
 
-                  {/* Cloud Switcher */}
-                  <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#191919] p-0.5">
-                    {[
-                      { key: 'all', label: 'All' },
-                      { key: 'azure', label: 'Azure' },
-                      { key: 'aws', label: 'AWS' },
-                      { key: 'gcp', label: 'GCP' },
-                    ].map((c) => (
-                      <button
-                        key={c.key}
-                        type="button"
-                        onClick={() => setCloudFilter(c.key)}
-                        className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[10.5px] font-semibold transition ${
-                          cloudFilter === c.key
-                            ? 'bg-[#343433] text-[#F0F0EF]'
-                            : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                        }`}
-                      >
-                        {c.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Connector Scope */}
                   <button
                     type="button"
                     onClick={() => setRbacOpen(true)}
-                    data-cursor-label="Inspect RBAC proof"
-                    data-cursor-tone="mint"
                     className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#4DAB9A]/25 bg-[#1B2825] px-2 py-0.5 text-[#4DAB9A] transition hover:bg-[#1F352E]"
                   >
                     <Lock className="h-3 w-3 shrink-0" />
-                    <span className="font-semibold">
-                      {readerVerified ? 'Reader verified' : 'Reader pending'}
+                    <span className="font-mono text-[10.5px]">
+                      {(posture.identity?.actions || ['*/read']).join(', ')} · DataActions: []
                     </span>
-                    <span className="font-mono text-[10.5px] text-[#9B9A97]">
-                      · {(posture.identity?.actions || ['*/read']).join(', ')} · DataActions: []
-                    </span>
+                    <span className="underline">RBAC proof</span>
                   </button>
 
-                  {/* Discovery & Log Scopes */}
                   <span className="shrink-0 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#252525] px-2 py-0.5 font-medium text-[#E6E6E5] tabular-nums">
                     Inventory ({filteredPosture?.total_workloads ?? 0})
                   </span>
@@ -785,43 +920,7 @@ export default function App() {
                     Net / Audit ({scopeChannelCounts.vnetCount})
                   </span>
                 </div>
-
-                {/* Scheduled Rescan Pill (GET /api/rescan/schedule) */}
-                {schedule && (
-                  <button
-                    type="button"
-                    onClick={() => handleEnterStudio('workflow')}
-                    title={scheduleTooltip}
-                    className={`studio-well inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[11px] font-medium transition tabular-nums ${
-                      schedule.last_error
-                        ? 'border-[#FF7369]/30 text-[#FF7369] hover:border-[#FF7369]/50'
-                        : scheduleEnabled
-                          ? 'border-[#4DAB9A]/30 text-[#4DAB9A] hover:border-[#4DAB9A]/50'
-                          : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                    }`}
-                  >
-                    <Clock className="h-3 w-3 shrink-0" />
-                    <span>
-                      {scheduleEnabled
-                        ? `Rescan ${schedule.interval_minutes}m${scheduleNextTime ? ` · ${scheduleNextTime}` : ''}`
-                        : 'Rescan: manual'}
-                    </span>
-                  </button>
-                )}
-
-                {scannedTime && (
-                  <div className="studio-well inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[11px] font-medium text-[#9B9A97] tabular-nums">
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        runtimeMode === 'demo' ? 'bg-[#FFA344]' : 'bg-[#4DAB9A]'
-                      }`}
-                    />
-                    <span>
-                      {runtimeMode === 'demo' ? `Replayed · ${scannedTime}` : `Crawled · ${scannedTime}`}
-                    </span>
-                  </div>
-                )}
-              </div>
+              )}
             </div>
           )}
 
@@ -845,7 +944,7 @@ export default function App() {
           <main
             className={`mx-auto ${shellMaxW} px-4 py-5 sm:px-7 transition-[max-width] duration-300`}
           >
-            <TabErrorBoundary key={activeTab} label={activeTabMeta?.label || activeTab}>
+            <TabErrorBoundary key={activeTab} label={activeTabLabel}>
               {!posture && loading ? (
                 <div className="mx-auto my-12 max-w-xl rounded-2xl border border-white/[0.08] bg-[#202020] p-8 text-center">
                   <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-[#FFA344]/25 bg-[#2B211B]">
@@ -913,6 +1012,7 @@ export default function App() {
                     onOpenSurface={handleOpenSurface}
                     onOpenGcpSurface={handleOpenGcpSurface}
                     onOpenAwsSurface={handleOpenAwsSurface}
+                    onOpenTab={(tab) => handleEnterStudio(tab)}
                   />
                 </>
               ) : activeTab === 'observability' ? (
@@ -938,9 +1038,17 @@ export default function App() {
                   runtimeMode={runtimeMode}
                   cloudFilter={cloudFilter}
                   onChangeCloudFilter={setCloudFilter}
-                  initialAssetId={deepLink.asset}
+                  initialAssetId={registryAssetFilter || deepLink.asset}
                   initialEntryId={deepLink.entry}
-                  onClearDeepLink={() => setDeepLink({ asset: '', entry: '' })}
+                  onClearInitialAssetId={() => setRegistryAssetFilter('')}
+                  onClearDeepLink={() => {
+                    setRegistryAssetFilter('')
+                    setDeepLink({ asset: '', entry: '' })
+                  }}
+                  onOpenCodeRepo={(repoName) => {
+                    setCodeRepoFilter(repoName || '')
+                    setActiveTab('code')
+                  }}
                 />
               ) : activeTab === 'surface' ? (
                 <AzureSurfaceView
@@ -967,9 +1075,16 @@ export default function App() {
                 <CodeCicdPanel
                   runtimeMode={runtimeMode}
                   refreshNonce={cicdRefreshNonce}
+                  initialRepoFilter={codeRepoFilter}
+                  onClearInitialRepoFilter={() => setCodeRepoFilter('')}
                   onOpenIntegrations={handleOpenIntegrations}
                   onSwitchMode={handleToggleMode}
                   onSelectWorkload={(id) => handleOpenXray(id, 'proof')}
+                  onOpenWorkload={(id) => handleOpenXray(id, 'proof')}
+                  onOpenRegistryAsset={(assetId) => {
+                    setRegistryAssetFilter(assetId || '')
+                    setActiveTab('registry')
+                  }}
                 />
               ) : activeTab === 'benchmarks' ? (
                 <BenchmarkMatrixView

@@ -1,5 +1,5 @@
-import React, { useMemo } from 'react'
-import { Activity, Clock, Layers, RotateCcw, ShieldAlert, Workflow as WorkflowIcon } from 'lucide-react'
+import React, { useMemo, useState } from 'react'
+import { Activity, ChevronDown, ChevronUp, Clock, Layers, RotateCcw, ShieldAlert, Workflow as WorkflowIcon } from 'lucide-react'
 import { CLOUD_META, CLOUD_ORDER, CloudBadge, CoverageMeter, SectionCard, StatusPill, useApi } from '../shared/ui'
 import { getWorkloadCloud } from '../../utils/postureAdapter'
 
@@ -8,10 +8,12 @@ const ACTIVE_SLA_STATES = new Set(['DISCOVERED', 'CLASSIFIED', 'OWNER_ASSIGNED',
 
 function Kpi({ label, value, sub, tone = 'text-[#F0F0EF]' }) {
   return (
-    <div className="studio-well rounded-xl px-4 py-3">
+    <div className="studio-well rounded-xl px-3.5 py-2.5">
       <div className="text-[11px] font-medium text-[#9B9A97]">{label}</div>
-      <div className={`mt-0.5 font-mono text-2xl font-semibold tabular-nums ${tone}`}>{value}</div>
-      {sub && <div className="mt-0.5 text-[10.5px] text-[#6E6D6A]">{sub}</div>}
+      <div className="mt-0.5 flex items-baseline gap-2">
+        <span className={`font-mono text-xl font-semibold leading-tight tabular-nums ${tone}`}>{value}</span>
+        {sub && <span className="truncate text-[10.5px] text-[#9B9A97]">{sub}</span>}
+      </div>
     </div>
   )
 }
@@ -31,6 +33,7 @@ export default function CrossCloudOverview({
   onOpenTab,
   onSelectWorkload,
 }) {
+  const [breakdownOpen, setBreakdownOpen] = useState(false)
   const activeCloud = CLOUD_ORDER.includes(String(cloudFilter || 'all').toLowerCase())
     ? String(cloudFilter).toLowerCase()
     : 'all'
@@ -94,9 +97,9 @@ export default function CrossCloudOverview({
     const raw = isFiltered
       ? obs.data?.clouds?.[activeCloud]?.coverage_pct
       : obs.data?.overall_coverage_pct
-    if (raw == null || raw === '') return '—'
+    if (raw == null || raw === '') return '-'
     const num = Number(raw)
-    return Number.isFinite(num) ? `${Math.round(num)}%` : '—'
+    return Number.isFinite(num) ? `${Math.round(num)}%` : '-'
   }, [obs.data, isFiltered, activeCloud])
 
   const wfStates = useMemo(
@@ -142,7 +145,7 @@ export default function CrossCloudOverview({
   if (!allWorkloads.length) return null
 
   return (
-    <div className="mb-6 space-y-4" data-testid="cross-cloud-overview" data-tour="cross-cloud-overview">
+    <div className="mb-3 space-y-2.5" data-testid="cross-cloud-overview" data-tour="cross-cloud-overview">
       {isFiltered && (
         <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#529CCA]/25 px-3.5 py-2 text-xs">
           <div className="flex items-center gap-2 text-[#E6E6E5]">
@@ -182,35 +185,70 @@ export default function CrossCloudOverview({
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
             <Kpi
-              label={isFiltered ? `AI workloads (${activeCloudLabel})` : 'AI workloads (all clouds)'}
+              label={isFiltered ? `AI workloads (${activeCloudLabel})` : 'AI workloads'}
               value={total}
               sub={
                 isFiltered
-                  ? `filtered to ${activeCloudLabel}`
-                  : `${rows.length} cloud${rows.length > 1 ? 's' : ''} in scope`
+                  ? activeCloudLabel
+                  : `${rows.length} cloud${rows.length > 1 ? 's' : ''}`
               }
             />
-            <Kpi label="Agents" value={sum('agents')} />
+            <Kpi label="Critical / High" value={sum('risky')} tone={sum('risky') ? 'text-[#FF7369]' : 'text-[#4DAB9A]'} />
             <Kpi label="Shadow AI" value={sum('shadow')} tone={sum('shadow') ? 'text-[#FFA344]' : undefined} />
+            <Kpi label="Agents" value={sum('agents')} tone="text-[#529CCA]" />
             <Kpi
-              label="Critical / High"
-              value={sum('risky')}
-              tone={sum('risky') ? 'text-[#FF7369]' : 'text-[#4DAB9A]'}
-            />
-            <Kpi
-              label="Observability coverage"
+              label="Observability"
               value={coverageDisplay}
-              sub={isFiltered ? `${activeCloudLabel} signals on` : 'signals that are on'}
+              sub="signals on"
             />
           </div>
 
+          <div className="studio-well rounded-xl px-3.5 py-2">
+            <button
+              type="button"
+              onClick={() => setBreakdownOpen((v) => !v)}
+              aria-expanded={breakdownOpen}
+              className="flex w-full flex-wrap items-center justify-between gap-2 text-left text-[11px]"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <Layers className="h-3.5 w-3.5 text-[#529CCA]" />
+                <span className="font-semibold text-[#E6E6E5]">
+                  {isFiltered ? `${activeCloudLabel} breakdown & governance SLA` : 'Cloud comparison & governance SLA'}
+                </span>
+                <span className="flex flex-wrap items-center gap-1.5">
+                  {rows.map((r) => (
+                    <span key={r.cloud} className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#252525] px-1.5 py-0.5 text-[10.5px] text-[#E6E6E5] tabular-nums">
+                      <span className="uppercase text-[#9B9A97]">{r.cloud}</span>
+                      <span>{r.total}</span>
+                    </span>
+                  ))}
+                </span>
+                {slaOverdueCount > 0 ? (
+                  <span className="rounded-md border border-[#FF7369]/30 bg-[#3D2222] px-1.5 py-0.5 font-medium text-[#FF7369] tabular-nums">
+                    {slaOverdueCount} SLA overdue
+                  </span>
+                ) : wf.data ? (
+                  <span className="rounded-md border border-[#4DAB9A]/25 bg-[#1F352E] px-1.5 py-0.5 font-medium text-[#4DAB9A]">
+                    72h SLA healthy
+                  </span>
+                ) : null}
+              </div>
+              <span className="inline-flex items-center gap-1 font-medium text-[#9B9A97]">
+                <span>{breakdownOpen ? 'Hide details' : 'Show details'}</span>
+                {breakdownOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </span>
+            </button>
+          </div>
+
+          {breakdownOpen && (
+            <div className="space-y-3">
           <SectionCard
             title={isFiltered ? `${activeCloudLabel} cloud posture` : 'Cloud comparison'}
             icon={Layers}
             right={
-              <span className="text-[10.5px] text-[#6E6D6A]">
+              <span className="text-[10.5px] text-[#9B9A97]">
                 {isFiltered ? `scoped to ${activeCloudLabel}` : 'same model for every cloud'}
               </span>
             }
@@ -218,7 +256,7 @@ export default function CrossCloudOverview({
             <div className="overflow-x-auto">
               <table className="w-full min-w-[720px] text-left text-xs">
                 <thead>
-                  <tr className="text-[10.5px] uppercase tracking-wide text-[#6E6D6A]">
+                  <tr className="text-[10.5px] uppercase tracking-wide text-[#9B9A97]">
                     {[
                       'Cloud',
                       'Workloads',
@@ -286,7 +324,7 @@ export default function CrossCloudOverview({
                 </tbody>
               </table>
             </div>
-            <p className="mt-2 text-[10.5px] text-[#6E6D6A]">
+            <p className="mt-2 text-[10.5px] text-[#9B9A97]">
               Observability counts only signals that are verifiably on; silent and unknown signals count as gaps. Governed = approved or verified in the lifecycle.
             </p>
           </SectionCard>
@@ -297,7 +335,7 @@ export default function CrossCloudOverview({
               icon={ShieldAlert}
             >
               {top.length === 0 ? (
-                <p className="text-xs text-[#6E6D6A]">No workloads in scope.</p>
+                <p className="text-xs text-[#9B9A97]">No workloads in scope.</p>
               ) : (
                 <ul className="space-y-1.5">
                   {top.map((w) => {
@@ -410,12 +448,12 @@ export default function CrossCloudOverview({
                           }
                         />
                         {scheduleData.enabled && scheduleNext && (
-                          <span className="font-mono text-[10.5px] text-[#6E6D6A] tabular-nums">
+                          <span className="font-mono text-[10.5px] text-[#9B9A97] tabular-nums">
                             next {scheduleNext}
                           </span>
                         )}
                         {scheduleLast && (
-                          <span className="font-mono text-[10.5px] text-[#6E6D6A] tabular-nums">
+                          <span className="font-mono text-[10.5px] text-[#9B9A97] tabular-nums">
                             last {scheduleLast} ({scheduleData.runs ?? 0} run{(scheduleData.runs ?? 0) === 1 ? '' : 's'})
                           </span>
                         )}
@@ -429,12 +467,14 @@ export default function CrossCloudOverview({
                   </div>
                 </div>
               ) : (
-                <p className="text-xs text-[#6E6D6A]">
+                <p className="text-xs text-[#9B9A97]">
                   {wf.error ? `Workflow data unavailable (${wf.error}).` : 'Loading...'}
                 </p>
               )}
             </SectionCard>
           </div>
+            </div>
+          )}
         </>
       )}
     </div>
