@@ -178,7 +178,7 @@ def test_untrusted_git_origin_never_proposes_approved() -> None:
     assert "unreviewed_code_origin" in out.explanation["matched_signals"]
 
 
-# 5. SDK mention emits CONSUMED_BY edge only — never proposes infrastructure approved
+# 5. SDK mention emits CONSUMED_BY edge only; never proposes infrastructure approved
 def test_sdk_mention_emits_consumer_edge_only() -> None:
     w = _w("w1", "prod-openai", cloud="azure", resource_type="Microsoft.CognitiveServices/accounts", models=["gpt-4o"], providers=["azure.ai.openai"])
     snaps = [_snap("acme/webapp", ai_sdks=["openai"])]

@@ -585,7 +585,7 @@ def match_engineered_assets(
             )
             continue
 
-        # Check declared customer register match, but DO NOT skip IaC lookup — true hybrid fusion
+        # Check declared customer register match, but DO NOT skip IaC lookup (true hybrid fusion)
         # lets declared-approved assets keep IaC provenance and drift detection.
         declared_entry = declared.get(aid)
         if declared_entry is not None:

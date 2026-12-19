@@ -39,7 +39,7 @@ resource "aws_bedrockagent_agent" "bots" {
         name="renamed-runtime-agent",
         tags={"yor_trace": "11111111-2222-3333-4444-555555555555"},
     )
-    # aws-bedrock-agent vs AWS::Bedrock::Agent — exact canonical match required
+    # aws-bedrock-agent vs AWS::Bedrock::Agent: exact canonical match required
     matched_exact = match_declarations(
         decls,
         cloud="aws",
