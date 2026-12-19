@@ -170,7 +170,7 @@ export default function TriageOverview({
       if (scopeFilter === 'NON_AGENTS') {
         return !w.is_agent && w.workload_kind !== 'NATIVE_MODEL_SERVICE'
       }
-      if (scopeFilter === 'LOGS_SHADOW') return Boolean(w.is_shadow_ai)
+      if (scopeFilter === 'LOGS_SHADOW') return w.governance_state === 'SHADOW' || Boolean(w.is_shadow_ai)
       return true
     })
   }, [risky, safeAndNative, scopeFilter])

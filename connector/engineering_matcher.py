@@ -939,6 +939,8 @@ def match_engineered_assets(
                 "disqualifiers": disqualifiers,
                 "source_refs": [],
                 "consumer_refs": consumer_refs,
+                "has_positive_shadow": pos,
+                "positive_shadow_reasons": list(pos_reasons),
             },
         )
 
@@ -1001,6 +1003,8 @@ def match_engineered_assets(
                     "disqualifiers": [],
                     "source_refs": [],
                     "consumer_refs": [],
+                    "has_positive_shadow": pos,
+                    "positive_shadow_reasons": list(pos_reasons),
                 },
             )
 

@@ -28,6 +28,7 @@ const PROVIDER_FILTERS = [
   { id: 'github', label: 'GitHub' },
   { id: 'gitlab', label: 'GitLab' },
   { id: 'bitbucket', label: 'Bitbucket' },
+  { id: 'azure_devops', label: 'Azure DevOps' },
 ]
 
 const CLOUD_FILTERS = [

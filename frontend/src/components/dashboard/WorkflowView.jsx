@@ -45,6 +45,7 @@ const STATE_TONE = {
   CLASSIFIED: 'text-[#529CCA]',
   OWNER_ASSIGNED: 'text-[#9A6DD7]',
   APPROVED: 'text-[#4DAB9A]',
+  SHADOW: 'text-[#FF7369]',
   REJECTED: 'text-[#FF7369]',
   REMEDIATING: 'text-[#FFA344]',
   VERIFIED: 'text-[#4DAB9A]',

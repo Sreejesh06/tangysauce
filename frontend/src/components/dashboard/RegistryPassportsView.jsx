@@ -3,6 +3,7 @@ import { CloudBadge, ConfidenceBar, CoverageMeter, StatusPill } from '../shared/
 import RegistryImportDrawer from './RegistryImportDrawer'
 import NotificationsDrawer from './NotificationsDrawer'
 import RegistryReconcilePanel from './RegistryReconcilePanel'
+import UnifiedRegistryStudio from './UnifiedRegistryStudio'
 import {
   formatAssetType,
   formatEnumLabel,
@@ -779,6 +780,9 @@ export default function RegistryPassportsView({
   runtimeMode,
   cloudFilter = 'all',
   onChangeCloudFilter,
+  initialAssetId = '',
+  initialEntryId = '',
+  onClearDeepLink,
 }) {
   const [assets, setAssets] = useState([])
   const [passports, setPassports] = useState([])
@@ -1867,6 +1871,18 @@ export default function RegistryPassportsView({
           </div>
         </div>
       </div>
+
+      <UnifiedRegistryStudio
+        adminToken={adminToken}
+        runtimeMode={runtimeMode}
+        cloudFilter={cloudFilter}
+        initialAssetId={initialAssetId}
+        onSelectAsset={(assetId) => {
+          setLocalSelectedId(assetId)
+          onClearDeepLink?.()
+        }}
+        onMutated={fetchAll}
+      />
 
       {reconciliation?.has_imports && (
         <RegistryReconcilePanel

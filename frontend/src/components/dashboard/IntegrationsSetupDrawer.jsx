@@ -85,6 +85,22 @@ const SCM_PROVIDERS = [
     permissions: ['Repositories: Read', 'Pipelines: Read'],
     accent: 'border-[#4DAB9A]/35 bg-[#1F352E] text-[#4DAB9A]',
   },
+  {
+    id: 'azure_devops',
+    label: 'Azure DevOps',
+    scopeLabel: 'Organizations',
+    inputLabel: 'Azure DevOps Organizations',
+    inputPlaceholder: 'Add org slug (e.g. contoso) and press Enter',
+    inputAriaLabel: 'Azure DevOps organizations',
+    allowSlash: true,
+    discoverLabel: 'Auto-Discover Orgs',
+    placeholder: 'e.g. contoso or contoso/project',
+    tokenLabel: 'Personal Access Token (PAT) or Bearer Token',
+    tokenUrl: 'https://dev.azure.com',
+    tokenLinkLabel: 'Create read-only Azure DevOps PAT',
+    permissions: ['Code: Read', 'Build: Read'],
+    accent: 'border-[#9D7CD8]/35 bg-[#2A2338] text-[#B89DF0]',
+  },
 ]
 
 const LOOKBACK_OPTIONS = [

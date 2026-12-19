@@ -69,7 +69,7 @@ export default function CrossCloudOverview({
           cloud,
           total: list.length,
           agents: list.filter((w) => Boolean(w?.is_agent || w?.is_multi_agent)).length,
-          shadow: list.filter((w) => Boolean(w?.is_shadow_ai)).length,
+          shadow: list.filter((w) => w?.governance_state === 'SHADOW').length,
           risky: list.filter((w) => RISKY.has(String(w?.risk_level || '').toUpperCase())).length,
           avgRisk: Math.round(
             list.reduce((a, w) => a + Number(w?.risk_score || 0), 0) / list.length

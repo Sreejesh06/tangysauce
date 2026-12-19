@@ -100,7 +100,7 @@ def test_registry_step2_validation_sla_and_triage_workflow(
     assert late_by_id["ca-stealth-shadow-bot"].is_sla_overdue is True
     assert late_by_id["ca-stealth-shadow-bot"].hours_unassigned >= 72
 
-    # ASSIGN_OWNER clears SLA overdue and persists across reconcile calls
+    # ASSIGN_OWNER establishes accountability across reconcile calls while keeping overdue SHADOW state until resolved
     assigned = store.apply_triage(
         "ca-stealth-shadow-bot",
         RegistryTriageRequest(action="ASSIGN_OWNER", owner="secops@example.com", team="platform-sec"),
@@ -109,7 +109,8 @@ def test_registry_step2_validation_sla_and_triage_workflow(
     )
     assert assigned.owner == "secops@example.com"
     assert assigned.team == "platform-sec"
-    assert assigned.is_sla_overdue is False
+    assert assigned.governance_state == "SHADOW"
+    assert assigned.is_sla_overdue is True
 
     # APPROVE transitions SHADOW_AI -> APPROVED_AI
     approved = store.apply_triage(
@@ -244,7 +245,7 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
     assert late_by_id["ca-stealth-shadow-bot"].is_sla_overdue is True
     assert late_by_id["ca-stealth-shadow-bot"].hours_unassigned >= 72
 
-    # ASSIGN_OWNER clears SLA overdue and persists across reconcile calls
+    # ASSIGN_OWNER establishes accountability across reconcile calls while keeping overdue SHADOW state until resolved
     assigned = store.apply_triage(
         "ca-stealth-shadow-bot",
         RegistryTriageRequest(action="ASSIGN_OWNER", owner="secops@example.com", team="platform-sec"),
@@ -253,7 +254,8 @@ def test_registry_step2_validation_sla_and_triage_workflow_multicloud(tmp_path):
     )
     assert assigned.owner == "secops@example.com"
     assert assigned.team == "platform-sec"
-    assert assigned.is_sla_overdue is False
+    assert assigned.governance_state == "SHADOW"
+    assert assigned.is_sla_overdue is True
 
     # APPROVE transitions SHADOW_AI -> APPROVED_AI
     approved = store.apply_triage(

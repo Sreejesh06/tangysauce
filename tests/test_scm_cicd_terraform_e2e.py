@@ -195,7 +195,7 @@ def test_end_to_end_live_tcp_scms_terraform_cicd_and_registry(tmp_path: Path) ->
 
     for wid in ("bedrock-agent-support", "sm-ep-reranker", "az-gpt4o-foundry", "gcp-vertex-rag-ep"):
         rec = by_wid[wid]
-        assert rec.governance_state == "REGISTERED"
+        assert rec.governance_state == "PROPOSED_APPROVED"
         assert rec.iac_matched is True
         assert any(ev.startswith("iac:") for ev in rec.registry_evidence)
 
@@ -265,21 +265,22 @@ def test_fastapi_endpoints_with_real_tcp_scan_and_sqlite_store(
             assert reg_resp.status_code == 200
             reg_data = reg_resp.json()
             by_wid = {r["workload_id"]: r for r in reg_data["records"]}
-            assert by_wid["bedrock-agent-support"]["governance_state"] == "REGISTERED"
+            assert by_wid["bedrock-agent-support"]["governance_state"] == "PROPOSED_APPROVED"
             assert any(
                 ev.startswith("iac:") for ev in by_wid["bedrock-agent-support"]["registry_evidence"]
             )
-            assert by_wid["az-gpt4o-foundry"]["governance_state"] == "REGISTERED"
-            assert by_wid["gcp-vertex-rag-ep"]["governance_state"] == "REGISTERED"
-            assert by_wid["shadow-bedrock-rogue"]["governance_state"] == "UNREGISTERED_IN_GRACE"
+            assert by_wid["az-gpt4o-foundry"]["governance_state"] == "PROPOSED_APPROVED"
+            assert by_wid["gcp-vertex-rag-ep"]["governance_state"] == "PROPOSED_APPROVED"
+            assert by_wid["shadow-bedrock-rogue"]["governance_state"] == "SHADOW"
 
             posture_resp = client.get("/api/posture")
             assert posture_resp.status_code == 200
             posture_data = posture_resp.json()
             assert posture_data["code_and_cicd"]["status"] == "scanned"
             assert posture_data["code_and_cicd"]["summary"]["repositories"] == 3
-            assert posture_data["governance_summary"]["registered_count"] == 4
-            assert posture_data["governance_summary"]["unregistered_in_grace_count"] == 2
+            assert posture_data["governance_summary"]["proposed_approved_count"] == 4
+            assert posture_data["governance_summary"]["shadow_count"] == 2
+            assert posture_data["governance_summary"]["registered_count"] == 0
     finally:
         demo_replay.set_demo_mode(prev_demo)
         connector_main.DEFAULT_DATA_DIR = prev_data_dir

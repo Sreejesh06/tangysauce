@@ -1,4 +1,4 @@
-"""Unit tests for Phase 1 precision IaC, SCM, CI/CD deploy target, and MCP identifiers."""
+"""Unit tests for IaC provenance tags, SCM prioritization, CI/CD deploy targets, and MCP manifest hashing."""
 
 from __future__ import annotations
 

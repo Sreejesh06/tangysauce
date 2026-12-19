@@ -722,7 +722,8 @@ def test_gcp_adapter_end_to_end_terraform_schema_passport_and_aibom(tmp_path):
         reg_records = reg_store.reconcile_posture(summary, root_dir=tmp_path)
         reg_by_name = {r.name: r for r in reg_records}
         assert reg_by_name["cr-policy-rag"].iac_matched is True
-        assert reg_by_name["cr-policy-rag"].validation_status == "APPROVED_AI"
+        assert reg_by_name["cr-policy-rag"].governance_state == "PROPOSED_APPROVED"
+        assert reg_by_name["cr-policy-rag"].validation_status == "PENDING_REVIEW"
         assert reg_by_name["cr-shadow-groq"].iac_matched is False
         assert reg_by_name["cr-shadow-groq"].governance_state == "UNREGISTERED_IN_GRACE"
         assert reg_by_name["cr-shadow-groq"].validation_status == "PENDING_REVIEW"

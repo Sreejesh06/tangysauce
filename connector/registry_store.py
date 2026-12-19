@@ -313,13 +313,13 @@ def evaluate_governance(
         state = "RETIRED"
     elif basis == "policy":
         state = "REGISTERED"
-    elif (not has_manual_triage or action == "ASSIGN_OWNER") and decl_status == "approved":
+    elif (not has_manual_triage or action == "ASSIGN_OWNER") and decl_status == "approved" and has_owner:
         state = "REGISTERED"
     # 3. Opt-in legacy bare owner-tag auto-registration (default OFF per ADR-015).
     elif owner_tag_registers and has_owner and src == "tag" and not recon:
         state = "REGISTERED"
     # 4. Engineering evidence (Tier-1/Tier-2 IaC/CI-CD/declared draft) -> PROPOSED_APPROVED (never auto-approved, never bypasses stealth shadow).
-    elif not has_positive_shadow and (
+    elif not has_positive_shadow and not (decl_status == "approved" and not has_owner) and (
         recon in {"MATCHED_ENGINEERED_DETERMINISTIC", "MATCHED_ENGINEERED_STRUCTURAL", "INHERITED_CHILD"}
         or (recon == "MATCHED_DECLARED" and decl_status != "approved")
         or (not recon and has_eng_evidence)
@@ -481,9 +481,12 @@ def _delegate_iac_core_local_declarations(text: str, rel_path: str, *, fmt: str)
         symbol = addr.rsplit(".", 1)[-1] if "." in addr else addr
         line = decl.get("line")
         src = f"{rel_path}:{line}" if line else rel_path
+        src_type = str(decl.get("source_type") or "").strip().lower()
+        canon_type = str(decl.get("canonical_resource_type") or "").strip().lower()
+        resolved_rt = _TF_TYPE_ALIASES.get(src_type, canon_type).lower()
         entry: dict[str, str] = {
             "symbol": symbol,
-            "resource_type": str(decl.get("canonical_resource_type") or "").lower(),
+            "resource_type": resolved_rt,
             "template_name": name,
             "name_pattern": str(decl.get("name_pattern") or ""),
             "source": src,
@@ -1128,6 +1131,7 @@ class AIRegistryStore:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_REGISTRY_DB_FILE
         self.sla_hours = max(1, int(sla_hours))
         self._lock = threading.RLock()
+        self._approval_policies_cache: list[dict[str, Any]] | None = None
         if self.backend == "sqlite":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
@@ -1246,6 +1250,10 @@ class AIRegistryStore:
             )
             self._migrate_governance_columns(conn)
             self._migrate_legacy_keys(conn)
+            policy_rows = conn.execute(
+                self._sql("SELECT * FROM registry_approval_policies ORDER BY name ASC")
+            ).fetchall()
+            self._approval_policies_cache = self._rows_to_approval_policies(policy_rows)
             conn.commit()
 
     def _migrate_governance_columns(self, conn: Any) -> None:
@@ -1433,11 +1441,18 @@ class AIRegistryStore:
         ticket_ref = str(_row_get(row, "ticket_ref", "") or "")
 
         pos_shadow = bool(
-            reconciliation_state == "UNMATCHED_SHADOW"
-            and (
-                reconciliation_explanation.get("matched_signals")
+            reconciliation_explanation.get("has_positive_shadow")
+            or reconciliation_explanation.get("positive_shadow_reasons")
+            or (
+                reconciliation_state == "UNMATCHED_SHADOW"
                 and any(
-                    str(s) in {"telemetry_shadow_signal", "human_clickops_principal", "untrusted_code_origin"}
+                    str(s) in {
+                        "telemetry_shadow_signal",
+                        "tag_policy_shadow",
+                        "human_clickops_principal",
+                        "untrusted_code_origin",
+                        "iac_orphaned_zombie",
+                    }
                     for s in (reconciliation_explanation.get("matched_signals") or [])
                 )
             )
@@ -1621,7 +1636,11 @@ class AIRegistryStore:
         has_declared_arg = declared_by_asset is not None
         declared_map = declared_by_asset if isinstance(declared_by_asset, dict) else {}
         outcomes_map = match_outcomes if isinstance(match_outcomes, dict) else {}
-        active_policies = self.list_approval_policies()
+        active_policies = (
+            list(self._approval_policies_cache)
+            if self._approval_policies_cache is not None
+            else self.list_approval_policies()
+        )
         records: list[RegistryRecord] = []
         inserts: list[tuple[Any, ...]] = []
         updates: list[tuple[Any, ...]] = []
@@ -1873,6 +1892,8 @@ class AIRegistryStore:
                         change_pending = True
                         change_reasons = [str(d.get("control") or "iac_drift") for d in iac_drift]
                     approved_baseline_json = json.dumps(approved_baseline_dict, sort_keys=True)
+                    if pos_shadow and not expl_dict.get("has_positive_shadow"):
+                        expl_dict = {**expl_dict, "has_positive_shadow": True}
                     expl_json = json.dumps(expl_dict, sort_keys=True)
                     change_reasons_json = json.dumps(change_reasons)
                     inserts.append(
@@ -2411,6 +2432,8 @@ class AIRegistryStore:
                         change_pending = True
                         change_reasons = [str(d.get("control") or "iac_drift") for d in iac_drift]
 
+                    if pos_shadow and not expl_dict.get("has_positive_shadow"):
+                        expl_dict = {**expl_dict, "has_positive_shadow": True}
                     expl_json = json.dumps(expl_dict, sort_keys=True)
                     approved_baseline_json = json.dumps(approved_baseline_dict, sort_keys=True)
                     change_reasons_json = json.dumps(change_reasons)
@@ -2920,11 +2943,8 @@ class AIRegistryStore:
             conn.commit()
         return self.list_stakeholders()
 
-    def list_approval_policies(self) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                self._sql("SELECT * FROM registry_approval_policies ORDER BY name ASC")
-            ).fetchall()
+    @staticmethod
+    def _rows_to_approval_policies(rows: list[Any]) -> list[dict[str, Any]]:
         return [
             {
                 "policy_id": str(r["policy_id"]),
@@ -2941,6 +2961,15 @@ class AIRegistryStore:
             }
             for r in rows
         ]
+
+    def list_approval_policies(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                self._sql("SELECT * FROM registry_approval_policies ORDER BY name ASC")
+            ).fetchall()
+        policies = self._rows_to_approval_policies(rows)
+        self._approval_policies_cache = list(policies)
+        return policies
 
     def replace_approval_policies(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         import uuid as _uuid
@@ -3143,6 +3172,11 @@ class AIRegistryStore:
             change_pending = False
             change_reasons = []
 
+        pos_shadow = bool(
+            existing.reconciliation_explanation.get("has_positive_shadow")
+            or existing.reconciliation_explanation.get("positive_shadow_reasons")
+            or (workload is not None and bool(getattr(workload, "is_shadow_ai", False)))
+        )
         decision = evaluate_governance(
             triage_action=req.action,
             owner=owner,
@@ -3157,6 +3191,7 @@ class AIRegistryStore:
             reconciliation_state=existing.reconciliation_state,
             approval_basis=approval_basis,
             waiver_expires_at=waiver_expires_at,
+            has_positive_shadow=pos_shadow,
         )
         val_status = decision.validation_status
 
