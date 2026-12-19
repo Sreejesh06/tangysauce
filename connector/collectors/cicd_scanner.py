@@ -282,6 +282,7 @@ _PY_AI_PACKAGES: dict[str, str] = {
     "pydantic-ai": "pydantic-ai",
     "huggingface-hub": "huggingface-hub",
     "ollama": "ollama",
+    "instructor": "instructor",
     "wandb": "wandb",
     "mlflow": "mlflow",
     "agentops": "agentops",
@@ -713,6 +714,7 @@ _CLOUD_LONG_LIVED_KEY_NAMES = frozenset(
         "GOOGLE_APPLICATION_CREDENTIALS_JSON",
         "ARM_CLIENT_SECRET",
         "AZURE_CLIENT_SECRET",
+        "AZURE_PASSWORD",
     }
 )
 
@@ -1573,6 +1575,7 @@ def _scan_env_mapping(
     job: str | None,
     *,
     allow_empty_gitlab_decl: bool = False,
+    has_oidc: bool = False,
 ) -> bool:
     """Scan an `env:` / `variables:` / `with:` mapping. Returns True if any `${{ secrets.* }}` is referenced."""
     if env_node is None or not isinstance(env_node.value, dict):
@@ -1617,10 +1620,16 @@ def _scan_env_mapping(
             if val_str or allow_empty_gitlab_decl:
                 state.record_long_lived_key(key.upper(), eff_node.line, job)
             continue
+        if key.upper() == "GOOGLE_APPLICATION_CREDENTIALS" and not has_oidc:
+            if val_str.strip() or allow_empty_gitlab_decl:
+                state.record_long_lived_key("GOOGLE_APPLICATION_CREDENTIALS", eff_node.line, job)
+            continue
 
         for ref_name in _extract_script_var_refs(val_str):
             if ref_name.upper() in _CLOUD_LONG_LIVED_KEY_NAMES:
                 state.record_long_lived_key(ref_name.upper(), eff_node.line, job)
+            elif ref_name.upper() == "GOOGLE_APPLICATION_CREDENTIALS" and not has_oidc:
+                state.record_long_lived_key("GOOGLE_APPLICATION_CREDENTIALS", eff_node.line, job)
             elif is_ai_secret_name(ref_name):
                 state.record_ai_secret_ref(ref_name, eff_node.line, job)
 
@@ -1776,10 +1785,15 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
         seen_finding_keys=set(),
     )
 
-    wf_has_secrets = _scan_env_mapping(state, root_map.get("env"), None)
     wf_perm_node = root_map.get("permissions")
     has_wf_permissions = wf_perm_node is not None and wf_perm_node.value is not None
     wf_id_token_write, wf_risky_write, wf_id_token_line = _parse_gha_permissions(wf_perm_node)
+    wf_has_secrets = _scan_env_mapping(
+        state,
+        root_map.get("env"),
+        None,
+        has_oidc=wf_id_token_write or state.has_oidc,
+    )
     has_pr_target = "pull_request_target" in triggers
     untrusted_triggers = sorted(t for t in triggers if t in _UNTRUSTED_GHA_TRIGGERS)
 
@@ -1798,7 +1812,6 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
             continue
         jmap = job_node.value
         job_bypassed = _is_truthy_bool(jmap.get("continue-on-error"))
-        job_has_secrets = _scan_env_mapping(state, jmap.get("env"), job_id)
 
         # Effective permissions: job-level `permissions:` replaces workflow-level when present.
         job_perm_node = jmap.get("permissions")
@@ -1817,6 +1830,8 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
                 )
         else:
             eff_id_token_write, eff_risky_write = wf_id_token_write, wf_risky_write
+        job_has_oidc = eff_id_token_write or state.has_oidc
+        job_has_secrets = _scan_env_mapping(state, jmap.get("env"), job_id, has_oidc=job_has_oidc)
 
         # Runner labels (GPU + self-hosted ambient identity, including matrix.* expansion).
         runs_on_node = jmap.get("runs-on")
@@ -1870,8 +1885,8 @@ def _scan_github_actions(path: str, root: _YamlNode, source_lines: list[str]) ->
                 continue
             smap = step_node.value
             step_bypassed = job_bypassed or _is_truthy_bool(smap.get("continue-on-error"))
-            step_env_secrets = _scan_env_mapping(state, smap.get("env"), job_id)
-            step_with_secrets = _scan_env_mapping(state, smap.get("with"), job_id)
+            step_env_secrets = _scan_env_mapping(state, smap.get("env"), job_id, has_oidc=job_has_oidc)
+            step_with_secrets = _scan_env_mapping(state, smap.get("with"), job_id, has_oidc=job_has_oidc)
 
             uses_node = smap.get("uses")
             if uses_node is not None and isinstance(uses_node.value, str):
@@ -2169,15 +2184,24 @@ def _scan_gitlab_ci(
         seen_finding_keys=set(),
     )
 
-    _scan_env_mapping(state, root_map.get("variables"), None, allow_empty_gitlab_decl=True)
-
-    # Root-level default/before_script/after_script and `default.id_tokens`.
+    # Root-level `default.id_tokens` first so WIF GOOGLE_APPLICATION_CREDENTIALS isn't flagged.
     default_node = root_map.get("default")
     if default_node and isinstance(default_node.value, dict):
         dmap = default_node.value
         id_tokens = dmap.get("id_tokens")
         if id_tokens and isinstance(id_tokens.value, dict) and id_tokens.value:
             state.has_oidc = True
+
+    _scan_env_mapping(
+        state,
+        root_map.get("variables"),
+        None,
+        allow_empty_gitlab_decl=True,
+        has_oidc=state.has_oidc,
+    )
+
+    if default_node and isinstance(default_node.value, dict):
+        dmap = default_node.value
         for sk in ("before_script", "after_script"):
             _scan_gitlab_script_block(state, dmap.get(sk), None, templates=merged_templates)
     for sk in ("before_script", "after_script"):
@@ -2191,22 +2215,37 @@ def _scan_gitlab_ci(
         raw_jmap: dict[str, _YamlNode] = job_node.value
         jmap = _resolve_gitlab_extends(job_id, raw_jmap, merged_templates)
 
-        _scan_env_mapping(state, jmap.get("variables"), job_id, allow_empty_gitlab_decl=True)
+        id_tokens = jmap.get("id_tokens")
+        if id_tokens and isinstance(id_tokens.value, dict) and id_tokens.value:
+            state.has_oidc = True
+            job_has_oidc = True
+        else:
+            job_has_oidc = state.has_oidc
+
+        _scan_env_mapping(
+            state,
+            jmap.get("variables"),
+            job_id,
+            allow_empty_gitlab_decl=True,
+            has_oidc=job_has_oidc,
+        )
 
         rules_node = jmap.get("rules")
         if rules_node and isinstance(rules_node.value, list):
             for rule_item in rules_node.value:
                 if isinstance(rule_item.value, dict):
-                    _scan_env_mapping(state, rule_item.value.get("variables"), job_id, allow_empty_gitlab_decl=True)
+                    _scan_env_mapping(
+                        state,
+                        rule_item.value.get("variables"),
+                        job_id,
+                        allow_empty_gitlab_decl=True,
+                        has_oidc=job_has_oidc,
+                    )
 
         allow_fail = jmap.get("allow_failure")
         job_bypassed = _is_truthy_bool(allow_fail) or (
             allow_fail is not None and isinstance(allow_fail.value, dict) and bool(allow_fail.value)
         )
-
-        id_tokens = jmap.get("id_tokens")
-        if id_tokens and isinstance(id_tokens.value, dict) and id_tokens.value:
-            state.has_oidc = True
 
         tags_node = jmap.get("tags")
         if tags_node and isinstance(tags_node.value, list):
@@ -2674,7 +2713,7 @@ def _scan_bitbucket_pipe(
             state.has_oidc = True
 
     if vars_node is not None:
-        _scan_env_mapping(state, vars_node, job)
+        _scan_env_mapping(state, vars_node, job, has_oidc=saw_oidc_token)
 
     for vkey, vnode in vars_map.items():
         if not isinstance(vkey, str):

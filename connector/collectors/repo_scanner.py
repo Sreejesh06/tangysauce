@@ -103,6 +103,17 @@ PY_AI_PACKAGES: dict[str, str] = {
     "dspy-ai": "dspy",
     "pydantic-ai": "pydantic-ai",
     "openai-agents": "openai-agents",
+    "claude-agent-sdk": "claude-agent-sdk",
+    "google-adk": "google-adk",
+    "langsmith": "langsmith",
+    "langfuse": "langfuse",
+    "strands-agents": "strands-agents",
+    "huggingface-hub": "huggingface-hub",
+    "ollama": "ollama",
+    "instructor": "instructor",
+    "wandb": "wandb",
+    "mlflow": "mlflow",
+    "agentops": "agentops",
 }
 
 # Exact npm package names; scoped families are handled by NPM_AI_SCOPES.
@@ -131,6 +142,9 @@ NPM_AI_PACKAGES: dict[str, str] = {
     "@huggingface/transformers": "transformers",
     "@xenova/transformers": "transformers",
     "@openai/agents": "openai-agents",
+    "@anthropic-ai/claude-agent-sdk": "claude-agent-sdk",
+    "@google/adk": "google-adk",
+    "@strands-agents/sdk": "strands-agents",
 }
 NPM_AI_SCOPES: dict[str, str] = {
     "@langchain/": "langchain",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -150,8 +151,13 @@ def isolated_setup_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(connector_main.app.state, "allow_insecure_local_siem_for_tests", True, raising=False)
     monkeypatch.setattr(connector_main.app.state, "allow_insecure_local_scm_for_tests", True, raising=False)
 
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+
+    def _iso(minutes_ago: int = 0) -> str:
+        return (now_utc - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+
     summary = PostureSummary(
-        scanned_at="2026-12-18T12:00:00Z",
+        scanned_at=_iso(0),
         subscription_id="sub-setup-test",
         resource_group="rg-setup-test",
         location="eastus",
@@ -197,7 +203,7 @@ def isolated_setup_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                         "title": "Unusual OpenAI API key enumeration",
                         "severity": "High",
                         "status": "New",
-                        "time_generated_utc": "2026-12-18T11:00:00Z",
+                        "time_generated_utc": _iso(60),
                         "resource_id": "/subscriptions/sub-setup-test/resourceGroups/rg-setup-test/providers/Microsoft.CognitiveServices/accounts/aoai-prod-01",
                     }
                 ],
@@ -209,7 +215,7 @@ def isolated_setup_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                         "status": "Active",
                         "severity": "High",
                         "alert_ids": ["guid-secops-alert-1"],
-                        "time_generated_utc": "2026-12-18T11:30:00Z",
+                        "time_generated_utc": _iso(30),
                     }
                 ],
             )
@@ -222,7 +228,7 @@ def isolated_setup_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     "title": "Suspicious Azure OpenAI prompt injection spike",
                     "severity": "High",
                     "status": "New",
-                    "time_generated_utc": "2026-12-18T11:15:00Z",
+                    "time_generated_utc": _iso(45),
                     "resource_id": "/subscriptions/sub-setup-test/resourceGroups/rg-setup-test/providers/Microsoft.CognitiveServices/accounts/aoai-prod-01",
                 }
             ],
@@ -234,7 +240,7 @@ def isolated_setup_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     "status": "Active",
                     "severity": "Medium",
                     "resource_id": "/subscriptions/sub-setup-test/resourceGroups/rg-setup-test/providers/Microsoft.CognitiveServices/accounts/aoai-prod-01",
-                    "time_generated_utc": "2026-12-18T11:20:00Z",
+                    "time_generated_utc": _iso(40),
                 }
             ],
         ),
