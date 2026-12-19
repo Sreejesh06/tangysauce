@@ -33,7 +33,8 @@ from config import (
 )
 
 from .cicd_scanner import scan_pipelines
-from .iac_core import parse_iac_files
+from .iac_core import parse_compute_iac_files, parse_iac_files
+from .mcp_manifest import extract_mcp_servers_from_files
 from .repo_scanner import (
     _REQ_NAME_RE,
     _detect_sdk_tokens,
@@ -68,6 +69,7 @@ def empty_code_cicd_result(
             "ai_repositories": 0,
             "pipelines": 0,
             "iac_declarations": 0,
+            "mcp_servers": 0,
             "findings_by_rule": {},
             "high_findings": 0,
         },
@@ -98,6 +100,7 @@ def slim_code_cicd_posture(
     base = payload if isinstance(payload, dict) and payload else empty_code_cicd_result(status="not_configured")
     raw_summary = base.get("summary")
     summary = copy.deepcopy(raw_summary) if isinstance(raw_summary, dict) else empty_code_cicd_result()["summary"]
+    summary.setdefault("mcp_servers", 0)
     return {
         "status": str(base.get("status") or "not_configured"),
         "scanned_at": str(base.get("scanned_at") or ""),
@@ -276,10 +279,12 @@ def _scrub_finding(finding: dict[str, Any], *, provider: str, repo: str, secrets
 
 
 def _repo_has_ai_signal(repo: dict[str, Any], repo_findings: list[dict[str, Any]]) -> bool:
-    """Return True iff repo has AI SDKs, AI IaC declarations, or findings from CICD1/2/3/4/7."""
+    """Return True iff repo has AI SDKs, AI IaC declarations, MCP servers, or findings from CICD1/2/3/4/7."""
     if repo.get("ai_sdks"):
         return True
     if repo.get("iac_declarations"):
+        return True
+    if repo.get("mcp_servers"):
         return True
     for finding in repo_findings:
         rule_id = str(finding.get("rule_id") or "").strip().upper()
@@ -312,11 +317,13 @@ def summarize_code_and_cicd(
     ai_repos = 0
     total_pipelines = 0
     total_iac = 0
+    total_mcp = 0
     for repo in repositories:
         if not isinstance(repo, dict):
             continue
         total_pipelines += len(repo.get("pipelines") or [])
         total_iac += len(repo.get("iac_declarations") or [])
+        total_mcp += len(repo.get("mcp_servers") or [])
         full_name = str(repo.get("full_name") or "")
         if _repo_has_ai_signal(repo, findings_by_repo.get(full_name, [])):
             ai_repos += 1
@@ -326,6 +333,7 @@ def summarize_code_and_cicd(
         "ai_repositories": ai_repos,
         "pipelines": total_pipelines,
         "iac_declarations": total_iac,
+        "mcp_servers": total_mcp,
         "findings_by_rule": dict(sorted(findings_by_rule.items())),
         "high_findings": high_findings,
     }
@@ -515,8 +523,15 @@ def scan_code_and_cicd(
         snap_notes = [n for n in (snap.get("notes") or []) if isinstance(n, str)]
 
         iac_declarations = parse_iac_files(files, repo_url=clean_url, commit_sha=commit_sha)
+        compute_iac_declarations = parse_compute_iac_files(files, repo_url=clean_url, commit_sha=commit_sha)
+        file_map = {
+            entry["path"]: entry["text"]
+            for entry in files
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str) and isinstance(entry.get("text"), str)
+        }
+        mcp_servers = extract_mcp_servers_from_files(file_map)
         ai_sdks = _extract_manifest_sdks(files)
-        ai_context = bool(iac_declarations or ai_sdks)
+        ai_context = bool(iac_declarations or ai_sdks or mcp_servers)
 
         sp_kwargs: dict[str, Any] = {"secret_names": secret_names, "repo_url": clean_url}
         if _accepts_kwarg(scan_pipelines, "ai_context"):
@@ -565,7 +580,9 @@ def scan_code_and_cicd(
             "commit_sha": commit_sha,
             "archived": archived,
             "ai_sdks": ai_sdks,
+            "mcp_servers": mcp_servers,
             "iac_declarations": iac_declarations,
+            "compute_iac_declarations": compute_iac_declarations,
             "pipelines": pipelines,
             "findings_count": len(repo_findings),
             "truncated": truncated,

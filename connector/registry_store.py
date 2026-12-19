@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 import config
 import registry
+from analyzer.iac_drift import evaluate_iac_drift
 from collectors.iac_core import match_declarations
 from config import DEFAULT_DATA_DIR
 from db import StorageBackend, adapt_sql, open_db_connection, resolve_backend
@@ -120,7 +121,7 @@ _TF_TYPE_ALIASES: dict[str, str] = {
 GovernanceState = Literal["REGISTERED", "UNREGISTERED_IN_GRACE", "SHADOW", "REJECTED", "RETIRED"]
 ShadowReason = Literal["", "MANUALLY_FLAGGED", "SLA_EXPIRED_UNREGISTERED", "SLA_EXPIRED_NO_OWNER"]
 GraceReason = Literal["", "NO_OWNER", "AWAITING_REGISTRY"]
-OwnerSource = Literal["", "tag", "triage", "registry"]
+OwnerSource = Literal["", "tag", "triage", "registry", "iac"]
 ValidationStatus = Literal["APPROVED_AI", "SHADOW_AI", "RETIRED", "REJECTED_AI", "PENDING_REVIEW"]
 TriageAction = Literal["APPROVE", "ASSIGN_OWNER", "RETIRE", "FLAG_SHADOW", "REJECT"]
 
@@ -151,6 +152,7 @@ _GOVERNANCE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("created_by_hint", "TEXT"),
     ("registry_evidence", "TEXT NOT NULL DEFAULT '[]'"),
     ("declared_status", "TEXT NOT NULL DEFAULT ''"),
+    ("iac_drift_json", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 
@@ -199,7 +201,7 @@ def evaluate_governance(
     has_manual_triage = action in _MANUAL_TRIAGE_ACTIONS
     decl_status = str(declared_status or "").strip().lower()
     has_owner = bool(owner and str(owner).strip())
-    src: OwnerSource = owner_source if owner_source in {"", "tag", "triage", "registry"} else ""
+    src: OwnerSource = owner_source if owner_source in {"", "tag", "triage", "registry", "iac"} else ""
     has_evidence = bool(iac_matched) or any(str(item or "").strip() for item in (registry_evidence or ()))
     parsed_grace = _parse_utc(grace_started_at)
     grace_dt = parsed_grace if parsed_grace is not None else ref_now
@@ -291,6 +293,8 @@ class RegistryRecord(BaseModel):
     owner_source: OwnerSource = ""
     created_by_hint: str | None = None
     registry_evidence: list[str] = Field(default_factory=list)
+    has_iac_drift: bool = False
+    iac_drift: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -863,6 +867,20 @@ def _parse_evidence_json(raw: Any) -> list[str]:
     return []
 
 
+def _parse_iac_drift_json(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, dict)]
+    return []
+
+
 def _format_extra_iac_source(decl: dict[str, Any]) -> str:
     repo_url = str(decl.get("repo_url") or "").strip()
     commit_sha = str(decl.get("commit_sha") or "").strip()
@@ -942,7 +960,8 @@ class AIRegistryStore:
                     owner_source TEXT NOT NULL DEFAULT '',
                     created_by_hint TEXT,
                     registry_evidence TEXT NOT NULL DEFAULT '[]',
-                    declared_status TEXT NOT NULL DEFAULT ''
+                    declared_status TEXT NOT NULL DEFAULT '',
+                    iac_drift_json TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
@@ -1105,7 +1124,7 @@ class AIRegistryStore:
         raw_grace = str(_row_get(row, "grace_started_at", "") or "")
         grace_started_at = raw_grace or first_seen_at
         raw_owner_src = str(_row_get(row, "owner_source", "") or "")
-        if raw_owner_src in {"", "tag", "triage", "registry"}:
+        if raw_owner_src in {"", "tag", "triage", "registry", "iac"}:
             owner_source: OwnerSource = raw_owner_src  # type: ignore[assignment]
         elif raw_owner_src == "legacy":
             owner_source = "triage" if owner else ""
@@ -1116,6 +1135,7 @@ class AIRegistryStore:
         raw_hint = _row_get(row, "created_by_hint", None)
         created_by_hint = str(raw_hint) if raw_hint else None
         registry_evidence = _parse_evidence_json(_row_get(row, "registry_evidence", "[]"))
+        iac_drift = _parse_iac_drift_json(_row_get(row, "iac_drift_json", "[]"))
         declared_status = str(_row_get(row, "declared_status", "") or "").strip().lower()
 
         decision = evaluate_governance(
@@ -1163,6 +1183,8 @@ class AIRegistryStore:
             owner_source=owner_source,
             created_by_hint=created_by_hint,
             registry_evidence=registry_evidence,
+            has_iac_drift=bool(iac_drift),
+            iac_drift=iac_drift,
         )
 
     def _has_bare_id_collision(self, conn: Any, bare_id: str) -> bool:
@@ -1342,6 +1364,7 @@ class AIRegistryStore:
                 extra_iac_evidence: list[str] = []
                 extra_matched = False
                 extra_src = ""
+                matched_extra_decl: dict[str, Any] | None = None
                 if has_extra_decls_arg and extra_decls:
                     extra_matches = match_declarations(
                         extra_decls,
@@ -1351,7 +1374,8 @@ class AIRegistryStore:
                     )
                     if extra_matches:
                         extra_matched = True
-                        extra_src = _format_extra_iac_source(extra_matches[0])
+                        matched_extra_decl = extra_matches[0]
+                        extra_src = _format_extra_iac_source(matched_extra_decl)
                         extra_iac_evidence.append(f"iac:{extra_src}" if extra_src else "iac")
 
                 local_decl = match_iac_declaration(w.name, w.resource_type, declarations)
@@ -1360,6 +1384,16 @@ class AIRegistryStore:
 
                 active_traffic = _has_active_traffic(w)
                 tag_owner, tag_team = _extract_tags_ownership(w)
+                iac_owner_hint = (
+                    str(matched_extra_decl.get("owner_hint") or "").strip() or None
+                    if matched_extra_decl is not None
+                    else None
+                )
+                iac_team_hint = (
+                    str(matched_extra_decl.get("team_hint") or "").strip() or None
+                    if matched_extra_decl is not None
+                    else None
+                )
                 created_by_hint = _extract_created_by_hint(w)
                 row_changed = False
 
@@ -1391,10 +1425,13 @@ class AIRegistryStore:
                     elif tag_owner:
                         owner = tag_owner
                         owner_source = "tag"
+                    elif iac_owner_hint:
+                        owner = iac_owner_hint
+                        owner_source = "iac"
                     else:
                         owner = None
                         owner_source = ""
-                    team = decl_team_in or tag_team
+                    team = decl_team_in or tag_team or iac_team_hint
                     first_seen_at = seed_iso
                     # The clock starts when the registry learns of the workload, not when an
                     # (possibly old, cached) scan observed it: nobody could act before this.
@@ -1420,6 +1457,9 @@ class AIRegistryStore:
                     val_status = decision.validation_status
                     retired_traffic = decision.governance_state == "RETIRED" and active_traffic
                     evidence_json = json.dumps(registry_evidence)
+                    iac_drift = evaluate_iac_drift(w, matched_extra_decl) if matched_extra_decl is not None else []
+                    has_iac_drift = bool(iac_drift)
+                    iac_drift_json = json.dumps(iac_drift, sort_keys=True)
                     inserts.append(
                         (
                             db_key,
@@ -1444,6 +1484,7 @@ class AIRegistryStore:
                             created_by_hint,
                             evidence_json,
                             declared_status,
+                            iac_drift_json,
                         )
                     )
                 else:
@@ -1463,6 +1504,8 @@ class AIRegistryStore:
                     existing_hint_raw = _row_get(existing, "created_by_hint", None)
                     existing_created_by_hint = str(existing_hint_raw) if existing_hint_raw else None
                     existing_evidence = _parse_evidence_json(_row_get(existing, "registry_evidence", "[]"))
+                    existing_iac_drift = _parse_iac_drift_json(_row_get(existing, "iac_drift_json", "[]"))
+                    existing_iac_drift_json = json.dumps(existing_iac_drift, sort_keys=True)
                     existing_declared_status = str(_row_get(existing, "declared_status", "") or "").strip().lower()
                     sla_hours = int(existing["sla_hours"])
                     notes = str(existing["notes"] or "")
@@ -1486,39 +1529,71 @@ class AIRegistryStore:
                                 if tag_owner:
                                     owner = tag_owner
                                     owner_source = "tag"
-                                    team = tag_team or existing_team
+                                    team = tag_team or existing_team or iac_team_hint
+                                elif iac_owner_hint:
+                                    owner = iac_owner_hint
+                                    owner_source = "iac"
+                                    team = iac_team_hint or existing_team or tag_team
                                 else:
                                     owner = None
                                     owner_source = ""
                                     grace_started_at = now_iso
                                     restarted_grace = True
-                                    team = existing_team or tag_team
+                                    team = existing_team or tag_team or iac_team_hint
                             elif existing_owner:
                                 owner = existing_owner
                                 owner_source = "triage"
-                                team = existing_team or tag_team
+                                team = existing_team or tag_team or iac_team_hint
                             elif tag_owner:
                                 owner = tag_owner
                                 owner_source = "tag"
-                                team = existing_team or tag_team
+                                team = existing_team or tag_team or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = existing_team or iac_team_hint
                             else:
                                 owner = None
                                 owner_source = ""
-                                team = existing_team or tag_team
+                                team = existing_team or tag_team or iac_team_hint
                         elif raw_osrc == "triage":
                             owner = existing_owner
                             owner_source = "triage" if owner else ""
-                            team = existing_team or tag_team
+                            team = existing_team or tag_team or iac_team_hint
                         elif raw_osrc == "registry":
                             # Caller did not supply declared_by_asset; preserve stored registry owner as-is.
                             owner = existing_owner
                             owner_source = "registry" if owner else ""
-                            team = existing_team or tag_team
+                            team = existing_team or tag_team or iac_team_hint
                         elif raw_osrc == "tag":
                             if tag_owner:
                                 owner = tag_owner
                                 owner_source = "tag"
-                                team = tag_team or existing_team
+                                team = tag_team or existing_team or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = iac_team_hint or existing_team
+                            else:
+                                owner = None
+                                owner_source = ""
+                                grace_started_at = now_iso
+                                restarted_grace = True
+                                team = existing_team or tag_team or iac_team_hint
+                        elif raw_osrc == "iac":
+                            if not has_extra_decls_arg:
+                                # Caller did not supply repo declarations; preserve stored IaC owner as-is.
+                                owner = existing_owner
+                                owner_source = "iac" if owner else ""
+                                team = existing_team or tag_team
+                            elif tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = tag_team or existing_team or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = iac_team_hint or existing_team
                             else:
                                 owner = None
                                 owner_source = ""
@@ -1529,17 +1604,21 @@ class AIRegistryStore:
                             if existing_owner:
                                 owner = existing_owner
                                 owner_source = "triage" if has_manual_triage else "tag"
-                                team = existing_team or tag_team
+                                team = existing_team or tag_team or iac_team_hint
                             elif tag_owner:
                                 owner = tag_owner
                                 owner_source = "tag"
-                                team = existing_team or tag_team
+                                team = existing_team or tag_team or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = existing_team or iac_team_hint
                             else:
                                 owner = None
                                 owner_source = ""
-                                team = existing_team or tag_team
+                                team = existing_team or tag_team or iac_team_hint
                     else:
-                        # Precedence: Truvan triage > imported registry > cloud tags.
+                        # Precedence: triage > imported registry > cloud tags > IaC owner hints.
                         if raw_osrc == "legacy":
                             if (
                                 existing_owner
@@ -1549,11 +1628,15 @@ class AIRegistryStore:
                                 if decl_owner_in:
                                     owner = decl_owner_in
                                     owner_source = "registry"
-                                    team = decl_team_in or tag_team or existing_team
+                                    team = decl_team_in or tag_team or existing_team or iac_team_hint
                                 elif tag_owner:
                                     owner = tag_owner
                                     owner_source = "tag"
-                                    team = tag_team or existing_team
+                                    team = tag_team or existing_team or iac_team_hint
+                                elif iac_owner_hint:
+                                    owner = iac_owner_hint
+                                    owner_source = "iac"
+                                    team = iac_team_hint or existing_team
                                 else:
                                     owner = None
                                     owner_source = ""
@@ -1563,15 +1646,19 @@ class AIRegistryStore:
                             elif existing_owner:
                                 owner = existing_owner
                                 owner_source = "triage"
-                                team = existing_team or decl_team_in or tag_team
+                                team = existing_team or decl_team_in or tag_team or iac_team_hint
                             elif decl_owner_in:
                                 owner = decl_owner_in
                                 owner_source = "registry"
-                                team = decl_team_in or tag_team or existing_team
+                                team = decl_team_in or tag_team or existing_team or iac_team_hint
                             elif tag_owner:
                                 owner = tag_owner
                                 owner_source = "tag"
-                                team = tag_team or existing_team
+                                team = tag_team or existing_team or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = iac_team_hint or existing_team
                             else:
                                 owner = None
                                 owner_source = ""
@@ -1579,16 +1666,20 @@ class AIRegistryStore:
                         elif raw_osrc == "triage":
                             owner = existing_owner
                             owner_source = "triage" if owner else ""
-                            team = existing_team or decl_team_in or tag_team
+                            team = existing_team or decl_team_in or tag_team or iac_team_hint
                         elif raw_osrc == "registry":
                             if decl_owner_in:
                                 owner = decl_owner_in
                                 owner_source = "registry"
-                                team = (existing_team or decl_team_in or tag_team) if has_manual_triage else (decl_team_in or tag_team)
+                                team = (existing_team or decl_team_in or tag_team or iac_team_hint) if has_manual_triage else (decl_team_in or tag_team or iac_team_hint)
                             elif tag_owner:
                                 owner = tag_owner
                                 owner_source = "tag"
-                                team = tag_team or decl_team_in
+                                team = tag_team or decl_team_in or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = decl_team_in or iac_team_hint or (existing_team if has_manual_triage else None)
                             else:
                                 owner = None
                                 owner_source = ""
@@ -1599,11 +1690,43 @@ class AIRegistryStore:
                             if decl_owner_in:
                                 owner = decl_owner_in
                                 owner_source = "registry"
-                                team = decl_team_in or tag_team or existing_team
+                                team = decl_team_in or tag_team or existing_team or iac_team_hint
                             elif tag_owner:
                                 owner = tag_owner
                                 owner_source = "tag"
-                                team = tag_team or decl_team_in or existing_team
+                                team = tag_team or decl_team_in or existing_team or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = decl_team_in or iac_team_hint or existing_team
+                            else:
+                                owner = None
+                                owner_source = ""
+                                grace_started_at = now_iso
+                                restarted_grace = True
+                                team = decl_team_in or existing_team
+                        elif raw_osrc == "iac":
+                            if has_manual_triage and existing_owner:
+                                owner = existing_owner
+                                owner_source = "triage"
+                                team = existing_team or decl_team_in or tag_team or iac_team_hint
+                            elif decl_owner_in:
+                                owner = decl_owner_in
+                                owner_source = "registry"
+                                team = decl_team_in or tag_team or existing_team or iac_team_hint
+                            elif not has_extra_decls_arg:
+                                # Caller did not supply repo declarations; preserve stored IaC owner as-is.
+                                owner = existing_owner
+                                owner_source = "iac" if owner else ""
+                                team = existing_team or decl_team_in or tag_team
+                            elif tag_owner:
+                                owner = tag_owner
+                                owner_source = "tag"
+                                team = tag_team or decl_team_in or existing_team or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = decl_team_in or iac_team_hint or existing_team
                             else:
                                 owner = None
                                 owner_source = ""
@@ -1615,23 +1738,27 @@ class AIRegistryStore:
                                 if has_manual_triage:
                                     owner = existing_owner
                                     owner_source = "triage"
-                                    team = existing_team or decl_team_in or tag_team
+                                    team = existing_team or decl_team_in or tag_team or iac_team_hint
                                 elif decl_owner_in:
                                     owner = decl_owner_in
                                     owner_source = "registry"
-                                    team = decl_team_in or tag_team or existing_team
+                                    team = decl_team_in or tag_team or existing_team or iac_team_hint
                                 else:
                                     owner = existing_owner
                                     owner_source = "tag"
-                                    team = existing_team or decl_team_in or tag_team
+                                    team = existing_team or decl_team_in or tag_team or iac_team_hint
                             elif decl_owner_in:
                                 owner = decl_owner_in
                                 owner_source = "registry"
-                                team = decl_team_in or tag_team or existing_team
+                                team = decl_team_in or tag_team or existing_team or iac_team_hint
                             elif tag_owner:
                                 owner = tag_owner
                                 owner_source = "tag"
-                                team = tag_team or decl_team_in or existing_team
+                                team = tag_team or decl_team_in or existing_team or iac_team_hint
+                            elif iac_owner_hint:
+                                owner = iac_owner_hint
+                                owner_source = "iac"
+                                team = decl_team_in or iac_team_hint or existing_team
                             else:
                                 owner = None
                                 owner_source = ""
@@ -1655,6 +1782,7 @@ class AIRegistryStore:
                         iac_matched = extra_matched or (local_decl is not None)
                         iac_source = extra_src or local_src
                         iac_evidence = _dedupe_evidence([*extra_iac_evidence, *local_iac_evidence])
+                        iac_drift = evaluate_iac_drift(w, matched_extra_decl) if matched_extra_decl is not None else []
                     else:
                         # Caller did not supply repository declarations; keep stored iac: evidence & match info.
                         stored_iac_evidence = [e for e in existing_evidence if e.startswith("iac:") or e == "iac"]
@@ -1665,6 +1793,9 @@ class AIRegistryStore:
                             or bool(stored_iac_evidence)
                         )
                         iac_source = str(existing["iac_source"] or "") or local_src
+                        iac_drift = existing_iac_drift
+                    has_iac_drift = bool(iac_drift)
+                    iac_drift_json = json.dumps(iac_drift, sort_keys=True)
 
                     registry_evidence = _dedupe_evidence([*non_iac_evidence, *iac_evidence])
                     evidence_json = json.dumps(registry_evidence)
@@ -1718,6 +1849,7 @@ class AIRegistryStore:
                         or existing_created_by_hint != created_by_hint
                         or existing_evidence_json != evidence_json
                         or existing_declared_status != declared_status
+                        or existing_iac_drift_json != iac_drift_json
                     )
                     if row_changed:
                         updates.append(
@@ -1739,6 +1871,7 @@ class AIRegistryStore:
                                 created_by_hint,
                                 evidence_json,
                                 declared_status,
+                                iac_drift_json,
                                 target_pk,
                             )
                         )
@@ -1771,6 +1904,8 @@ class AIRegistryStore:
                         owner_source=owner_source,
                         created_by_hint=created_by_hint,
                         registry_evidence=registry_evidence,
+                        has_iac_drift=has_iac_drift,
+                        iac_drift=iac_drift,
                     )
                 )
 
@@ -1788,16 +1923,17 @@ class AIRegistryStore:
                     "owner, team, first_seen_at, updated_at, sla_hours, "
                     "retired_with_active_traffic, notes, actor, "
                     "grace_started_at, owner_source, created_by_hint, registry_evidence, "
-                    "declared_status) VALUES "
+                    "declared_status, iac_drift_json) VALUES "
                 )
-                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 upsert_sql = (
                     " ON CONFLICT(workload_id) DO UPDATE SET "
                     "asset_id = excluded.asset_id, name = excluded.name, "
                     "workload_kind = excluded.workload_kind, is_agent = excluded.is_agent, "
                     "iac_matched = excluded.iac_matched, iac_source = excluded.iac_source, "
                     "updated_at = excluded.updated_at, "
-                    "created_by_hint = excluded.created_by_hint"
+                    "created_by_hint = excluded.created_by_hint, "
+                    "iac_drift_json = excluded.iac_drift_json"
                 )
                 chunk_size = 50
                 for start in range(0, len(inserts), chunk_size):
@@ -1816,7 +1952,7 @@ class AIRegistryStore:
                         triage_action = ?, owner = ?, team = ?,
                         updated_at = ?, retired_with_active_traffic = ?,
                         grace_started_at = ?, owner_source = ?, created_by_hint = ?,
-                        registry_evidence = ?, declared_status = ?
+                        registry_evidence = ?, declared_status = ?, iac_drift_json = ?
                     WHERE workload_id = ?
                     """
                     ),

@@ -276,6 +276,8 @@ class IaCSource(_RecordPart):
     source: str = ""
     template_name: str = ""
     resource_type: str = ""
+    has_security_drift: bool = False
+    security_drift: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ChangeEvent(_RecordPart):
@@ -896,11 +898,19 @@ def normalize_posture(
         adapter.extend_invocation_logging(w, raw, meta, logging_facts)
         invocation_logging = InvocationLogging(**logging_facts)
 
+        security_drift = (
+            [dict(d) for d in reg.iac_drift if isinstance(d, dict)]
+            if (reg is not None and reg.iac_drift)
+            else []
+        )
+        has_security_drift = bool((reg is not None and reg.has_iac_drift) or security_drift)
         iac_source = IaCSource(
             iac_matched=iac_matched,
             source=iac_source_path,
             template_name=decl.get("template_name", "") if decl else "",
             resource_type=w.resource_type,
+            has_security_drift=has_security_drift,
+            security_drift=security_drift,
         )
 
         # Provenance & Field Evidence
@@ -930,9 +940,42 @@ def normalize_posture(
             for group, (group_methods, group_conf) in raw_fe.items()
         }
 
-        drift_events = drift_by_wl.get(w.id, [])
+        drift_events = list(drift_by_wl.get(w.id, []))
+        if has_security_drift and not any(
+            isinstance(ev, dict)
+            and (ev.get("drift_type") == "IAC_SECURITY_DRIFT" or ev.get("event_type") == "IAC_SECURITY_DRIFT")
+            for ev in drift_events
+        ):
+            controls = [
+                str(d.get("control") or "")
+                for d in security_drift
+                if isinstance(d, dict) and d.get("control")
+            ]
+            sev = "HIGH" if any(
+                str(d.get("severity") or "").lower() in ("high", "critical")
+                for d in security_drift
+                if isinstance(d, dict)
+            ) else "GUARDED"
+            drift_events.append(
+                {
+                    "drift_id": f"iac-drift:{w.id}",
+                    "drift_type": "IAC_SECURITY_DRIFT",
+                    "severity": sev,
+                    "workload_id": w.id,
+                    "workload_name": w.name,
+                    "title": f"IaC security posture drift on {w.name}",
+                    "detail": "; ".join(
+                        str(d.get("summary") or d.get("control") or "")
+                        for d in security_drift
+                        if isinstance(d, dict)
+                    ),
+                    "controls": controls,
+                    "previous_value": "declared_hardened",
+                    "current_value": "live_weakened",
+                }
+            )
         change_event = ChangeEvent(
-            has_drift=bool(drift_events),
+            has_drift=bool(drift_events) or has_security_drift,
             drift_status=drift.status if drift else "NO_BASELINE",
             events=drift_events,
         )
@@ -1134,6 +1177,8 @@ def _passport_v2_sections(
             "failing_rules": [f.rule_id for f in failing],
             "iac_status": "managed" if iac.get("iac_matched") else "unmanaged",
             "iac_source": iac.get("source", ""),
+            "has_iac_security_drift": bool(iac.get("has_security_drift") or iac.get("security_drift")),
+            "iac_security_drift": list(iac.get("security_drift") or []),
             "quarantine": quarantine,
             "policy_compliance_state": asset.policy_compliance_state,
         },

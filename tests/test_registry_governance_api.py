@@ -35,6 +35,8 @@ EXPECTED_SUMMARY_KEYS = {
     "retired_count",
     "sla_overdue_count",
     "approved_count",
+    "iac_matched_count",
+    "iac_drift_count",
 }
 
 _SCM_ENV_VARS = (
