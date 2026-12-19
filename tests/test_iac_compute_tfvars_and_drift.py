@@ -1098,3 +1098,120 @@ def test_container_apps_ingress_posture_and_cloud_run_drift_parity() -> None:
         "raw_evidence": {"arm_compute": {"ingress_external": True}},
     }
     assert evaluate_iac_drift(ca_live_ext, by_name["ca-hcl-omitted"]) == []
+
+
+def test_named_tfvars_override_bool_default_and_drop_conflicting_envs() -> None:
+    single_env = [
+        {
+            "path": "infra/variables.tf",
+            "text": 'variable "env" {\n  type = string\n}\nvariable "disable_local_auth" {\n  type    = bool\n  default = false\n}\n',
+        },
+        {
+            "path": "infra/prod.tfvars",
+            "text": 'env = "prod"\ndisable_local_auth = true\n',
+        },
+        {
+            "path": "infra/main.tf",
+            "text": (
+                'module "claims_aoai" {\n'
+                '  source                        = "./modules/aoai"\n'
+                '  name                          = "${var.env}-claims-aoai"\n'
+                "  local_auth_enabled            = !var.disable_local_auth\n"
+                "  public_network_access_enabled = false\n"
+                "}\n"
+            ),
+        },
+        {
+            "path": "infra/modules/aoai/main.tf",
+            "text": (
+                'variable "name" {\n  type = string\n}\n'
+                'variable "local_auth_enabled" {\n  type    = bool\n  default = true\n}\n'
+                'variable "public_network_access_enabled" {\n  type    = bool\n  default = true\n}\n'
+                'resource "azurerm_cognitive_account" "this" {\n'
+                "  name                          = var.name\n"
+                "  local_auth_enabled            = var.local_auth_enabled\n"
+                "  public_network_access_enabled = var.public_network_access_enabled\n"
+                "}\n"
+            ),
+        },
+    ]
+    decls = parse_iac_files(single_env)
+    assert len(decls) == 1
+    assert decls[0]["name"] == "prod-claims-aoai"
+    assert decls[0]["security_posture"] == {
+        "local_auth_disabled": True,
+        "public_network_access_disabled": True,
+    }
+
+    conflicting_envs = [
+        *single_env,
+        {"path": "infra/dev.tfvars", "text": 'env = "dev"\ndisable_local_auth = false\n'},
+    ]
+    conflict_decls = parse_iac_files(conflicting_envs)
+    assert len(conflict_decls) == 1
+    assert (conflict_decls[0].get("security_posture") or {}).get("local_auth_disabled") is not True
+    assert conflict_decls[0]["security_posture"]["public_network_access_disabled"] is True
+
+    direct_conflict = [
+        {
+            "path": "direct/variables.tf",
+            "text": 'variable "disable_local_auth" {\n  type    = bool\n  default = false\n}\n',
+        },
+        {"path": "direct/dev.tfvars", "text": "disable_local_auth = false\n"},
+        {"path": "direct/prod.tfvars", "text": "disable_local_auth = true\n"},
+        {
+            "path": "direct/main.tf",
+            "text": (
+                'resource "azurerm_cognitive_account" "direct" {\n'
+                '  name               = "direct-aoai"\n'
+                "  disable_local_auth = var.disable_local_auth\n"
+                "}\n"
+            ),
+        },
+    ]
+    direct_decls = parse_iac_files(direct_conflict)
+    assert len(direct_decls) == 1
+    assert "local_auth_disabled" not in (direct_decls[0].get("security_posture") or {})
+
+
+def test_cmk_encrypted_drift_checks_gcp_vertex_kms_key_name_and_multicloud_keys() -> None:
+    files = [
+        {
+            "path": "terraform/vertex.tf",
+            "text": (
+                'resource "google_vertex_ai_endpoint" "rerank" {\n'
+                '  display_name = "prod-rerank-vertex"\n'
+                "  encryption_spec {\n"
+                '    kms_key_name = "projects/p1/locations/us-central1/keyRings/kr/cryptoKeys/k1"\n'
+                "  }\n"
+                "}\n"
+            ),
+        }
+    ]
+    decl = parse_iac_files(files)[0]
+    assert decl["security_posture"] == {"cmk_encrypted": True}
+
+    wl_missing_kms = _make_workload(
+        name="prod-rerank-vertex",
+        cloud="gcp",
+        resource_type="aiplatform.googleapis.com/Endpoint",
+        raw_evidence={"gcp_resource": {"project_id": "p1", "kms_key_name": ""}},
+    )
+    drifts = evaluate_iac_drift(wl_missing_kms, decl)
+    assert [d["control"] for d in drifts] == ["cmk_encrypted"]
+
+    wl_with_kms = _make_workload(
+        name="prod-rerank-vertex",
+        cloud="gcp",
+        resource_type="aiplatform.googleapis.com/Endpoint",
+        raw_evidence={"gcp_resource": {"project_id": "p1", "kms_key_name": "projects/p1/cryptoKeys/k1"}},
+    )
+    assert evaluate_iac_drift(wl_with_kms, decl) == []
+
+    wl_omitted = _make_workload(
+        name="prod-rerank-vertex",
+        cloud="gcp",
+        resource_type="aiplatform.googleapis.com/Endpoint",
+        raw_evidence={"gcp_resource": {"project_id": "p1"}},
+    )
+    assert evaluate_iac_drift(wl_omitted, decl) == []

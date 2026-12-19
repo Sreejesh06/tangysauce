@@ -1918,6 +1918,7 @@ def _resolve_module_contexts(
             ctx_vars[vname] = meta["default"]
 
     # 2. terraform.tfvars -> terraform.tfvars.json -> sorted *.auto.tfvars -> sorted *.auto.tfvars.json
+    auto_resolved_vars: set[str] = set()
     auto_tfvars: list[tuple[int, str, dict[str, str | bool]]] = mod_data.get("tfvars_auto") or []
     for _tier, _sort_key, values in sorted(auto_tfvars, key=lambda item: (item[0], item[1])):
         for vname, val in values.items():
@@ -1926,17 +1927,19 @@ def _resolve_module_contexts(
             if isinstance(val, bool):
                 ctx_bool_vars[vname] = val
                 ctx_vars.pop(vname, None)
+                auto_resolved_vars.add(vname)
             elif isinstance(val, str) and _is_safe_scalar_value(val):
                 ctx_vars[vname] = val
                 ctx_bool_vars.pop(vname, None)
+                auto_resolved_vars.add(vname)
 
-    # 3. Named <env>.tfvars / <env>.tfvars.json (ONLY for vars with no resolved default/auto value)
+    # 3. Named <env>.tfvars / <env>.tfvars.json (override variable defaults, never auto_tfvars)
     named_tfvars: list[tuple[str, dict[str, str | bool]]] = mod_data.get("tfvars_named") or []
     if named_tfvars:
         collected: dict[str, list[str | bool]] = {}
         for _fname, values in named_tfvars:
             for vname, val in values.items():
-                if _is_blocked_var(vname) or vname in ctx_vars or vname in ctx_bool_vars:
+                if _is_blocked_var(vname) or vname in auto_resolved_vars:
                     continue
                 if isinstance(val, bool) or (isinstance(val, str) and _is_safe_scalar_value(val)):
                     collected.setdefault(vname, []).append(val)
@@ -1950,13 +1953,20 @@ def _resolve_module_contexts(
                 only = uniq[0]
                 if isinstance(only, bool):
                     ctx_bool_vars[vname] = only
+                    ctx_vars.pop(vname, None)
                 elif isinstance(only, str) and only:
                     ctx_vars[vname] = only
+                    ctx_bool_vars.pop(vname, None)
             elif (
                 2 <= len(uniq) <= _MAX_TFVARS_ALT_VALUES
                 and all(isinstance(v, str) and bool(_SAFE_IDENT_RE.fullmatch(v)) for v in uniq)
             ):
                 ctx_var_patterns[vname] = sorted(str(v) for v in uniq)
+                ctx_vars.pop(vname, None)
+                ctx_bool_vars.pop(vname, None)
+            elif len(uniq) >= 2:
+                # Conflicting values across environments (e.g. dev=false, prod=true): do not keep stale default.
+                ctx_bool_vars.pop(vname, None)
 
     # 4. Explicit module caller input overrides
     if input_overrides:
