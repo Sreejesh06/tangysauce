@@ -68,8 +68,8 @@ function buildAdminHeaders(adminToken) {
 }
 
 function formatConflictValue(value) {
-  if (value === null || value === undefined || value === '') return '—'
-  if (Array.isArray(value)) return value.length ? value.join(', ') : '—'
+  if (value === null || value === undefined || value === '') return '-'
+  if (Array.isArray(value)) return value.length ? value.join(', ') : '-'
   return String(value)
 }
 
@@ -98,8 +98,9 @@ export default function RegistryReconcilePanel({
   onSelectAsset,
   onOpenImport,
   cloudFilter = 'all',
+  defaultExpanded = false,
 }) {
-  const [expanded, setExpanded] = useState(true)
+  const [expanded, setExpanded] = useState(Boolean(defaultExpanded))
   const [statusFilter, setStatusFilter] = useState('ALL')
   const [searchQuery, setSearchQuery] = useState('')
   const [visibleLimit, setVisibleLimit] = useState(ITEMS_PAGE_SIZE)
@@ -239,15 +240,16 @@ export default function RegistryReconcilePanel({
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="flex items-center gap-2.5 text-left"
+          aria-expanded={expanded}
+          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
         >
-          <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#529CCA]/30 bg-[#1E3244] text-[#529CCA]">
             <GitCompareArrows className="h-3.5 w-3.5" />
           </span>
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-xs font-semibold uppercase tracking-wide text-[#F0F0EF]">
-                Register Reconciliation
+                CSV / Register Import Reconciliation
               </h3>
               <span className="rounded-md border border-white/[0.10] bg-[#252525] px-1.5 py-0.5 font-mono text-[10px] text-[#E6E6E5] tabular-nums">
                 {cloudScopedItems.length} items
@@ -618,7 +620,7 @@ export default function RegistryReconcilePanel({
                     {status === 'MATCH_CANDIDATE' && candidates.length > 0 && (
                       <div className="mt-2.5 space-y-2 rounded-lg border border-[#F2C94C]/30 bg-[#262117] p-2.5">
                         <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[#F2C94C]">
-                          Match candidates ({candidates.length}) — human confirmation required
+                          Match candidates ({candidates.length}): human confirmation required
                         </div>
                         <div className="space-y-1.5">
                           {candidates.map((cand) => {
