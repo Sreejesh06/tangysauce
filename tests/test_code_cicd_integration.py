@@ -170,6 +170,7 @@ def test_scan_code_and_cicd_not_configured_never_calls_fetchers() -> None:
         "ai_repositories": 0,
         "pipelines": 0,
         "iac_declarations": 0,
+        "mcp_servers": 0,
         "findings_by_rule": {},
         "high_findings": 0,
     }
@@ -536,6 +537,7 @@ def test_cicd_posture_endpoint_demo_mode_never_scans(monkeypatch: pytest.MonkeyP
             "ai_repositories": 0,
             "pipelines": 0,
             "iac_declarations": 0,
+            "mcp_servers": 0,
             "findings_by_rule": {},
             "high_findings": 0,
         }

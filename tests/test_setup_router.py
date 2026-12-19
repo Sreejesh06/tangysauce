@@ -649,6 +649,8 @@ def test_scm_setup_scan_and_cicd_posture_registry_match_and_runtime_scrub(
             "workload_id": None,
             "workload_name": None,
             "governance_state": None,
+            "has_iac_drift": False,
+            "iac_drift": [],
         }
 
         # Verify Bitbucket + runtime secrets are scrubbed if worker crashes.

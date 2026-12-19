@@ -91,6 +91,12 @@ function extractRulePrefix(ruleId) {
   return raw.split('-', 1)[0] || raw
 }
 
+function declHasIacDrift(decl) {
+  const match = decl?.registry_match
+  const items = Array.isArray(match?.iac_drift) ? match.iac_drift : []
+  return Boolean(match?.has_iac_drift) || items.length > 0
+}
+
 export default function CodeCicdPanel({
   runtimeMode = 'live',
   refreshNonce = 0,
@@ -110,6 +116,7 @@ export default function CodeCicdPanel({
   const [ruleFilter, setRuleFilter] = useState('ALL')
   const [severityFilter, setSeverityFilter] = useState('ALL')
   const [activeSection, setActiveSection] = useState('all')
+  const [iacDriftOnly, setIacDriftOnly] = useState(false)
 
   const abortRef = useRef(null)
   const pollTimerRef = useRef(null)
@@ -319,13 +326,28 @@ export default function CodeCicdPanel({
     severityFilter,
   ])
 
+  const driftedIacCount = useMemo(
+    () => iacDeclarations.filter(declHasIacDrift).length,
+    [iacDeclarations]
+  )
+
+  const visibleIacDeclarations = useMemo(
+    () => (iacDriftOnly ? iacDeclarations.filter(declHasIacDrift) : iacDeclarations),
+    [iacDeclarations, iacDriftOnly]
+  )
+
   const kpis = useMemo(() => {
     const summary = data?.summary || {}
     const totalIac = iacDeclarations.length
+    const mcpServers = filteredRepos.reduce(
+      (sum, r) => sum + (Array.isArray(r?.mcp_servers) ? r.mcp_servers.length : 0),
+      0
+    )
     const aiRepos = filteredRepos.filter(
       (r) =>
         (r.ai_sdks && r.ai_sdks.length > 0) ||
         (r.iac_declarations && r.iac_declarations.length > 0) ||
+        (r.mcp_servers && r.mcp_servers.length > 0) ||
         (r.findings_count ?? 0) > 0
     ).length
     const highCount = filteredFindings.filter((f) => {
@@ -344,6 +366,8 @@ export default function CodeCicdPanel({
       repos: hasActiveFilter ? filteredRepos.length : summary.repositories ?? repositories.length,
       aiRepos: hasActiveFilter ? aiRepos : summary.ai_repositories ?? aiRepos,
       iacResources: hasActiveFilter ? totalIac : summary.iac_declarations ?? totalIac,
+      iacDrift: hasActiveFilter ? driftedIacCount : summary.iac_drift_count ?? driftedIacCount,
+      mcpServers: hasActiveFilter ? mcpServers : summary.mcp_servers ?? mcpServers,
       highFindings: hasActiveFilter ? highCount : summary.high_findings ?? highCount,
     }
   }, [
@@ -351,6 +375,7 @@ export default function CodeCicdPanel({
     repositories.length,
     filteredRepos,
     iacDeclarations.length,
+    driftedIacCount,
     filteredFindings,
     providerFilter,
     cloudFilter,
@@ -535,15 +560,28 @@ export default function CodeCicdPanel({
       ) : (
         <>
           {/* KPI Strip */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
             {[
               { label: 'Repos Scanned', val: kpis.repos, tone: 'text-[#F0F0EF]', sub: 'Configured SCM orgs' },
-              { label: 'AI Repos', val: kpis.aiRepos, tone: 'text-[#529CCA]', sub: 'AI SDKs, IaC, or pipelines' },
+              { label: 'AI Repos', val: kpis.aiRepos, tone: 'text-[#529CCA]', sub: 'AI SDKs, IaC, MCP, or pipelines' },
               {
                 label: 'Terraform / IaC AI Resources',
                 val: kpis.iacResources,
                 tone: 'text-[#4DAB9A]',
-                sub: 'Declared cloud AI assets',
+                sub:
+                  kpis.iacDrift > 0 ? (
+                    <span className="font-mono font-semibold text-[#FFA344] tabular-nums">
+                      IaC Drift: {kpis.iacDrift}
+                    </span>
+                  ) : (
+                    'Declared cloud AI assets'
+                  ),
+              },
+              {
+                label: 'MCP Servers',
+                val: kpis.mcpServers,
+                tone: kpis.mcpServers > 0 ? 'text-[#529CCA]' : 'text-[#9B9A97]',
+                sub: 'Declared MCP manifests',
               },
               {
                 label: 'CI/CD High Findings',
@@ -661,6 +699,7 @@ export default function CodeCicdPanel({
                   {filteredRepos.map((repo) => {
                     const isSelected = selectedRepo === repo.full_name
                     const sdks = Array.isArray(repo.ai_sdks) ? repo.ai_sdks : []
+                    const mcpServers = Array.isArray(repo.mcp_servers) ? repo.mcp_servers : []
                     const iacCount = Array.isArray(repo.iac_declarations)
                       ? repo.iac_declarations.length
                       : 0
@@ -732,6 +771,11 @@ export default function CodeCicdPanel({
                           <span className="rounded-md border border-white/[0.06] bg-[#252525] px-2 py-0.5 font-mono text-[#E6E6E5]">
                             Pipelines: {pipeCount}
                           </span>
+                          {mcpServers.length > 0 && (
+                            <span className="rounded-md border border-[#529CCA]/30 bg-[#1E3244] px-2 py-0.5 font-mono text-[#529CCA]">
+                              MCP: {mcpServers.length}
+                            </span>
+                          )}
                           <span
                             className={`rounded-md border px-2 py-0.5 font-mono ${
                               (repo.findings_count ?? 0) > 0
@@ -756,6 +800,30 @@ export default function CodeCicdPanel({
                           </div>
                         )}
 
+                        {mcpServers.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1">
+                            {mcpServers.map((srv, idx) => {
+                              const name = srv?.name || 'unknown'
+                              const tooltip = [
+                                srv?.transport ? `transport: ${srv.transport}` : '',
+                                srv?.target_host ? `host: ${srv.target_host}` : '',
+                                srv?.path ? `path: ${srv.path}` : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')
+                              return (
+                                <span
+                                  key={`${name}-${srv?.path || idx}-${idx}`}
+                                  title={tooltip || undefined}
+                                  className="rounded border border-[#529CCA]/30 bg-[#1E3244] px-1.5 py-0.5 font-mono text-[10px] text-[#7CC4F5]"
+                                >
+                                  mcp:{name}
+                                </span>
+                              )
+                            })}
+                          </div>
+                        )}
+
                         {repoErrors.length > 0 && (
                           <div className="mt-2.5 rounded-lg border border-[#FFA344]/25 bg-[#2B211B] px-2.5 py-1.5 font-mono text-[10.5px] text-[#FFA344]">
                             {repoErrors[0].message}
@@ -772,17 +840,36 @@ export default function CodeCicdPanel({
           {/* 2. Terraform & IaC AI Resources */}
           {(activeSection === 'all' || activeSection === 'iac') && (
             <SectionCard
-              title={`Terraform & IaC AI Resources (${iacDeclarations.length})`}
+              title={`Terraform & IaC AI Resources (${visibleIacDeclarations.length})`}
               icon={Layers}
               right={
-                <span className="text-[11px] text-[#9B9A97]">
-                  Owner / team hints &amp; runtime AI Registry reconciliation
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={iacDriftOnly}
+                    onClick={() => setIacDriftOnly((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition tabular-nums ${
+                      iacDriftOnly
+                        ? 'border-[#FFA344]/50 bg-[#3F2A1D] text-[#FFA344]'
+                        : driftedIacCount > 0
+                          ? 'border-[#FFA344]/30 bg-[#2B211B] text-[#FFA344] hover:border-[#FFA344]/50'
+                          : 'border-white/[0.10] bg-[#161616] text-[#9B9A97] hover:text-[#E6E6E5]'
+                    }`}
+                  >
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    <span>IaC Drift Only ({driftedIacCount})</span>
+                  </button>
+                  <span className="text-[11px] text-[#9B9A97]">
+                    Owner / team hints &amp; runtime AI Registry reconciliation
+                  </span>
+                </div>
               }
             >
-              {iacDeclarations.length === 0 ? (
+              {visibleIacDeclarations.length === 0 ? (
                 <p className="text-xs text-[#9B9A97]">
-                  No Terraform, Bicep, or CloudFormation AI resource declarations match the current filters.
+                  {iacDriftOnly
+                    ? 'No drifted Terraform, Bicep, or CloudFormation AI resource declarations match the current filters.'
+                    : 'No Terraform, Bicep, or CloudFormation AI resource declarations match the current filters.'}
                 </p>
               ) : (
                 <div className="overflow-x-auto">
@@ -799,9 +886,15 @@ export default function CodeCicdPanel({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/[0.05]">
-                      {iacDeclarations.map((decl, idx) => {
+                      {visibleIacDeclarations.map((decl, idx) => {
                         const match = decl.registry_match || null
                         const matched = Boolean(match?.matched)
+                        const iacDriftItems = Array.isArray(match?.iac_drift) ? match.iac_drift : []
+                        const hasIacDrift = declHasIacDrift(decl)
+                        const driftTooltip = iacDriftItems
+                          .map((d) => d?.summary || d?.control)
+                          .filter(Boolean)
+                          .join(' • ')
                         const govState = match?.governance_state || ''
                         const govClass = getGovernanceBadgeStyle(govState)
                         const displayName = decl.name || decl.name_pattern || decl.logical_id || '—'
@@ -850,24 +943,35 @@ export default function CodeCicdPanel({
                             </td>
                             <td className="py-2.5 align-top">
                               {matched ? (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    match?.workload_id && onSelectWorkload?.(match.workload_id)
-                                  }
-                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90 ${govClass}`}
-                                  title={
-                                    match?.workload_id
-                                      ? `Inspect ${match.workload_name || match.workload_id}`
-                                      : undefined
-                                  }
-                                >
-                                  <CheckCircle2 className="h-3 w-3 shrink-0" />
-                                  <span>
-                                    {match?.workload_name || 'Matched'}
-                                    {govState ? ` · ${formatGovernanceState(govState)}` : ''}
-                                  </span>
-                                </button>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      match?.workload_id && onSelectWorkload?.(match.workload_id)
+                                    }
+                                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90 ${govClass}`}
+                                    title={
+                                      match?.workload_id
+                                        ? `Inspect ${match.workload_name || match.workload_id}`
+                                        : undefined
+                                    }
+                                  >
+                                    <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                    <span>
+                                      {match?.workload_name || 'Matched'}
+                                      {govState ? ` · ${formatGovernanceState(govState)}` : ''}
+                                    </span>
+                                  </button>
+                                  {hasIacDrift && (
+                                    <span
+                                      className="inline-flex items-center gap-1 rounded-full border border-[#FFA344]/40 bg-[#3F2A1D] px-2 py-0.5 text-[10px] font-semibold text-[#FFA344]"
+                                      title={driftTooltip || 'IaC security drift detected'}
+                                    >
+                                      <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                                      <span>IaC Drift ({iacDriftItems.length})</span>
+                                    </span>
+                                  )}
+                                </div>
                               ) : (
                                 <span className="inline-flex items-center rounded-full border border-white/[0.10] bg-[#252525] px-2 py-0.5 font-mono text-[10px] text-[#9B9A97]">
                                   Unmatched

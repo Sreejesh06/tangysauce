@@ -55,6 +55,7 @@ from collectors.code_cicd import (
     scan_code_and_cicd,
     slim_code_cicd_posture,
 )
+from analyzer.iac_drift import evaluate_iac_drift
 from collectors.iac_core import match_declarations
 from collectors.network_flow_miner import mine_network_flows
 from collectors.repo_scanner import empty_repo_scan_result, scan_repository_ai_inventory
@@ -1690,6 +1691,8 @@ def _summarize_registry_records(records: list[RegistryRecord]) -> dict[str, int]
         "retired_count": sum(1 for r in records if r.governance_state == "RETIRED"),
         "sla_overdue_count": sum(1 for r in records if r.is_sla_overdue),
         "approved_count": registered_count,
+        "iac_matched_count": sum(1 for r in records if r.iac_matched),
+        "iac_drift_count": sum(1 for r in records if r.has_iac_drift or r.iac_drift),
     }
 
 
@@ -2671,27 +2674,33 @@ def _get_cached_code_cicd() -> dict[str, Any] | None:
         return copy.deepcopy(raw) if raw is not None else None
 
 
-def _get_cached_code_cicd_stamp() -> tuple[str, str, str, int] | None:
+def _get_cached_code_cicd_stamp() -> tuple[str, str, str, int, int, int] | None:
     """Return a cheap cache-key stamp for Code & CI/CD without deep-copying the cached payload."""
     with _code_cicd_cache_lock:
         raw = _get_cached_code_cicd_unlocked()
         if not isinstance(raw, dict) or not raw:
             return None
         repos = raw.get("repositories")
-        decl_count = (
-            sum(
-                len(repo.get("iac_declarations") or ())
-                for repo in repos
-                if isinstance(repo, dict) and isinstance(repo.get("iac_declarations"), list)
-            )
-            if isinstance(repos, list)
-            else 0
-        )
+        decl_count = 0
+        compute_decl_count = 0
+        mcp_count = 0
+        if isinstance(repos, list):
+            for repo in repos:
+                if not isinstance(repo, dict):
+                    continue
+                if isinstance(repo.get("iac_declarations"), list):
+                    decl_count += len(repo["iac_declarations"])
+                if isinstance(repo.get("compute_iac_declarations"), list):
+                    compute_decl_count += len(repo["compute_iac_declarations"])
+                if isinstance(repo.get("mcp_servers"), list):
+                    mcp_count += len(repo["mcp_servers"])
         return (
             str(raw.get("status") or ""),
             str(raw.get("scanned_at") or ""),
             str(raw.get("config_fingerprint") or ""),
             decl_count,
+            compute_decl_count,
+            mcp_count,
         )
 
 
@@ -2712,25 +2721,35 @@ def _get_slim_cached_code_cicd() -> dict[str, Any] | None:
 def _extract_code_cicd_iac_declarations(cached: dict[str, Any] | None) -> list[dict[str, Any]] | None:
     if not isinstance(cached, dict) or not cached:
         return None
-    if str(cached.get("status") or "") != "scanned":
+    status = str(cached.get("status") or "")
+    if status not in ("scanned", "partial"):
         return None
     repos = cached.get("repositories")
     if not isinstance(repos, list):
-        return []
+        return [] if status == "scanned" else None
+    if status == "partial":
+        # Preserve previously stored IaC evidence when a partial scan yielded no healthy repos.
+        has_healthy_repo = any(
+            isinstance(repo, dict) and not repo.get("error")
+            for repo in repos
+        )
+        if not has_healthy_repo:
+            return None
     declarations: list[dict[str, Any]] = []
     for repo in repos:
         if not isinstance(repo, dict):
             continue
-        repo_decls = repo.get("iac_declarations")
-        if isinstance(repo_decls, list):
-            for decl in repo_decls:
-                if isinstance(decl, dict):
-                    declarations.append(decl)
+        for key in ("iac_declarations", "compute_iac_declarations"):
+            repo_decls = repo.get(key)
+            if isinstance(repo_decls, list):
+                for decl in repo_decls:
+                    if isinstance(decl, dict):
+                        declarations.append(decl)
     return declarations
 
 
 def _cached_code_cicd_iac_declarations(*, demo: bool | None = None) -> list[dict[str, Any]] | None:
-    """Return flattened IaC declarations from cached Code & CI/CD repos (None unless status == 'scanned'; never scans)."""
+    """Return flattened IaC declarations from cached Code & CI/CD repos (None unless status in ('scanned', 'partial'); never scans)."""
     use_demo = demo_replay.is_demo_mode() if demo is None else demo
     if use_demo:
         return None
@@ -2901,13 +2920,17 @@ def _load_current_registry_records_for_cicd(payload: dict[str, Any]) -> list[Reg
 
 
 def _annotate_cicd_posture_registry_matches(payload: dict[str, Any]) -> dict[str, Any]:
-    """Annotate every `iac_declarations` item with `registry_match` using current registry records."""
+    """Annotate every `iac_declarations` item with `registry_match` and drift, promoting only AI-matched compute IaC."""
     repos = payload.get("repositories")
     if not isinstance(repos, list) or not repos:
         return payload
 
     has_any_decls = any(
-        isinstance(r, dict) and isinstance(r.get("iac_declarations"), list) and r["iac_declarations"]
+        isinstance(r, dict)
+        and (
+            (isinstance(r.get("iac_declarations"), list) and r["iac_declarations"])
+            or (isinstance(r.get("compute_iac_declarations"), list) and r["compute_iac_declarations"])
+        )
         for r in repos
     )
     if not has_any_decls:
@@ -2916,6 +2939,7 @@ def _annotate_cicd_posture_registry_matches(payload: dict[str, Any]) -> dict[str
     records = _load_current_registry_records_for_cicd(payload)
     record_by_asset = {r.asset_id: r for r in records}
     workload_entries: list[tuple[Any, str, RegistryRecord]] = []
+    workload_assets: set[str] = set()
     if _live_posture is not None and not demo_replay.is_demo_mode():
         for w in _live_posture.workloads:
             asset_id = _extract_asset_id(w, _live_posture.subscription_id)
@@ -2926,20 +2950,29 @@ def _annotate_cicd_posture_registry_matches(payload: dict[str, Any]) -> dict[str
             if not w_cloud:
                 w_cloud = asset_id.split(":", 1)[0].lower() if ":" in asset_id else "azure"
             workload_entries.append((w, w_cloud, rec))
+            workload_assets.add(asset_id)
 
-    def _find_match(decl: dict[str, Any]) -> RegistryRecord | None:
+    def _find_match(decl: dict[str, Any]) -> tuple[RegistryRecord | None, Any | None]:
         for w, w_cloud, rec in workload_entries:
             if match_declarations([decl], cloud=w_cloud, resource_type=w.resource_type, name=w.name):
-                return rec
+                return rec, w
 
         decl_src = _format_extra_iac_source(decl)
         decl_cloud = str(decl.get("cloud") or "").strip().lower()
+        decl_type = str(decl.get("canonical_resource_type") or decl.get("resource_type") or "").strip().lower()
         decl_name = str(decl.get("name") or "").strip()
         decl_pattern = str(decl.get("name_pattern") or "").strip()
         is_resolved = decl.get("resolved") is True
 
         for rec in records:
+            # When live workload evidence exists for this record, match_declarations already checked
+            # cloud + canonical resource_type + name; do not cross-match an incompatible type.
+            if rec.asset_id in workload_assets:
+                continue
             rec_cloud = rec.asset_id.split(":", 1)[0].lower() if ":" in rec.asset_id else "azure"
+            rec_type = str(getattr(rec, "resource_type", "") or "").strip().lower()
+            if decl_type and rec_type and decl_type != rec_type:
+                continue
             name_ok = bool(
                 (is_resolved and decl_name and decl_name == rec.name)
                 or (decl_pattern and _safe_pattern_fullmatch(decl_pattern, rec.name))
@@ -2948,40 +2981,90 @@ def _annotate_cicd_posture_registry_matches(payload: dict[str, Any]) -> dict[str
                 decl_src and (rec.iac_source == decl_src or f"iac:{decl_src}" in rec.registry_evidence)
             )
             if src_ok and (name_ok or not decl_name):
-                return rec
+                return rec, None
             if decl_cloud and rec_cloud == decl_cloud and name_ok:
-                return rec
-        return None
+                return rec, None
+        return None, None
 
+    def _build_registry_match(
+        decl_copy: dict[str, Any], matched_rec: RegistryRecord | None, matched_wl: Any | None
+    ) -> tuple[dict[str, Any], bool]:
+        if matched_rec is None:
+            return (
+                {
+                    "matched": False,
+                    "workload_id": None,
+                    "workload_name": None,
+                    "governance_state": None,
+                    "has_iac_drift": False,
+                    "iac_drift": [],
+                },
+                False,
+            )
+        if matched_wl is not None and isinstance(decl_copy.get("security_posture"), dict):
+            drift_items = evaluate_iac_drift(matched_wl, decl_copy)
+        elif matched_wl is not None:
+            live_drift = evaluate_iac_drift(matched_wl, decl_copy)
+            drift_items = live_drift if live_drift else list(matched_rec.iac_drift or [])
+        else:
+            drift_items = list(matched_rec.iac_drift or [])
+        has_drift = bool(drift_items)
+        return (
+            {
+                "matched": True,
+                "workload_id": matched_rec.workload_id,
+                "workload_name": matched_rec.name,
+                "governance_state": matched_rec.governance_state,
+                "has_iac_drift": has_drift,
+                "iac_drift": drift_items,
+            },
+            has_drift,
+        )
+
+    total_iac_decls = 0
+    total_iac_drift = 0
     for repo in repos:
         if not isinstance(repo, dict):
             continue
-        decls = repo.get("iac_declarations")
-        if not isinstance(decls, list):
-            continue
+        decls = repo.get("iac_declarations") if isinstance(repo.get("iac_declarations"), list) else []
         annotated: list[dict[str, Any]] = []
         for decl in decls:
             if not isinstance(decl, dict):
                 continue
             decl_copy = dict(decl)
-            matched_rec = _find_match(decl_copy)
-            decl_copy["registry_match"] = (
-                {
-                    "matched": True,
-                    "workload_id": matched_rec.workload_id,
-                    "workload_name": matched_rec.name,
-                    "governance_state": matched_rec.governance_state,
-                }
-                if matched_rec is not None
-                else {
-                    "matched": False,
-                    "workload_id": None,
-                    "workload_name": None,
-                    "governance_state": None,
-                }
-            )
+            matched_rec, matched_wl = _find_match(decl_copy)
+            reg_match, has_drift = _build_registry_match(decl_copy, matched_rec, matched_wl)
+            decl_copy["registry_match"] = reg_match
+            if has_drift:
+                total_iac_drift += 1
             annotated.append(decl_copy)
+
+        compute_decls = (
+            repo.get("compute_iac_declarations")
+            if isinstance(repo.get("compute_iac_declarations"), list)
+            else []
+        )
+        for cdecl in compute_decls:
+            if not isinstance(cdecl, dict):
+                continue
+            cdecl_copy = dict(cdecl)
+            matched_rec, matched_wl = _find_match(cdecl_copy)
+            if matched_rec is None:
+                continue
+            reg_match, has_drift = _build_registry_match(cdecl_copy, matched_rec, matched_wl)
+            cdecl_copy["compute_backed_ai"] = True
+            cdecl_copy["registry_match"] = reg_match
+            if has_drift:
+                total_iac_drift += 1
+            annotated.append(cdecl_copy)
+
         repo["iac_declarations"] = annotated
+        total_iac_decls += len(annotated)
+
+    summary = payload.get("summary")
+    if isinstance(summary, dict):
+        summary["iac_declarations"] = total_iac_decls
+        summary["iac_drift_count"] = total_iac_drift
     return payload
 
 

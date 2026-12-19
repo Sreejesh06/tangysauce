@@ -127,6 +127,7 @@ const RAIL_FILTERS = [
   { key: 'REJECTED', label: 'Rejected' },
   { key: 'RETIRED', label: 'Retired' },
   { key: 'OVERDUE', label: 'SLA Overdue' },
+  { key: 'IAC_DRIFT', label: 'IaC Drift' },
   { key: 'AGENTS', label: 'Agents' },
 ]
 
@@ -662,6 +663,64 @@ function PassportV2Sections({ passport, cloud = 'azure' }) {
   )
 }
 
+function IacDriftCard({ items = [] }) {
+  const list = Array.isArray(items) ? items : []
+  return (
+    <div className="rounded-xl border border-[#FFA344]/35 bg-[#2B211B] p-4">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[#FFA344]/20 pb-2">
+        <div className="flex items-center gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#FFA344]" />
+          <h4 className="text-xs font-semibold uppercase tracking-wide text-[#FFA344]">
+            IaC Security Drift{list.length > 0 ? ` (${list.length})` : ''}
+          </h4>
+        </div>
+        <span className="rounded-md border border-[#FFA344]/35 bg-[#3F2A1D] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FFA344]">
+          IaC Drift
+        </span>
+      </div>
+      {list.length === 0 ? (
+        <p className="text-xs text-[#E6E6E5]">
+          Security drift flagged between declared IaC configuration and deployed runtime posture.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {list.map((d, idx) => {
+            const loc = [
+              d?.iac_file,
+              d?.iac_line !== null && d?.iac_line !== undefined && d?.iac_line !== ''
+                ? d.iac_line
+                : null,
+            ]
+              .filter((v) => v !== null && v !== undefined && v !== '')
+              .join(':')
+            return (
+              <div
+                key={`${d?.control || 'drift'}-${loc || idx}-${idx}`}
+                className="rounded-lg border border-[#FFA344]/25 bg-[#191919] px-3 py-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] font-semibold text-[#FFA344]">
+                    {d?.control || 'IaC control drift'}
+                  </span>
+                  {loc && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[#9B9A97]">
+                      <FileCode2 className="h-3 w-3 shrink-0" />
+                      <span>{loc}</span>
+                    </span>
+                  )}
+                </div>
+                {d?.summary && (
+                  <p className="mt-1 text-[11.5px] leading-relaxed text-[#E6E6E5]">{d.summary}</p>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function AssetGroupCard({ title, icon: Icon, fields, fieldEvidence = {}, cloud = 'azure' }) {
   return (
     <div className="studio-well rounded-xl p-4">
@@ -998,6 +1057,30 @@ export default function RegistryPassportsView({
           (String(assetId || '').startsWith('gcp:') ? 'gcp' : String(assetId || '').startsWith('aws:') ? 'aws' : 'azure')
       ).toLowerCase()
 
+      const iacDriftItems =
+        Array.isArray(reg?.iac_drift) && reg.iac_drift.length > 0
+          ? reg.iac_drift
+          : Array.isArray(passport?.iac_drift) && passport.iac_drift.length > 0
+            ? passport.iac_drift
+            : Array.isArray(asset?.iac_drift) && asset.iac_drift.length > 0
+              ? asset.iac_drift
+              : Array.isArray(asset?.iac_source?.security_drift)
+                ? asset.iac_source.security_drift
+                : Array.isArray(reg?.iac_source?.security_drift)
+                  ? reg.iac_source.security_drift
+                  : Array.isArray(passport?.iac_source?.security_drift)
+                    ? passport.iac_source.security_drift
+                    : []
+      const hasIacDrift = Boolean(
+        reg?.has_iac_drift === true ||
+          passport?.has_iac_drift === true ||
+          asset?.has_iac_drift === true ||
+          iacDriftItems.length > 0 ||
+          asset?.iac_source?.has_security_drift === true ||
+          reg?.iac_source?.has_security_drift === true ||
+          passport?.iac_source?.has_security_drift === true
+      )
+
       return {
         assetId,
         workloadId,
@@ -1036,6 +1119,8 @@ export default function RegistryPassportsView({
         guardrailsCount: Array.isArray(asset?.guardrails_attached)
           ? asset.guardrails_attached.length
           : 0,
+        iacDriftItems,
+        hasIacDrift,
         isSlaOverdue: Boolean(reg?.is_sla_overdue),
         riskTier: String(riskTier).toUpperCase(),
         riskScore: asset?.risk_score ?? passport?.risk?.score ?? passport?.risk?.risk_score ?? 0,
@@ -1058,6 +1143,7 @@ export default function RegistryPassportsView({
       if (railFilter === 'REJECTED' && item.governanceState !== 'REJECTED') return false
       if (railFilter === 'RETIRED' && item.governanceState !== 'RETIRED') return false
       if (railFilter === 'OVERDUE' && !item.isSlaOverdue) return false
+      if (railFilter === 'IAC_DRIFT' && !item.hasIacDrift) return false
       if (railFilter === 'AGENTS' && !item.isAgent) return false
       if (q) {
         const haystack = [
@@ -1383,6 +1469,7 @@ export default function RegistryPassportsView({
       REJECTED: cloudScopedItems.filter((i) => i.governanceState === 'REJECTED').length,
       RETIRED: cloudScopedItems.filter((i) => i.governanceState === 'RETIRED').length,
       OVERDUE: cloudScopedItems.filter((i) => i.isSlaOverdue).length,
+      IAC_DRIFT: cloudScopedItems.filter((i) => i.hasIacDrift).length,
       AGENTS: cloudScopedItems.filter((i) => i.isAgent).length,
     }),
     [cloudScopedItems]
@@ -1966,6 +2053,23 @@ export default function RegistryPassportsView({
                           <span>Overdue &gt;{item.slaHours}h</span>
                         </span>
                       )}
+
+                      {item.hasIacDrift && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-md border border-[#FFA344]/40 bg-[#3F2A1D] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FFA344]"
+                          title={
+                            item.iacDriftItems
+                              .map((d) => d?.summary || d?.control)
+                              .filter(Boolean)
+                              .join(' • ') || 'IaC security drift detected'
+                          }
+                        >
+                          <AlertTriangle className="h-2.5 w-2.5" />
+                          <span>
+                            IaC Drift{item.iacDriftItems.length > 0 ? ` (${item.iacDriftItems.length})` : ''}
+                          </span>
+                        </span>
+                      )}
                     </div>
 
                     {item.reasonLabel && (
@@ -2053,6 +2157,22 @@ export default function RegistryPassportsView({
                         <span>{selectedItem.sentinelIncidentsCount} Sentinel Incident(s)</span>
                       </span>
                     )}
+                    {selectedItem.hasIacDrift && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-md border border-[#FFA344]/40 bg-[#3F2A1D] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FFA344]"
+                        title={
+                          selectedItem.iacDriftItems
+                            .map((d) => d?.summary || d?.control)
+                            .filter(Boolean)
+                            .join(' • ') || 'IaC security drift detected'
+                        }
+                      >
+                        <AlertTriangle className="h-3 w-3" />
+                        <span>
+                          IaC Drift{selectedItem.iacDriftItems.length > 0 ? ` (${selectedItem.iacDriftItems.length})` : ''}
+                        </span>
+                      </span>
+                    )}
                     {selectedItem.guardrailsCount > 0 && (
                       <span className="inline-flex items-center gap-1 rounded-md border border-[#4DAB9A]/35 bg-[#1F352E] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#4DAB9A]">
                         <ShieldCheck className="h-3 w-3" />
@@ -2110,7 +2230,11 @@ export default function RegistryPassportsView({
                       <>
                         <span>·</span>
                         <span className="text-[#4DAB9A]">
-                          IaC Verified ({selectedItem.registry.iac_source || 'IaC'})
+                          IaC Verified (
+                          {typeof selectedItem.registry.iac_source === 'string'
+                            ? selectedItem.registry.iac_source
+                            : selectedItem.registry.iac_source?.file || 'IaC'}
+                          )
                         </span>
                       </>
                     )}
@@ -2247,6 +2371,8 @@ export default function RegistryPassportsView({
                       </p>
                     )}
                   </div>
+
+                  {selectedItem.hasIacDrift && <IacDriftCard items={selectedItem.iacDriftItems} />}
 
                   {/* Telemetry Sources */}
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -2539,6 +2665,8 @@ export default function RegistryPassportsView({
                       { key: 'iac_source', evidenceKey: 'iac_source', label: 'IaC Source', value: selectedItem.asset.iac_source },
                     ]}
                   />
+
+                  {selectedItem.hasIacDrift && <IacDriftCard items={selectedItem.iacDriftItems} />}
 
                   <AssetGroupCard
                     title="Cost, Alerts & Guardrails"

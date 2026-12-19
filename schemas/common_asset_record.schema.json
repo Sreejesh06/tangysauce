@@ -168,6 +168,18 @@
           "default": "",
           "title": "Resource Type",
           "type": "string"
+        },
+        "has_security_drift": {
+          "default": false,
+          "title": "Has Security Drift",
+          "type": "boolean"
+        },
+        "security_drift": {
+          "items": {
+            "type": "object"
+          },
+          "title": "Security Drift",
+          "type": "array"
         }
       },
       "title": "IaCSource",
