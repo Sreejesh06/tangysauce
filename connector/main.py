@@ -4071,7 +4071,7 @@ def _bump_registry_revision_and_invalidate() -> None:
 configure_registry_router(
     RegistryRouterHooks(
         is_demo_mode=lambda: demo_replay.is_demo_mode(),
-        load_or_scan=load_or_scan,
+        load_or_scan=lambda: load_or_scan(),
         get_registry_store=get_registry_store,
         build_context_with_reconciliation=_build_normalized_context_with_reconciliation,
         summarize_records=_summarize_registry_records,

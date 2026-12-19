@@ -215,26 +215,33 @@ def test_triage_and_workflow_transition_enforce_admin_token_when_set(
     tmp_path: Path, sample_config: Any, sample_identity: Any, monkeypatch: Any
 ) -> None:
     summary = build_posture_summary(sample_config, sample_identity, [_make_aws_workload()])
+    store = AIRegistryStore(db_path=tmp_path / "reg.sqlite3")
     monkeypatch.setattr(connector_main, "DEFAULT_DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: False)
+    monkeypatch.setattr(connector_main, "_live_posture", summary)
     monkeypatch.setattr(connector_main, "load_or_scan", lambda cloud=None: summary)
     monkeypatch.setenv("REGISTRY_ADMIN_TOKEN", "secret-token-123")
+    connector_main.app.state.registry_store = store
     connector_main._invalidate_normalized_cache()
 
-    with TestClient(connector_main.app) as client:
-        denied = client.post(
-            "/api/registry/wl-aws-1/triage",
-            json={"action": "ASSIGN_OWNER", "owner": "alice@example.com"},
-        )
-        assert denied.status_code == 403
-        denied_wf = client.post(
-            "/api/workflow/wl-aws-1/transition",
-            json={"to_state": "SHADOW", "note": "suspicious"},
-        )
-        assert denied_wf.status_code == 403
-        allowed = client.post(
-            "/api/registry/wl-aws-1/triage",
-            headers={"X-Registry-Admin-Token": "secret-token-123"},
-            json={"action": "ASSIGN_OWNER", "owner": "alice@example.com"},
-        )
-        assert allowed.status_code == 200
+    try:
+        with TestClient(connector_main.app) as client:
+            denied = client.post(
+                "/api/registry/wl-aws-1/triage",
+                json={"action": "ASSIGN_OWNER", "owner": "alice@example.com"},
+            )
+            assert denied.status_code == 403
+            denied_wf = client.post(
+                "/api/workflow/wl-aws-1/transition",
+                json={"to_state": "SHADOW", "note": "suspicious"},
+            )
+            assert denied_wf.status_code == 403
+            allowed = client.post(
+                "/api/registry/wl-aws-1/triage",
+                headers={"X-Registry-Admin-Token": "secret-token-123"},
+                json={"action": "ASSIGN_OWNER", "owner": "alice@example.com"},
+            )
+            assert allowed.status_code == 200
+    finally:
+        connector_main.app.state.registry_store = None
+        connector_main._invalidate_normalized_cache()
