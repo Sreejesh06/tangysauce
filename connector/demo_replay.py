@@ -24,6 +24,7 @@ DEMO_DATA_DIR = Path(__file__).resolve().parent / "demo_data"
 DEMO_SOURCE_LABEL = "Captured Azure uaenorth telemetry (rg-aispm-demo)"
 AWS_DEMO_FILE = DEMO_DATA_DIR / "aws_demo_scan.json"
 AWS_DEMO_SOURCE_LABEL = "Synthetic AWS discovery replay (mocked boto3 responses, not captured from a live account)"
+CODE_CICD_DEMO_FILE = DEMO_DATA_DIR / "code_cicd_demo.json"
 
 _demo_mode_override: bool | None = None
 
@@ -143,6 +144,76 @@ def demo_assets_available() -> bool:
     return (DEMO_DATA_DIR / "captured_scans.json").is_file() and (
         DEMO_DATA_DIR / "captured_testcases.json"
     ).is_file()
+
+
+def code_cicd_demo_available() -> bool:
+    return CODE_CICD_DEMO_FILE.is_file()
+
+
+@lru_cache(maxsize=1)
+def _load_code_cicd_demo_data() -> dict[str, Any]:
+    return json.loads(CODE_CICD_DEMO_FILE.read_text(encoding="utf-8"))
+
+
+def get_demo_code_cicd_posture() -> dict[str, Any]:
+    """Return a deep copy of the bundled multi-SCM Code & CI/CD demo fixture."""
+    if not code_cicd_demo_available():
+        from collectors.code_cicd import empty_code_cicd_result
+
+        empty = empty_code_cicd_result(status="demo")
+        empty["demo"] = True
+        empty["refresh_in_progress"] = False
+        empty["errors"] = []
+        return empty
+    payload = deepcopy(_load_code_cicd_demo_data())
+    payload["status"] = "demo"
+    payload["demo"] = True
+    payload["refresh_in_progress"] = False
+    payload["errors"] = []
+    return payload
+
+
+def get_demo_code_cicd_iac_declarations() -> list[dict[str, Any]] | None:
+    """Flatten IaC declarations (AI + compute candidates) from the demo Code & CI/CD fixture."""
+    if not code_cicd_demo_available():
+        return None
+    repos = _load_code_cicd_demo_data().get("repositories")
+    if not isinstance(repos, list):
+        return None
+    declarations: list[dict[str, Any]] = []
+    for repo in repos:
+        if not isinstance(repo, dict) or repo.get("errors"):
+            continue
+        for key in ("iac_declarations", "compute_iac_declarations"):
+            repo_decls = repo.get(key)
+            if isinstance(repo_decls, list):
+                for decl in repo_decls:
+                    if isinstance(decl, dict):
+                        declarations.append(deepcopy(decl))
+    return declarations
+
+
+def get_demo_posture_with_cicd_overlay(summary: PostureSummary) -> PostureSummary:
+    """Return a copy of the demo posture with Container App ingress metadata for IaC drift checks.
+
+    Leaves `captured_scans.json`, risk scores, and headline KPIs untouched.
+    """
+    updated_workloads = []
+    changed = False
+    for wl in summary.workloads:
+        if wl.name == "ca-support-refund-agent":
+            raw = deepcopy(wl.raw_evidence) if isinstance(wl.raw_evidence, dict) else {}
+            arm_compute = raw.get("arm_compute")
+            if isinstance(arm_compute, dict) and arm_compute.get("ingress_external") is None:
+                arm_compute["ingress_external"] = True
+                raw["arm_compute"] = arm_compute
+                updated_workloads.append(wl.model_copy(update={"raw_evidence": raw}))
+                changed = True
+                continue
+        updated_workloads.append(wl)
+    if not changed:
+        return summary
+    return summary.model_copy(update={"workloads": updated_workloads})
 
 
 def get_demo_baseline_posture() -> PostureSummary:

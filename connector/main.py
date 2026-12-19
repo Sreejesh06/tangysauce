@@ -1047,6 +1047,7 @@ def set_runtime_mode(
     _auth: None = Depends(require_loopback_or_token),
 ) -> dict:
     demo_replay.set_demo_mode(req.mode == "demo")
+    _invalidate_normalized_cache()
     if req.mode == "demo":
         load_or_scan()
     return {
@@ -1644,11 +1645,19 @@ def _build_normalized_context_with_reconciliation(
         )
         declared_by_asset = {} if has_rolled_back else None
 
-    extra_declarations = None if use_demo else _cached_code_cicd_iac_declarations(demo=use_demo)
+    extra_declarations = _cached_code_cicd_iac_declarations(demo=use_demo)
     drift = _resolve_drift_for_summary(summary, demo=use_demo)
     snapshots: list[dict[str, Any]] = []
     cached_cicd_raw: dict[str, Any] | None = None
-    if not use_demo:
+    if use_demo:
+        cached_cicd_raw = demo_replay.get_demo_code_cicd_posture()
+        demo_repos = cached_cicd_raw.get("repositories")
+        if isinstance(demo_repos, list):
+            snapshots = [
+                dict(r) for r in demo_repos
+                if isinstance(r, dict) and not r.get("errors")
+            ]
+    else:
         try:
             snapshots = reg_store.load_scm_repo_snapshots()
         except Exception:
@@ -1663,15 +1672,18 @@ def _build_normalized_context_with_reconciliation(
                         if isinstance(r, dict) and not r.get("errors")
                     ]
     coverage_by_cloud = build_scm_coverage_scope(cached_cicd_raw, snapshots)
+    reconcile_summary = (
+        demo_replay.get_demo_posture_with_cicd_overlay(summary) if use_demo else summary
+    )
     hybrid = match_engineered_assets(
-        summary.workloads,
-        asset_id_fn=lambda w: _extract_asset_id(w, summary.subscription_id),
+        reconcile_summary.workloads,
+        asset_id_fn=lambda w: _extract_asset_id(w, reconcile_summary.subscription_id),
         snapshots=snapshots,
         declared_by_asset=declared_by_asset,
         coverage_by_cloud=coverage_by_cloud,
     )
     registry_records = reg_store.reconcile_posture(
-        summary,
+        reconcile_summary,
         reference_now=now,
         extra_declarations=extra_declarations,
         declared_by_asset=declared_by_asset,
@@ -2871,7 +2883,7 @@ def _cached_code_cicd_iac_declarations(*, demo: bool | None = None) -> list[dict
     """Return flattened IaC declarations from cached Code & CI/CD repos merged with stored snapshots."""
     use_demo = demo_replay.is_demo_mode() if demo is None else demo
     if use_demo:
-        return None
+        return demo_replay.get_demo_code_cicd_iac_declarations()
     stored_snapshots: list[dict[str, Any]] = []
     try:
         stored_snapshots = get_registry_store(demo=False).load_scm_repo_snapshots()
@@ -3032,7 +3044,15 @@ def _safe_pattern_fullmatch(pattern: str, text: str) -> bool:
 def _load_current_registry_records_for_cicd(payload: dict[str, Any]) -> list[RegistryRecord]:
     """Fetch current registry records without triggering a live cloud scan."""
     reg_store = get_registry_store()
-    if _live_posture is not None and not demo_replay.is_demo_mode():
+    if demo_replay.is_demo_mode():
+        demo_base = _demo_posture if _demo_posture is not None else demo_replay.get_demo_active_posture()
+        demo_posture = demo_replay.get_demo_posture_with_cicd_overlay(demo_base)
+        return reg_store.reconcile_posture(
+            demo_posture,
+            reference_now=_utc_now(),
+            extra_declarations=demo_replay.get_demo_code_cicd_iac_declarations(),
+        )
+    if _live_posture is not None:
         stored_snapshots: list[dict[str, Any]] = []
         try:
             stored_snapshots = reg_store.load_scm_repo_snapshots()
@@ -3075,9 +3095,15 @@ def _annotate_cicd_posture_registry_matches(payload: dict[str, Any]) -> dict[str
     record_by_asset = {r.asset_id: r for r in records}
     workload_entries: list[tuple[Any, str, RegistryRecord]] = []
     workload_assets: set[str] = set()
-    if _live_posture is not None and not demo_replay.is_demo_mode():
-        for w in _live_posture.workloads:
-            asset_id = _extract_asset_id(w, _live_posture.subscription_id)
+    active_posture: PostureSummary | None = None
+    if demo_replay.is_demo_mode():
+        demo_base = _demo_posture if _demo_posture is not None else demo_replay.get_demo_active_posture()
+        active_posture = demo_replay.get_demo_posture_with_cicd_overlay(demo_base)
+    elif _live_posture is not None:
+        active_posture = _live_posture
+    if active_posture is not None:
+        for w in active_posture.workloads:
+            asset_id = _extract_asset_id(w, active_posture.subscription_id)
             rec = record_by_asset.get(asset_id)
             if rec is None:
                 continue
@@ -3218,10 +3244,14 @@ def get_cicd_posture(
 ) -> dict[str, Any]:
     """Return cached Code & CI/CD posture (demo-safe; lazy-loads disk cache; never scans)."""
     if demo_replay.is_demo_mode():
-        payload = empty_code_cicd_result(status="demo")
+        demo_payload = demo_replay.get_demo_code_cicd_posture()
+        payload = filter_code_and_cicd(demo_payload, rule=rule, repo=repo)
+        payload = _annotate_cicd_posture_registry_matches(payload)
+        payload["status"] = "demo"
         payload["demo"] = True
         payload["refresh_in_progress"] = False
-        return filter_code_and_cicd(payload, rule=rule, repo=repo)
+        payload["errors"] = []
+        return payload
 
     cached = _get_cached_code_cicd()
     if isinstance(cached, dict) and cached:

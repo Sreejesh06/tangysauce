@@ -1,0 +1,651 @@
+{
+  "status": "demo",
+  "scanned_at": "2026-12-19T12:00:00+00:00",
+  "demo": true,
+  "repositories": [
+    {
+      "provider": "github",
+      "org": "contoso-ai",
+      "full_name": "contoso-ai/platform-aoai-infra",
+      "url": "https://github.com/contoso-ai/platform-aoai-infra",
+      "default_branch": "main",
+      "commit_sha": "7c4e91f8a2b3d0e6f5a4c3b2d1e0f9a8b7c6d5e4",
+      "archived": false,
+      "ai_sdks": [
+        "azure-ai-inference",
+        "openai"
+      ],
+      "mcp_servers": [
+        {
+          "name": "filesystem-audit",
+          "transport": "stdio",
+          "path": ".mcp.json",
+          "has_env_bindings": true,
+          "env_keys": [
+            "WORKSPACE_ROOT"
+          ],
+          "manifest_sha256": "83e7d14bd7e97097d419acca6051339c167b7045f71017320174c929961d92c0"
+        },
+        {
+          "name": "docs-search-sse",
+          "transport": "sse",
+          "path": ".cursor/mcp.json",
+          "has_env_bindings": true,
+          "env_keys": [
+            "DOCS_MCP_TOKEN"
+          ],
+          "target_host": "mcp-docs.contoso.example",
+          "manifest_sha256": "67b3261e1fe72949ce5bf759522fd4f3895d438ffe2ece1d4e31bb55e3822d53"
+        }
+      ],
+      "iac_declarations": [
+        {
+          "cloud": "azure",
+          "canonical_resource_type": "microsoft.cognitiveservices/accounts",
+          "iac_format": "terraform",
+          "name": "aoai-aispm-a1b2c3",
+          "name_pattern": null,
+          "logical_id": "azurerm_cognitive_account.primary",
+          "resolved": true,
+          "address": "module.prod_aoai.azurerm_cognitive_account.primary (envs/prod.tfvars)",
+          "file_path": "modules/azure_openai/main.tf",
+          "line": 24,
+          "owner_hint": "ai-platform@contoso.example",
+          "team_hint": "Platform AI",
+          "security_posture": {
+            "local_auth_disabled": true,
+            "public_network_access_disabled": true
+          }
+        },
+        {
+          "cloud": "kubernetes",
+          "canonical_resource_type": "kubernetes/InferenceService",
+          "iac_format": "kubernetes_yaml",
+          "name": "kserve-policy-reranker",
+          "name_pattern": null,
+          "logical_id": "InferenceService/kserve-policy-reranker",
+          "resolved": true,
+          "address": "namespace/ml-serving/InferenceService/kserve-policy-reranker",
+          "file_path": "k8s/kserve/reranker-inferenceservice.yaml",
+          "line": 1,
+          "owner_hint": "ml-infra@contoso.example",
+          "team_hint": "ML Infra",
+          "security_posture": {
+            "network_isolated": true
+          }
+        }
+      ],
+      "compute_iac_declarations": [
+        {
+          "cloud": "azure",
+          "canonical_resource_type": "microsoft.app/containerapps",
+          "iac_format": "arm",
+          "name": "ca-support-refund-agent",
+          "name_pattern": null,
+          "logical_id": "supportRefundAgentApp",
+          "resolved": true,
+          "address": "resources[0].Microsoft.App/containerApps/ca-support-refund-agent",
+          "file_path": "infra/arm/support-refund-agent.json",
+          "line": 18,
+          "owner_hint": "cx-automation@contoso.example",
+          "team_hint": "Customer Operations",
+          "security_posture": {
+            "public_network_access_disabled": true
+          }
+        },
+        {
+          "cloud": "azure",
+          "canonical_resource_type": "microsoft.app/containerapps",
+          "iac_format": "arm",
+          "name": "ca-billing-nightly-job",
+          "name_pattern": null,
+          "logical_id": "billingNightlyJob",
+          "resolved": true,
+          "address": "resources[0].Microsoft.App/containerApps/ca-billing-nightly-job",
+          "file_path": "infra/arm/billing-cron.json",
+          "line": 14,
+          "owner_hint": "finops@contoso.example",
+          "team_hint": "FinOps",
+          "security_posture": {}
+        }
+      ],
+      "pipelines": [
+        {
+          "path": ".github/workflows/deploy-ai-infra.yml",
+          "platform": "github_actions",
+          "triggers": [
+            "push"
+          ],
+          "identity_type": "oidc",
+          "has_policy_gate": true
+        },
+        {
+          "path": ".github/workflows/pr-assistant.yml",
+          "platform": "github_actions",
+          "triggers": [
+            "pull_request_target"
+          ],
+          "identity_type": "unknown",
+          "has_policy_gate": false
+        }
+      ],
+      "deploy_targets": [
+        {
+          "cloud": "azure",
+          "target": "rg-aispm-demo",
+          "path": ".github/workflows/deploy-ai-infra.yml"
+        }
+      ],
+      "external_ai_refs": [],
+      "findings_count": 2,
+      "truncated": false,
+      "skipped_files": 0,
+      "errors": []
+    },
+    {
+      "provider": "gitlab",
+      "org": "contoso-ai",
+      "full_name": "contoso-ai/hr-policy-assistant",
+      "url": "https://gitlab.com/contoso-ai/hr-policy-assistant",
+      "default_branch": "main",
+      "commit_sha": "3b9d0c1e2f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c",
+      "archived": false,
+      "ai_sdks": [
+        "langchain",
+        "openai"
+      ],
+      "mcp_servers": [],
+      "iac_declarations": [
+        {
+          "cloud": "azure",
+          "canonical_resource_type": "microsoft.app/containerapps",
+          "iac_format": "bicep",
+          "name": "ca-hr-policy-chat",
+          "name_pattern": null,
+          "logical_id": "hrPolicyChat",
+          "resolved": true,
+          "address": "resource hrPolicyChat",
+          "file_path": "infra/hr_policy_chat.bicep",
+          "line": 10,
+          "owner_hint": "people-tech@contoso.example",
+          "team_hint": "People Tech",
+          "security_posture": {}
+        }
+      ],
+      "compute_iac_declarations": [],
+      "pipelines": [
+        {
+          "path": ".gitlab-ci.yml",
+          "platform": "gitlab_ci",
+          "triggers": [
+            "push"
+          ],
+          "identity_type": "oidc",
+          "has_policy_gate": true
+        }
+      ],
+      "deploy_targets": [
+        {
+          "cloud": "azure",
+          "target": "rg-aispm-demo",
+          "path": ".gitlab-ci.yml"
+        }
+      ],
+      "external_ai_refs": [],
+      "findings_count": 1,
+      "truncated": false,
+      "skipped_files": 0,
+      "errors": []
+    },
+    {
+      "provider": "bitbucket",
+      "org": "contoso-ai",
+      "full_name": "contoso-ai/claims-bedrock-stack",
+      "url": "https://bitbucket.org/contoso-ai/claims-bedrock-stack",
+      "default_branch": "main",
+      "commit_sha": "a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0",
+      "archived": false,
+      "ai_sdks": [
+        "anthropic",
+        "boto3"
+      ],
+      "mcp_servers": [
+        {
+          "name": "claims-stream-ws",
+          "transport": "websocket",
+          "path": ".vscode/mcp.json",
+          "has_env_bindings": true,
+          "env_keys": [
+            "CLAIMS_WS_AUTH_HEADER"
+          ],
+          "target_host": "ws-claims.contoso.example",
+          "manifest_sha256": "6b88f5067f3b29d6e9e1e4640d693711e8eafd866270b0d0a2eca911cb5e6195"
+        }
+      ],
+      "iac_declarations": [
+        {
+          "cloud": "aws",
+          "canonical_resource_type": "AWS::Bedrock::Agent",
+          "iac_format": "cloudformation",
+          "name": "claims-triage-agent",
+          "name_pattern": null,
+          "logical_id": "ClaimsTriageAgent",
+          "resolved": true,
+          "address": "Resources.ClaimsTriageAgent",
+          "file_path": "cfn/claims-triage-agent.yaml",
+          "line": 16,
+          "owner_hint": "claims-ai@contoso.example",
+          "team_hint": "Claims Engineering",
+          "security_posture": {
+            "guardrail_attached": true
+          }
+        },
+        {
+          "cloud": "aws",
+          "canonical_resource_type": "AWS::SageMaker::Endpoint",
+          "iac_format": "cdk",
+          "name": "fraud-llm-endpoint",
+          "name_pattern": null,
+          "logical_id": "FraudLlmEndpoint",
+          "resolved": true,
+          "address": "FraudStack/FraudLlmEndpoint",
+          "file_path": "cdk/fraud-endpoint.ts",
+          "line": 28,
+          "owner_hint": "fraud-ml@contoso.example",
+          "team_hint": "Risk ML",
+          "security_posture": {
+            "cmk_encrypted": true
+          }
+        }
+      ],
+      "compute_iac_declarations": [],
+      "pipelines": [
+        {
+          "path": "bitbucket-pipelines.yml",
+          "platform": "bitbucket_pipelines",
+          "triggers": [
+            "branches:main"
+          ],
+          "identity_type": "long_lived_key",
+          "has_policy_gate": false
+        }
+      ],
+      "deploy_targets": [
+        {
+          "cloud": "aws",
+          "target": "us-east-1",
+          "path": "bitbucket-pipelines.yml"
+        }
+      ],
+      "external_ai_refs": [],
+      "findings_count": 2,
+      "truncated": false,
+      "skipped_files": 0,
+      "errors": []
+    },
+    {
+      "provider": "ado",
+      "org": "contoso-cloud/ai-platform",
+      "full_name": "contoso-cloud/vertex-governance-infra",
+      "url": "https://dev.azure.com/contoso-cloud/ai-platform/_git/vertex-governance-infra",
+      "default_branch": "main",
+      "commit_sha": "1f2e3d4c5b6a7980817263544536271809f0e1d2",
+      "archived": false,
+      "ai_sdks": [
+        "google-cloud-aiplatform"
+      ],
+      "mcp_servers": [],
+      "iac_declarations": [
+        {
+          "cloud": "gcp",
+          "canonical_resource_type": "aiplatform.googleapis.com/endpoint",
+          "iac_format": "terraform",
+          "name": "vertex-research-summary",
+          "name_pattern": null,
+          "logical_id": "google_vertex_ai_endpoint.research_summary",
+          "resolved": true,
+          "address": "google_vertex_ai_endpoint.research_summary",
+          "file_path": "infra/gcp/vertex_endpoint.tf",
+          "line": 14,
+          "owner_hint": "research-ops@contoso.example",
+          "team_hint": "Applied Research",
+          "security_posture": {
+            "cmk_encrypted": true
+          }
+        }
+      ],
+      "compute_iac_declarations": [],
+      "pipelines": [
+        {
+          "path": "azure-pipelines.yml",
+          "platform": "azure_pipelines",
+          "triggers": [
+            "main"
+          ],
+          "identity_type": "oidc",
+          "has_policy_gate": false
+        }
+      ],
+      "deploy_targets": [
+        {
+          "cloud": "gcp",
+          "target": "us-central1",
+          "path": "azure-pipelines.yml"
+        }
+      ],
+      "external_ai_refs": [],
+      "findings_count": 1,
+      "truncated": false,
+      "skipped_files": 0,
+      "errors": []
+    },
+    {
+      "provider": "github",
+      "org": "contoso-ai",
+      "full_name": "contoso-ai/sales-outreach-saas",
+      "url": "https://github.com/contoso-ai/sales-outreach-saas",
+      "default_branch": "main",
+      "commit_sha": "5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c",
+      "archived": false,
+      "ai_sdks": [
+        "anthropic",
+        "openai"
+      ],
+      "mcp_servers": [
+        {
+          "name": "sales-crm-mcp",
+          "transport": "sse",
+          "path": ".mcp.json",
+          "has_env_bindings": true,
+          "env_keys": [
+            "CRM_MCP_API_KEY"
+          ],
+          "target_host": "mcp-crm.contoso.example",
+          "manifest_sha256": "20e72a8237a9d990d72fe760343e5510b5373ef1da7d56b051a270329864372f"
+        }
+      ],
+      "iac_declarations": [],
+      "compute_iac_declarations": [],
+      "pipelines": [
+        {
+          "path": ".github/workflows/draft-release-notes.yml",
+          "platform": "github_actions",
+          "triggers": [
+            "workflow_dispatch"
+          ],
+          "identity_type": "runner_ambient",
+          "has_policy_gate": false
+        }
+      ],
+      "deploy_targets": [],
+      "external_ai_refs": [
+        {
+          "kind": "secret_name",
+          "provider": "anthropic",
+          "identifier": "ANTHROPIC_API_KEY",
+          "path": ""
+        },
+        {
+          "kind": "api_host",
+          "provider": "anthropic",
+          "identifier": "api.anthropic.com",
+          "path": "src/outreach/client.ts"
+        },
+        {
+          "kind": "remote_mcp",
+          "provider": "mcp",
+          "identifier": "mcp-crm.contoso.example",
+          "name": "sales-crm-mcp",
+          "path": ".mcp.json",
+          "manifest_sha256": "20e72a8237a9d990d72fe760343e5510b5373ef1da7d56b051a270329864372f"
+        }
+      ],
+      "findings_count": 1,
+      "truncated": false,
+      "skipped_files": 0,
+      "errors": []
+    },
+    {
+      "provider": "github",
+      "org": "contoso-ai",
+      "full_name": "contoso-ai/checkout-web-baseline",
+      "url": "https://github.com/contoso-ai/checkout-web-baseline",
+      "default_branch": "main",
+      "commit_sha": "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b",
+      "archived": false,
+      "ai_sdks": [],
+      "mcp_servers": [],
+      "iac_declarations": [],
+      "compute_iac_declarations": [],
+      "pipelines": [
+        {
+          "path": ".github/workflows/ci-verify.yml",
+          "platform": "github_actions",
+          "triggers": [
+            "pull_request"
+          ],
+          "identity_type": "oidc",
+          "has_policy_gate": true
+        }
+      ],
+      "deploy_targets": [],
+      "external_ai_refs": [],
+      "findings_count": 0,
+      "truncated": false,
+      "skipped_files": 0,
+      "errors": []
+    },
+    {
+      "provider": "gitlab",
+      "org": "contoso-ai",
+      "full_name": "contoso-ai/ledger-api-baseline",
+      "url": "https://gitlab.com/contoso-ai/ledger-api-baseline",
+      "default_branch": "main",
+      "commit_sha": "c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0",
+      "archived": false,
+      "ai_sdks": [],
+      "mcp_servers": [],
+      "iac_declarations": [],
+      "compute_iac_declarations": [],
+      "pipelines": [
+        {
+          "path": ".gitlab-ci.yml",
+          "platform": "gitlab_ci",
+          "triggers": [
+            "merge_request_event"
+          ],
+          "identity_type": "oidc",
+          "has_policy_gate": true
+        }
+      ],
+      "deploy_targets": [],
+      "external_ai_refs": [],
+      "findings_count": 0,
+      "truncated": false,
+      "skipped_files": 0,
+      "errors": []
+    }
+  ],
+  "findings": [
+    {
+      "rule_id": "CICD1-PIPELINE-AI-CALL",
+      "severity": "medium",
+      "provider": "github",
+      "repo": "contoso-ai/sales-outreach-saas",
+      "path": ".github/workflows/draft-release-notes.yml",
+      "line": 22,
+      "job": "generate-summary",
+      "embedded_secret": false,
+      "evidence": "Step calls external AI endpoint api.anthropic.com directly from workflow job.",
+      "remediation": "Route CI summarization calls through an approved internal gateway with audit logging."
+    },
+    {
+      "rule_id": "CICD2-AI-SECRET-IN-PIPELINE",
+      "severity": "high",
+      "provider": "github",
+      "repo": "contoso-ai/platform-aoai-infra",
+      "path": ".github/workflows/pr-assistant.yml",
+      "line": 31,
+      "job": "review-diff",
+      "embedded_secret": false,
+      "evidence": "Workflow references secret name OPENAI_API_KEY in job environment (value not stored).",
+      "remediation": "Scope AI provider credentials to dedicated environments or migrate to workload identity federation."
+    },
+    {
+      "rule_id": "CICD3-UNVERIFIED-MODEL-DOWNLOAD",
+      "severity": "medium",
+      "provider": "gitlab",
+      "repo": "contoso-ai/hr-policy-assistant",
+      "path": ".gitlab-ci.yml",
+      "line": 44,
+      "job": "eval-embeddings",
+      "embedded_secret": false,
+      "evidence": "Job downloads external model weights without pinned digest verification.",
+      "remediation": "Mirror approved model artifacts in a private registry and pin immutable SHA-256 digests."
+    },
+    {
+      "rule_id": "CICD4-AI-INFRA-DEPLOY",
+      "severity": "medium",
+      "provider": "bitbucket",
+      "repo": "contoso-ai/claims-bedrock-stack",
+      "path": "bitbucket-pipelines.yml",
+      "line": 19,
+      "job": "deploy-bedrock",
+      "embedded_secret": false,
+      "evidence": "Step runs cloudformation deploy targeting AI agent infrastructure.",
+      "remediation": "Require peer approval and automated drift checks before applying AI infrastructure changes."
+    },
+    {
+      "rule_id": "CICD5-MISSING-IAC-OPA-GATE",
+      "severity": "high",
+      "provider": "ado",
+      "repo": "contoso-cloud/vertex-governance-infra",
+      "path": "azure-pipelines.yml",
+      "line": 1,
+      "job": "deploy-vertex",
+      "embedded_secret": false,
+      "evidence": "Pipeline deploys IaC without an enforcing policy gate (checkov, tfsec, conftest, or opa).",
+      "remediation": "Add a blocking policy-as-code step before Terraform apply runs."
+    },
+    {
+      "rule_id": "CICD6-LONGLIVED-CLOUD-KEY",
+      "severity": "high",
+      "provider": "bitbucket",
+      "repo": "contoso-ai/claims-bedrock-stack",
+      "path": "bitbucket-pipelines.yml",
+      "line": 12,
+      "job": "deploy-bedrock",
+      "embedded_secret": false,
+      "evidence": "Pipeline authenticates using static cloud key secret name AWS_SECRET_ACCESS_KEY placeholder instead of OIDC.",
+      "remediation": "Replace static cloud access keys with short-lived OIDC federation."
+    },
+    {
+      "rule_id": "CICD7-UNTRUSTED-AI-ACTION-TRIGGER",
+      "severity": "high",
+      "provider": "github",
+      "repo": "contoso-ai/platform-aoai-infra",
+      "path": ".github/workflows/pr-assistant.yml",
+      "line": 4,
+      "job": "review-diff",
+      "embedded_secret": false,
+      "evidence": "Workflow trigger pull_request_target invokes an unpinned AI review action with secret access.",
+      "remediation": "Switch to pull_request without secrets or pin the action to a full commit SHA."
+    }
+  ],
+  "summary": {
+    "repositories": 7,
+    "ai_repositories": 5,
+    "pipelines": 8,
+    "iac_declarations": 6,
+    "mcp_servers": 4,
+    "findings_by_rule": {
+      "CICD1-PIPELINE-AI-CALL": 1,
+      "CICD2-AI-SECRET-IN-PIPELINE": 1,
+      "CICD3-UNVERIFIED-MODEL-DOWNLOAD": 1,
+      "CICD4-AI-INFRA-DEPLOY": 1,
+      "CICD5-MISSING-IAC-OPA-GATE": 1,
+      "CICD6-LONGLIVED-CLOUD-KEY": 1,
+      "CICD7-UNTRUSTED-AI-ACTION-TRIGGER": 1
+    },
+    "high_findings": 4,
+    "coverage": {
+      "configured_providers": [
+        "github",
+        "gitlab",
+        "bitbucket",
+        "ado"
+      ],
+      "repos_discovered": 7,
+      "repos_errored": 0
+    }
+  },
+  "errors": [],
+  "notes": [
+    "Offline demo replay telemetry across GitHub, GitLab, Bitbucket, and Azure DevOps repositories (zero live SCM API calls, zero secret values)."
+  ],
+  "telemetry": [
+    {
+      "stage": "github_fetch",
+      "collector": "scm.github",
+      "api_or_table": "repos.listForOrg (demo replay)",
+      "status": "ok",
+      "duration_ms": 14,
+      "row_count": 3,
+      "note": "Replayed offline fixture for contoso-ai (includes 1 hardened baseline repo)"
+    },
+    {
+      "stage": "gitlab_fetch",
+      "collector": "scm.gitlab",
+      "api_or_table": "groups.projects (demo replay)",
+      "status": "ok",
+      "duration_ms": 11,
+      "row_count": 2,
+      "note": "Replayed offline fixture for contoso-ai (includes 1 hardened baseline repo)"
+    },
+    {
+      "stage": "bitbucket_fetch",
+      "collector": "scm.bitbucket",
+      "api_or_table": "repositories.list (demo replay)",
+      "status": "ok",
+      "duration_ms": 9,
+      "row_count": 1,
+      "note": "Replayed offline fixture for contoso-ai"
+    },
+    {
+      "stage": "ado_fetch",
+      "collector": "scm.ado",
+      "api_or_table": "git.repositories (demo replay)",
+      "status": "ok",
+      "duration_ms": 12,
+      "row_count": 1,
+      "note": "Replayed offline fixture for contoso-cloud/ai-platform"
+    },
+    {
+      "stage": "iac_parse",
+      "collector": "iac_core",
+      "api_or_table": "terraform,bicep,arm,cfn,cdk,k8s",
+      "status": "ok",
+      "duration_ms": 8,
+      "row_count": 8,
+      "note": "Parsed 6 AI IaC declarations and 2 compute IaC candidates"
+    },
+    {
+      "stage": "mcp_parse",
+      "collector": "mcp_manifest",
+      "api_or_table": ".mcp.json,.cursor/mcp.json,.vscode/mcp.json",
+      "status": "ok",
+      "duration_ms": 3,
+      "row_count": 4,
+      "note": "Extracted stdio, sse, and websocket MCP transport metadata only"
+    },
+    {
+      "stage": "cicd_scan",
+      "collector": "cicd_scanner",
+      "api_or_table": "github,gitlab,bitbucket,ado pipelines",
+      "status": "ok",
+      "duration_ms": 6,
+      "row_count": 7,
+      "note": "Emitted findings across CICD1 through CICD7 with zero findings on hardened baselines"
+    }
+  ]
+}
