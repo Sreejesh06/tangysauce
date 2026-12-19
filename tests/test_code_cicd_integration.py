@@ -515,8 +515,15 @@ def test_posture_summary_has_additive_code_and_cicd_field(sample_identity: Any) 
 # ---------------------------------------------------------------------------
 
 
-def test_cicd_posture_endpoint_demo_mode_never_scans(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cicd_posture_endpoint_demo_mode_never_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from registry_store import AIRegistryStore
+
+    demo_reg_store = AIRegistryStore(db_path=tmp_path / "demo_ai_registry.sqlite3")
     monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: True)
+    monkeypatch.setattr(connector_main.app.state, "demo_registry_store", demo_reg_store, raising=False)
+    monkeypatch.setattr(connector_main, "_demo_posture", None)
 
     def forbid_scan(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise AssertionError("GET /api/cicd-posture must NEVER run scan_code_and_cicd")
@@ -529,18 +536,118 @@ def test_cicd_posture_endpoint_demo_mode_never_scans(monkeypatch: pytest.MonkeyP
         body = resp.json()
         assert body["status"] == "demo"
         assert body["demo"] is True
-        assert body["repositories"] == []
-        assert body["findings"] == []
+        assert body["refresh_in_progress"] is False
         assert body["errors"] == []
-        assert body["summary"] == {
-            "repositories": 0,
-            "ai_repositories": 0,
-            "pipelines": 0,
-            "iac_declarations": 0,
-            "mcp_servers": 0,
-            "findings_by_rule": {},
-            "high_findings": 0,
+        assert len(body["repositories"]) == 7
+        assert len(body["findings"]) == 7
+        assert body["summary"]["repositories"] == 7
+        assert body["summary"]["ai_repositories"] == 5
+        assert body["summary"]["mcp_servers"] == 4
+        assert body["summary"]["iac_declarations"] == 7
+        assert body["summary"]["iac_drift_count"] == 2
+        assert body["summary"]["high_findings"] == 4
+
+
+def test_demo_mode_rich_scm_iac_reconciliation_contract(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+    from pathlib import Path
+    from history_store import ScanHistoryStore
+    from registry_store import AIRegistryStore
+
+    demo_history = ScanHistoryStore(db_path=tmp_path / "demo_history.sqlite3", max_history=10)
+    demo_reg = AIRegistryStore(db_path=tmp_path / "demo_registry.sqlite3")
+    monkeypatch.setattr(connector_main.demo_replay, "is_demo_mode", lambda: True)
+    monkeypatch.setattr(connector_main.app.state, "demo_history_store", demo_history, raising=False)
+    monkeypatch.setattr(connector_main.app.state, "demo_registry_store", demo_reg, raising=False)
+    monkeypatch.setattr(connector_main, "_demo_posture", None)
+    connector_main._invalidate_normalized_cache()
+
+    def forbid_scan(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("Demo mode must never invoke live scan_code_and_cicd")
+
+    monkeypatch.setattr(connector_main, "scan_code_and_cicd", forbid_scan)
+
+    # Hygiene check: zero secret prefixes or em dashes in fixture.
+    raw_fixture = (
+        Path(__file__).resolve().parent.parent / "connector" / "demo_data" / "code_cicd_demo.json"
+    ).read_text(encoding="utf-8")
+    for forbidden in ("sk-", "ghp_", "glpat_", "AKIA", "\u2014"):
+        assert forbidden not in raw_fixture, f"Forbidden token {forbidden!r} in demo fixture"
+
+    with TestClient(connector_main.app) as client:
+        cicd = client.get("/api/cicd-posture").json()
+        repos = cicd["repositories"]
+        assert {r["provider"] for r in repos} == {"github", "gitlab", "bitbucket", "ado"}
+
+        # 2 hardened zero-false-positive baseline repos have no AI/IaC/MCP/findings.
+        baselines = [
+            r for r in repos
+            if not r["ai_sdks"] and not r["iac_declarations"] and not r["mcp_servers"] and r["findings_count"] == 0
+        ]
+        assert len(baselines) == 2
+
+        # All 7 CI/CD rule families CICD1..CICD7 present.
+        prefixes = {f["rule_id"].split("-", 1)[0] for f in cicd["findings"]}
+        assert prefixes == {f"CICD{i}" for i in range(1, 8)}
+
+        # MCP transports cover stdio, sse, and websocket.
+        transports = {s["transport"] for r in repos for s in r.get("mcp_servers", [])}
+        assert {"stdio", "sse", "websocket"}.issubset(transports)
+
+        # IaC formats cover terraform, bicep, arm, cloudformation, cdk, and kubernetes_yaml.
+        all_decls = [d for r in repos for d in r.get("iac_declarations", [])]
+        formats = {d["iac_format"] for d in all_decls}
+        assert {"terraform", "bicep", "arm", "cloudformation", "cdk", "kubernetes_yaml"}.issubset(formats)
+
+        # Compute promotion: AI-matching Container App promoted; non-AI compute excluded.
+        promoted_names = {d["name"] for d in all_decls if d.get("compute_backed_ai") is True}
+        assert promoted_names == {"ca-support-refund-agent"}
+        assert "ca-billing-nightly-job" not in {d["name"] for d in all_decls}
+
+        # Live drift computed on both Azure OpenAI and Azure Container App ingress.
+        drifted_by_name = {
+            d["name"]: {item["control"] for item in d["registry_match"]["iac_drift"]}
+            for d in all_decls
+            if d.get("registry_match", {}).get("has_iac_drift")
         }
+        assert drifted_by_name == {
+            "aoai-aispm-a1b2c3": {"local_auth_disabled", "public_network_access_disabled"},
+            "ca-support-refund-agent": {"public_network_access_disabled"},
+        }
+
+        # Filtering by rule works in Demo Mode.
+        filtered = client.get("/api/cicd-posture?rule=CICD2").json()
+        assert len(filtered["findings"]) == 1
+        assert filtered["findings"][0]["rule_id"] == "CICD2-AI-SECRET-IN-PIPELINE"
+
+        # Registry & unified registry show IaC matches, drift, owner inheritance, coverage, and queues.
+        reg = client.get("/api/registry").json()
+        assert reg["summary"]["iac_matched_count"] == 3
+        assert reg["summary"]["iac_drift_count"] == 2
+        iac_owned = [r for r in reg["records"] if r["owner_source"] == "iac"]
+        assert {r["workload_id"] for r in iac_owned} == {
+            "aoai-aispm-a1b2c3",
+            "ca-support-refund-agent",
+            "ca-hr-policy-chat",
+        }
+        assert all(r["governance_state"] == "PROPOSED_APPROVED" for r in iac_owned)
+        # All 3 shadow workloads stay unmatched by IaC.
+        by_wl = {r["workload_id"]: r for r in reg["records"]}
+        assert by_wl["ca-ops-triage-crew"]["iac_matched"] is False
+        assert by_wl["ca-stealth-shadow-bot"]["iac_matched"] is False
+        assert by_wl["app-contract-shadow-a1b2c3"]["iac_matched"] is False
+
+        unified = client.get("/api/registry/unified").json()
+        assert unified["scm_coverage"]["azure"]["coverage_level"] == "COMPLETE"
+        assert len(unified["declared_not_deployed"]) >= 4
+        assert len(unified["external_saas_code_only"]) == 1
+        assert unified["external_saas_code_only"][0]["repo"] == "contoso-ai/sales-outreach-saas"
+
+        # Fixture itself parses cleanly as JSON with expected demo keys.
+        parsed = _json.loads(raw_fixture)
+        assert parsed["demo"] is True and parsed["status"] == "demo"
 
 
 def test_cicd_posture_endpoint_live_uncached_and_cached_with_filters(

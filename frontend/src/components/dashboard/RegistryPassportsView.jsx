@@ -25,6 +25,7 @@ import {
   Activity,
   AlertTriangle,
   Archive,
+  ArrowUpRight,
   Ban,
   Bell,
   Bot,
@@ -200,15 +201,15 @@ function formatFieldLabel(key) {
 }
 
 function formatScalarValue(value, fieldKey = '') {
-  if (value === null || value === undefined || value === '') return '—'
+  if (value === null || value === undefined || value === '') return '-'
   if (typeof value === 'boolean') return value ? 'Yes' : 'No'
   if (typeof value === 'number') return Number.isFinite(value) ? value.toLocaleString() : String(value)
   const str = String(value)
   if (fieldKey === 'risk_tier') return formatRiskTier(str)
   if (fieldKey === 'governance_state') return formatGovernanceState(str)
   if (fieldKey === 'validation_status') return formatValidationStatus(str)
-  if (fieldKey === 'shadow_reason') return formatShadowReason(str) || '—'
-  if (fieldKey === 'grace_reason') return formatGraceReason(str) || '—'
+  if (fieldKey === 'shadow_reason') return formatShadowReason(str) || '-'
+  if (fieldKey === 'grace_reason') return formatGraceReason(str) || '-'
   if (fieldKey === 'asset_type' || fieldKey === 'classification' || fieldKey === 'workload_kind') {
     return formatAssetType(str)
   }
@@ -296,7 +297,7 @@ function formatObjectChip(item) {
 
 function renderValueNode(value, fieldKey = '', cloud = 'azure') {
   if (value === null || value === undefined || value === '') {
-    return <span className="text-[#6E6D6A]">—</span>
+    return <span className="text-[#6E6D6A]">-</span>
   }
   if (fieldKey === 'collected_by' && Array.isArray(value)) {
     return <MethodBadges methods={value} />
@@ -341,7 +342,7 @@ function renderValueNode(value, fieldKey = '', cloud = 'azure') {
   }
   if (typeof value === 'object') {
     const entries = Object.entries(value).filter(([k, v]) => !shouldHideCloudKey(k, v, cloud))
-    if (entries.length === 0) return <span className="text-[#6E6D6A]">—</span>
+    if (entries.length === 0) return <span className="text-[#6E6D6A]">-</span>
     return (
       <div className="space-y-1.5">
         {entries.map(([k, v]) => (
@@ -418,12 +419,12 @@ function downloadJsonBlob(filename, data) {
 
 function MethodBadges({ methods, showLabel = false }) {
   const list = Array.isArray(methods) ? methods : []
-  if (list.length === 0) return <span className="text-[10.5px] text-[#6E6D6A]">—</span>
+  if (list.length === 0) return <span className="text-[10.5px] text-[#6E6D6A]">-</span>
   return (
     <div className="flex flex-wrap gap-1">
       {list.map((m) => {
         const label = formatMethodLabel(m)
-        const tooltip = label && label !== m ? `${m} — ${label}` : String(m)
+        const tooltip = label && label !== m ? `${m}: ${label}` : String(m)
         return (
           <span
             key={m}
@@ -493,16 +494,97 @@ function PassportSectionCard({ title, icon: Icon, accent = 'text-[#529CCA]', dat
 }
 
 function PassportExportBar({ passport }) {
+  const [open, setOpen] = useState(false)
+  const menuRef = useRef(null)
+
+  useEffect(() => {
+    if (!open) return undefined
+    const onDocClick = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) setOpen(false)
+    }
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onDocClick)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
   if (!passport?.passport_id) return null
   const id = encodeURIComponent(passport.passport_id)
-  const link = 'rounded-lg border border-white/[0.12] bg-[#252525] px-2.5 py-1 text-[11px] font-semibold text-[#E6E6E5] hover:bg-[#2F2F2F]'
+  const cloudParam = encodeURIComponent(String(passport.asset_id || '').split(':')[0])
+  const itemCls =
+    'flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#E6E6E5] transition hover:bg-[#2F2F2F]'
+
   return (
-    <div className="flex flex-wrap items-center gap-2" data-testid="passport-export" data-tour="passport-export">
-      <span className="text-[11px] font-semibold text-[#9B9A97]">Export passport:</span>
-      <a className={link} href={`/api/passports/${id}?format=html`} target="_blank" rel="noreferrer">Printable page (PDF via Print)</a>
-      <a className={link} href={`/api/passports/${id}?format=md`} target="_blank" rel="noreferrer">Markdown</a>
-      <a className={link} href={`/api/passports/${id}`} target="_blank" rel="noreferrer">JSON</a>
-      <a className={link} href={`/api/aibom?cloud=${encodeURIComponent(String(passport.asset_id || '').split(':')[0])}`} target="_blank" rel="noreferrer">AI-BOM (this cloud)</a>
+    <div className="relative" ref={menuRef} data-testid="passport-export" data-tour="passport-export">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.22] hover:bg-[#2F2F2F]"
+      >
+        <Download className="h-3.5 w-3.5 text-[#529CCA]" />
+        <span>Export passport</span>
+        <ChevronDown className="h-3 w-3 text-[#9B9A97]" />
+      </button>
+
+      {open && (
+        <div
+          role="menu"
+          className="absolute left-0 z-30 mt-1.5 w-52 max-w-[calc(100vw-2rem)] rounded-xl border border-white/[0.12] bg-[#202020] p-1 shadow-xl"
+        >
+          <a
+            role="menuitem"
+            className={itemCls}
+            href={`/api/passports/${id}?format=html`}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => setOpen(false)}
+          >
+            <span>HTML / PDF (Print)</span>
+            <span className="font-mono text-[10px] text-[#9B9A97]">.html</span>
+          </a>
+          <a
+            role="menuitem"
+            className={itemCls}
+            href={`/api/passports/${id}?format=md`}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => setOpen(false)}
+          >
+            <span>Markdown</span>
+            <span className="font-mono text-[10px] text-[#9B9A97]">.md</span>
+          </a>
+          <a
+            role="menuitem"
+            className={itemCls}
+            href={`/api/passports/${id}`}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => setOpen(false)}
+          >
+            <span>JSON</span>
+            <span className="font-mono text-[10px] text-[#9B9A97]">.json</span>
+          </a>
+          <div className="my-1 border-t border-white/[0.08]" />
+          <a
+            role="menuitem"
+            className={itemCls}
+            href={`/api/aibom?cloud=${cloudParam}`}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => setOpen(false)}
+          >
+            <span>AI-BOM (this cloud)</span>
+            <span className="font-mono text-[10px] text-[#9B9A97]">bom</span>
+          </a>
+        </div>
+      )}
     </div>
   )
 }
@@ -664,27 +746,101 @@ function PassportV2Sections({ passport, cloud = 'azure' }) {
   )
 }
 
-function IacDriftCard({ items = [] }) {
+const DRIFT_CONTROL_LABELS = {
+  local_auth_disabled: 'Local authentication disabled',
+  public_network_access_disabled: 'Public network access disabled',
+  guardrail_attached: 'Guardrail / safety policy attached',
+  network_isolated: 'Network isolation configured',
+  cmk_encrypted: 'Customer-managed key (CMK/KMS) encryption',
+}
+
+const DEMO_READONLY_REASON = 'Read-only in Demo Mode: switch to Live to approve or save changes.'
+
+function parseRepoFromString(raw) {
+  const str = typeof raw === 'string' ? raw.trim() : ''
+  if (!str) return ''
+  const urlMatch = str.match(/^https?:\/\/[^/]+\/([^@:\s]+?)(?:\.git)?(?:@[^:]+)?(?::|$)/i)
+  if (urlMatch?.[1]) return urlMatch[1].replace(/\/$/, '')
+  const colonIdx = str.indexOf(':')
+  if (colonIdx > 0 && str.slice(0, colonIdx).includes('/')) {
+    const candidate = str.slice(0, colonIdx).split('@')[0].trim()
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(candidate)) return candidate
+  }
+  return ''
+}
+
+function extractRepoFromIacRef(iacSource, driftItem = null, reconciliationExplanation = null) {
+  if (driftItem?.repo && String(driftItem.repo).trim()) return String(driftItem.repo).trim()
+  const refs = reconciliationExplanation?.source_refs
+  if (Array.isArray(refs)) {
+    const withRepo = refs.find((r) => r && String(r.repo || '').trim())
+    if (withRepo) return String(withRepo.repo).trim()
+  }
+  if (reconciliationExplanation?.matched_repo && String(reconciliationExplanation.matched_repo).trim()) {
+    return String(reconciliationExplanation.matched_repo).trim()
+  }
+  if (reconciliationExplanation?.repo && String(reconciliationExplanation.repo).trim()) {
+    return String(reconciliationExplanation.repo).trim()
+  }
+  if (iacSource && typeof iacSource === 'object') {
+    if (iacSource.repo && String(iacSource.repo).trim()) return String(iacSource.repo).trim()
+    const fromSource = parseRepoFromString(iacSource.source)
+    if (fromSource) return fromSource
+    const fromFile = parseRepoFromString(iacSource.file)
+    if (fromFile) return fromFile
+  }
+  const fromRaw = parseRepoFromString(iacSource)
+  if (fromRaw) return fromRaw
+  if (driftItem?.iac_file) {
+    const fromDriftFile = parseRepoFromString(driftItem.iac_file)
+    if (fromDriftFile) return fromDriftFile
+  }
+  return ''
+}
+
+function formatDriftControlTitle(control) {
+  const key = String(control || '').trim().toLowerCase()
+  return DRIFT_CONTROL_LABELS[key] || formatEnumLabel(control || 'IaC control drift')
+}
+
+function IacDriftCard({ items = [], iacSource = null, reconciliationExplanation = null, onOpenCodeRepo }) {
   const list = Array.isArray(items) ? items : []
+  const topRepo =
+    list.map((d) => extractRepoFromIacRef(iacSource, d, reconciliationExplanation)).find(Boolean) ||
+    extractRepoFromIacRef(iacSource, null, reconciliationExplanation)
+
   return (
-    <div className="rounded-xl border border-[#FFA344]/35 bg-[#2B211B] p-4">
+    <div className="min-w-0 rounded-xl border border-[#FFA344]/35 bg-[#2B211B] p-3.5 sm:p-4">
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[#FFA344]/20 pb-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#FFA344]" />
           <h4 className="text-xs font-semibold uppercase tracking-wide text-[#FFA344]">
-            IaC Security Drift{list.length > 0 ? ` (${list.length})` : ''}
+            IaC security drift{list.length > 0 ? ` (${list.length})` : ''}
           </h4>
         </div>
-        <span className="rounded-md border border-[#FFA344]/35 bg-[#3F2A1D] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FFA344]">
-          IaC Drift
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {topRepo && onOpenCodeRepo && (
+            <button
+              type="button"
+              onClick={() => onOpenCodeRepo(topRepo)}
+              className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[#529CCA]/40 bg-[#1E3244] px-2.5 py-1 text-[11px] font-semibold text-[#8AC4E8] transition hover:bg-[#253D52]"
+            >
+              <span>Jump to Code &amp; IaC</span>
+              <ArrowUpRight className="h-3 w-3" />
+            </button>
+          )}
+          <span className="inline-flex items-center gap-1 rounded-md border border-[#FFA344]/35 bg-[#3F2A1D] px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-[#FFA344]">
+            <AlertTriangle className="h-2.5 w-2.5" />
+            Drift detected
+          </span>
+        </div>
       </div>
       {list.length === 0 ? (
         <p className="text-xs text-[#E6E6E5]">
-          Security drift flagged between declared IaC configuration and deployed runtime posture.
+          Security drift flagged between declared IaC configuration and observed cloud posture.
         </p>
       ) : (
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           {list.map((d, idx) => {
             const loc = [
               d?.iac_file,
@@ -694,24 +850,85 @@ function IacDriftCard({ items = [] }) {
             ]
               .filter((v) => v !== null && v !== undefined && v !== '')
               .join(':')
+            const repoName = extractRepoFromIacRef(iacSource, d, reconciliationExplanation)
+            const sev = String(d?.severity || 'medium').toUpperCase()
+            const declaredLabel =
+              typeof d?.declared === 'boolean'
+                ? d.declared
+                  ? 'Hardened (enabled in IaC)'
+                  : 'Not required in IaC'
+                : d?.declared != null
+                  ? String(d.declared)
+                  : 'Hardened in IaC'
+            const liveLabel =
+              typeof d?.live === 'boolean'
+                ? d.live
+                  ? 'Enforced in cloud'
+                  : 'Not enforced (weakened live)'
+                : d?.live != null
+                  ? String(d.live)
+                  : 'Weakened in cloud'
+
             return (
               <div
                 key={`${d?.control || 'drift'}-${loc || idx}-${idx}`}
-                className="rounded-lg border border-[#FFA344]/25 bg-[#191919] px-3 py-2 text-xs"
+                className="rounded-lg border border-[#FFA344]/25 bg-[#191919] p-3 text-xs"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] font-semibold text-[#FFA344]">
-                    {d?.control || 'IaC control drift'}
-                  </span>
-                  {loc && (
-                    <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[#9B9A97]">
-                      <FileCode2 className="h-3 w-3 shrink-0" />
-                      <span>{loc}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-[#FFD5A8]">
+                      {formatDriftControlTitle(d?.control)}
                     </span>
-                  )}
+                    <span
+                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                        sev === 'HIGH' || sev === 'CRITICAL'
+                          ? 'border-[#FF7369]/35 bg-[#3A2322] text-[#FF9B93]'
+                          : 'border-[#FFA344]/35 bg-[#3F2A1D] text-[#FFB86C]'
+                      }`}
+                    >
+                      {sev}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {loc && (
+                      <span className="inline-flex items-center gap-1 break-all font-mono text-[10.5px] text-[#9B9A97]">
+                        <FileCode2 className="h-3 w-3 shrink-0" />
+                        <span>{loc}</span>
+                      </span>
+                    )}
+                    {repoName && onOpenCodeRepo && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenCodeRepo(repoName)}
+                        className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#8AC4E8] underline-offset-2 hover:underline"
+                      >
+                        <span>{repoName}</span>
+                        <ArrowUpRight className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {/* Side-by-side Declared in IaC vs Observed in Cloud */}
+                <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="rounded-lg border border-[#4DAB9A]/30 bg-[#182722] px-2.5 py-2">
+                    <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#4DAB9A]">
+                      <CheckCircle2 className="h-3 w-3 shrink-0" />
+                      <span>Declared in IaC</span>
+                    </div>
+                    <div className="mt-0.5 text-[11.5px] text-[#E6E6E5]">{declaredLabel}</div>
+                  </div>
+                  <div className="rounded-lg border border-[#FF7369]/30 bg-[#2C1D1C] px-2.5 py-2">
+                    <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-[#FF9B93]">
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      <span>Observed in cloud</span>
+                    </div>
+                    <div className="mt-0.5 text-[11.5px] text-[#E6E6E5]">{liveLabel}</div>
+                  </div>
+                </div>
+
                 {d?.summary && (
-                  <p className="mt-1 text-[11.5px] leading-relaxed text-[#E6E6E5]">{d.summary}</p>
+                  <p className="mt-2 text-[11px] leading-relaxed text-[#9B9A97]">{d.summary}</p>
                 )}
               </div>
             )
@@ -745,7 +962,7 @@ function AssetGroupCard({ title, icon: Icon, fields, fieldEvidence = {}, cloud =
                   <div className="space-y-1">
                     <span className="inline-flex items-center gap-1.5 rounded-md border border-[#4DAB9A]/25 bg-[#1B2825] px-2 py-0.5 font-mono text-[11px] text-[#4DAB9A]">
                       <Fingerprint className="h-3 w-3 shrink-0" />
-                      {value || '—'}
+                      {value || '-'}
                     </span>
                     <div className="text-[10px] text-[#9B9A97]">
                       SHA-256 digest only · raw prompts never stored
@@ -783,6 +1000,8 @@ export default function RegistryPassportsView({
   initialAssetId = '',
   initialEntryId = '',
   onClearDeepLink,
+  onClearInitialAssetId,
+  onOpenCodeRepo,
 }) {
   const [assets, setAssets] = useState([])
   const [passports, setPassports] = useState([])
@@ -808,6 +1027,9 @@ export default function RegistryPassportsView({
   const [searchQuery, setSearchQuery] = useState('')
   const [detailTab, setDetailTab] = useState('passport')
   const [localSelectedId, setLocalSelectedId] = useState('')
+  const detailPanelRef = useRef(null)
+  const handledInitialAssetRef = useRef('')
+  const isDemo = runtimeMode === 'demo'
 
   // Stakeholder triage state
   const [ownerInput, setOwnerInput] = useState('')
@@ -1172,6 +1394,29 @@ export default function RegistryPassportsView({
   }, [cloudScopedItems, railFilter, searchQuery])
 
   useEffect(() => {
+    if (!initialAssetId) {
+      handledInitialAssetRef.current = ''
+      return
+    }
+    if (handledInitialAssetRef.current === initialAssetId) return
+    const match = unifiedItems.find(
+      (item) =>
+        item.assetId === initialAssetId ||
+        item.workloadId === initialAssetId ||
+        item.bareWorkloadId === initialAssetId
+    )
+    if (match) {
+      handledInitialAssetRef.current = initialAssetId
+      setLocalSelectedId(match.assetId)
+      setRailFilter('ALL')
+      setDetailTab('passport')
+      setTimeout(() => {
+        detailPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }, 100)
+    }
+  }, [initialAssetId, unifiedItems])
+
+  useEffect(() => {
     if (!selectedId) return
     setLocalSelectedId((prev) => {
       const current = unifiedItems.find((item) => item.assetId === prev)
@@ -1218,6 +1463,13 @@ export default function RegistryPassportsView({
 
   const handleTriage = async (action) => {
     if (!selectedItem) return
+    if (isDemo) {
+      setTriageFeedback({
+        text: DEMO_READONLY_REASON,
+        tone: 'info',
+      })
+      return
+    }
     const typedOwner = ownerInput.trim()
     const effectiveOwner = typedOwner || selectedItem.owner || ''
     if (action === 'ASSIGN_OWNER' && !typedOwner) {
@@ -1230,7 +1482,7 @@ export default function RegistryPassportsView({
     }
     if (action === 'APPROVE' && !effectiveOwner) {
       setTriageFeedback({
-        text: 'An owner is required to approve this workload. Enter an owner above, then click Approve & Register.',
+        text: 'An owner is required to approve this workload. Enter an owner above, then click Approve asset.',
         tone: 'error',
       })
       ownerInputRef.current?.focus()
@@ -1592,7 +1844,7 @@ export default function RegistryPassportsView({
           <span className="inline-flex items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>
-              Partial governance data loaded — unavailable endpoint(s): {partialErrors.join(' · ')}
+              Partial governance data loaded; unavailable endpoint(s): {partialErrors.join(' · ')}
             </span>
           </span>
           <button
@@ -1606,175 +1858,109 @@ export default function RegistryPassportsView({
         </div>
       )}
 
-      {/* Top KPI Strip + Export Actions */}
-      <div className="space-y-3">
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
-          <div className="studio-kpi studio-kpi-mint flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Registered AI</span>
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
-                <ShieldCheck className="h-3.5 w-3.5 text-[#4DAB9A]" />
-              </span>
+      {/* Compact Single-Row Summary Strip + Action Bar */}
+      <div className="space-y-2.5">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="studio-kpi studio-kpi-mint flex items-center justify-between gap-2 rounded-xl px-3 py-2">
+            <div className="min-w-0">
+              <div className="truncate text-[10.5px] font-medium text-[#9B9A97]">Registered AI</div>
+              <div className="font-display text-lg leading-tight font-semibold text-[#F0F0EF] tabular-nums">{registeredCount}</div>
             </div>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
-                {registeredCount}
-              </span>
-              <span className="text-[11px] text-[#4DAB9A]">IaC / triaged</span>
-            </div>
+            <ShieldCheck className="h-4 w-4 shrink-0 text-[#4DAB9A]" />
           </div>
 
-          <div className="studio-kpi studio-kpi-sky flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Unregistered (&lt;{effectiveSlaHours}h)</span>
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
-                <Clock className="h-3.5 w-3.5 text-[#529CCA]" />
-              </span>
+          <div className="studio-kpi studio-kpi-sky flex items-center justify-between gap-2 rounded-xl px-3 py-2">
+            <div className="min-w-0">
+              <div className="truncate text-[10.5px] font-medium text-[#9B9A97]">Unregistered (&lt;{effectiveSlaHours}h)</div>
+              <div className="flex items-baseline gap-1.5">
+                <span className="font-display text-lg leading-tight font-semibold text-[#F0F0EF] tabular-nums">{graceCount}</span>
+                {graceTimeLeft && graceCount > 0 && (
+                  <span className="truncate text-[10px] text-[#529CCA] tabular-nums">{graceTimeLeft}</span>
+                )}
+              </div>
             </div>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
-                {graceCount}
-              </span>
-              <span className="text-[11px] text-[#529CCA] tabular-nums">
-                {graceCount === 0
-                  ? 'none pending'
-                  : graceTimeLeft
-                    ? graceItems.length > 1
-                      ? `soonest ${graceTimeLeft}`
-                      : graceTimeLeft
-                    : 'in grace window'}
-              </span>
-            </div>
+            <Clock className="h-4 w-4 shrink-0 text-[#529CCA]" />
           </div>
 
-          <div className="studio-kpi studio-kpi-apricot flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Shadow AI</span>
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
-                <ShieldAlert className="h-3.5 w-3.5 text-[#FFA344]" />
-              </span>
+          <div className="studio-kpi studio-kpi-apricot flex items-center justify-between gap-2 rounded-xl px-3 py-2">
+            <div className="min-w-0">
+              <div className="truncate text-[10.5px] font-medium text-[#9B9A97]">Shadow AI</div>
+              <div className="flex items-baseline gap-1.5">
+                <span className="font-display text-lg leading-tight font-semibold text-[#F0F0EF] tabular-nums">{shadowCount}</span>
+                <span className="truncate text-[10px] text-[#FFA344] tabular-nums">{shadowAgentCount}a/{shadowNonAgentCount}n</span>
+              </div>
             </div>
-            <div className="mt-2 flex flex-col gap-1">
-              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
-                {shadowCount}
-              </span>
-              <span className="text-[11px] text-[#FFA344] tabular-nums">
-                {shadowAgentCount} agents · {shadowNonAgentCount} non-agent
-              </span>
-            </div>
+            <ShieldAlert className="h-4 w-4 shrink-0 text-[#FFA344]" />
           </div>
 
-          <div className="studio-kpi studio-kpi-rose flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Rejected</span>
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
-                <Ban className="h-3.5 w-3.5 text-[#FF7369]" />
-              </span>
+          <div className="studio-kpi studio-kpi-rose flex items-center justify-between gap-2 rounded-xl px-3 py-2">
+            <div className="min-w-0">
+              <div className="truncate text-[10.5px] font-medium text-[#9B9A97]">Rejected</div>
+              <div className="font-display text-lg leading-tight font-semibold text-[#F0F0EF] tabular-nums">{rejectedCount}</div>
             </div>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
-                {rejectedCount}
-              </span>
-              <span className="text-[11px] text-[#FF7369]">reviewer rejected</span>
-            </div>
+            <Ban className="h-4 w-4 shrink-0 text-[#FF7369]" />
           </div>
 
-          <div className="studio-kpi flex min-h-[120px] flex-col justify-between rounded-2xl p-4">
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>Retired</span>
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03]">
-                <Archive className="h-3.5 w-3.5 text-[#9B9A97]" />
-              </span>
+          <div className="studio-kpi flex items-center justify-between gap-2 rounded-xl px-3 py-2">
+            <div className="min-w-0">
+              <div className="truncate text-[10.5px] font-medium text-[#9B9A97]">Retired</div>
+              <div className="font-display text-lg leading-tight font-semibold text-[#F0F0EF] tabular-nums">{retiredCount}</div>
             </div>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="font-display text-[30px] leading-none font-semibold tracking-[-0.03em] text-[#F0F0EF] tabular-nums">
-                {retiredCount}
-              </span>
-              <span className="text-[11px] text-[#9B9A97]">decommissioned</span>
-            </div>
+            <Archive className="h-4 w-4 shrink-0 text-[#9B9A97]" />
           </div>
 
           <div
             className={`studio-kpi ${
               overdueCount > 0 ? 'studio-kpi-rose' : 'studio-kpi-mint'
-            } flex min-h-[120px] flex-col justify-between rounded-2xl p-4`}
+            } flex items-center justify-between gap-2 rounded-xl px-3 py-2`}
           >
-            <div className="flex items-center justify-between text-xs font-medium text-[#9B9A97]">
-              <span>SLA overdue (&gt;{effectiveSlaHours}h)</span>
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
-                  overdueCount > 0
-                    ? 'border-[#FF7369]/35 bg-[#3D2222] text-[#FF7369]'
-                    : 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
-                }`}
-              >
-                <Clock className="h-3 w-3" />
-                <span>{overdueCount > 0 ? 'Action Due' : 'On Track'}</span>
-              </span>
+            <div className="min-w-0">
+              <div className="truncate text-[10.5px] font-medium text-[#9B9A97]">SLA overdue</div>
+              <div className="flex items-baseline gap-1.5">
+                <span
+                  className={`font-display text-lg leading-tight font-semibold tabular-nums ${
+                    overdueCount > 0 ? 'text-[#FF7369]' : 'text-[#F0F0EF]'
+                  }`}
+                >
+                  {overdueCount}
+                </span>
+                <span className={`truncate text-[10px] font-medium ${overdueCount > 0 ? 'text-[#FF7369]' : 'text-[#4DAB9A]'}`}>
+                  {overdueCount > 0 ? 'Due' : 'On track'}
+                </span>
+              </div>
             </div>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span
-                className={`font-display text-[30px] leading-none font-semibold tracking-[-0.03em] tabular-nums ${
-                  overdueCount > 0 ? 'text-[#FF7369]' : 'text-[#F0F0EF]'
-                }`}
-              >
-                {overdueCount}
-              </span>
-              <span className="text-[11px] text-[#9B9A97]">unowned &gt;{effectiveSlaHours}h</span>
-            </div>
+            <Clock className={`h-4 w-4 shrink-0 ${overdueCount > 0 ? 'text-[#FF7369]' : 'text-[#4DAB9A]'}`} />
           </div>
         </div>
 
-        {/* Action Strip: Capabilities summary + CycloneDX & Common Assets Exports */}
-        <div className="studio-well flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-2.5">
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9B9A97]">
-            <span className="font-semibold text-[#E6E6E5]">Normalized AI Registry &amp; BOM</span>
+        {/* Compact Action Strip */}
+        <div className="studio-well flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#9B9A97]">
+            <span className="font-semibold text-[#E6E6E5]">AI Registry &amp; BOM</span>
             <span className="text-[#6E6D6A]">·</span>
-            <span className="font-mono tabular-nums">
-              {methodsCount} discovery methods
-            </span>
+            <span className="font-mono tabular-nums">{methodsCount} methods</span>
             <span className="text-[#6E6D6A]">·</span>
-            <span
-              title={`Azure: ${azureSurfacesCount} · AWS: ${awsSurfacesCount} · GCP: ${gcpSurfacesCount}`}
-            >
-              {totalSurfacesCount} cloud surfaces ({azureSurfacesCount} Azure · {awsSurfacesCount} AWS ·{' '}
-              {gcpSurfacesCount} GCP) · {(capabilities?.framework_pieces || []).length} framework layers
+            <span title={`Azure: ${azureSurfacesCount} · AWS: ${awsSurfacesCount} · GCP: ${gcpSurfacesCount}`}>
+              {totalSurfacesCount} surfaces
             </span>
             {policyReport?.summary && (
               <>
                 <span className="text-[#6E6D6A]">·</span>
                 <span className="font-mono text-[#FFA344] tabular-nums">
-                  {policyReport.summary.alerts_count ?? 0} policy alerts (
-                  {policyReport.summary.learned_baselines_count ?? 0} learned baselines)
+                  {policyReport.summary.alerts_count ?? 0} policy alerts
                 </span>
               </>
             )}
-            {Array.isArray(capabilities?.optional_dataplanes) &&
-              capabilities.optional_dataplanes.map((dp) => (
-                <React.Fragment key={dp.name}>
-                  <span className="text-[#6E6D6A]">·</span>
-                  <span
-                    title={dp.rbac_tradeoff_note}
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                      dp.enabled
-                        ? 'border-[#4DAB9A]/30 bg-[#1F352E] text-[#4DAB9A]'
-                        : 'border-white/[0.08] bg-[#252525] text-[#9B9A97]'
-                    }`}
-                  >
-                    {dp.name}: {dp.enabled ? 'opt-in ON' : 'Reader-only (off)'}
-                  </span>
-                </React.Fragment>
-              ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => {
                 setImportDrawerTab('import')
                 setImportDrawerOpen(true)
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#E6E6E5] px-3 py-1.5 text-[11.5px] font-semibold text-[#191919] transition hover:bg-[#F2F2F0]"
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#E6E6E5] px-2.5 py-1 text-[11.5px] font-semibold text-[#191919] transition hover:bg-[#F2F2F0]"
             >
               <Upload className="h-3.5 w-3.5" />
               <span>Import register</span>
@@ -1786,7 +1972,7 @@ export default function RegistryPassportsView({
                 setImportDrawerTab('manual')
                 setImportDrawerOpen(true)
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-[11.5px] font-semibold text-[#4DAB9A] transition hover:bg-[#254038]"
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-2.5 py-1 text-[11.5px] font-semibold text-[#4DAB9A] transition hover:bg-[#254038]"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>Add AI tool</span>
@@ -1796,12 +1982,12 @@ export default function RegistryPassportsView({
               <button
                 type="button"
                 onClick={() => setExportMenuOpen((v) => !v)}
-                disabled={Boolean(exportBusyFormat)}
+                disabled={Boolean(exportBusyFormat) || downloadingBom}
                 aria-haspopup="menu"
                 aria-expanded={exportMenuOpen}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F] disabled:opacity-50"
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-2.5 py-1 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F] disabled:opacity-50"
               >
-                {exportBusyFormat ? (
+                {exportBusyFormat || downloadingBom ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[#529CCA]" />
                 ) : (
                   <Download className="h-3.5 w-3.5 text-[#529CCA]" />
@@ -1813,7 +1999,7 @@ export default function RegistryPassportsView({
               {exportMenuOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 z-30 mt-1.5 w-44 rounded-xl border border-white/[0.12] bg-[#202020] p-1 shadow-xl"
+                  className="absolute left-0 z-30 mt-1.5 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-white/[0.12] bg-[#202020] p-1 shadow-xl sm:right-0 sm:left-auto"
                 >
                   <button
                     type="button"
@@ -1833,6 +2019,31 @@ export default function RegistryPassportsView({
                     <span>Registry JSON</span>
                     <span className="font-mono text-[10px] text-[#9B9A97]">.json</span>
                   </button>
+                  <div className="my-1 border-t border-white/[0.08]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportMenuOpen(false)
+                      handleDownloadBom()
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#8AC4E8] hover:bg-[#2F2F2F]"
+                  >
+                    <span>CycloneDX 1.7 AI-BOM</span>
+                    <span className="font-mono text-[10px] text-[#9B9A97]">.json</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportMenuOpen(false)
+                      handleDownloadAssets()
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#4DAB9A] hover:bg-[#2F2F2F]"
+                  >
+                    <span>Common assets export</span>
+                    <span className="font-mono text-[10px] text-[#9B9A97]">.json</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -1840,33 +2051,10 @@ export default function RegistryPassportsView({
             <button
               type="button"
               onClick={() => setNotificationsDrawerOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F]"
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-2.5 py-1 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F]"
             >
               <Bell className="h-3.5 w-3.5 text-[#529CCA]" />
               <span>Notifications</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleDownloadBom}
-              disabled={downloadingBom}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-[11.5px] font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-50"
-            >
-              {downloadingBom ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              <span>Export CycloneDX 1.7 AI-BOM</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleDownloadAssets}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-[11.5px] font-semibold text-[#E6E6E5] transition hover:border-white/[0.2] hover:bg-[#2F2F2F]"
-            >
-              <FileJson className="h-3.5 w-3.5 text-[#4DAB9A]" />
-              <span>Export Common Assets</span>
             </button>
           </div>
         </div>
@@ -1877,8 +2065,14 @@ export default function RegistryPassportsView({
         runtimeMode={runtimeMode}
         cloudFilter={cloudFilter}
         initialAssetId={initialAssetId}
+        onClearInitialAssetId={() => {
+          onClearInitialAssetId?.()
+          onClearDeepLink?.()
+        }}
+        onOpenCodeRepo={onOpenCodeRepo}
         onSelectAsset={(assetId) => {
           setLocalSelectedId(assetId)
+          onClearInitialAssetId?.()
           onClearDeepLink?.()
         }}
         onMutated={fetchAll}
@@ -1886,6 +2080,7 @@ export default function RegistryPassportsView({
 
       {reconciliation?.has_imports && (
         <RegistryReconcilePanel
+          defaultExpanded={false}
           reconciliation={reconciliation}
           loading={loading}
           error={reconciliationError}
@@ -1902,44 +2097,24 @@ export default function RegistryPassportsView({
       )}
 
       {/* Main Split Workspace: Left Asset Rail + Right Detail Studio */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+      <div ref={detailPanelRef} className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left Rail */}
         <aside className="studio-card flex flex-col rounded-2xl p-4 lg:col-span-4">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-[#E6E6E5]">
-              AI Asset Inventory
-            </h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-[#E6E6E5]">
+                AI Asset Inventory
+              </h3>
+              {cloudFilter && cloudFilter !== 'all' && (
+                <span className="rounded-md border border-white/[0.1] bg-[#252525] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#9B9A97]">
+                  {cloudFilter}
+                </span>
+              )}
+            </div>
             <span className="font-mono text-[11px] text-[#9B9A97] tabular-nums">
               {filteredItems.length}/{cloudScopedItems.length}
             </span>
           </div>
-
-          {onChangeCloudFilter && (
-            <div className="studio-well mt-2.5 grid grid-cols-4 gap-1 rounded-xl p-1">
-              {[
-                { key: 'all', label: 'All' },
-                { key: 'azure', label: 'Azure' },
-                { key: 'gcp', label: 'GCP' },
-                { key: 'aws', label: 'AWS' },
-              ].map((c) => {
-                const active = cloudFilter === c.key
-                return (
-                  <button
-                    key={c.key}
-                    type="button"
-                    onClick={() => onChangeCloudFilter(c.key)}
-                    className={`rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
-                      active
-                        ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
-                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                    }`}
-                  >
-                    {c.label}
-                  </button>
-                )
-              })}
-            </div>
-          )}
 
           {/* Fast Asset Search */}
           <div className="relative mt-2.5">
@@ -2242,18 +2417,37 @@ export default function RegistryPassportsView({
                         </span>
                       </>
                     )}
-                    {selectedItem.registry?.iac_matched && (
-                      <>
-                        <span>·</span>
-                        <span className="text-[#4DAB9A]">
-                          IaC Verified (
-                          {typeof selectedItem.registry.iac_source === 'string'
-                            ? selectedItem.registry.iac_source
-                            : selectedItem.registry.iac_source?.file || 'IaC'}
-                          )
-                        </span>
-                      </>
-                    )}
+                    {selectedItem.registry?.iac_matched && (() => {
+                      const iacRepo = extractRepoFromIacRef(
+                        selectedItem.registry.iac_source || selectedItem.asset?.iac_source,
+                        null,
+                        selectedItem.registry?.reconciliation_explanation
+                      )
+                      return (
+                        <>
+                          <span>·</span>
+                          <span className="inline-flex flex-wrap items-center gap-1.5 text-[#4DAB9A]">
+                            <span>
+                              IaC verified (
+                              {typeof selectedItem.registry.iac_source === 'string'
+                                ? selectedItem.registry.iac_source
+                                : selectedItem.registry.iac_source?.file || 'IaC'}
+                              )
+                            </span>
+                            {iacRepo && onOpenCodeRepo && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenCodeRepo(iacRepo)}
+                                className="inline-flex items-center gap-0.5 font-semibold text-[#8AC4E8] underline-offset-2 hover:underline"
+                              >
+                                <span>Jump to Code &amp; IaC</span>
+                                <ArrowUpRight className="h-3 w-3" />
+                              </button>
+                            )}
+                          </span>
+                        </>
+                      )
+                    })()}
                   </div>
                 </div>
 
@@ -2311,55 +2505,69 @@ export default function RegistryPassportsView({
                           ref={ownerInputRef}
                           type="text"
                           value={ownerInput}
+                          disabled={isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : undefined}
                           onChange={(e) => setOwnerInput(e.target.value)}
                           placeholder="Owner email (required to approve)"
                           aria-label="Assign owner"
-                          className="min-w-[180px] flex-1 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
+                          className="min-w-[180px] flex-1 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
                         />
                         <input
                           type="text"
                           value={teamInput}
+                          disabled={isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : undefined}
                           onChange={(e) => setTeamInput(e.target.value)}
                           placeholder="Team / project"
                           aria-label="Assign team"
-                          className="w-36 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
+                          className="w-36 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
                         />
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          disabled={triageBusy}
+                          disabled={triageBusy || isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : 'Save owner and team for this workload'}
                           onClick={() => handleTriage('ASSIGN_OWNER')}
-                          className="whitespace-nowrap rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-xs font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-50"
+                          className="whitespace-nowrap rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-xs font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          Assign Owner
+                          Assign owner
                         </button>
                         <button
                           type="button"
-                          disabled={triageBusy}
+                          disabled={triageBusy || isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : 'Approve this asset into the AI registry'}
                           onClick={() => handleTriage('APPROVE')}
-                          className="whitespace-nowrap rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-xs font-semibold text-[#4DAB9A] transition hover:bg-[#254038] disabled:opacity-50"
+                          className="whitespace-nowrap rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-xs font-semibold text-[#4DAB9A] transition hover:bg-[#254038] disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          Approve &amp; Register
+                          Approve asset
                         </button>
                         <button
                           type="button"
-                          disabled={triageBusy}
+                          disabled={triageBusy || isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : 'Reject this asset from the approved registry'}
                           onClick={() => handleTriage('REJECT')}
-                          className="whitespace-nowrap rounded-lg border border-[#FF7369]/35 bg-[#3D2222] px-3 py-1.5 text-xs font-semibold text-[#FF7369] transition hover:bg-[#4A2727] disabled:opacity-50"
+                          className="whitespace-nowrap rounded-lg border border-[#FF7369]/35 bg-[#3D2222] px-3 py-1.5 text-xs font-semibold text-[#FF7369] transition hover:bg-[#4A2727] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           Reject
                         </button>
                         <button
                           type="button"
-                          disabled={triageBusy}
+                          disabled={triageBusy || isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : 'Mark this workload as retired'}
                           onClick={() => handleTriage('RETIRE')}
-                          className="whitespace-nowrap rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:border-[#FF7369]/40 hover:text-[#FF7369] disabled:opacity-50"
+                          className="whitespace-nowrap rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:border-[#FF7369]/40 hover:text-[#FF7369] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           Retire
                         </button>
                       </div>
                     </div>
+
+                    {isDemo && (
+                      <p className="mt-2 text-[11px] text-[#8AC4E8]">
+                        {DEMO_READONLY_REASON}
+                      </p>
+                    )}
 
                     {selectedItem.createdByHint && (
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[#9B9A97]">
@@ -2367,7 +2575,7 @@ export default function RegistryPassportsView({
                         <span className="font-mono text-[#E6E6E5]">{selectedItem.createdByHint}</span>
                         {!selectedItem.owner && (
                           <span className="text-[#6E6D6A]">
-                            (hint only — not an assigned owner)
+                            (hint only, not an assigned owner)
                           </span>
                         )}
                       </div>
@@ -2388,7 +2596,14 @@ export default function RegistryPassportsView({
                     )}
                   </div>
 
-                  {selectedItem.hasIacDrift && <IacDriftCard items={selectedItem.iacDriftItems} />}
+                  {selectedItem.hasIacDrift && (
+                    <IacDriftCard
+                      items={selectedItem.iacDriftItems}
+                      iacSource={selectedItem.registry?.iac_source || selectedItem.asset?.iac_source}
+                      reconciliationExplanation={selectedItem.registry?.reconciliation_explanation}
+                      onOpenCodeRepo={onOpenCodeRepo}
+                    />
+                  )}
 
                   {/* Telemetry Sources */}
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -2404,7 +2619,7 @@ export default function RegistryPassportsView({
                         return (
                           <span
                             key={src}
-                            title={isMethod ? `${src} — ${label}` : String(src)}
+                            title={isMethod ? `${src}: ${label}` : String(src)}
                             className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium ${
                               isMethod
                                 ? formatMethodTone(src)
@@ -2458,7 +2673,7 @@ export default function RegistryPassportsView({
                       icon={Wrench}
                       accent="text-[#FFA344]"
                       data={selectedItem.passport?.tools_and_mcp}
-                      emptyMessage="Not applicable — Non-agent AI system"
+                      emptyMessage="Not applicable (non-agent AI system)"
                       cloud={selectedItem.cloud}
                     />
                     <PassportSectionCard
@@ -2682,7 +2897,14 @@ export default function RegistryPassportsView({
                     ]}
                   />
 
-                  {selectedItem.hasIacDrift && <IacDriftCard items={selectedItem.iacDriftItems} />}
+                  {selectedItem.hasIacDrift && (
+                    <IacDriftCard
+                      items={selectedItem.iacDriftItems}
+                      iacSource={selectedItem.registry?.iac_source || selectedItem.asset?.iac_source}
+                      reconciliationExplanation={selectedItem.registry?.reconciliation_explanation}
+                      onOpenCodeRepo={onOpenCodeRepo}
+                    />
+                  )}
 
                   <AssetGroupCard
                     title="Cost, Alerts & Guardrails"
