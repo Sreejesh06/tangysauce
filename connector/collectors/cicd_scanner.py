@@ -6,6 +6,7 @@ Read-only static analysis of CI/CD pipeline definitions across:
 - GitLab CI (`.gitlab-ci.yml` and local files included via `include: local:`, depth <= 3)
 - Azure Pipelines (`azure-pipelines.yml|.yaml` and YAML matching Azure Pipelines shape
   under `.azure-pipelines/`, `.ado/`, or `pipelines/`)
+- Bitbucket Pipelines (`bitbucket-pipelines.yml|.yaml`)
 
 Detection rules (`CICD1`-`CICD7`):
 - `CICD1-PIPELINE-AI-CALL`: inline AI SDK installs, HTTP calls to AI API hosts, or `uses:`
@@ -42,6 +43,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
+try:
+    from redactor import redact_sensitive_text
+except ImportError:  # pragma: no cover - package-relative fallback
+    from ..redactor import redact_sensitive_text
+
 # ---------------------------------------------------------------------------
 # Constants & Detection Catalogs
 # ---------------------------------------------------------------------------
@@ -55,6 +61,143 @@ _GITHUB_WORKFLOW_RE = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORE
 _GITLAB_ROOT_NAMES = frozenset({".gitlab-ci.yml", ".gitlab-ci.yaml"})
 _AZURE_ROOT_NAMES = frozenset({"azure-pipelines.yml", "azure-pipelines.yaml"})
 _AZURE_COMMON_DIRS = (".azure-pipelines/", ".ado/", "pipelines/")
+_BITBUCKET_ROOT_NAMES = frozenset({"bitbucket-pipelines.yml", "bitbucket-pipelines.yaml"})
+_BITBUCKET_PIPELINE_SECTIONS = (
+    "default",
+    "branches",
+    "pull-requests",
+    "tags",
+    "bookmarks",
+    "custom",
+)
+_ML_SERVING_IMAGE_RE = re.compile(
+    r"(?:^|[/:\s-])(?:vllm|ollama|text-generation-inference|tritonserver)(?:$|[/:\s-])",
+    re.IGNORECASE,
+)
+_BB_LLM_CLI_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r"\bollama\s+run\b", re.IGNORECASE),
+        "llm_cli:ollama_run",
+        "Step invokes LLM CLI (ollama run)",
+    ),
+    (
+        re.compile(r"(?:^|[;&|\n])\s*(?:npx\s+)?claude(?:\s+(?!-v\b|--version\b|-h\b|--help\b)\S)", re.IGNORECASE | re.MULTILINE),
+        "llm_cli:claude",
+        "Step invokes LLM CLI (claude)",
+    ),
+    (
+        re.compile(r"(?:^|[;&|\n])\s*(?:npx\s+)?(?:@openai/)?codex(?:\s+(?!-v\b|--version\b|-h\b|--help\b)\S)", re.IGNORECASE | re.MULTILINE),
+        "llm_cli:codex",
+        "Step invokes LLM CLI (codex)",
+    ),
+    (
+        re.compile(r"\bopenai\s+(?:api|chat|responses)\b", re.IGNORECASE),
+        "llm_cli:openai_cli",
+        "Step invokes LLM CLI (openai)",
+    ),
+    (
+        re.compile(r"(?:^|[;&|\n])\s*gemini\s+(?:-p|--prompt)\b", re.IGNORECASE | re.MULTILINE),
+        "llm_cli:gemini_cli",
+        "Step invokes LLM CLI (gemini)",
+    ),
+    (
+        re.compile(r"\bllm\s+(?:prompt|chat|embed)\b", re.IGNORECASE),
+        "llm_cli:llm_cli",
+        "Step invokes LLM CLI (llm)",
+    ),
+    (
+        re.compile(
+            r"\b(?:python3?(?:\.\d+)?\s+-c|node\s+-e)\b[^\n]*\b(?:openai|anthropic|google\.genai|litellm|langchain|bedrock-runtime)\b",
+            re.IGNORECASE,
+        ),
+        "llm_cli:inline_sdk",
+        "Step invokes inline AI SDK code",
+    ),
+)
+_BB_PIPE_POLICY_GATE_RE = re.compile(
+    r"(?:^|[/._-])(?:checkov|tfsec|trivy|conftest|opa|kyverno|kics|terrascan|cfn-guard|ps-rule)(?:$|[/._-])",
+    re.IGNORECASE,
+)
+_BB_PIPE_DEPLOY_RULES: tuple[tuple[re.Pattern[str], str, str, str, bool], ...] = (
+    (
+        re.compile(r"(?:^|[/._-])(?:sagemaker|bedrock|vertex|azure[-_]?ml|az[-_]?ml)(?:$|[/._-])", re.IGNORECASE),
+        "cloud_ai",
+        "ai_infra_deploy:bitbucket_ai_pipe",
+        "Step runs cloud AI deployment pipe",
+        True,
+    ),
+    (
+        re.compile(r"(?:^|[/._-])(?:aws-cloudformation-deploy|cloudformation)(?:$|[/._-])", re.IGNORECASE),
+        "cloudformation",
+        "ai_infra_deploy:aws_cloudformation",
+        "Step deploys AWS CloudFormation stack via pipe",
+        False,
+    ),
+    (
+        re.compile(r"(?:^|[/._-])(?:aws-eks-kubectl-run|google-gke-kubectl-run|kubectl-run|azure-aks-deploy)(?:$|[/._-])", re.IGNORECASE),
+        "kubectl",
+        "ai_infra_deploy:kubectl_apply",
+        "Step deploys Kubernetes resources via pipe",
+        False,
+    ),
+    (
+        re.compile(r"(?:^|[/._-])helm-deploy(?:$|[/._-])", re.IGNORECASE),
+        "helm",
+        "ai_infra_deploy:helm_deploy",
+        "Step deploys Helm chart via pipe",
+        False,
+    ),
+    (
+        re.compile(r"(?:^|[/._-])azure-arm-deploy(?:$|[/._-])", re.IGNORECASE),
+        "azure_arm",
+        "ai_infra_deploy:azure_arm_deploy",
+        "Step deploys Azure ARM/Bicep template via pipe",
+        False,
+    ),
+    (
+        re.compile(r"(?:^|[/._-])aws-sam-deploy(?:$|[/._-])", re.IGNORECASE),
+        "sam",
+        "ai_infra_deploy:sam_deploy",
+        "Step deploys AWS SAM application via pipe",
+        False,
+    ),
+    (
+        re.compile(r"(?:^|[/._-])aws-cdk-deploy(?:$|[/._-])", re.IGNORECASE),
+        "cdk",
+        "ai_infra_deploy:cdk_deploy",
+        "Step deploys AWS CDK stack via pipe",
+        False,
+    ),
+    (
+        re.compile(r"(?:^|[/._-])google-cloud-run-deploy(?:$|[/._-])", re.IGNORECASE),
+        "gcloud_run",
+        "ai_infra_deploy:gcloud_run_deploy",
+        "Step deploys GCP Cloud Run service via pipe",
+        False,
+    ),
+    (
+        re.compile(r"(?:^|[/._-])terraform(?:$|[/._-])", re.IGNORECASE),
+        "terraform",
+        "ai_infra_deploy:terraform_apply",
+        "Step runs Terraform via pipe",
+        False,
+    ),
+)
+_BB_WRITE_TOKEN_NAMES = frozenset(
+    {
+        "BITBUCKET_ACCESS_TOKEN",
+        "BITBUCKET_APP_PASSWORD",
+        "BITBUCKET_TOKEN",
+        "BB_TOKEN",
+        "BB_APP_PASSWORD",
+        "GITHUB_TOKEN",
+        "GIT_TOKEN",
+        "DEPLOY_KEY",
+        "DEPLOY_TOKEN",
+        "NPM_TOKEN",
+        "PYPI_TOKEN",
+    }
+)
 
 _GITLAB_RESERVED_TOP_KEYS = frozenset(
     {
@@ -531,11 +674,12 @@ _GPU_LABEL_RE = re.compile(r"(?:^|[^a-z0-9])gpu(?:$|[^a-z])", re.IGNORECASE)
 # CICD5 policy gate patterns (scripts & official actions/tasks).
 _POLICY_GATE_SCRIPT_RE = re.compile(
     r"(?:"
-    r"\bopa\s+eval\b|"
+    r"\bopa\s+(?:eval|test|check)\b|"
     r"\bconftest\b|"
     r"\bcheckov\b|"
     r"\btfsec\b|"
     r"\btrivy\s+(?:config|conf)\b|"
+    r"\bkyverno\b|"
     r"\bcfn-guard\b|"
     r"\bkics\b|"
     r"\bterrascan\b|"
@@ -794,6 +938,10 @@ def _is_azure_common_path(path: str) -> bool:
     if not low.endswith((".yml", ".yaml")):
         return False
     return any(low.startswith(d) or f"/{d}" in low for d in _AZURE_COMMON_DIRS)
+
+
+def _is_bitbucket_pipeline_path(path: str) -> bool:
+    return path.lower() in _BITBUCKET_ROOT_NAMES
 
 
 def _looks_like_azure_pipeline(root_map: dict[str, _YamlNode]) -> bool:
@@ -2348,6 +2496,541 @@ def _scan_azure_pipelines(path: str, root: _YamlNode, source_lines: list[str]) -
     return state
 
 
+def _extract_bitbucket_image_name(image_node: _YamlNode | None) -> tuple[str, int]:
+    if image_node is None:
+        return "", 1
+    if isinstance(image_node.value, str):
+        return image_node.value.strip(), image_node.line
+    if isinstance(image_node.value, dict):
+        name_node = image_node.value.get("name")
+        if name_node is not None and isinstance(name_node.value, str):
+            return name_node.value.strip(), name_node.line
+    return "", image_node.line
+
+
+def _parse_bitbucket_pipe_slug(raw_pipe: str) -> str:
+    """Extract a safe `owner/name` (or registry path) from a Bitbucket `pipe:` image ref."""
+    s = raw_pipe.strip()
+    if not s:
+        return ""
+    if s.startswith("docker://"):
+        s = s[len("docker://"):]
+    # Strip any embedded userinfo if a custom registry URL was supplied.
+    if "@" in s and not re.search(r"@sha256:[0-9a-fA-F]+$", s):
+        s = s.rsplit("@", 1)[-1]
+    # Strip digest or tag suffix.
+    s = s.split("@", 1)[0].strip()
+    if ":" in s:
+        head, tail = s.rsplit(":", 1)
+        if "/" not in tail:
+            s = head
+    if not _SAFE_SLUG_RE.match(s):
+        return ""
+    return s
+
+
+def _sanitize_bitbucket_job_name(raw_name: Any, fallback: str) -> str:
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return fallback
+    cleaned, _ = redact_sensitive_text(raw_name.strip())
+    return cleaned[:_MAX_NAME_LEN] or fallback
+
+
+def _iter_bitbucket_steps(
+    items_node: _YamlNode | None,
+    *,
+    stage_deployment: str = "",
+    depth: int = 0,
+) -> list[tuple[_YamlNode, bool, str]]:
+    """Flatten Bitbucket `step`, `parallel`, and `stage` entries into `(step_node, is_parallel, deployment)`."""
+    if items_node is None or not isinstance(items_node.value, list) or depth > 8:
+        return []
+    out: list[tuple[_YamlNode, bool, str]] = []
+    for entry in items_node.value:
+        if not isinstance(entry.value, dict):
+            continue
+        emap = entry.value
+        step_node = emap.get("step")
+        if step_node is not None and isinstance(step_node.value, dict):
+            dep_node = step_node.value.get("deployment")
+            dep = str(dep_node.value).strip() if (dep_node and isinstance(dep_node.value, str)) else stage_deployment
+            out.append((step_node, False, dep))
+            continue
+
+        par_node = emap.get("parallel")
+        if par_node is not None:
+            sub_list: _YamlNode | None = None
+            if isinstance(par_node.value, list):
+                sub_list = par_node
+            elif isinstance(par_node.value, dict):
+                steps_in_par = par_node.value.get("steps")
+                if steps_in_par is not None and isinstance(steps_in_par.value, list):
+                    sub_list = steps_in_par
+            if sub_list is not None:
+                for sub_step, _nested_par, sub_dep in _iter_bitbucket_steps(
+                    sub_list,
+                    stage_deployment=stage_deployment,
+                    depth=depth + 1,
+                ):
+                    out.append((sub_step, True, sub_dep))
+            continue
+
+        stage_node = emap.get("stage")
+        if stage_node is not None and isinstance(stage_node.value, dict):
+            s_dep_node = stage_node.value.get("deployment")
+            s_dep = str(s_dep_node.value).strip() if (s_dep_node and isinstance(s_dep_node.value, str)) else stage_deployment
+            out.extend(
+                _iter_bitbucket_steps(
+                    stage_node.value.get("steps"),
+                    stage_deployment=s_dep,
+                    depth=depth + 1,
+                )
+            )
+    return out
+
+
+def _scan_bitbucket_image(
+    state: _PipelineState,
+    image_node: _YamlNode | None,
+    job: str | None,
+) -> bool:
+    img_name, img_line = _extract_bitbucket_image_name(image_node)
+    if not img_name or not _ML_SERVING_IMAGE_RE.search(img_name):
+        return False
+    state.ai_signals.add("model_download:ml_container_image")
+    state.add_finding(
+        rule_id="CICD3-UNVERIFIED-MODEL-DOWNLOAD",
+        severity="medium",
+        line=img_line,
+        job=job,
+        evidence="Pipeline uses ML/LLM model-serving container image",
+        dedup_key=("CICD3", job, img_line, "model_download:ml_container_image"),
+    )
+    return True
+
+
+def _scan_bitbucket_pipe(
+    state: _PipelineState,
+    pipe_map: dict[str, _YamlNode],
+    pipe_node: _YamlNode,
+    job: str,
+    *,
+    step_has_oidc: bool,
+) -> tuple[bool, int | None, bool, bool, bool]:
+    """Scan a Bitbucket `pipe:` dict without emitting any raw variable values.
+
+    Returns `(saw_ai_call, ai_line, saw_deploy, saw_write_cred, saw_oidc_token)`.
+    """
+    raw_pipe = str(pipe_node.value or "").strip()
+    pipe_slug = _parse_bitbucket_pipe_slug(raw_pipe)
+    pipe_slug_low = pipe_slug.lower()
+
+    saw_ai = False
+    ai_line: int | None = None
+    saw_deploy = False
+    saw_write_cred = False
+    saw_oidc_token = step_has_oidc
+
+    if pipe_slug:
+        if _is_ai_action_slug(pipe_slug):
+            saw_ai = True
+            ai_line = pipe_node.line
+            state.ai_signals.add(f"ai_pipe:{pipe_slug} (pattern-based)")
+            state.add_finding(
+                rule_id="CICD1-PIPELINE-AI-CALL",
+                severity="low",
+                line=pipe_node.line,
+                job=job,
+                evidence=f"Step uses AI pipe {pipe_slug} (pattern-based match)",
+                dedup_key=("CICD1-PIPE", job, pipe_node.line, pipe_slug),
+            )
+        if _ML_SERVING_IMAGE_RE.search(pipe_slug):
+            state.ai_signals.add("model_download:ml_container_image")
+            state.add_finding(
+                rule_id="CICD3-UNVERIFIED-MODEL-DOWNLOAD",
+                severity="medium",
+                line=pipe_node.line,
+                job=job,
+                evidence="Step uses ML/LLM model-serving pipe image",
+                dedup_key=("CICD3", job, pipe_node.line, "model_download:ml_container_image"),
+            )
+
+    vars_node = pipe_map.get("variables")
+    vars_map: dict[str, _YamlNode] = vars_node.value if (vars_node and isinstance(vars_node.value, dict)) else {}
+
+    # Detect OIDC token usage inside pipe variables first so GOOGLE_APPLICATION_CREDENTIALS
+    # can be suppressed when cleanly paired with OIDC.
+    for vkey, vnode in vars_map.items():
+        if not isinstance(vkey, str):
+            continue
+        vstr = vnode.raw_scalar if vnode.raw_scalar is not None else (
+            str(vnode.value) if (vnode.value is not None and not isinstance(vnode.value, (dict, list))) else ""
+        )
+        if "BITBUCKET_STEP_OIDC_TOKEN" in _extract_script_var_refs(vstr):
+            saw_oidc_token = True
+            state.has_oidc = True
+        if vkey.upper() in ("AWS_OIDC_ROLE_ARN", "AZURE_OIDC_REQUEST_TOKEN", "GCP_WORKLOAD_IDENTITY_PROVIDER") and vstr.strip():
+            saw_oidc_token = True
+            state.has_oidc = True
+
+    if vars_node is not None:
+        _scan_env_mapping(state, vars_node, job)
+
+    for vkey, vnode in vars_map.items():
+        if not isinstance(vkey, str):
+            continue
+        vupper = vkey.strip().upper()
+        vstr = vnode.raw_scalar if vnode.raw_scalar is not None else (
+            str(vnode.value) if (vnode.value is not None and not isinstance(vnode.value, (dict, list))) else ""
+        )
+        if vupper in _CLOUD_LONG_LIVED_KEY_NAMES:
+            saw_write_cred = True
+        elif vupper == "GOOGLE_APPLICATION_CREDENTIALS" and vstr.strip() and not saw_oidc_token:
+            state.record_long_lived_key("GOOGLE_APPLICATION_CREDENTIALS", vnode.line, job)
+            saw_write_cred = True
+        elif vupper in _BB_WRITE_TOKEN_NAMES or vupper.endswith("_WRITE_TOKEN"):
+            saw_write_cred = True
+            state.secret_names.add(vkey.strip())
+        for ref_name in _extract_script_var_refs(vstr):
+            ru = ref_name.upper()
+            if ru in _CLOUD_LONG_LIVED_KEY_NAMES:
+                saw_write_cred = True
+            elif ru == "GOOGLE_APPLICATION_CREDENTIALS" and not saw_oidc_token:
+                state.record_long_lived_key("GOOGLE_APPLICATION_CREDENTIALS", vnode.line, job)
+                saw_write_cred = True
+            elif ru in _BB_WRITE_TOKEN_NAMES or ru.endswith("_WRITE_TOKEN"):
+                saw_write_cred = True
+                state.secret_names.add(ref_name)
+
+    # CICD4: Deploy pipes.
+    if pipe_slug_low:
+        for pat, deploy_tool, sig_tag, desc, is_ai_service in _BB_PIPE_DEPLOY_RULES:
+            if pat.search(pipe_slug_low):
+                saw_deploy = True
+                state.record_deploy(
+                    tool=deploy_tool,
+                    sig_tag=sig_tag,
+                    line=pipe_node.line,
+                    job=job,
+                    evidence=desc,
+                    dedup_key=("CICD4-PIPE", job, pipe_node.line, sig_tag),
+                    is_ai_service=is_ai_service,
+                )
+                break
+
+        # CICD5: Policy gate pipes (check soft-fail flags in variables without leaking values).
+        if _BB_PIPE_POLICY_GATE_RE.search(pipe_slug_low):
+            is_trivy = "trivy" in pipe_slug_low
+            allow_gate = True
+            if is_trivy:
+                scan_type_node = next((v for k, v in vars_map.items() if isinstance(k, str) and k.upper() == "SCAN_TYPE"), None)
+                if scan_type_node is not None and isinstance(scan_type_node.value, str):
+                    allow_gate = scan_type_node.value.strip().lower() in ("config", "conf", "iac")
+            if allow_gate:
+                soft_fail = False
+                for vkey, vnode in vars_map.items():
+                    if not isinstance(vkey, str):
+                        continue
+                    vup = vkey.upper()
+                    vstr = vnode.raw_scalar if vnode.raw_scalar is not None else (
+                        str(vnode.value) if (vnode.value is not None and not isinstance(vnode.value, (dict, list))) else ""
+                    )
+                    if vup == "SOFT_FAIL" and _is_truthy_bool(vnode):
+                        soft_fail = True
+                    elif vup in ("EXTRA_ARGS", "ARGS", "OPTIONS") and _SOFT_FAIL_GATE_RE.search(vstr):
+                        soft_fail = True
+                if soft_fail:
+                    state.has_bypassed_policy_gate = True
+                else:
+                    state.has_enforcing_policy_gate = True
+
+    return saw_ai, ai_line, saw_deploy, saw_write_cred, saw_oidc_token
+
+
+def _scan_bitbucket_script_extras(
+    state: _PipelineState,
+    script_node: _YamlNode,
+    job: str,
+    *,
+    step_has_oidc: bool,
+) -> tuple[bool, int | None, bool, bool]:
+    """Check Bitbucket script items for LLM CLIs, static cloud LHS assignments, and OIDC refs.
+
+    Returns `(saw_ai_call, ai_line, saw_write_cred, saw_oidc_token)`.
+    """
+    if not isinstance(script_node.value, str) or not script_node.value.strip():
+        return False, None, False, step_has_oidc
+
+    cleaned = _strip_shell_comments(script_node.value)
+    joined = _join_shell_continuations(script_node.value)
+    saw_ai = False
+    ai_line: int | None = None
+    saw_write_cred = False
+    saw_oidc_token = step_has_oidc
+
+    # Detect $BITBUCKET_STEP_OIDC_TOKEN first so GOOGLE_APPLICATION_CREDENTIALS WIF patterns aren't flagged.
+    var_refs = _extract_script_var_refs(cleaned)
+    if any(r.upper() == "BITBUCKET_STEP_OIDC_TOKEN" for r in var_refs):
+        saw_oidc_token = True
+        state.has_oidc = True
+
+    # Detect AI SDK installs and API host calls inside this step for CICD7 correlation.
+    if _extract_sdk_installs(script_node.value):
+        saw_ai = True
+        ai_line = _find_pattern_line(_PIP_INSTALL_RE, script_node, state.source_lines)
+        if ai_line == script_node.line and not _PIP_INSTALL_RE.search(cleaned):
+            ai_line = _find_pattern_line(_NPM_INSTALL_RE, script_node, state.source_lines)
+    for host_re, _canonical in _AI_API_HOST_PATTERNS:
+        if host_re.search(cleaned):
+            saw_ai = True
+            if ai_line is None:
+                ai_line = _find_pattern_line(host_re, script_node, state.source_lines)
+
+    # Bitbucket LLM CLI / inline SDK invocation patterns (CICD1).
+    for pat, sig_tag, desc in _BB_LLM_CLI_PATTERNS:
+        if pat.search(joined):
+            line = _find_pattern_line(pat, script_node, state.source_lines)
+            saw_ai = True
+            if ai_line is None:
+                ai_line = line
+            state.ai_signals.add(sig_tag)
+            state.add_finding(
+                rule_id="CICD1-PIPELINE-AI-CALL",
+                severity="low",
+                line=line,
+                job=job,
+                evidence=desc,
+                dedup_key=("CICD1-CLI", job, line, sig_tag),
+            )
+
+    # Check inline shell assignments for long-lived cloud credentials (never emit RHS).
+    for raw_line in cleaned.splitlines():
+        am = _SHELL_ASSIGN_RE.match(raw_line)
+        if not am:
+            continue
+        lhs, rhs = am.group(1), am.group(2).strip()
+        lhs_up = lhs.upper()
+        if not rhs.strip("\"'"):
+            continue
+        lhs_re = re.compile(rf"\b{re.escape(lhs)}\s*=")
+        line = _find_pattern_line(lhs_re, script_node, state.source_lines)
+        if lhs_up in _CLOUD_LONG_LIVED_KEY_NAMES:
+            state.record_long_lived_key(lhs_up, line, job)
+            saw_write_cred = True
+        elif lhs_up == "GOOGLE_APPLICATION_CREDENTIALS" and not saw_oidc_token:
+            state.record_long_lived_key("GOOGLE_APPLICATION_CREDENTIALS", line, job)
+            saw_write_cred = True
+        elif lhs_up in _BB_WRITE_TOKEN_NAMES or lhs_up.endswith("_WRITE_TOKEN"):
+            state.secret_names.add(lhs)
+            saw_write_cred = True
+
+    for ref_name in var_refs:
+        ru = ref_name.upper()
+        if ru in _CLOUD_LONG_LIVED_KEY_NAMES:
+            saw_write_cred = True
+        elif ru == "GOOGLE_APPLICATION_CREDENTIALS" and not saw_oidc_token:
+            var_re = re.compile(rf"\b{re.escape(ref_name)}\b")
+            line = _find_pattern_line(var_re, script_node, state.source_lines)
+            state.record_long_lived_key("GOOGLE_APPLICATION_CREDENTIALS", line, job)
+            saw_write_cred = True
+        elif ru in _BB_WRITE_TOKEN_NAMES or ru.endswith("_WRITE_TOKEN"):
+            state.secret_names.add(ref_name)
+            saw_write_cred = True
+
+    return saw_ai, ai_line, saw_write_cred, saw_oidc_token
+
+
+def _scan_bitbucket_pipelines(path: str, root: _YamlNode, source_lines: list[str]) -> _PipelineState:
+    root_map: dict[str, _YamlNode] = root.value
+    default_name = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+
+    pipelines_node = root_map.get("pipelines")
+    pipelines_map: dict[str, _YamlNode] = (
+        pipelines_node.value if (pipelines_node is not None and isinstance(pipelines_node.value, dict)) else {}
+    )
+
+    triggers: list[str] = []
+    expanded_entries: list[tuple[str, _YamlNode, str]] = []
+    for section in _BITBUCKET_PIPELINE_SECTIONS:
+        sec_node = pipelines_map.get(section)
+        if sec_node is None:
+            continue
+        if section == "default" and isinstance(sec_node.value, list):
+            triggers.append(section)
+            for step_node, _is_par, dep in _iter_bitbucket_steps(sec_node):
+                expanded_entries.append((section, step_node, dep))
+        elif isinstance(sec_node.value, dict):
+            triggers.append(section)
+            for _pattern, branch_items in sec_node.value.items():
+                for step_node, _is_par, dep in _iter_bitbucket_steps(branch_items):
+                    expanded_entries.append((section, step_node, dep))
+
+    state = _PipelineState(
+        provider="bitbucket_pipelines",
+        path=path,
+        name=default_name,
+        source_lines=source_lines,
+        triggers=triggers,
+        jobs=len(expanded_entries),
+        ai_signals=set(),
+        secret_names=set(),
+        rules=set(),
+        findings=[],
+        seen_finding_keys=set(),
+    )
+
+    # Top-level image check for ML model-serving containers.
+    _scan_bitbucket_image(state, root_map.get("image"), None)
+
+    for idx, (section, step_node, stage_deployment) in enumerate(expanded_entries, start=1):
+        smap: dict[str, _YamlNode] = step_node.value
+        job_id = _sanitize_bitbucket_job_name(
+            smap["name"].value if ("name" in smap and isinstance(smap["name"].value, str)) else None,
+            f"step_{idx}",
+        )
+
+        # Step image check.
+        _scan_bitbucket_image(state, smap.get("image"), job_id)
+
+        # OIDC identity declaration (step `oidc: true` or `$BITBUCKET_STEP_OIDC_TOKEN` / OIDC pipe vars).
+        step_has_oidc = _is_truthy_bool(smap.get("oidc"))
+        if not step_has_oidc:
+            for sk in ("script", "after-script"):
+                blk = smap.get(sk)
+                if blk is None:
+                    continue
+                blk_items = [blk] if isinstance(blk.value, str) else (blk.value if isinstance(blk.value, list) else [])
+                for it in blk_items:
+                    if isinstance(it.value, str):
+                        if any(r.upper() == "BITBUCKET_STEP_OIDC_TOKEN" for r in _extract_script_var_refs(_strip_shell_comments(it.value))):
+                            step_has_oidc = True
+                            break
+                    elif isinstance(it.value, dict) and isinstance(it.value.get("variables"), _YamlNode) and isinstance(it.value["variables"].value, dict):
+                        for vkey, vnode in it.value["variables"].value.items():
+                            if not isinstance(vkey, str):
+                                continue
+                            vstr = vnode.raw_scalar if vnode.raw_scalar is not None else (
+                                str(vnode.value) if (vnode.value is not None and not isinstance(vnode.value, (dict, list))) else ""
+                            )
+                            if "BITBUCKET_STEP_OIDC_TOKEN" in _extract_script_var_refs(vstr):
+                                step_has_oidc = True
+                                break
+                            if vkey.upper() in ("AWS_OIDC_ROLE_ARN", "AZURE_OIDC_REQUEST_TOKEN", "GCP_WORKLOAD_IDENTITY_PROVIDER") and vstr.strip():
+                                step_has_oidc = True
+                                break
+                        if step_has_oidc:
+                            break
+                if step_has_oidc:
+                    break
+        if step_has_oidc:
+            state.has_oidc = True
+
+        # Runner labels (self-hosted + GPU).
+        runs_on_node = smap.get("runs-on")
+        runner_labels = _extract_gha_runner_labels(runs_on_node)
+        if any(lbl.strip().lower() in ("self.hosted", "self-hosted") or "self.hosted" in lbl.lower() or "self-hosted" in lbl.lower() for lbl in runner_labels):
+            state.has_runner_ambient = True
+        if any(_is_gpu_label(lbl) for lbl in runner_labels):
+            state.ai_signals.add("gpu_runner")
+            state.add_finding(
+                rule_id="CICD4-AI-INFRA-DEPLOY",
+                severity="low",
+                line=runs_on_node.line if runs_on_node else step_node.line,
+                job=job_id,
+                evidence="Step targets a GPU runner (runs-on contains gpu label)",
+                dedup_key=("CICD4-GPU", job_id),
+            )
+
+        # Step size GPU markers (e.g. `2x-gpu`, `gpu`).
+        size_node = smap.get("size")
+        if size_node is not None and isinstance(size_node.value, str) and _is_gpu_label(size_node.value):
+            state.ai_signals.add("gpu_runner")
+            state.add_finding(
+                rule_id="CICD4-AI-INFRA-DEPLOY",
+                severity="low",
+                line=size_node.line,
+                job=job_id,
+                evidence="Step requests a GPU runner size",
+                dedup_key=("CICD4-GPU", job_id),
+            )
+
+        step_saw_ai = False
+        step_ai_line: int | None = None
+        step_saw_deploy = False
+        step_saw_write_cred = False
+        step_has_deployment = bool(stage_deployment)
+
+        # Scan `script` and `after-script` string items and `pipe:` dicts.
+        for sk in ("script", "after-script"):
+            block_node = smap.get(sk)
+            if block_node is None:
+                continue
+            items = [block_node] if isinstance(block_node.value, str) else (
+                block_node.value if isinstance(block_node.value, list) else []
+            )
+            for item in items:
+                if isinstance(item.value, str):
+                    pre_deploys = len(state.deploy_candidates)
+                    _scan_script_node(state, item, job_id)
+                    if len(state.deploy_candidates) > pre_deploys:
+                        step_saw_deploy = True
+                    s_ai, s_ai_line, s_wc, step_has_oidc = _scan_bitbucket_script_extras(
+                        state,
+                        item,
+                        job_id,
+                        step_has_oidc=step_has_oidc,
+                    )
+                    if s_ai:
+                        step_saw_ai = True
+                        if step_ai_line is None:
+                            step_ai_line = s_ai_line
+                    if s_wc:
+                        step_saw_write_cred = True
+                elif isinstance(item.value, dict) and "pipe" in item.value:
+                    p_ai, p_ai_line, p_dep, p_wc, step_has_oidc = _scan_bitbucket_pipe(
+                        state,
+                        item.value,
+                        item.value["pipe"],
+                        job_id,
+                        step_has_oidc=step_has_oidc,
+                    )
+                    if p_ai:
+                        step_saw_ai = True
+                        if step_ai_line is None:
+                            step_ai_line = p_ai_line
+                    if p_dep:
+                        step_saw_deploy = True
+                    if p_wc:
+                        step_saw_write_cred = True
+
+        # CICD7: Untrusted `pull-requests` pipeline invoking AI agents/CLIs/pipes with write/deploy credentials.
+        if section == "pull-requests" and step_saw_ai:
+            reasons: list[str] = []
+            if step_saw_write_cred:
+                reasons.append("static/write credentials")
+            if step_has_oidc:
+                reasons.append("OIDC identity")
+            if step_has_deployment:
+                reasons.append("deployment target")
+            if step_saw_deploy:
+                reasons.append("deploy commands/pipes")
+            if reasons:
+                target_line = step_ai_line if step_ai_line is not None else step_node.line
+                state.add_finding(
+                    rule_id="CICD7-UNTRUSTED-AI-ACTION-TRIGGER",
+                    severity="high",
+                    line=target_line,
+                    job=job_id,
+                    evidence=(
+                        f"Untrusted pull-requests pipeline invokes AI agent/CLI/pipe "
+                        f"with {', '.join(reasons)}"
+                    ),
+                    dedup_key=("CICD7-BB", job_id, target_line),
+                )
+
+    return state
+
+
 # ---------------------------------------------------------------------------
 # Public Entry Point
 # ---------------------------------------------------------------------------
@@ -2432,6 +3115,8 @@ def scan_pipelines(
             st = _scan_github_actions(path, root, source_lines)
         elif provider == "gitlab_ci":
             st = _scan_gitlab_ci(path, root, source_lines, shared_templates=shared_templates)
+        elif provider == "bitbucket_pipelines":
+            st = _scan_bitbucket_pipelines(path, root, source_lines)
         else:
             st = _scan_azure_pipelines(path, root, source_lines)
 
@@ -2513,6 +3198,8 @@ def scan_pipelines(
             for child_p in child_roots:
                 child_root, child_text = parsed_gl[child_p]
                 _scan_one(child_p, child_text, "gitlab_ci", parsed_root=child_root)
+        elif _is_bitbucket_pipeline_path(path):
+            _scan_one(path, text, "bitbucket_pipelines")
         elif _is_azure_root_path(path):
             _scan_one(path, text, "azure_pipelines")
         elif _is_azure_common_path(path):
