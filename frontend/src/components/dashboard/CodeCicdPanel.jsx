@@ -86,12 +86,18 @@ function readStoredToken() {
   }
 }
 
-function formatProviderLabel(provider) {
+function normalizeProviderKey(provider) {
   const key = String(provider || '').trim().toLowerCase()
+  if (key === 'ado') return 'azure_devops'
+  return key
+}
+
+function formatProviderLabel(provider) {
+  const key = normalizeProviderKey(provider)
   if (key === 'github') return 'GitHub'
   if (key === 'gitlab') return 'GitLab'
   if (key === 'bitbucket') return 'Bitbucket'
-  if (key === 'azure_devops' || key === 'ado') return 'Azure DevOps'
+  if (key === 'azure_devops') return 'Azure DevOps'
   if (key === 'local') return 'Local Repo'
   return formatEnumLabel(provider)
 }
@@ -216,6 +222,7 @@ export default function CodeCicdPanel({
   runtimeMode = 'live',
   refreshNonce = 0,
   initialRepoFilter = '',
+  externalCloudFilter = '',
   onClearInitialRepoFilter,
   onOpenIntegrations,
   onSwitchMode,
@@ -230,7 +237,10 @@ export default function CodeCicdPanel({
   const [triggeringScan, setTriggeringScan] = useState(false)
 
   const [providerFilter, setProviderFilter] = useState('all')
-  const [cloudFilter, setCloudFilter] = useState('all')
+  const [cloudFilter, setCloudFilter] = useState(() => {
+    const ext = String(externalCloudFilter || '').trim().toLowerCase()
+    return ext === 'aws' || ext === 'azure' || ext === 'gcp' || ext === 'all' ? ext : 'all'
+  })
   const [selectedRepo, setSelectedRepo] = useState(initialRepoFilter || '')
   const [ruleFilter, setRuleFilter] = useState('ALL')
   const [severityFilter, setSeverityFilter] = useState('ALL')
@@ -262,6 +272,15 @@ export default function CodeCicdPanel({
       }
     })
   }, [triggerHighlight])
+
+  // Sync global top-bar cloud filter when provided
+  useEffect(() => {
+    if (externalCloudFilter == null || String(externalCloudFilter).trim() === '') return
+    const next = String(externalCloudFilter).trim().toLowerCase()
+    if (next === 'all' || next === 'aws' || next === 'azure' || next === 'gcp') {
+      setCloudFilter(next)
+    }
+  }, [externalCloudFilter])
 
   // Apply external initialRepoFilter prop cleanly when provided
   useEffect(() => {
@@ -450,7 +469,7 @@ export default function CodeCicdPanel({
     const known = new Set(PROVIDER_FILTERS.map((p) => p.id))
     const extras = []
     for (const r of repositories) {
-      const p = String(r?.provider || '').toLowerCase()
+      const p = normalizeProviderKey(r?.provider)
       if (p && !known.has(p)) {
         known.add(p)
         extras.push({ id: p, label: formatProviderLabel(p) })
@@ -461,7 +480,7 @@ export default function CodeCicdPanel({
 
   const filteredRepos = useMemo(() => {
     return repositories.filter((repo) => {
-      const prov = String(repo?.provider || '').toLowerCase()
+      const prov = normalizeProviderKey(repo?.provider)
       if (providerFilter !== 'all' && prov !== providerFilter) return false
       if (cloudFilter !== 'all') {
         const decls = Array.isArray(repo?.iac_declarations) ? repo.iac_declarations : []
@@ -502,7 +521,7 @@ export default function CodeCicdPanel({
     return rawFindings
       .filter((f) => {
         if (!f || typeof f !== 'object') return false
-        const prov = String(f.provider || '').toLowerCase()
+        const prov = normalizeProviderKey(f.provider)
         if (providerFilter !== 'all' && prov && prov !== providerFilter) return false
         if (selectedRepo && f.repo !== selectedRepo) return false
         if (
@@ -1354,9 +1373,15 @@ export default function CodeCicdPanel({
                               <div className="break-words font-mono text-xs font-semibold text-[#F0F0EF]">
                                 {displayName}
                               </div>
-                              <div className="break-all font-mono text-[10.5px] text-[#9B9A97]">
-                                {decl.canonical_resource_type || '-'}
-                                {decl.iac_format ? ` · ${decl.iac_format}` : ''}
+                              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-[#9B9A97]">
+                                <span className="break-all">
+                                  {decl.canonical_resource_type || '-'}
+                                </span>
+                                {decl.iac_format && (
+                                  <span className="inline-flex shrink-0 whitespace-nowrap rounded border border-white/[0.10] bg-[#252525] px-1.5 py-0.5 text-[10px] text-[#C8C7C3]">
+                                    {decl.iac_format}
+                                  </span>
+                                )}
                               </div>
                               <div className="break-all font-mono text-[10.5px] text-[#9B9A97]">
                                 {decl.file_path || '-'}
