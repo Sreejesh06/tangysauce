@@ -483,3 +483,82 @@ def test_yaml_anchors_definitions_steps_and_malformed_yaml_privacy() -> None:
     res_broken = scan_pipelines([{"path": "bitbucket-pipelines.yml", "text": broken}])
     assert len(res_broken["parse_errors"]) == 1
     assert PLANTED_BROKEN_YAML_SECRET not in json.dumps(res_broken)
+
+
+def test_gitlab_gac_and_bitbucket_azure_password_emit_cicd6_with_oidc_guard() -> None:
+    gl_parent = (
+        "stages: [child]\n"
+        "trigger_infra:\n"
+        "  stage: child\n"
+        "  trigger:\n"
+        "    include:\n"
+        "      - local: .gitlab/child-terraform.yml\n"
+    )
+    gl_static = (
+        "tf_child_apply:\n"
+        "  stage: deploy\n"
+        "  variables:\n"
+        '    GOOGLE_APPLICATION_CREDENTIALS: "/tmp/sa-key.json"\n'
+        "  script:\n"
+        "    - terraform apply -auto-approve\n"
+    )
+    res_gl_static = scan_pipelines(
+        [
+            {"path": ".gitlab-ci.yml", "text": gl_parent},
+            {"path": ".gitlab/child-terraform.yml", "text": gl_static},
+        ]
+    )
+    assert "CICD6-LONGLIVED-CLOUD-KEY" in _finding_ids(res_gl_static)
+
+    gl_oidc = (
+        "tf_wif_apply:\n"
+        "  stage: deploy\n"
+        "  id_tokens:\n"
+        "    GITLAB_OIDC_TOKEN:\n"
+        "      aud: https://sts.amazonaws.com\n"
+        "  variables:\n"
+        '    GOOGLE_APPLICATION_CREDENTIALS: "/tmp/wif-cred.json"\n'
+        "  script:\n"
+        "    - terraform apply -auto-approve\n"
+    )
+    res_gl_oidc = scan_pipelines([{"path": ".gitlab-ci.yml", "text": gl_oidc}])
+    assert "CICD6-LONGLIVED-CLOUD-KEY" not in _finding_ids(res_gl_oidc)
+
+    bb_azure_pw = (
+        "pipelines:\n"
+        "  branches:\n"
+        "    main:\n"
+        "      - step:\n"
+        "          name: Deploy ARM\n"
+        "          script:\n"
+        "            - pipe: atlassian/azure-arm-deploy:1.2.0\n"
+        "              variables:\n"
+        "                AZURE_PASSWORD: $AZURE_SP_SECRET\n"
+    )
+    res_bb = scan_pipelines([{"path": "bitbucket-pipelines.yml", "text": bb_azure_pw}])
+    assert "CICD6-LONGLIVED-CLOUD-KEY" in _finding_ids(res_bb)
+
+
+def test_repo_scanner_and_code_cicd_sdk_catalog_parity() -> None:
+    from collectors.code_cicd import _extract_manifest_sdks
+
+    files = [
+        {
+            "path": "pyproject.toml",
+            "text": '[project]\ndependencies = ["langfuse>=2.0", "instructor>=1.4"]\n',
+        },
+        {
+            "path": "requirements.txt",
+            "text": "strands-agents==0.1.0\n",
+        },
+        {
+            "path": "environment.yml",
+            "text": "name: gpu\ndependencies:\n  - pip:\n    - huggingface-hub\n",
+        },
+        {
+            "path": "Dockerfile.gpu",
+            "text": "FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04\nRUN pip install ollama\n",
+        },
+    ]
+    sdks = set(_extract_manifest_sdks(files))
+    assert {"langfuse", "instructor", "strands-agents", "huggingface-hub", "ollama"}.issubset(sdks)
