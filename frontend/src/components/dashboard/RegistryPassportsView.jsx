@@ -754,12 +754,10 @@ const DRIFT_CONTROL_LABELS = {
   cmk_encrypted: 'Customer-managed key (CMK/KMS) encryption',
 }
 
-function extractRepoFromIacRef(iacSource, driftItem = null) {
-  if (driftItem?.repo && String(driftItem.repo).trim()) return String(driftItem.repo).trim()
-  if (iacSource && typeof iacSource === 'object' && iacSource.repo) {
-    return String(iacSource.repo).trim()
-  }
-  const str = typeof iacSource === 'string' ? iacSource.trim() : ''
+const DEMO_READONLY_REASON = 'Read-only in Demo Mode: switch to Live to approve or save changes.'
+
+function parseRepoFromString(raw) {
+  const str = typeof raw === 'string' ? raw.trim() : ''
   if (!str) return ''
   const urlMatch = str.match(/^https?:\/\/[^/]+\/([^@:\s]+?)(?:\.git)?(?:@[^:]+)?(?::|$)/i)
   if (urlMatch?.[1]) return urlMatch[1].replace(/\/$/, '')
@@ -771,16 +769,45 @@ function extractRepoFromIacRef(iacSource, driftItem = null) {
   return ''
 }
 
+function extractRepoFromIacRef(iacSource, driftItem = null, reconciliationExplanation = null) {
+  if (driftItem?.repo && String(driftItem.repo).trim()) return String(driftItem.repo).trim()
+  const refs = reconciliationExplanation?.source_refs
+  if (Array.isArray(refs)) {
+    const withRepo = refs.find((r) => r && String(r.repo || '').trim())
+    if (withRepo) return String(withRepo.repo).trim()
+  }
+  if (reconciliationExplanation?.matched_repo && String(reconciliationExplanation.matched_repo).trim()) {
+    return String(reconciliationExplanation.matched_repo).trim()
+  }
+  if (reconciliationExplanation?.repo && String(reconciliationExplanation.repo).trim()) {
+    return String(reconciliationExplanation.repo).trim()
+  }
+  if (iacSource && typeof iacSource === 'object') {
+    if (iacSource.repo && String(iacSource.repo).trim()) return String(iacSource.repo).trim()
+    const fromSource = parseRepoFromString(iacSource.source)
+    if (fromSource) return fromSource
+    const fromFile = parseRepoFromString(iacSource.file)
+    if (fromFile) return fromFile
+  }
+  const fromRaw = parseRepoFromString(iacSource)
+  if (fromRaw) return fromRaw
+  if (driftItem?.iac_file) {
+    const fromDriftFile = parseRepoFromString(driftItem.iac_file)
+    if (fromDriftFile) return fromDriftFile
+  }
+  return ''
+}
+
 function formatDriftControlTitle(control) {
   const key = String(control || '').trim().toLowerCase()
   return DRIFT_CONTROL_LABELS[key] || formatEnumLabel(control || 'IaC control drift')
 }
 
-function IacDriftCard({ items = [], iacSource = null, onOpenCodeRepo }) {
+function IacDriftCard({ items = [], iacSource = null, reconciliationExplanation = null, onOpenCodeRepo }) {
   const list = Array.isArray(items) ? items : []
   const topRepo =
-    list.map((d) => extractRepoFromIacRef(iacSource, d)).find(Boolean) ||
-    extractRepoFromIacRef(iacSource)
+    list.map((d) => extractRepoFromIacRef(iacSource, d, reconciliationExplanation)).find(Boolean) ||
+    extractRepoFromIacRef(iacSource, null, reconciliationExplanation)
 
   return (
     <div className="min-w-0 rounded-xl border border-[#FFA344]/35 bg-[#2B211B] p-3.5 sm:p-4">
@@ -823,7 +850,7 @@ function IacDriftCard({ items = [], iacSource = null, onOpenCodeRepo }) {
             ]
               .filter((v) => v !== null && v !== undefined && v !== '')
               .join(':')
-            const repoName = extractRepoFromIacRef(iacSource, d)
+            const repoName = extractRepoFromIacRef(iacSource, d, reconciliationExplanation)
             const sev = String(d?.severity || 'medium').toUpperCase()
             const declaredLabel =
               typeof d?.declared === 'boolean'
@@ -1002,6 +1029,7 @@ export default function RegistryPassportsView({
   const [localSelectedId, setLocalSelectedId] = useState('')
   const detailPanelRef = useRef(null)
   const handledInitialAssetRef = useRef('')
+  const isDemo = runtimeMode === 'demo'
 
   // Stakeholder triage state
   const [ownerInput, setOwnerInput] = useState('')
@@ -1435,6 +1463,13 @@ export default function RegistryPassportsView({
 
   const handleTriage = async (action) => {
     if (!selectedItem) return
+    if (isDemo) {
+      setTriageFeedback({
+        text: DEMO_READONLY_REASON,
+        tone: 'info',
+      })
+      return
+    }
     const typedOwner = ownerInput.trim()
     const effectiveOwner = typedOwner || selectedItem.owner || ''
     if (action === 'ASSIGN_OWNER' && !typedOwner) {
@@ -2066,40 +2101,20 @@ export default function RegistryPassportsView({
         {/* Left Rail */}
         <aside className="studio-card flex flex-col rounded-2xl p-4 lg:col-span-4">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-[#E6E6E5]">
-              AI Asset Inventory
-            </h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-[#E6E6E5]">
+                AI Asset Inventory
+              </h3>
+              {cloudFilter && cloudFilter !== 'all' && (
+                <span className="rounded-md border border-white/[0.1] bg-[#252525] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#9B9A97]">
+                  {cloudFilter}
+                </span>
+              )}
+            </div>
             <span className="font-mono text-[11px] text-[#9B9A97] tabular-nums">
               {filteredItems.length}/{cloudScopedItems.length}
             </span>
           </div>
-
-          {onChangeCloudFilter && (
-            <div className="studio-well mt-2.5 grid grid-cols-4 gap-1 rounded-xl p-1">
-              {[
-                { key: 'all', label: 'All' },
-                { key: 'azure', label: 'Azure' },
-                { key: 'gcp', label: 'GCP' },
-                { key: 'aws', label: 'AWS' },
-              ].map((c) => {
-                const active = cloudFilter === c.key
-                return (
-                  <button
-                    key={c.key}
-                    type="button"
-                    onClick={() => onChangeCloudFilter(c.key)}
-                    className={`rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
-                      active
-                        ? 'bg-[#343433] text-[#F0F0EF] shadow-xs'
-                        : 'text-[#9B9A97] hover:text-[#E6E6E5]'
-                    }`}
-                  >
-                    {c.label}
-                  </button>
-                )
-              })}
-            </div>
-          )}
 
           {/* Fast Asset Search */}
           <div className="relative mt-2.5">
@@ -2403,7 +2418,11 @@ export default function RegistryPassportsView({
                       </>
                     )}
                     {selectedItem.registry?.iac_matched && (() => {
-                      const iacRepo = extractRepoFromIacRef(selectedItem.registry.iac_source || selectedItem.asset?.iac_source)
+                      const iacRepo = extractRepoFromIacRef(
+                        selectedItem.registry.iac_source || selectedItem.asset?.iac_source,
+                        null,
+                        selectedItem.registry?.reconciliation_explanation
+                      )
                       return (
                         <>
                           <span>·</span>
@@ -2486,55 +2505,69 @@ export default function RegistryPassportsView({
                           ref={ownerInputRef}
                           type="text"
                           value={ownerInput}
+                          disabled={isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : undefined}
                           onChange={(e) => setOwnerInput(e.target.value)}
                           placeholder="Owner email (required to approve)"
                           aria-label="Assign owner"
-                          className="min-w-[180px] flex-1 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
+                          className="min-w-[180px] flex-1 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
                         />
                         <input
                           type="text"
                           value={teamInput}
+                          disabled={isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : undefined}
                           onChange={(e) => setTeamInput(e.target.value)}
                           placeholder="Team / project"
                           aria-label="Assign team"
-                          className="w-36 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none"
+                          className="w-36 rounded-lg border border-white/[0.10] bg-[#191919] px-2.5 py-1.5 text-xs text-[#E6E6E5] placeholder-[#6E6D6A] focus:border-[#529CCA]/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
                         />
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          disabled={triageBusy}
+                          disabled={triageBusy || isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : 'Save owner and team for this workload'}
                           onClick={() => handleTriage('ASSIGN_OWNER')}
-                          className="whitespace-nowrap rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-xs font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:opacity-50"
+                          className="whitespace-nowrap rounded-lg border border-[#529CCA]/35 bg-[#1E3244] px-3 py-1.5 text-xs font-semibold text-[#529CCA] transition hover:bg-[#253D52] disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          Assign Owner
+                          Assign owner
                         </button>
                         <button
                           type="button"
-                          disabled={triageBusy}
+                          disabled={triageBusy || isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : 'Approve this asset into the AI registry'}
                           onClick={() => handleTriage('APPROVE')}
-                          className="whitespace-nowrap rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-xs font-semibold text-[#4DAB9A] transition hover:bg-[#254038] disabled:opacity-50"
+                          className="whitespace-nowrap rounded-lg border border-[#4DAB9A]/35 bg-[#1F352E] px-3 py-1.5 text-xs font-semibold text-[#4DAB9A] transition hover:bg-[#254038] disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          Approve &amp; Register
+                          Approve asset
                         </button>
                         <button
                           type="button"
-                          disabled={triageBusy}
+                          disabled={triageBusy || isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : 'Reject this asset from the approved registry'}
                           onClick={() => handleTriage('REJECT')}
-                          className="whitespace-nowrap rounded-lg border border-[#FF7369]/35 bg-[#3D2222] px-3 py-1.5 text-xs font-semibold text-[#FF7369] transition hover:bg-[#4A2727] disabled:opacity-50"
+                          className="whitespace-nowrap rounded-lg border border-[#FF7369]/35 bg-[#3D2222] px-3 py-1.5 text-xs font-semibold text-[#FF7369] transition hover:bg-[#4A2727] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           Reject
                         </button>
                         <button
                           type="button"
-                          disabled={triageBusy}
+                          disabled={triageBusy || isDemo}
+                          title={isDemo ? DEMO_READONLY_REASON : 'Mark this workload as retired'}
                           onClick={() => handleTriage('RETIRE')}
-                          className="whitespace-nowrap rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:border-[#FF7369]/40 hover:text-[#FF7369] disabled:opacity-50"
+                          className="whitespace-nowrap rounded-lg border border-white/[0.12] bg-[#252525] px-3 py-1.5 text-xs font-semibold text-[#E6E6E5] transition hover:border-[#FF7369]/40 hover:text-[#FF7369] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           Retire
                         </button>
                       </div>
                     </div>
+
+                    {isDemo && (
+                      <p className="mt-2 text-[11px] text-[#8AC4E8]">
+                        {DEMO_READONLY_REASON}
+                      </p>
+                    )}
 
                     {selectedItem.createdByHint && (
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[#9B9A97]">
@@ -2567,6 +2600,7 @@ export default function RegistryPassportsView({
                     <IacDriftCard
                       items={selectedItem.iacDriftItems}
                       iacSource={selectedItem.registry?.iac_source || selectedItem.asset?.iac_source}
+                      reconciliationExplanation={selectedItem.registry?.reconciliation_explanation}
                       onOpenCodeRepo={onOpenCodeRepo}
                     />
                   )}
@@ -2867,6 +2901,7 @@ export default function RegistryPassportsView({
                     <IacDriftCard
                       items={selectedItem.iacDriftItems}
                       iacSource={selectedItem.registry?.iac_source || selectedItem.asset?.iac_source}
+                      reconciliationExplanation={selectedItem.registry?.reconciliation_explanation}
                       onOpenCodeRepo={onOpenCodeRepo}
                     />
                   )}
