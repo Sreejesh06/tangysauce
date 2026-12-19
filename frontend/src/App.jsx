@@ -1075,6 +1075,7 @@ export default function App() {
                 <CodeCicdPanel
                   runtimeMode={runtimeMode}
                   refreshNonce={cicdRefreshNonce}
+                  externalCloudFilter={cloudFilter}
                   initialRepoFilter={codeRepoFilter}
                   onClearInitialRepoFilter={() => setCodeRepoFilter('')}
                   onOpenIntegrations={handleOpenIntegrations}

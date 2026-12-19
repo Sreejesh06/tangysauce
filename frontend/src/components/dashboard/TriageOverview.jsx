@@ -156,6 +156,14 @@ export default function TriageOverview({
   ).length
   const egressKb = ((posture?.external_egress_bytes_24h ?? 0) / 1024).toFixed(1)
 
+  const azureWorkloads = useMemo(
+    () => workloads.filter((w) => getWorkloadCloud(w) === 'azure'),
+    [workloads]
+  )
+  const azureAgentsCount = azureWorkloads.filter((w) => Boolean(w.is_agent || w.is_multi_agent)).length
+  const azureRiskyCount = azureWorkloads.filter((w) => isRiskyWorkload(w)).length
+  const azureNonCompliantCount = posture?.policy_compliance?.non_compliant_count ?? 0
+
   const filteredWorkloads = useMemo(() => {
     const ordered = [
       ...risky,
@@ -490,7 +498,8 @@ export default function TriageOverview({
                 onClick={() => onOpenSurface?.('ALL')}
                 className="rounded-md border border-[#529CCA]/25 bg-[#1E3244]/70 px-2 py-0.5 font-medium text-[#E6E6E5] transition hover:border-[#529CCA]/50 tabular-nums"
               >
-                Azure: {posture?.foundry_posture?.agents_count ?? 0} agents · {posture?.policy_compliance?.non_compliant_count ?? 0} non-compliant
+                Azure: {azureAgentsCount} agent{azureAgentsCount === 1 ? '' : 's'} · {azureRiskyCount} critical/high
+                {azureNonCompliantCount > 0 ? ` · ${azureNonCompliantCount} non-compliant` : ''}
               </button>
             )}
           {(cloudFilter === 'all' || cloudFilter === 'gcp') && posture?.gcp_posture?.enabled && (

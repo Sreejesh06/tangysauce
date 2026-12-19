@@ -291,11 +291,22 @@ export function CommandPalette({
     const all = [...views, ...workloads, ...controls, ...actions]
     if (!q) return all.slice(0, 18)
 
-    for (const item of all) {
+    const ranked = []
+    for (let idx = 0; idx < all.length; idx += 1) {
+      const item = all[idx]
+      const titleLower = String(item.title || '').toLowerCase()
+      const keywordsLower = String(item.keywords || '').toLowerCase()
       const hay = `${item.group} ${item.cloud || ''} ${item.title} ${item.subtitle} ${item.keywords || ''}`.toLowerCase()
-      if (hay.includes(q)) list.push(item)
+      if (!hay.includes(q)) continue
+      let score = 4
+      if (titleLower === q) score = 0
+      else if (titleLower.startsWith(q)) score = 1
+      else if (titleLower.includes(q)) score = 2
+      else if (keywordsLower.includes(q)) score = 3
+      ranked.push({ item, score, idx })
     }
-    return list.slice(0, 20)
+    ranked.sort((a, b) => a.score - b.score || a.idx - b.idx)
+    return ranked.slice(0, 20).map((entry) => entry.item)
   }, [
     query,
     posture,
