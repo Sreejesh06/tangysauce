@@ -339,9 +339,36 @@ def _parse_bicep_file(bicep_path: Path, root_dir: Path) -> dict[str, dict[str, s
     return parse_bicep_text(bicep_path.read_text(encoding="utf-8"), _rel_path(bicep_path, root_dir))
 
 
+def _delegate_iac_core_local_declarations(text: str, rel_path: str, *, fmt: str) -> dict[str, dict[str, str]]:
+    """Delegate local IaC parsing to canonical `collectors.iac_core` preserving legacy dict shape."""
+    from collectors.iac_core import parse_compute_iac_files, parse_iac_files
+
+    files = [{"path": rel_path, "text": text}]
+    parsed = [*parse_iac_files(files), *parse_compute_iac_files(files)]
+    out: dict[str, dict[str, str]] = {}
+    for decl in parsed:
+        name = str(decl.get("name") or "").strip()
+        if not name:
+            continue
+        addr = str(decl.get("address") or "")
+        symbol = addr.rsplit(".", 1)[-1] if "." in addr else addr
+        line = decl.get("line")
+        src = f"{rel_path}:{line}" if line else rel_path
+        entry: dict[str, str] = {
+            "symbol": symbol,
+            "resource_type": str(decl.get("canonical_resource_type") or "").lower(),
+            "template_name": name,
+            "name_pattern": str(decl.get("name_pattern") or ""),
+            "source": src,
+            f"{fmt}_file": rel_path,
+        }
+        out[name] = entry
+    return out
+
+
 def parse_bicep_text(text: str, rel_path: str) -> dict[str, dict[str, str]]:
-    """Extract named resource declarations from Bicep source text (no file I/O)."""
-    declarations: dict[str, dict[str, str]] = {}
+    """Extract named resource declarations from Bicep source text (delegates to `iac_core` first)."""
+    declarations = _delegate_iac_core_local_declarations(text, rel_path, fmt="bicep")
     lines = text.splitlines()
     i = 0
     while i < len(lines):
@@ -350,12 +377,9 @@ def parse_bicep_text(text: str, rel_path: str) -> dict[str, dict[str, str]]:
         if not m:
             i += 1
             continue
-
         symbol = m.group(1)
         rtype = m.group(2)
         start_line = i + 1
-
-        # Collect block until balanced braces close
         brace_depth = line.count("{") - line.count("}")
         block_lines = [line]
         j = i + 1
@@ -364,15 +388,13 @@ def parse_bicep_text(text: str, rel_path: str) -> dict[str, dict[str, str]]:
             block_lines.append(nxt)
             brace_depth += nxt.count("{") - nxt.count("}")
             j += 1
-
         template_name = ""
         for blk_line in block_lines[1:]:
             nm = _BICEP_NAME_RE.match(blk_line)
             if nm:
                 template_name = nm.group(1)
                 break
-
-        if template_name:
+        if template_name and template_name not in declarations:
             declarations[template_name] = {
                 "symbol": symbol,
                 "resource_type": rtype.lower(),
@@ -381,9 +403,7 @@ def parse_bicep_text(text: str, rel_path: str) -> dict[str, dict[str, str]]:
                 "source": f"{rel_path}:{start_line}",
                 "bicep_file": rel_path,
             }
-
         i = max(j, i + 1)
-
     return declarations
 
 
@@ -396,12 +416,8 @@ def _parse_tf_file(tf_path: Path, root_dir: Path) -> dict[str, dict[str, str]]:
 
 
 def parse_terraform_hcl(text: str, rel_path: str) -> dict[str, dict[str, str]]:
-    """Extract named resource declarations from Terraform HCL text (no file I/O).
-
-    Azure (`azurerm_*`) and GCP (`google_*`) types are canonicalised via `_TF_TYPE_ALIASES`;
-    unknown types keep their Terraform type name as `resource_type`.
-    """
-    declarations: dict[str, dict[str, str]] = {}
+    """Extract named resource declarations from Terraform HCL text (delegates to `iac_core` first)."""
+    declarations = _delegate_iac_core_local_declarations(text, rel_path, fmt="tf")
     lines = text.splitlines()
     i = 0
     while i < len(lines):
@@ -410,11 +426,9 @@ def parse_terraform_hcl(text: str, rel_path: str) -> dict[str, dict[str, str]]:
         if not m:
             i += 1
             continue
-
         tf_type = m.group(1)
         symbol = m.group(2)
         start_line = i + 1
-
         brace_depth = line.count("{") - line.count("}")
         attrs_found: dict[str, str] = {}
         j = i + 1
@@ -426,22 +440,18 @@ def parse_terraform_hcl(text: str, rel_path: str) -> dict[str, dict[str, str]]:
                     attrs_found[nm.group(1)] = nm.group(2)
             brace_depth += nxt.count("{") - nxt.count("}")
             j += 1
-
         template_name = ""
         for pref_key in _TF_ID_PREFERENCE:
             if attrs_found.get(pref_key):
                 template_name = attrs_found[pref_key]
                 break
-
         if template_name:
             decl_entry = _tf_decl_entry(tf_type, symbol, template_name, f"{rel_path}:{start_line}", rel_path)
-            declarations[template_name] = decl_entry
+            declarations.setdefault(template_name, decl_entry)
             disp = attrs_found.get("display_name")
             if disp and disp != template_name and disp not in declarations:
                 declarations[disp] = decl_entry
-
         i = max(j, i + 1)
-
     return declarations
 
 
@@ -2088,24 +2098,27 @@ class AIRegistryStore:
                     (key,),
                 )
             if status in {"scanned", "ok"} and not errored_keys and healthy_keys:
-                # Full healthy scan: mark snapshots for removed repos stale rather than deleting silently.
+                # Full healthy scan: mark snapshots for removed repos so deleted IaC does not linger.
                 rows = conn.execute(self._sql("SELECT snapshot_key FROM scm_repo_snapshots")).fetchall()
                 for r in rows:
                     sk = str(r["snapshot_key"])
                     if sk not in healthy_keys:
                         conn.execute(
-                            self._sql("UPDATE scm_repo_snapshots SET stale = 1 WHERE snapshot_key = ?"),
+                            self._sql("UPDATE scm_repo_snapshots SET status = 'removed', stale = 1 WHERE snapshot_key = ?"),
                             (sk,),
                         )
             conn.commit()
         return len(upserts)
 
-    def load_scm_repo_snapshots(self) -> list[dict[str, Any]]:
-        """Load all stored per-repo SCM snapshots (healthy and stale)."""
+    def load_scm_repo_snapshots(self, *, include_removed: bool = False) -> list[dict[str, Any]]:
+        """Load stored per-repo SCM snapshots (excluding removed repos by default)."""
+        sql = (
+            "SELECT * FROM scm_repo_snapshots ORDER BY snapshot_key ASC"
+            if include_removed
+            else "SELECT * FROM scm_repo_snapshots WHERE status != 'removed' ORDER BY snapshot_key ASC"
+        )
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                self._sql("SELECT * FROM scm_repo_snapshots ORDER BY snapshot_key ASC")
-            ).fetchall()
+            rows = conn.execute(self._sql(sql)).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             raw_json = str(_row_get(r, "payload_json", "{}") or "{}")

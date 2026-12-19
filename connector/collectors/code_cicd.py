@@ -278,6 +278,73 @@ def _scrub_finding(finding: dict[str, Any], *, provider: str, repo: str, secrets
     return out
 
 
+_EXTERNAL_AI_SECRET_NAMES: tuple[tuple[str, str], ...] = (
+    ("OPENAI_API_KEY", "openai"),
+    ("ANTHROPIC_API_KEY", "anthropic"),
+    ("COHERE_API_KEY", "cohere"),
+    ("MISTRAL_API_KEY", "mistral"),
+    ("HF_TOKEN", "huggingface"),
+    ("HUGGINGFACE_TOKEN", "huggingface"),
+    ("GROQ_API_KEY", "groq"),
+    ("TOGETHER_API_KEY", "together"),
+    ("PERPLEXITY_API_KEY", "perplexity"),
+    ("REPLICATE_API_TOKEN", "replicate"),
+)
+_EXTERNAL_AI_HOST_RE = re.compile(
+    r"\b(api\.openai\.com|api\.anthropic\.com|api\.cohere\.ai|api\.mistral\.ai|"
+    r"api-inference\.huggingface\.co|api\.groq\.com|api\.together\.xyz|api\.perplexity\.ai)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_external_ai_refs(
+    files: list[dict[str, Any]],
+    *,
+    secret_names: list[str],
+    mcp_servers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract non-secret indicators of external SaaS AI / remote MCP usage (names/hosts only)."""
+    refs: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for sec in secret_names:
+        upper = sec.strip().upper()
+        for key, provider in _EXTERNAL_AI_SECRET_NAMES:
+            if key in upper:
+                dedupe = ("secret_name", provider, upper)
+                if dedupe not in seen:
+                    seen.add(dedupe)
+                    refs.append({"kind": "secret_name", "provider": provider, "identifier": upper, "path": ""})
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("path") or "")
+        text = entry.get("text")
+        if not isinstance(text, str):
+            continue
+        for m in _EXTERNAL_AI_HOST_RE.finditer(text):
+            host = m.group(1).lower()
+            provider = host.split(".")[1]
+            dedupe = ("api_host", provider, host)
+            if dedupe not in seen:
+                seen.add(dedupe)
+                refs.append({"kind": "api_host", "provider": provider, "identifier": host, "path": path})
+    for srv in mcp_servers:
+        host = str(srv.get("target_host") or "").strip().lower()
+        if host and host not in {"localhost", "127.0.0.1", "::1"}:
+            dedupe = ("remote_mcp", "mcp", host)
+            if dedupe not in seen:
+                seen.add(dedupe)
+                refs.append({
+                    "kind": "remote_mcp",
+                    "provider": "mcp",
+                    "identifier": host,
+                    "name": str(srv.get("name") or ""),
+                    "path": str(srv.get("path") or ""),
+                    "manifest_sha256": str(srv.get("manifest_sha256") or ""),
+                })
+    return refs
+
+
 def _repo_has_ai_signal(repo: dict[str, Any], repo_findings: list[dict[str, Any]]) -> bool:
     """Return True iff repo has AI SDKs, AI IaC declarations, MCP servers, or findings from CICD1/2/3/4/7."""
     if repo.get("ai_sdks"):
@@ -537,6 +604,10 @@ def scan_code_and_cicd(
         if _accepts_kwarg(scan_pipelines, "ai_context"):
             sp_kwargs["ai_context"] = ai_context
         cicd_res = scan_pipelines(files, **sp_kwargs)
+        deploy_targets = [
+            t for t in (cicd_res.get("deploy_targets") or []) if isinstance(t, dict)
+        ]
+        external_ai_refs = _extract_external_ai_refs(files, secret_names=secret_names, mcp_servers=mcp_servers)
 
         snap_errors: list[dict[str, Any]] = []
         repo_errors: list[dict[str, Any]] = []
@@ -584,6 +655,8 @@ def scan_code_and_cicd(
             "iac_declarations": iac_declarations,
             "compute_iac_declarations": compute_iac_declarations,
             "pipelines": pipelines,
+            "deploy_targets": deploy_targets,
+            "external_ai_refs": external_ai_refs,
             "findings_count": len(repo_findings),
             "truncated": truncated,
             "skipped_files": skipped_files,
@@ -830,12 +903,41 @@ def scan_code_and_cicd(
     else:
         status = "error"
 
+    summary = summarize_code_and_cicd(repositories, all_findings)
+    configured_providers = sorted(
+        {
+            p
+            for p, vals in (
+                ("github", resolved_cfg.github_orgs),
+                ("gitlab", resolved_cfg.gitlab_groups),
+                ("bitbucket", resolved_cfg.bitbucket_workspaces),
+                ("azure_devops", resolved_cfg.ado_orgs),
+            )
+            if vals
+        }
+    )
+    errored_repos = sum(
+        1 for r in repositories if isinstance(r, dict) and bool(r.get("errors"))
+    )
+    truncated_repos = sum(
+        1 for r in repositories if isinstance(r, dict) and bool(r.get("truncated"))
+    )
+    summary["coverage"] = {
+        "configured_providers": configured_providers,
+        "repos_discovered": len(repositories),
+        "repos_scanned": len(repositories) - errored_repos,
+        "repos_errored": errored_repos,
+        "repos_truncated": truncated_repos,
+        "targets_total": len(targets),
+        "targets_succeeded": succeeded_targets,
+    }
+
     return {
         "status": status,
         "scanned_at": scanned_at,
         "repositories": repositories,
         "findings": all_findings,
-        "summary": summarize_code_and_cicd(repositories, all_findings),
+        "summary": summary,
         "errors": top_errors,
         "notes": all_notes,
     }

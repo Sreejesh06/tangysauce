@@ -79,6 +79,11 @@ def test_extract_mcp_servers_supports_all_manifest_formats_and_transports() -> N
     }
 
     servers = extract_mcp_servers_from_files(files)
+    for s in servers:
+        digest = s.pop("manifest_sha256")
+        assert isinstance(digest, str) and len(digest) == 64
+    fs_srv = next(s for s in servers if s["name"] == "filesystem")
+    assert fs_srv.pop("env_keys") == ["FS_TOKEN"]
     assert servers == [
         {
             "name": "docs-http",
@@ -139,6 +144,8 @@ def test_extract_mcp_servers_skips_malformed_and_non_dict_json() -> None:
     }
 
     servers = extract_mcp_servers_from_files(files)
+    assert len(servers) == 1
+    assert len(servers[0].pop("manifest_sha256")) == 64
     assert servers == [
         {
             "name": "valid-entry",
@@ -203,6 +210,8 @@ def test_extract_mcp_servers_never_leaks_secrets_tokens_or_raw_urls() -> None:
         assert secret not in serialized
 
     payments = next(s for s in servers if s["name"] == "payments")
+    assert len(payments.pop("manifest_sha256")) == 64
+    assert payments.pop("env_keys") == ["OPENAI_API_KEY"]
     assert payments == {
         "name": "payments",
         "transport": "sse",

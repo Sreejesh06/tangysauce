@@ -9,6 +9,7 @@ Environment variable values, HTTP headers, command arguments, and raw URLs
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -56,16 +57,18 @@ def _normalize_rel_path(rel_path: str) -> str | None:
 
 
 def is_mcp_manifest_path(rel_path: str) -> bool:
-    """Return True for `.mcp.json`, `.cursor/mcp.json`, or `.vscode/mcp.json`."""
+    """Return True for MCP manifest config paths without matching secret `.env*` files."""
     normalized = _normalize_rel_path(rel_path)
     if normalized is None:
         return False
     parts_lower = [p.lower() for p in normalized.split("/")]
-    if parts_lower[-1] == ".mcp.json":
+    fname = parts_lower[-1]
+    if fname in {".mcp.json", "claude_desktop_config.json", "fastmcp.json"}:
         return True
     if len(parts_lower) >= 2 and tuple(parts_lower[-2:]) in {
         (".cursor", "mcp.json"),
         (".vscode", "mcp.json"),
+        (".claude", "settings.json"),
     }:
         return True
     return False
@@ -143,6 +146,37 @@ def _has_env_bindings(cfg: Mapping[str, Any]) -> bool:
     return False
 
 
+def _env_key_names(cfg: Mapping[str, Any]) -> list[str]:
+    """Return sorted environment variable key names only (never values)."""
+    env_val = cfg.get("env")
+    if isinstance(env_val, dict):
+        return sorted(str(k).strip() for k in env_val.keys() if str(k).strip())
+    if isinstance(env_val, list):
+        return sorted(str(k).strip() for k in env_val if isinstance(k, str) and k.strip())
+    return []
+
+
+def compute_manifest_sha256(
+    *,
+    name: str,
+    transport: str,
+    target_host: str | None,
+    env_keys: list[str],
+) -> str:
+    """Compute a deterministic privacy-safe SHA-256 hash of non-secret MCP server properties."""
+    canonical = json.dumps(
+        {
+            "name": name,
+            "transport": transport,
+            "target_host": (target_host or "").lower(),
+            "env_keys": sorted(env_keys),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def extract_mcp_servers_from_files(files: Mapping[str, str]) -> list[dict[str, Any]]:
     """Parse MCP manifest JSON files and return sorted privacy-safe server records."""
     if not isinstance(files, Mapping):
@@ -185,6 +219,13 @@ def extract_mcp_servers_from_files(files: Mapping[str, str]) -> list[dict[str, A
                 target_host, url_transport_hint = _extract_target_host(raw_url)
                 transport = _infer_transport(cfg, url_transport_hint)
                 has_env = _has_env_bindings(cfg)
+                env_keys = _env_key_names(cfg)
+                manifest_sha256 = compute_manifest_sha256(
+                    name=name,
+                    transport=transport,
+                    target_host=target_host,
+                    env_keys=env_keys,
+                )
 
                 dedupe_key = (normalized_path, name, transport, target_host or "")
                 if dedupe_key in seen:
@@ -196,7 +237,10 @@ def extract_mcp_servers_from_files(files: Mapping[str, str]) -> list[dict[str, A
                     "transport": transport,
                     "path": normalized_path,
                     "has_env_bindings": has_env,
+                    "manifest_sha256": manifest_sha256,
                 }
+                if env_keys:
+                    record["env_keys"] = env_keys
                 if target_host:
                     record["target_host"] = target_host
                 results.append(record)

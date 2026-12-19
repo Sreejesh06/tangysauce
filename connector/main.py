@@ -2822,22 +2822,23 @@ def _extract_code_cicd_iac_declarations(
                     if isinstance(decl, dict):
                         declarations.append(decl)
 
-    if stored_snapshots:
+    if stored_snapshots and status == "partial":
         for snap in stored_snapshots:
             if not isinstance(snap, dict):
+                continue
+            if str(snap.get("status") or "").lower() == "removed":
                 continue
             sk = str(snap.get("snapshot_key") or "").lower()
             if sk and sk in seen_repo_keys:
                 continue
-            if status == "partial" or snap.get("stale"):
-                for key in ("iac_declarations", "compute_iac_declarations"):
-                    repo_decls = snap.get(key)
-                    if isinstance(repo_decls, list):
-                        for decl in repo_decls:
-                            if isinstance(decl, dict):
-                                copy_decl = dict(decl)
-                                copy_decl.setdefault("stale", True)
-                                declarations.append(copy_decl)
+            for key in ("iac_declarations", "compute_iac_declarations"):
+                repo_decls = snap.get(key)
+                if isinstance(repo_decls, list):
+                    for decl in repo_decls:
+                        if isinstance(decl, dict):
+                            copy_decl = dict(decl)
+                            copy_decl.setdefault("stale", True)
+                            declarations.append(copy_decl)
     return declarations
 
 

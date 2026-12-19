@@ -145,6 +145,37 @@ def test_partial_scm_scan_retains_last_known_good_snapshots(tmp_path: Path) -> N
     assert {d["name"] for d in preserved} == {"agent-a-v2", "agent-b"}
     assert connector_main._extract_code_cicd_iac_declarations(all_errored, stored_snapshots=None) is None
 
+    # Complete healthy scan without repo-b MUST NOT resurrect repo-b's old declarations.
+    full_without_b = {
+        "status": "scanned",
+        "scanned_at": "2026-12-19T13:00:00+00:00",
+        "repositories": [
+            {
+                "provider": "github",
+                "org": "acme",
+                "full_name": "acme/repo-a",
+                "default_branch": "main",
+                "commit_sha": "d" * 40,
+                "errors": [],
+                "iac_declarations": [
+                    {
+                        "cloud": "aws",
+                        "canonical_resource_type": "AWS::Bedrock::Agent",
+                        "name": "agent-a-v3",
+                        "resolved": True,
+                    }
+                ],
+            }
+        ],
+    }
+    store.upsert_scm_repo_snapshots(full_without_b)
+    after_full = connector_main._extract_code_cicd_iac_declarations(
+        full_without_b, stored_snapshots=store.load_scm_repo_snapshots()
+    )
+    assert after_full is not None
+    assert {d["name"] for d in after_full} == {"agent-a-v3"}
+    assert {s["full_name"] for s in store.load_scm_repo_snapshots()} == {"acme/repo-a"}
+
 
 def test_post_scan_applies_governance_overlay(
     tmp_path: Path, sample_config: Any, sample_identity: Any, monkeypatch: Any

@@ -3278,4 +3278,110 @@ def scan_pipelines(
         "pipelines": pipelines_out,
         "findings": findings_out,
         "parse_errors": parse_errors,
+        "deploy_targets": extract_deploy_targets(files),
     }
+
+
+_TF_APPLY_RE = re.compile(r"\bterraform\s+(?:(?:-chdir=([^\s]+))\s+)?apply\b([^\n]*)", re.IGNORECASE)
+_TF_VAR_FILE_RE = re.compile(r"-var-file[=\s]+[\"']?([A-Za-z0-9._/\-]+)[\"']?")
+_GCLOUD_RUN_RE = re.compile(r"\bgcloud\s+(?:beta\s+|alpha\s+)?run\s+deploy\s+([A-Za-z0-9][A-Za-z0-9._\-]*)\b([^\n]*)", re.IGNORECASE)
+_GCLOUD_PROJECT_RE = re.compile(r"--project[=\s]+[\"']?([a-z][a-z0-9\-]{4,62})[\"']?")
+_GCLOUD_REGION_RE = re.compile(r"--region[=\s]+[\"']?([a-z0-9\-]+)[\"']?")
+_AWS_LAMBDA_RE = re.compile(r"\baws\s+lambda\s+(?:update-function-code|create-function)\b([^\n]*)", re.IGNORECASE)
+_AWS_FN_NAME_RE = re.compile(r"--function-name[=\s]+[\"']?([A-Za-z0-9._\-:]+)[\"']?")
+_AWS_REGION_RE = re.compile(r"--region[=\s]+[\"']?([a-z]{2}-[a-z]+-\d+)[\"']?")
+_AZ_DEPLOY_RE = re.compile(r"\baz\s+deployment\s+(?:group|sub)\s+create\b([^\n]*)", re.IGNORECASE)
+_AZ_RG_RE = re.compile(r"(?:--resource-group|-g)[=\s]+[\"']?([A-Za-z0-9._\-()]+)[\"']?")
+_AZ_NAME_RE = re.compile(r"(?:--name|-n)[=\s]+[\"']?([A-Za-z0-9._\-]+)[\"']?")
+_HELM_UPGRADE_RE = re.compile(r"\bhelm\s+upgrade\s+(?:--install\s+)?([A-Za-z0-9][A-Za-z0-9._\-]*)\b([^\n]*)", re.IGNORECASE)
+_HELM_NS_RE = re.compile(r"(?:--namespace|-n)[=\s]+[\"']?([A-Za-z0-9._\-]+)[\"']?")
+_OIDC_AWS_ROLE_RE = re.compile(r"arn:aws[a-z\-]*:iam::(\d{12}):role/([A-Za-z0-9+=,.@_\-/]+)")
+_GCP_WIF_PROJECT_RE = re.compile(r"projects/(\d{6,20})/locations/global/workloadIdentityPools/")
+
+
+def extract_deploy_targets(files: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract non-secret CI/CD deployment targets from workflow/pipeline files."""
+    targets: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+
+    def _add(
+        *,
+        kind: str,
+        cloud: str,
+        target_name: str,
+        scope_hint: str,
+        region: str,
+        pipeline_file: str,
+        line: int,
+        var_file: str = "",
+        working_dir: str = "",
+    ) -> None:
+        key = (kind, cloud, target_name, scope_hint, pipeline_file)
+        if key in seen:
+            return
+        seen.add(key)
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "cloud": cloud,
+            "target_name": target_name,
+            "scope_hint": scope_hint,
+            "region": region,
+            "pipeline_file": pipeline_file,
+            "line": line,
+        }
+        if var_file:
+            entry["var_file"] = var_file
+        if working_dir:
+            entry["working_dir"] = working_dir
+        targets.append(entry)
+
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        rel_path = str(entry.get("path") or "").strip().replace("\\", "/")
+        text = entry.get("text")
+        if not rel_path or not isinstance(text, str) or not rel_path.lower().endswith((".yml", ".yaml")):
+            continue
+        if not any(
+            marker in rel_path.lower()
+            for marker in (".github/", ".gitlab-ci", "azure-pipelines", "bitbucket-pipelines", "cloudbuild", "buildspec", "pipelines/", "/ci/")
+        ):
+            continue
+
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            m = _TF_APPLY_RE.search(line)
+            if m:
+                wd = (m.group(1) or "").strip("\"'")
+                vf_m = _TF_VAR_FILE_RE.search(m.group(2) or "")
+                vf = vf_m.group(1) if vf_m else ""
+                _add(kind="terraform_apply", cloud="multi", target_name="", scope_hint="", region="", pipeline_file=rel_path, line=lineno, var_file=vf, working_dir=wd)
+            m = _GCLOUD_RUN_RE.search(line)
+            if m:
+                tail = m.group(2) or ""
+                proj_m = _GCLOUD_PROJECT_RE.search(tail)
+                reg_m = _GCLOUD_REGION_RE.search(tail)
+                _add(kind="gcloud_run_deploy", cloud="gcp", target_name=m.group(1), scope_hint=proj_m.group(1) if proj_m else "", region=reg_m.group(1) if reg_m else "", pipeline_file=rel_path, line=lineno)
+            m = _AWS_LAMBDA_RE.search(line)
+            if m:
+                tail = m.group(1) or ""
+                fn_m = _AWS_FN_NAME_RE.search(tail)
+                if fn_m:
+                    reg_m = _AWS_REGION_RE.search(tail)
+                    _add(kind="aws_lambda_deploy", cloud="aws", target_name=fn_m.group(1), scope_hint="", region=reg_m.group(1) if reg_m else "", pipeline_file=rel_path, line=lineno)
+            m = _AZ_DEPLOY_RE.search(line)
+            if m:
+                tail = m.group(1) or ""
+                rg_m = _AZ_RG_RE.search(tail)
+                nm_m = _AZ_NAME_RE.search(tail)
+                _add(kind="az_deployment", cloud="azure", target_name=nm_m.group(1) if nm_m else "", scope_hint=rg_m.group(1) if rg_m else "", region="", pipeline_file=rel_path, line=lineno)
+            m = _HELM_UPGRADE_RE.search(line)
+            if m:
+                tail = m.group(2) or ""
+                ns_m = _HELM_NS_RE.search(tail)
+                _add(kind="helm_upgrade", cloud="kubernetes", target_name=m.group(1), scope_hint=ns_m.group(1) if ns_m else "", region="", pipeline_file=rel_path, line=lineno)
+            for rm in _OIDC_AWS_ROLE_RE.finditer(line):
+                _add(kind="oidc_role", cloud="aws", target_name=rm.group(2), scope_hint=rm.group(1), region="", pipeline_file=rel_path, line=lineno)
+            for gm in _GCP_WIF_PROJECT_RE.finditer(line):
+                _add(kind="oidc_role", cloud="gcp", target_name="", scope_hint=gm.group(1), region="", pipeline_file=rel_path, line=lineno)
+
+    return targets
