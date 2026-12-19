@@ -92,9 +92,11 @@ def _list_org_repos(
     if max_repos <= 0:
         return repos, False
 
-    next_url: str | None = f"{api_base}/orgs/{quote(org, safe='')}/repos?type=all&per_page=100"
+    encoded_org = quote(org, safe="")
+    next_url: str | None = f"{api_base}/orgs/{encoded_org}/repos?type=all&per_page=100&page=1"
     seen_urls: set[str] = set()
     pages = 0
+    probed_user_fallback = False
 
     while next_url:
         if wait_budget.should_stop():
@@ -106,17 +108,38 @@ def _list_org_repos(
         seen_urls.add(next_url)
         pages += 1
 
-        resp = safe_get(
-            client,
-            next_url,
-            scope=f"org:{org}:repos",
-            errors=errors,
-            headers=headers,
-            wait_budget=wait_budget,
-            github_rate_limit=True,
-            secrets=secrets,
-            now_fn=now_fn,
-        )
+        if pages == 1 and not probed_user_fallback:
+            probe_errors: list[dict[str, Any]] = []
+            resp = safe_get(
+                client,
+                next_url,
+                scope=f"org:{org}:repos",
+                errors=probe_errors,
+                headers=headers,
+                wait_budget=wait_budget,
+                github_rate_limit=True,
+                secrets=secrets,
+                now_fn=now_fn,
+                return_on_status=frozenset({404}),
+            )
+            if resp is not None and resp.status_code == 404:
+                probed_user_fallback = True
+                next_url = f"{api_base}/users/{encoded_org}/repos?type=owner&per_page=100&page=1"
+                pages = 0
+                continue
+            errors.extend(probe_errors)
+        else:
+            resp = safe_get(
+                client,
+                next_url,
+                scope=f"org:{org}:repos",
+                errors=errors,
+                headers=headers,
+                wait_budget=wait_budget,
+                github_rate_limit=True,
+                secrets=secrets,
+                now_fn=now_fn,
+            )
         if resp is None:
             break
 

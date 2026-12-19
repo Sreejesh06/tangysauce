@@ -18,6 +18,7 @@ from net_guard import is_valid_scm_base_url
 
 MAX_FILE_BYTES: int = 512 * 1024
 MAX_FILES_PER_REPO: int = 300
+MAX_REPO_TOTAL_BYTES: int = 20 * 1024 * 1024
 DEFAULT_MAX_REPOS: int = 200
 DEFAULT_TIMEOUT_SECONDS: float = 15.0
 MAX_RETRIES: int = 3
@@ -46,8 +47,29 @@ SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 
-CI_DIRS: frozenset[str] = frozenset({".azure-pipelines", ".ado", "pipelines"})
-IAC_DIRS: frozenset[str] = frozenset({"infra", "deploy", "cloudformation", "templates", "iac", "arm"})
+CI_DIRS: frozenset[str] = frozenset({".azure-pipelines", ".ado", "pipelines", "ci", ".gitlab"})
+IAC_DIRS: frozenset[str] = frozenset(
+    {
+        "infra",
+        "deploy",
+        "cloudformation",
+        "templates",
+        "iac",
+        "arm",
+        "k8s",
+        "kubernetes",
+        "manifests",
+        "charts",
+        "helm",
+        "kustomize",
+        "gitops",
+        "argocd",
+        "flux",
+        "terraform",
+        "bicep",
+        "cdk.out",
+    }
+)
 MANIFEST_EXACT_NAMES: frozenset[str] = frozenset(
     {
         "pyproject.toml",
@@ -145,11 +167,13 @@ def is_relevant_path(path: str) -> bool:
         return True
     if fname in ("azure-pipelines.yml", "azure-pipelines.yaml"):
         return True
+    if fname in ("bitbucket-pipelines.yml", "bitbucket-pipelines.yaml") and len(dir_parts) == 0:
+        return True
     if any(seg in CI_DIRS for seg in dir_parts) and fname.endswith((".yml", ".yaml")):
         return True
 
     # IaC
-    if fname.endswith((".tf", ".tf.json", ".bicep", ".template.json")):
+    if fname.endswith((".tf", ".tf.json", ".tfvars", ".tfvars.json", ".bicep", ".template.json")):
         return True
     if any(seg in IAC_DIRS for seg in dir_parts) and fname.endswith((".json", ".yaml", ".yml")):
         return True
@@ -157,7 +181,9 @@ def is_relevant_path(path: str) -> bool:
     # Manifests
     if fname.startswith("requirements") and fname.endswith(".txt"):
         return True
-    if fname in MANIFEST_EXACT_NAMES:
+    if fname == ".mcp.json" or fname in MANIFEST_EXACT_NAMES:
+        return True
+    if fname == "mcp.json" and len(dir_parts) >= 1 and dir_parts[-1] in (".cursor", ".vscode"):
         return True
     if (
         fname == "dockerfile"
