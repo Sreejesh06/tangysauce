@@ -1261,7 +1261,7 @@ export default function IntegrationsSetupDrawer({
         ok: true,
         text:
           scanData?.status === 'already_running'
-            ? 'Config saved — repository & Terraform scan is already in progress.'
+            ? 'Config saved. Repository and Terraform scan is already in progress.'
             : 'Config saved & repository/Terraform scan started. Refreshing Code & Terraform view…',
       })
       if (typeof onScmScanStarted === 'function') {
@@ -1545,13 +1545,13 @@ export default function IntegrationsSetupDrawer({
         {/* Top Guards + Tabs */}
         <div className="space-y-3 border-b border-white/[0.08] bg-[#1D1D1D] px-5 py-3">
           {effectiveDemoMode && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FFA344]/35 bg-[#2B211B] px-3.5 py-2.5 text-xs">
-              <div className="flex items-start gap-2 text-[#FFA344]">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#529CCA]/35 bg-[#192632] px-3.5 py-2.5 text-xs">
+              <div className="flex items-start gap-2 text-[#BFE0F5]">
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#529CCA]" />
                 <div>
-                  <span className="font-semibold">Demo Mode active ($0/day):</span>{' '}
-                  <span className="text-[#E6E6E5]">
-                    Saving live credentials, scanning remote repos, and sending test SIEM traffic are disabled in Demo Mode.
+                  <span className="font-semibold text-[#E6E6E5]">Demo replay dataset active:</span>{' '}
+                  <span className="text-[#B8C4CE]">
+                    Preloaded fixture data is shown here. Saving live credentials, scanning remote repos, and sending test SIEM traffic stay paused until you switch to Live mode.
                   </span>
                 </div>
               </div>
@@ -1559,10 +1559,10 @@ export default function IntegrationsSetupDrawer({
                 type="button"
                 disabled={switchingLive}
                 onClick={handleSwitchToLive}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#FFA344] px-3 py-1.5 text-[11px] font-semibold text-[#191919] transition hover:bg-[#FFB566] disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#E6E6E5] px-3 py-1.5 text-[11px] font-semibold text-[#191919] transition hover:bg-[#F2F2F0] disabled:opacity-50"
               >
                 {switchingLive && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>{switchingLive ? 'Switching…' : 'Switch to Live'}</span>
+                <span>{switchingLive ? 'Switching...' : 'Switch to Live'}</span>
               </button>
             </div>
           )}
@@ -1737,7 +1737,7 @@ export default function IntegrationsSetupDrawer({
                       ))}
                     </div>
                     <p className="mt-1 text-[11px] text-[#9B9A97]">
-                      Scans Terraform, CloudFormation, Bicep, AI SDK manifests, and CI/CD pipelines (`CICD1`–`CICD7`) in memory without cloning secrets.
+                      Scans Terraform, CloudFormation, Bicep, AI SDK manifests, and CI/CD pipelines (CICD1 to CICD7) in memory without cloning secrets.
                     </p>
                   </div>
                   <a
@@ -2179,7 +2179,7 @@ export default function IntegrationsSetupDrawer({
                       Live AI-Filtered Alert Preview
                     </h3>
                     <p className="text-[11px] text-[#9B9A97]">
-                      From <code className="text-[#E6E6E5]">GET /api/security-alerts</code> — non-AI noise is filtered out and deduplicated.
+                      From <code className="text-[#E6E6E5]">GET /api/security-alerts</code>: non-AI noise is filtered out and deduplicated.
                     </p>
                   </div>
                   <button
