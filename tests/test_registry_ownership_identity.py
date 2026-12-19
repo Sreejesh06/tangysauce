@@ -114,7 +114,7 @@ def test_assign_owner_does_not_freeze_validation_status(tmp_path: Path) -> None:
     assert initial[0].governance_state == "UNREGISTERED_IN_GRACE"
     assert initial[0].validation_status == "PENDING_REVIEW"
 
-    # 2. Triage assigns owner/team -> registers via Rule 4c (has owner via triage ASSIGN_OWNER)
+    # 2. Triage assigns owner/team -> establishes accountability while remaining PENDING_REVIEW until approved
     assigned = store.apply_triage(
         "ca-remediated-app",
         RegistryTriageRequest(action="ASSIGN_OWNER", owner="alice@example.com", team="ml-platform"),
@@ -124,20 +124,29 @@ def test_assign_owner_does_not_freeze_validation_status(tmp_path: Path) -> None:
     assert assigned.owner == "alice@example.com"
     assert assigned.team == "ml-platform"
     assert assigned.owner_source == "triage"
-    assert assigned.governance_state == "REGISTERED"
-    assert assigned.validation_status == "APPROVED_AI"
+    assert assigned.governance_state == "UNREGISTERED_IN_GRACE"
+    assert assigned.validation_status == "PENDING_REVIEW"
 
-    # 3. Workload is later added to IaC -> iac_matched becomes True while staying REGISTERED with owner/team
+    # 3. Workload is later added to IaC -> iac_matched becomes True and moves to PROPOSED_APPROVED
     _write_bicep(iac_root, "ca-remediated-app")
     clean_w = _make_azure_workload("ca-remediated-app", is_shadow_ai=False, app_insights_enabled=True)
     promoted = store.reconcile_posture(_make_summary([clean_w]), root_dir=iac_root)
     assert promoted[0].iac_matched is True
-    assert promoted[0].governance_state == "REGISTERED"
-    assert promoted[0].validation_status == "APPROVED_AI"
+    assert promoted[0].governance_state == "PROPOSED_APPROVED"
+    assert promoted[0].validation_status == "PENDING_REVIEW"
     assert promoted[0].owner == "alice@example.com"
     assert promoted[0].team == "ml-platform"
 
-    # 4. Subsequent scan with is_shadow_ai=True keeps triage owner and REGISTERED governance state
+    # 4. Explicit APPROVE promotes to REGISTERED/APPROVED_AI, and subsequent scan with is_shadow_ai=True keeps it sticky
+    approved = store.apply_triage(
+        "ca-remediated-app",
+        RegistryTriageRequest(action="APPROVE", notes="Verified in IaC and assigned owner"),
+        _make_summary([clean_w]),
+        root_dir=iac_root,
+    )
+    assert approved.governance_state == "REGISTERED"
+    assert approved.validation_status == "APPROVED_AI"
+
     later = store.reconcile_posture(_make_summary([shadow_w]), root_dir=iac_root)
     assert later[0].governance_state == "REGISTERED"
     assert later[0].validation_status == "APPROVED_AI"

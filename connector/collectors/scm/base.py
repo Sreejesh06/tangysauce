@@ -160,10 +160,10 @@ def is_relevant_path(path: str) -> bool:
         return False
 
     # CI configs
-    if len(dir_parts) >= 2 and dir_parts[0] == ".github" and dir_parts[1] == "workflows":
+    if len(dir_parts) >= 2 and dir_parts[0] == ".github" and dir_parts[1] in ("workflows", "actions"):
         if fname.endswith((".yml", ".yaml")):
             return True
-    if fname in (".gitlab-ci.yml", ".gitlab-ci.yaml"):
+    if fname in (".gitlab-ci.yml", ".gitlab-ci.yaml", "cloudbuild.yml", "cloudbuild.yaml", "buildspec.yml", "buildspec.yaml"):
         return True
     if fname in ("azure-pipelines.yml", "azure-pipelines.yaml"):
         return True
@@ -173,17 +173,36 @@ def is_relevant_path(path: str) -> bool:
         return True
 
     # IaC
-    if fname.endswith((".tf", ".tf.json", ".tfvars", ".tfvars.json", ".bicep", ".template.json")):
+    if fname.endswith((".tf", ".tf.json", ".tfvars", ".tfvars.json", ".bicep", ".bicepparam", ".template.json", ".template")):
+        return True
+    if fname in (
+        "template.yml",
+        "template.yaml",
+        "sam.yml",
+        "sam.yaml",
+        "serverless.yml",
+        "serverless.yaml",
+        "azure.yml",
+        "azure.yaml",
+        "azuredeploy.json",
+        "terragrunt.hcl",
+        "pulumi.yml",
+        "pulumi.yaml",
+    ) or (fname.startswith("pulumi.") and fname.endswith((".yml", ".yaml"))):
+        return True
+    if (fname.startswith(("docker-compose", "compose")) and fname.endswith((".yml", ".yaml"))):
         return True
     if any(seg in IAC_DIRS for seg in dir_parts) and fname.endswith((".json", ".yaml", ".yml")):
         return True
 
-    # Manifests
-    if fname.startswith("requirements") and fname.endswith(".txt"):
+    # Manifests & MCP configs
+    if fname.endswith(".txt") and (fname.startswith("requirements") or fname.endswith("requirements.txt")):
         return True
-    if fname == ".mcp.json" or fname in MANIFEST_EXACT_NAMES:
+    if fname in (".mcp.json", "claude_desktop_config.json", "langgraph.json", "fastmcp.json") or fname in MANIFEST_EXACT_NAMES:
         return True
     if fname == "mcp.json" and len(dir_parts) >= 1 and dir_parts[-1] in (".cursor", ".vscode"):
+        return True
+    if fname == "settings.json" and len(dir_parts) >= 1 and dir_parts[-1] == ".claude":
         return True
     if (
         fname == "dockerfile"
@@ -193,6 +212,42 @@ def is_relevant_path(path: str) -> bool:
         return True
 
     return False
+
+
+def path_priority_rank(path: str) -> int:
+    """Return lower rank for higher-priority reconciliation files (IaC > CI/CD > MCP > generic manifests)."""
+    norm = normalize_repo_path(path)
+    if not norm:
+        return 9
+    parts = norm.split("/")
+    dir_parts = [seg.lower() for seg in parts[:-1]]
+    fname = parts[-1].lower()
+    if fname.endswith((".tf", ".tf.json", ".tfvars", ".tfvars.json", ".bicep", ".bicepparam", ".template.json", ".template")) or fname in ("terragrunt.hcl", "azuredeploy.json", "sam.yml", "sam.yaml", "template.yml", "template.yaml"):
+        return 0
+    if any(seg in IAC_DIRS for seg in dir_parts) and fname.endswith((".json", ".yaml", ".yml")):
+        return 1
+    if (
+        (len(dir_parts) >= 1 and dir_parts[0] == ".github" and fname.endswith((".yml", ".yaml")))
+        or fname in (".gitlab-ci.yml", ".gitlab-ci.yaml", "azure-pipelines.yml", "azure-pipelines.yaml", "bitbucket-pipelines.yml", "bitbucket-pipelines.yaml", "cloudbuild.yml", "cloudbuild.yaml", "buildspec.yml", "buildspec.yaml")
+        or (any(seg in CI_DIRS for seg in dir_parts) and fname.endswith((".yml", ".yaml")))
+    ):
+        return 2
+    if fname in (".mcp.json", "mcp.json", "claude_desktop_config.json", "langgraph.json", "fastmcp.json") or (fname == "settings.json" and len(dir_parts) >= 1 and dir_parts[-1] == ".claude"):
+        return 3
+    if fname.endswith("requirements.txt") or fname in MANIFEST_EXACT_NAMES or "dockerfile" in fname or fname.startswith(("docker-compose", "compose")):
+        return 4
+    return 5
+
+
+def prioritize_relevant_paths(paths: Sequence[str], *, force: bool = False) -> list[str]:
+    """Order candidate repo paths so IaC, CI/CD, and MCP files survive MAX_FILES_PER_REPO truncation.
+
+    When `len(paths) <= MAX_FILES_PER_REPO` and `force` is False, preserves deterministic
+    alphabetical order so no relevant files are dropped or unnecessarily reordered.
+    """
+    if not force and len(paths) <= MAX_FILES_PER_REPO:
+        return sorted(paths)
+    return sorted(paths, key=lambda p: (path_priority_rank(p), normalize_repo_path(p).lower()))
 
 
 def sanitize_web_url(url: str) -> str:

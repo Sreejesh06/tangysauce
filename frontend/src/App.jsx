@@ -69,7 +69,8 @@ function readInitialMode() {
     params.get('tour') === '1' ||
     view === 'studio' ||
     view === 'dashboard' ||
-    VALID_TABS.includes(params.get('tab'))
+    VALID_TABS.includes(params.get('tab')) ||
+    Boolean(params.get('asset') || params.get('entry'))
   ) {
     return 'dashboard'
   }
@@ -80,7 +81,18 @@ function readInitialTab() {
   if (typeof window === 'undefined') return 'overview'
   const params = new URLSearchParams(window.location.search)
   const tab = params.get('tab')
-  return VALID_TABS.includes(tab) ? tab : 'overview'
+  if (VALID_TABS.includes(tab)) return tab
+  if (params.get('asset') || params.get('entry')) return 'registry'
+  return 'overview'
+}
+
+function readInitialDeepLink() {
+  if (typeof window === 'undefined') return { asset: '', entry: '' }
+  const params = new URLSearchParams(window.location.search)
+  return {
+    asset: params.get('asset') || '',
+    entry: params.get('entry') || '',
+  }
 }
 
 function readInitialTourStage() {
@@ -118,6 +130,7 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [selectedId, setSelectedId] = useState('')
+  const [deepLink, setDeepLink] = useState(readInitialDeepLink)
   const [xraySubTab, setXraySubTab] = useState('proof')
   const [benchmarkFocusFramework, setBenchmarkFocusFramework] = useState('ALL')
   const [scanning, setScanning] = useState(false)
@@ -925,6 +938,9 @@ export default function App() {
                   runtimeMode={runtimeMode}
                   cloudFilter={cloudFilter}
                   onChangeCloudFilter={setCloudFilter}
+                  initialAssetId={deepLink.asset}
+                  initialEntryId={deepLink.entry}
+                  onClearDeepLink={() => setDeepLink({ asset: '', entry: '' })}
                 />
               ) : activeTab === 'surface' ? (
                 <AzureSurfaceView

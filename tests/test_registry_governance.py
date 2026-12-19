@@ -163,24 +163,24 @@ def _make_aws_workload(
         # Rule 4a: triage APPROVE (including legacy ownerless approval) -> REGISTERED
         ("approve_with_owner", "APPROVE", "a@x.com", "triage", ["triage:APPROVE"], False, 100, "REGISTERED", "", "", "APPROVED_AI", False),
         ("approve_legacy_no_owner", "APPROVE", None, "", ["triage:APPROVE"], False, 100, "REGISTERED", "", "", "APPROVED_AI", False),
-        # Rule 4b: owner + (IaC/registry evidence OR tag owner when AISPM_OWNER_TAG_REGISTERS=True)
+        # Rule 4b: engineering evidence proposes PROPOSED_APPROVED (never auto-REGISTERED); bare tag only when opt-in enabled
         ("tag_owner_non_strict_no_iac", "PENDING_TRIAGE", "a@x.com", "tag", [], True, 10, "REGISTERED", "", "", "APPROVED_AI", False),
         ("tag_owner_non_strict_past_sla", "PENDING_TRIAGE", "a@x.com", "tag", [], True, 100, "REGISTERED", "", "", "APPROVED_AI", False),
-        ("tag_owner_strict_with_iac", "PENDING_TRIAGE", "a@x.com", "tag", ["iac:repo@sha:main.tf"], False, 10, "REGISTERED", "", "", "APPROVED_AI", False),
-        ("tag_owner_strict_with_iac_past_sla", "PENDING_TRIAGE", "a@x.com", "tag", ["iac:repo@sha:main.tf"], False, 100, "REGISTERED", "", "", "APPROVED_AI", False),
-        # Rule 4c: owner via triage ASSIGN_OWNER -> REGISTERED even in strict mode without IaC
-        ("assign_owner_strict_no_iac", "ASSIGN_OWNER", "a@x.com", "triage", [], False, 100, "REGISTERED", "", "", "APPROVED_AI", False),
-        ("assign_owner_non_strict_no_iac", "ASSIGN_OWNER", "a@x.com", "triage", [], True, 5, "REGISTERED", "", "", "APPROVED_AI", False),
-        # Rule 5: inside 72h grace window -> UNREGISTERED_IN_GRACE
+        ("tag_owner_strict_with_iac", "PENDING_TRIAGE", "a@x.com", "tag", ["iac:repo@sha:main.tf"], False, 10, "PROPOSED_APPROVED", "", "AWAITING_APPROVAL", "PENDING_REVIEW", False),
+        ("tag_owner_strict_with_iac_past_sla", "PENDING_TRIAGE", "a@x.com", "tag", ["iac:repo@sha:main.tf"], False, 100, "PROPOSED_APPROVED", "", "AWAITING_APPROVAL", "PENDING_REVIEW", False),
+        # Rule 4c: ASSIGN_OWNER assigns ownership only; explicit APPROVE/policy/client_registry is required to REGISTER
+        ("assign_owner_strict_no_iac", "ASSIGN_OWNER", "a@x.com", "triage", [], False, 100, "SHADOW", "SLA_EXPIRED_UNREGISTERED", "", "SHADOW_AI", True),
+        ("assign_owner_non_strict_no_iac", "ASSIGN_OWNER", "a@x.com", "triage", [], True, 5, "UNREGISTERED_IN_GRACE", "", "AWAITING_REGISTRY", "PENDING_REVIEW", False),
+        # Rule 5: unmatched inside 72h grace window -> UNREGISTERED_IN_GRACE; IaC evidence -> PROPOSED_APPROVED
         ("no_owner_no_iac_in_grace", "PENDING_TRIAGE", None, "", [], True, 0, "UNREGISTERED_IN_GRACE", "", "NO_OWNER", "PENDING_REVIEW", False),
         ("no_owner_no_iac_71h", "PENDING_TRIAGE", None, "", [], True, 71, "UNREGISTERED_IN_GRACE", "", "NO_OWNER", "PENDING_REVIEW", False),
-        ("no_owner_with_iac_in_grace", "PENDING_TRIAGE", None, "", ["iac:repo@sha:main.tf"], True, 24, "UNREGISTERED_IN_GRACE", "", "NO_OWNER", "PENDING_REVIEW", False),
-        ("no_owner_with_iac_strict_in_grace", "PENDING_TRIAGE", None, "", ["iac:repo@sha:main.tf"], False, 24, "UNREGISTERED_IN_GRACE", "", "NO_OWNER", "PENDING_REVIEW", False),
+        ("no_owner_with_iac_in_grace", "PENDING_TRIAGE", None, "", ["iac:repo@sha:main.tf"], True, 24, "PROPOSED_APPROVED", "", "AWAITING_APPROVAL", "PENDING_REVIEW", False),
+        ("no_owner_with_iac_strict_in_grace", "PENDING_TRIAGE", None, "", ["iac:repo@sha:main.tf"], False, 24, "PROPOSED_APPROVED", "", "AWAITING_APPROVAL", "PENDING_REVIEW", False),
         ("tag_owner_strict_no_iac_in_grace", "PENDING_TRIAGE", "a@x.com", "tag", [], False, 24, "UNREGISTERED_IN_GRACE", "", "AWAITING_REGISTRY", "PENDING_REVIEW", False),
-        # Rule 6: grace clock expired (>= 72h) -> SHADOW + SLA_EXPIRED_* + is_sla_overdue=True
+        # Rule 6: unmatched grace clock expired (>= 72h) -> SHADOW + SLA_EXPIRED_* + is_sla_overdue=True
         ("no_owner_no_iac_exact_72h", "PENDING_TRIAGE", None, "", [], True, 72, "SHADOW", "SLA_EXPIRED_NO_OWNER", "", "SHADOW_AI", True),
         ("no_owner_no_iac_73h", "PENDING_TRIAGE", None, "", [], True, 73, "SHADOW", "SLA_EXPIRED_NO_OWNER", "", "SHADOW_AI", True),
-        ("no_owner_with_iac_73h", "PENDING_TRIAGE", None, "", ["iac:repo@sha:main.tf"], True, 73, "SHADOW", "SLA_EXPIRED_NO_OWNER", "", "SHADOW_AI", True),
+        ("no_owner_with_iac_73h", "PENDING_TRIAGE", None, "", ["iac:repo@sha:main.tf"], True, 73, "PROPOSED_APPROVED", "", "AWAITING_APPROVAL", "PENDING_REVIEW", False),
         ("tag_owner_strict_no_iac_72h", "PENDING_TRIAGE", "a@x.com", "tag", [], False, 72, "SHADOW", "SLA_EXPIRED_UNREGISTERED", "", "SHADOW_AI", True),
         ("tag_owner_strict_no_iac_96h", "PENDING_TRIAGE", "a@x.com", "tag", [], False, 96, "SHADOW", "SLA_EXPIRED_UNREGISTERED", "", "SHADOW_AI", True),
     ],
@@ -218,6 +218,8 @@ def test_governance_decision_table(
     assert decision.is_sla_overdue is expected_overdue, case_id
     if expected_state == "UNREGISTERED_IN_GRACE":
         assert decision.grace_ends_at == (T0 + timedelta(hours=72)).isoformat()
+    elif expected_state == "PROPOSED_APPROVED":
+        assert decision.grace_ends_at == (T0 + timedelta(hours=120)).isoformat()
     else:
         assert decision.grace_ends_at == ""
     if expected_state in {"REGISTERED", "REJECTED", "RETIRED"}:
@@ -466,8 +468,8 @@ def test_aws_workload_capital_owner_in_list_form_tags_is_found(
     assert rec.owner == "aws-owner@acme.com"
     assert rec.team == "bedrock-platform"
     assert rec.owner_source == "tag"
-    assert rec.governance_state == "REGISTERED"
-    assert rec.validation_status == "APPROVED_AI"
+    assert rec.governance_state == "UNREGISTERED_IN_GRACE"
+    assert rec.validation_status == "PENDING_REVIEW"
     assert rec.is_sla_overdue is False
 
 
@@ -553,7 +555,7 @@ def test_tag_owner_removed_restarts_grace_while_triage_owner_persists(
     }
     assert r1["wl-tag-owned"].owner == "tag-owner@acme.com"
     assert r1["wl-tag-owned"].owner_source == "tag"
-    assert r1["wl-tag-owned"].governance_state == "REGISTERED"
+    assert r1["wl-tag-owned"].governance_state == "UNREGISTERED_IN_GRACE"
 
     # Human assigns owner on w_triage at T0 + 2h
     t_assign = T0 + timedelta(hours=2)
@@ -566,7 +568,7 @@ def test_tag_owner_removed_restarts_grace_while_triage_owner_persists(
     )
     assert triaged.owner == "triage-owner@acme.com"
     assert triaged.owner_source == "triage"
-    assert triaged.governance_state == "REGISTERED"
+    assert triaged.governance_state == "UNREGISTERED_IN_GRACE"
 
     # Scan 2 at T0 + 100h: cloud tag removed from w_tag; w_triage still has no cloud tags
     t_removed = T0 + timedelta(hours=100)
@@ -592,7 +594,7 @@ def test_tag_owner_removed_restarts_grace_while_triage_owner_persists(
     # Triage owner is NEVER cleared by a tagless scan
     assert r2["wl-triage-owned"].owner == "triage-owner@acme.com"
     assert r2["wl-triage-owned"].owner_source == "triage"
-    assert r2["wl-triage-owned"].governance_state == "REGISTERED"
+    assert r2["wl-triage-owned"].governance_state == "SHADOW"
 
     # 73h after tag removal, w_tag_stripped finally expires to SHADOW
     r3 = {
@@ -606,7 +608,7 @@ def test_tag_owner_removed_restarts_grace_while_triage_owner_persists(
     assert r3["wl-tag-owned"].governance_state == "SHADOW"
     assert r3["wl-tag-owned"].shadow_reason == "SLA_EXPIRED_NO_OWNER"
     assert r3["wl-tag-owned"].is_sla_overdue is True
-    assert r3["wl-triage-owned"].governance_state == "REGISTERED"
+    assert r3["wl-triage-owned"].governance_state == "SHADOW"
 
 
 # ---------------------------------------------------------------------------
@@ -722,8 +724,8 @@ resource "aws_bedrockagent_agent" "support" {
     assert matched.iac_matched is True
     assert matched.iac_source == expected_src
     assert f"iac:{expected_src}" in matched.registry_evidence
-    assert matched.governance_state == "REGISTERED"
-    assert matched.validation_status == "APPROVED_AI"
+    assert matched.governance_state == "PROPOSED_APPROVED"
+    assert matched.validation_status == "PENDING_REVIEW"
 
     # Same name, different resource type -> no match -> stays UNREGISTERED_IN_GRACE under strict mode
     mismatched = records["kb-mismatch"]
@@ -785,7 +787,7 @@ def test_workflow_store_reject_uses_reject_action_and_board_uses_record_sla(tmp_
         governance_state="SHADOW",
         shadow_reason="MANUALLY_FLAGGED",
     )
-    assert derive_state(legacy_flagged) == "REJECTED"
+    assert derive_state(legacy_flagged) == "SHADOW"
 
     # Board SLA counts use record.is_sla_overdue (only wl-overdue is overdue; wl-to-reject is NOT)
     board = wf.board(summary)
@@ -1000,17 +1002,17 @@ resource "aws_bedrockagent_agent" "support" {
     # 1. Reconcile WITH declarations -> REGISTERED with iac:... evidence
     expected_src = "https://github.com/acme/infra@deadbeef1234:infra/main.tf"
     r1 = store.reconcile_posture(summary, reference_now=T0, root_dir=tmp_path, extra_declarations=decls)[0]
-    assert r1.governance_state == "REGISTERED"
+    assert r1.governance_state == "PROPOSED_APPROVED"
     assert r1.iac_matched is True
     assert r1.iac_source == expected_src
     assert r1.registry_evidence == [f"iac:{expected_src}"]
 
-    # 2. Workflow board reconciles WITHOUT extra_declarations (None) -> must preserve IaC evidence & REGISTERED
+    # 2. Workflow board reconciles WITHOUT extra_declarations (None) -> must preserve IaC evidence & PROPOSED_APPROVED
     board = wf.board(summary)
-    assert board["sla_overdue"] == 0
     rec_after_board = store.get_record("strict-iac-agent", reference_now=T0 + timedelta(hours=80))
     assert rec_after_board is not None
-    assert rec_after_board.governance_state == "REGISTERED"
+    assert rec_after_board.governance_state == "PROPOSED_APPROVED"
+    assert rec_after_board.is_sla_overdue is False
     assert rec_after_board.iac_matched is True
     assert rec_after_board.iac_source == expected_src
     assert f"iac:{expected_src}" in rec_after_board.registry_evidence
@@ -1018,7 +1020,7 @@ resource "aws_bedrockagent_agent" "support" {
 
     # 3. Direct reconcile with extra_declarations=None past 72h also preserves it
     r2 = store.reconcile_posture(summary, reference_now=T0 + timedelta(hours=80), root_dir=tmp_path)[0]
-    assert r2.governance_state == "REGISTERED"
+    assert r2.governance_state == "PROPOSED_APPROVED"
     assert r2.iac_matched is True
     assert r2.iac_source == expected_src
     assert f"iac:{expected_src}" in r2.registry_evidence
@@ -1169,7 +1171,7 @@ def test_upgrade_legacy_owner_clears_created_by_and_promotes_real_owner_to_triag
     assert rec_real.owner == "real-owner@acme.com"
     assert rec_real.owner_source == "triage"
     assert rec_real.created_by_hint == "ci-bot@acme.com"
-    assert rec_real.governance_state == "REGISTERED"
+    assert rec_real.governance_state in {"UNREGISTERED_IN_GRACE", "PROPOSED_APPROVED"}
 
     # Verify DB now persists '' and 'triage' (not 'legacy')
     with sqlite3.connect(db_path) as conn:

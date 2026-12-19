@@ -245,17 +245,20 @@ def test_terraform_tags_labels_and_dynamic_collection_across_clouds() -> None:
     decls = parse_iac_files(files, iac_kinds=("terraform",))
     by_addr = {d["address"]: d for d in decls}
 
-    aws_d = by_addr["aws_bedrockagent_agent.agents"]
-    assert aws_d["is_dynamic_collection"] is True
-    assert aws_d["owner_hint"] == "ml-lead@acme.com"
-    assert aws_d["team_hint"] == "bedrock-ops"
-    assert aws_d["tags"] == {
-        "environment": "prod",
-        "cost_center": "CC-4200",
-        "owner": "ml-lead@acme.com",
-        "team": "bedrock-ops",
-        "service": "customer-ai",
-    }
+    for key in ("support", "sales"):
+        aws_d = by_addr[f'aws_bedrockagent_agent.agents["{key}"]']
+        assert aws_d["name"] == f"agent-{key}"
+        assert aws_d["resolved"] is True
+        assert aws_d["is_dynamic_collection"] is True
+        assert aws_d["owner_hint"] == "ml-lead@acme.com"
+        assert aws_d["team_hint"] == "bedrock-ops"
+        assert aws_d["tags"] == {
+            "environment": "prod",
+            "cost_center": "CC-4200",
+            "owner": "ml-lead@acme.com",
+            "team": "bedrock-ops",
+            "service": "customer-ai",
+        }
 
     az_d = by_addr["azurerm_ai_foundry.hub"]
     assert az_d["is_dynamic_collection"] is True

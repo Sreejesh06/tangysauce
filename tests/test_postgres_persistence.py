@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +71,7 @@ class _FakePostgresConn:
         self.committed = False
         self.scans: list[dict] = []
         self.registry: dict[str, dict] = {}
+        self.audit: list[dict] = []
         self._next_scan_id = 1
 
     def __enter__(self):
@@ -133,48 +135,42 @@ class _FakePostgresConn:
             rec = self.registry.get(wid)
             return _FakePsycopgCursor([rec] if rec else [])
 
-        if norm.startswith("insert into ai_registry"):
+        if norm.startswith("insert into ai_registry ("):
             assert "on conflict(workload_id) do update" in norm
-            wid = str(params[0])
-            self.registry[wid] = {
-                "workload_id": wid,
-                "asset_id": params[1],
-                "name": params[2],
-                "workload_kind": params[3],
-                "is_agent": params[4],
-                "iac_matched": params[5],
-                "iac_source": params[6],
-                "validation_status": params[7],
-                "triage_action": params[8],
-                "owner": params[9],
-                "team": params[10],
-                "first_seen_at": params[11],
-                "updated_at": params[12],
-                "sla_hours": params[13],
-                "retired_with_active_traffic": params[14],
-                "notes": params[15],
-                "actor": params[16],
-                "grace_started_at": params[17],
-                "owner_source": params[18],
-                "created_by_hint": params[19],
-                "registry_evidence": params[20],
-            }
+            col_match = re.search(r"insert into ai_registry \(([^)]+)\)\s*values", norm)
+            assert col_match is not None
+            cols = [c.strip() for c in col_match.group(1).split(",")]
+            row_dict = {col: params[idx] for idx, col in enumerate(cols)}
+            wid = str(row_dict["workload_id"])
+            self.registry[wid] = row_dict
             return _FakePsycopgCursor()
 
-        if norm.startswith("update ai_registry set validation_status"):
-            wid = str(params[10])
-            rec = self.registry[wid]
-            rec["validation_status"] = params[0]
-            rec["triage_action"] = params[1]
-            rec["owner"] = params[2]
-            rec["team"] = params[3]
-            rec["updated_at"] = params[4]
-            rec["retired_with_active_traffic"] = params[5]
-            rec["notes"] = params[6]
-            rec["actor"] = params[7]
-            rec["owner_source"] = params[8]
-            rec["registry_evidence"] = params[9]
+        if norm.startswith("update ai_registry set "):
+            set_match = re.search(r"update ai_registry set (.+?)\s+where\s+workload_id\s*=\s*%s", norm)
+            if set_match is not None:
+                assigns = [a.strip() for a in set_match.group(1).split(",")]
+                wid = str(params[-1])
+                rec = self.registry[wid]
+                p_idx = 0
+                for assign in assigns:
+                    col, expr = [part.strip() for part in assign.split("=", 1)]
+                    if expr == "%s":
+                        rec[col] = params[p_idx]
+                        p_idx += 1
+                return _FakePsycopgCursor()
+
+        if "from registry_approval_policies" in norm or "from registry_stakeholders" in norm:
+            return _FakePsycopgCursor([])
+
+        if "coalesce(max(seq), 0)" in norm and "ai_registry_audit" in norm:
+            return _FakePsycopgCursor([{"m": len(self.audit)}])
+
+        if norm.startswith("insert into ai_registry_audit"):
+            self.audit.append({"params": params})
             return _FakePsycopgCursor()
+
+        if "from registry_settings" in norm or "from ai_registry_audit" in norm:
+            return _FakePsycopgCursor([])
 
         return _FakePsycopgCursor()
 

@@ -327,6 +327,7 @@ class DeclaredRegistryStore:
                     batch_id TEXT NOT NULL DEFAULT '',
                     at TEXT NOT NULL,
                     actor TEXT NOT NULL DEFAULT '',
+                    relation_type TEXT NOT NULL DEFAULT 'declared_entry',
                     UNIQUE (entry_id, asset_id)
                 )
                 """
@@ -352,6 +353,22 @@ class DeclaredRegistryStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_registry_entries_active ON registry_entries (active)"
             )
+            try:
+                if self.backend == "sqlite":
+                    link_cols = {
+                        str(r["name"]).lower()
+                        for r in conn.execute("PRAGMA table_info(registry_links)").fetchall()
+                    }
+                    if "relation_type" not in link_cols:
+                        conn.execute(
+                            "ALTER TABLE registry_links ADD COLUMN relation_type TEXT NOT NULL DEFAULT 'declared_entry'"
+                        )
+                else:
+                    conn.execute(
+                        "ALTER TABLE registry_links ADD COLUMN IF NOT EXISTS relation_type TEXT NOT NULL DEFAULT 'declared_entry'"
+                    )
+            except Exception:
+                pass
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_registry_entries_superseded ON registry_entries (superseded_by_batch)"
             )

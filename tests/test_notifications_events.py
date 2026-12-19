@@ -198,7 +198,15 @@ def test_all_five_triggers_fire_once_with_expected_severity_and_studio_url(tmp_p
     )
 
     by_trigger = {ev["trigger"]: ev for _ch, ev in sent}
-    assert set(by_trigger.keys()) == set(TRIGGERS)
+    expected_five = {
+        "NEW_UNREGISTERED",
+        "GRACE_EXPIRED",
+        "RETIRED_OR_REJECTED_ACTIVE",
+        "POSSIBLY_RETIRED",
+        "APPROVED_DRIFT",
+    }
+    assert set(by_trigger.keys()) == expected_five
+    assert expected_five.issubset(set(TRIGGERS))
     assert by_trigger["NEW_UNREGISTERED"]["severity"] == "info"
     assert by_trigger["GRACE_EXPIRED"]["severity"] == "high"
     assert by_trigger["RETIRED_OR_REJECTED_ACTIVE"]["severity"] == "high"

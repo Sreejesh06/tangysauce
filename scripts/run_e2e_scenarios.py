@@ -675,7 +675,7 @@ def run_scenarios(db_dir: Path | None = None) -> dict[str, Any]:
         "gcp-vertex-rag-ep",
     ):
         rec = by_id[declared_wid]
-        assert rec.governance_state == "REGISTERED", f"{declared_wid} not REGISTERED: {rec}"
+        assert rec.governance_state == "PROPOSED_APPROVED", f"{declared_wid} not PROPOSED_APPROVED: {rec}"
         assert rec.iac_matched is True, f"{declared_wid} iac_matched=False"
         assert any(ev.startswith("iac:") for ev in rec.registry_evidence), (
             f"{declared_wid} missing iac: evidence: {rec.registry_evidence}"

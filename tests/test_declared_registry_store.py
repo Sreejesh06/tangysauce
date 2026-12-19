@@ -811,10 +811,11 @@ def test_governance_precedence_triage_beats_registry_beats_tags(
     assert recs["wl-truvan-reject"].governance_state == "REJECTED"
     assert recs["wl-truvan-reject"].validation_status == "REJECTED_AI"
 
-    # Truvan ASSIGN_OWNER owner beats registry owner AND beats declared rejected
+    # Truvan ASSIGN_OWNER owner beats registry owner AND beats declared rejected (accountability without auto-approval)
     assert recs["wl-truvan-owner"].owner == "triage-owner@acme.com"
     assert recs["wl-truvan-owner"].owner_source == "triage"
-    assert recs["wl-truvan-owner"].governance_state == "REGISTERED"
+    assert recs["wl-truvan-owner"].governance_state == "UNREGISTERED_IN_GRACE"
+    assert recs["wl-truvan-owner"].validation_status == "PENDING_REVIEW"
 
     # Imported registry owner beats cloud tag owner
     assert recs["wl-tag-vs-reg"].owner == "reg-owner@acme.com"

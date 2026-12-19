@@ -312,11 +312,20 @@ def _parse_package_json(text: str) -> list[str]:
     return names
 
 
+_DOCKER_AI_BASE_RE = re.compile(
+    r"^\s*FROM\s+(?:--[^\s]+\s+)?(?:\S*/)?(pytorch|tensorflow|vllm|tritonserver|ollama|huggingface|transformers|text-generation-inference|llamacpp|llama\.cpp|sglang|rayproject|nvidia/cuda)(?:[:@/\s]|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def _parse_dockerfile(text: str) -> tuple[list[str], list[str]]:
     # Join line continuations so multi-line RUN instructions are seen whole.
     joined = re.sub(r"\\\s*\n", " ", text)
     py: list[str] = []
     npm: list[str] = []
+    for bm in _DOCKER_AI_BASE_RE.finditer(text):
+        base_tok = bm.group(1).lower().replace("nvidia/cuda", "cuda").replace("rayproject", "ray")
+        py.append(base_tok)
     for m in _DOCKER_PIP_RE.finditer(joined):
         for arg in m.group(1).split():
             arg = arg.strip("\"'")

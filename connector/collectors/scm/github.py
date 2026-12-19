@@ -15,12 +15,14 @@ from .base import (
     DEFAULT_MAX_REPOS,
     MAX_FILE_BYTES,
     MAX_FILES_PER_REPO,
+    MAX_REPO_TOTAL_BYTES,
     SAFETY_MAX_PAGES,
     WaitBudget,
     borrow_client,
     decode_json,
     finalize_repo_snapshot,
     is_relevant_path,
+    prioritize_relevant_paths,
     is_valid_scm_base_url,
     make_error,
     make_provider_result,
@@ -568,15 +570,16 @@ def fetch_github_org(
                                 size_val = raw_size if isinstance(raw_size, int) else None
                                 by_path[norm_path] = (str(entry.get("sha") or ""), size_val)
 
-                            sorted_paths = sorted(by_path.keys())
+                            sorted_paths = prioritize_relevant_paths(list(by_path.keys()))
                             if len(sorted_paths) > MAX_FILES_PER_REPO:
                                 skipped_files += len(sorted_paths) - MAX_FILES_PER_REPO
                                 sorted_paths = sorted_paths[:MAX_FILES_PER_REPO]
                                 repo_truncated = True
 
                             ref = commit_sha or default_branch
+                            total_bytes = 0
                             for idx, norm_path in enumerate(sorted_paths):
-                                if wait_budget.should_stop():
+                                if wait_budget.should_stop() or total_bytes >= MAX_REPO_TOTAL_BYTES:
                                     skipped_files += len(sorted_paths) - idx
                                     repo_truncated = True
                                     break
@@ -608,6 +611,11 @@ def fetch_github_org(
                                 if raw_bytes is None:
                                     skipped_files += 1
                                     continue
+                                if total_bytes + len(raw_bytes) > MAX_REPO_TOTAL_BYTES:
+                                    skipped_files += len(sorted_paths) - idx
+                                    repo_truncated = True
+                                    break
+                                total_bytes += len(raw_bytes)
                                 files.append({"path": norm_path, "text": raw_bytes.decode("utf-8", errors="replace")})
 
             if not wait_budget.should_stop():

@@ -14,12 +14,14 @@ from .base import (
     DEFAULT_MAX_REPOS,
     MAX_FILE_BYTES,
     MAX_FILES_PER_REPO,
+    MAX_REPO_TOTAL_BYTES,
     SAFETY_MAX_PAGES,
     WaitBudget,
     borrow_client,
     decode_json,
     finalize_repo_snapshot,
     is_relevant_path,
+    prioritize_relevant_paths,
     make_error,
     make_provider_result,
     make_repo_snapshot,
@@ -288,14 +290,15 @@ def fetch_ado_org(
                             if norm_path and is_relevant_path(norm_path):
                                 raw_by_norm[norm_path] = raw_path
 
-                        sorted_paths = sorted(raw_by_norm.keys())
+                        sorted_paths = prioritize_relevant_paths(list(raw_by_norm.keys()))
                         if len(sorted_paths) > MAX_FILES_PER_REPO:
                             skipped_files += len(sorted_paths) - MAX_FILES_PER_REPO
                             sorted_paths = sorted_paths[:MAX_FILES_PER_REPO]
                             repo_truncated = True
 
+                        total_bytes = 0
                         for idx, norm_path in enumerate(sorted_paths):
-                            if wait_budget.should_stop():
+                            if wait_budget.should_stop() or total_bytes >= MAX_REPO_TOTAL_BYTES:
                                 skipped_files += len(sorted_paths) - idx
                                 repo_truncated = True
                                 break
@@ -341,9 +344,15 @@ def fetch_ado_org(
                                     continue
                                 content_text = file_resp.content.decode("utf-8", errors="replace")
 
-                            if len(content_text.encode("utf-8")) > MAX_FILE_BYTES:
+                            content_bytes_len = len(content_text.encode("utf-8"))
+                            if content_bytes_len > MAX_FILE_BYTES:
                                 skipped_files += 1
                                 continue
+                            if total_bytes + content_bytes_len > MAX_REPO_TOTAL_BYTES:
+                                skipped_files += len(sorted_paths) - idx
+                                repo_truncated = True
+                                break
+                            total_bytes += content_bytes_len
 
                             files.append({"path": norm_path, "text": content_text})
 

@@ -42,6 +42,12 @@ _TF_AI_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "aws_bedrockagent_knowledge_base": ("aws", "AWS::Bedrock::KnowledgeBase", ("name",)),
     "aws_bedrock_guardrail": ("aws", "AWS::Bedrock::Guardrail", ("name",)),
     "aws_bedrock_custom_model": ("aws", "AWS::Bedrock::CustomModel", ("custom_model_name", "name")),
+    "aws_bedrock_custom_model_deployment": (
+        "aws",
+        "AWS::Bedrock::CustomModelDeployment",
+        ("model_deployment_name", "name"),
+    ),
+    "aws_bedrock_imported_model": ("aws", "AWS::Bedrock::ImportedModel", ("imported_model_name", "name")),
     "aws_bedrock_provisioned_model_throughput": (
         "aws",
         "AWS::Bedrock::ProvisionedModelThroughput",
@@ -81,6 +87,14 @@ _TF_AI_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
         "AWS::SageMaker::ModelPackageGroup",
         ("model_package_group_name", "name"),
     ),
+    "aws_sagemaker_cluster": ("aws", "AWS::SageMaker::Cluster", ("cluster_name", "name")),
+    "aws_sagemaker_inference_component": (
+        "aws",
+        "AWS::SageMaker::InferenceComponent",
+        ("name", "inference_component_name"),
+    ),
+    "aws_opensearchserverless_collection": ("aws", "AWS::OpenSearchServerless::Collection", ("name",)),
+    "aws_s3vectors_vector_bucket": ("aws", "AWS::S3Vectors::VectorBucket", ("vector_bucket_name", "name")),
     # AWS Managed AI
     "aws_kendra_index": ("aws", "AWS::Kendra::Index", ("name",)),
     "aws_lexv2models_bot": ("aws", "AWS::Lex::Bot", ("name",)),
@@ -210,6 +224,9 @@ _TF_COMPUTE_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "aws_lambda_function": ("aws", "AWS::Lambda::Function", ("function_name", "name")),
     "aws_ecs_service": ("aws", "AWS::ECS::Service", ("name",)),
     "aws_ecs_task_definition": ("aws", "AWS::ECS::TaskDefinition", ("family", "name")),
+    "aws_eks_cluster": ("aws", "AWS::EKS::Cluster", ("name",)),
+    "aws_sfn_state_machine": ("aws", "AWS::StepFunctions::StateMachine", ("name",)),
+    "aws_apprunner_service": ("aws", "AWS::AppRunner::Service", ("service_name", "name")),
     # Azure
     "azurerm_container_app": ("azure", "Microsoft.App/containerApps", ("name",)),
     "azurerm_linux_web_app": ("azure", "Microsoft.Web/sites", ("name",)),
@@ -219,11 +236,16 @@ _TF_COMPUTE_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "azurerm_windows_function_app": ("azure", "Microsoft.Web/sites", ("name",)),
     "azurerm_function_app": ("azure", "Microsoft.Web/sites", ("name",)),
     "azurerm_kubernetes_cluster": ("azure", "Microsoft.ContainerService/managedClusters", ("name",)),
+    "azurerm_api_management": ("azure", "Microsoft.ApiManagement/service", ("name",)),
+    "azurerm_logic_app_workflow": ("azure", "Microsoft.Logic/workflows", ("name",)),
+    "azurerm_databricks_workspace": ("azure", "Microsoft.Databricks/workspaces", ("name",)),
+    "azurerm_synapse_workspace": ("azure", "Microsoft.Synapse/workspaces", ("name",)),
     # GCP
     "google_cloud_run_service": ("gcp", "run.googleapis.com/Service", ("name",)),
     "google_cloud_run_v2_service": ("gcp", "run.googleapis.com/Service", ("name",)),
     "google_cloudfunctions_function": ("gcp", "cloudfunctions.googleapis.com/Function", ("name",)),
     "google_cloudfunctions2_function": ("gcp", "cloudfunctions.googleapis.com/Function", ("name",)),
+    "google_container_cluster": ("gcp", "container.googleapis.com/Cluster", ("name",)),
 }
 
 _CFN_COMPUTE_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -308,7 +330,26 @@ _INTERP_SPLIT_RE = re.compile(r"\$\{[^}]+\}|%\{[^}]+\}")
 _MAX_RECURSION_DEPTH = 32
 _MAX_LOCAL_MODULE_DEPTH = 3
 
-_SAFE_TAG_KEYS = frozenset({"owner", "team", "env", "environment", "cost_center", "service"})
+_SAFE_TAG_KEYS = frozenset({
+    "owner",
+    "team",
+    "env",
+    "environment",
+    "cost_center",
+    "service",
+    "yor_trace",
+    "git_repo",
+    "git_org",
+    "git_file",
+    "git_commit",
+    "managed_by",
+    "agent",
+    "workload",
+    "app",
+})
+_MAX_FOREACH_EXPAND = 32
+_FOREACH_TOSET_RE = re.compile(r"toset\s*\(\s*\[([^\]]*)\]\s*\)", re.DOTALL)
+_FOREACH_MAP_KEY_RE = re.compile(r"^\s*\"?([A-Za-z0-9._\-]+)\"?\s*=", re.MULTILINE)
 _TF_SENSITIVE_IDENT_RE = re.compile(
     r"(?:^|_)(?:"
     r"secrets?|tokens?|passwords?|passwds?|pwd|keys?|credentials?|creds|"
@@ -362,6 +403,12 @@ def _make_declaration(
     tags: dict[str, str] | None = None,
     is_dynamic_collection: bool = False,
     security_posture: dict[str, bool] | None = None,
+    resource_id_hint: str = "",
+    region_or_location: str = "",
+    account_or_project_hint: str = "",
+    parent_ref: str = "",
+    model_name: str = "",
+    custom_subdomain_name: str = "",
 ) -> dict[str, Any]:
     clean_name, _ = redact_sensitive_text(name) if isinstance(name, str) else (name, 0)
     decl: dict[str, Any] = {
@@ -393,7 +440,83 @@ def _make_declaration(
         clean_posture = {str(k): bool(v) for k, v in security_posture.items() if isinstance(v, bool)}
         if clean_posture:
             decl["security_posture"] = clean_posture
+    for opt_key, opt_val in (
+        ("resource_id_hint", resource_id_hint),
+        ("region_or_location", region_or_location),
+        ("account_or_project_hint", account_or_project_hint),
+        ("parent_ref", parent_ref),
+        ("model_name", model_name),
+        ("custom_subdomain_name", custom_subdomain_name),
+    ):
+        if isinstance(opt_val, str) and opt_val.strip():
+            decl[opt_key] = redact_sensitive_text(opt_val.strip())[0]
     return decl
+
+
+def _extract_static_foreach_keys(raw_for_each: Any) -> list[str]:
+    """Extract bounded static literal keys from `for_each = toset([...])` or `{ k = ... }`."""
+    if raw_for_each is None:
+        return []
+    keys: list[str] = []
+    if isinstance(raw_for_each, dict):
+        for k in raw_for_each.keys():
+            ks = str(k).strip()
+            if _SAFE_IDENT_RE.match(ks):
+                keys.append(ks)
+    elif isinstance(raw_for_each, list):
+        for item in raw_for_each:
+            if isinstance(item, str) and _SAFE_IDENT_RE.match(item.strip()):
+                keys.append(item.strip())
+    elif isinstance(raw_for_each, str):
+        s = raw_for_each.strip()
+        m = _FOREACH_TOSET_RE.search(s)
+        if m:
+            for qm in re.finditer(r"[\"']([A-Za-z0-9._\-]+)[\"']", m.group(1)):
+                keys.append(qm.group(1))
+        elif s.startswith("{") and s.endswith("}"):
+            inner = s[1:-1]
+            for km in _FOREACH_MAP_KEY_RE.finditer(inner):
+                cand = km.group(1)
+                if _SAFE_IDENT_RE.match(cand):
+                    keys.append(cand)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for k in keys:
+        if k not in seen:
+            seen.add(k)
+            deduped.append(k)
+        if len(deduped) >= _MAX_FOREACH_EXPAND:
+            break
+    return deduped
+
+
+def _extract_tf_scalar_attr(
+    attrs: Mapping[str, Any],
+    keys: tuple[str, ...],
+    *,
+    ctx_vars: dict[str, str] | None = None,
+    ctx_locals: dict[str, str] | None = None,
+    ctx_partial_locals: dict[str, str] | None = None,
+    from_hcl: bool = True,
+) -> str:
+    for key in keys:
+        raw = attrs.get(key)
+        if not raw or not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith('"') and cleaned.endswith('"') and len(cleaned) >= 2:
+            cleaned = cleaned[1:-1]
+        if "${" in cleaned or cleaned.startswith(("var.", "local.")):
+            if from_hcl and ctx_vars is not None and ctx_locals is not None and ctx_partial_locals is not None:
+                val, _, ok = _resolve_tf_expr_with_ctx(cleaned, ctx_vars, ctx_locals, ctx_partial_locals, {})
+                if ok and val and "${" not in val:
+                    return val.strip()
+            continue
+        if re.match(r"^[A-Za-z0-9._:/\-]+$", cleaned):
+            return cleaned
+    return ""
 
 
 def _lookup_tf_spec(tf_type: str, *, compute_only: bool = False) -> tuple[str, str, tuple[str, ...]] | None:
@@ -489,6 +612,11 @@ def _canonicalize_resource_type(resource_type: str, *, cloud: str = "") -> str:
     k8s_canon = _canonicalize_k8s_api_version_kind(raw)
     if k8s_canon is not None:
         return k8s_canon
+    if cloud_low == "aws":
+        if low in {"aws-kendra-index", "kendra:index", "aws::kendra::index"}:
+            return "AWS::Kendra::Index"
+        if low in {"aws-lex-bot", "lex:bot", "aws::lex::bot"}:
+            return "AWS::Lex::Bot"
     if cloud_low == "azure":
         return low
     return raw
@@ -2192,6 +2320,67 @@ def _emit_tf_module_declarations(
                 if bval is not None:
                     security_posture[ctrl] = bval
         is_dyn = bool(res.get("is_dynamic_collection")) or parent_dynamic
+        region_hint = _extract_tf_scalar_attr(
+            attrs, ("location", "region"), ctx_vars=ctx_vars, ctx_locals=ctx_locals, ctx_partial_locals=ctx_partial_locals, from_hcl=not is_json
+        )
+        acct_hint = _extract_tf_scalar_attr(
+            attrs, ("project", "subscription_id", "account_id", "resource_group_name"), ctx_vars=ctx_vars, ctx_locals=ctx_locals, ctx_partial_locals=ctx_partial_locals, from_hcl=not is_json
+        )
+        parent_ref = _extract_tf_scalar_attr(
+            attrs, ("cognitive_account_id", "parent_id", "workspace_id"), ctx_vars=ctx_vars, ctx_locals=ctx_locals, ctx_partial_locals=ctx_partial_locals, from_hcl=not is_json
+        )
+        custom_subdomain = _extract_tf_scalar_attr(
+            attrs, ("custom_subdomain_name",), ctx_vars=ctx_vars, ctx_locals=ctx_locals, ctx_partial_locals=ctx_partial_locals, from_hcl=not is_json
+        )
+        model_name = ""
+        if tf_type.lower() == "azurerm_cognitive_deployment":
+            raw_model_blk = attrs.get("model")
+            if isinstance(raw_model_blk, dict):
+                model_name = _extract_tf_scalar_attr(raw_model_blk, ("name",), from_hcl=not is_json)
+            elif isinstance(raw_model_blk, str):
+                mm = re.search(r'\bname\s*=\s*"([^"]+)"', raw_model_blk)
+                if mm:
+                    model_name = mm.group(1)
+
+        if not resolved and "for_each" in attrs:
+            fe_keys = _extract_static_foreach_keys(attrs.get("for_each"))
+            raw_name_expr = ""
+            for na in name_attrs:
+                if na in attrs and isinstance(attrs[na], str):
+                    raw_name_expr = attrs[na].strip().strip('"')
+                    break
+            if fe_keys and raw_name_expr and "each.key" in raw_name_expr:
+                for fk in fe_keys:
+                    expanded = raw_name_expr.replace("${each.key}", fk).replace("each.key", fk)
+                    if "${" in expanded or "%{" in expanded:
+                        continue
+                    out.append(
+                        _make_declaration(
+                            cloud=cloud,
+                            canonical_resource_type=canonical_type,
+                            iac_format="terraform",
+                            source_type=tf_type,
+                            name=expanded,
+                            name_pattern="",
+                            resolved=True,
+                            logical_id="",
+                            address=f'{module_prefix}{tf_type}.{tf_label}["{fk}"]',
+                            file_path=res["file_path"],
+                            line=res["start_line"],
+                            repo_url=repo_url,
+                            commit_sha=commit_sha,
+                            tags=safe_tags or None,
+                            is_dynamic_collection=True,
+                            security_posture=security_posture or None,
+                            region_or_location=region_hint,
+                            account_or_project_hint=acct_hint,
+                            parent_ref=parent_ref,
+                            model_name=model_name,
+                            custom_subdomain_name=custom_subdomain,
+                        )
+                    )
+                continue
+
         out.append(
             _make_declaration(
                 cloud=cloud,
@@ -2210,6 +2399,11 @@ def _emit_tf_module_declarations(
                 tags=safe_tags or None,
                 is_dynamic_collection=is_dyn,
                 security_posture=security_posture or None,
+                region_or_location=region_hint,
+                account_or_project_hint=acct_hint,
+                parent_ref=parent_ref,
+                model_name=model_name,
+                custom_subdomain_name=custom_subdomain,
             )
         )
 
@@ -2387,6 +2581,11 @@ def _walk_tf_plan_module(
             safe_tags = _extract_safe_tags_from_json_map(values, resolve_templates=False)
             security_posture = _extract_tf_posture_from_json(values)
             is_dyn = r.get("index") is not None or bool(re.search(r"\[[^\]]+\]$", address))
+            rid_hint = str(values.get("arn") or values.get("id") or values.get("self_link") or "").strip()
+            region_hint = str(values.get("location") or values.get("region") or "").strip()
+            acct_hint = str(values.get("project") or values.get("subscription_id") or values.get("account_id") or values.get("resource_group_name") or "").strip()
+            parent_ref = str(values.get("cognitive_account_id") or values.get("parent_id") or values.get("workspace_id") or "").strip()
+            custom_subdomain = str(values.get("custom_subdomain_name") or "").strip()
             out.append(
                 _make_declaration(
                     cloud=cloud,
@@ -2405,6 +2604,11 @@ def _walk_tf_plan_module(
                     tags=safe_tags or None,
                     is_dynamic_collection=is_dyn,
                     security_posture=security_posture or None,
+                    resource_id_hint=rid_hint,
+                    region_or_location=region_hint,
+                    account_or_project_hint=acct_hint,
+                    parent_ref=parent_ref,
+                    custom_subdomain_name=custom_subdomain,
                 )
             )
     children = module.get("child_modules")
@@ -2453,6 +2657,9 @@ def _parse_terraform_plan_json(
             safe_tags = _extract_safe_tags_from_json_map(after, resolve_templates=False)
             security_posture = _extract_tf_posture_from_json(after)
             is_dyn = rc.get("index") is not None or bool(re.search(r"\[[^\]]+\]$", address))
+            rid_hint = str(after.get("arn") or after.get("id") or after.get("self_link") or "").strip()
+            region_hint = str(after.get("location") or after.get("region") or "").strip()
+            acct_hint = str(after.get("project") or after.get("subscription_id") or after.get("account_id") or after.get("resource_group_name") or "").strip()
             out.append(
                 _make_declaration(
                     cloud=cloud,
@@ -2471,6 +2678,9 @@ def _parse_terraform_plan_json(
                     tags=safe_tags or None,
                     is_dynamic_collection=is_dyn,
                     security_posture=security_posture or None,
+                    resource_id_hint=rid_hint,
+                    region_or_location=region_hint,
+                    account_or_project_hint=acct_hint,
                 )
             )
     return out
@@ -3724,23 +3934,37 @@ def match_declarations(
     cloud: str,
     resource_type: str,
     name: str,
+    resource_id: str = "",
+    tags: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Type-safe matching of a live AI or compute resource against parsed IaC declarations.
 
     Matches declarations with the exact same `cloud` AND canonical `resource_type`
     (or verified live Discovery Engine Engine alias). Kubernetes manifests
     (`cloud="kubernetes"`) also match cloud-hosted K8s workloads (`aws`, `azure`,
-    `gcp`) strictly when the canonical target type is `kubernetes/<Kind>`. Returns
-    exact resolved-name matches first, followed by `name_pattern` matches for
-    interpolated names. Never falls back to type-blind matching.
+    `gcp`) strictly when the canonical target type is `kubernetes/<Kind>`.
+    Supports Tier-1 `resource_id_hint`, CloudFormation `aws:cloudformation:logical-id`,
+    and `yor_trace` tag correlation before resolved-name and `name_pattern` matching.
+    Azure names match case-insensitively and support Foundry `<account>/<project>` leaf names.
+    Never falls back to type-blind matching.
     """
     target_cloud = str(cloud or "").strip().lower()
     target_type = _canonicalize_resource_type(resource_type, cloud=target_cloud)
     target_name = str(name or "").strip()
+    target_rid = str(resource_id or "").strip().lower()
+    norm_tags = {str(k).strip().lower(): str(v).strip() for k, v in (tags or {}).items() if str(v).strip()}
+    cfn_logical_id = norm_tags.get("aws:cloudformation:logical-id", "")
+    yor_trace = norm_tags.get("yor_trace", "")
+
     if not target_cloud or not target_type or not target_name or not isinstance(declarations, list):
         return []
 
     is_k8s_target = target_type.startswith("kubernetes/")
+    is_azure = target_cloud == "azure"
+    target_name_cmp = target_name.lower() if is_azure else target_name
+    target_leaf_cmp = target_name_cmp.rsplit("/", 1)[-1] if is_azure and "/" in target_name_cmp else target_name_cmp
+
+    id_matches: list[dict[str, Any]] = []
     exact_matches: list[dict[str, Any]] = []
     pattern_matches: list[dict[str, Any]] = []
 
@@ -3759,17 +3983,36 @@ def match_declarations(
         if not _types_match(target_type, decl_type, cloud=target_cloud):
             continue
 
-        decl_name = str(decl.get("name") or "")
-        if decl.get("resolved") is True and decl_name and decl_name == target_name:
-            exact_matches.append(decl)
+        # Tier-1 deterministic resource ID / CFN logical ID / yor_trace match
+        decl_rid = str(decl.get("resource_id_hint") or "").strip().lower()
+        if target_rid and decl_rid and decl_rid == target_rid:
+            id_matches.append(decl)
             continue
+        decl_logical = str(decl.get("logical_id") or "").strip()
+        if cfn_logical_id and decl_logical and decl_logical == cfn_logical_id:
+            id_matches.append(decl)
+            continue
+        decl_tags = decl.get("tags") if isinstance(decl.get("tags"), dict) else {}
+        decl_yor = str(decl_tags.get("yor_trace") or "").strip()
+        if yor_trace and decl_yor and decl_yor.lower() == yor_trace.lower():
+            id_matches.append(decl)
+            continue
+
+        decl_name = str(decl.get("name") or "").strip()
+        decl_name_cmp = decl_name.lower() if is_azure else decl_name
+        decl_leaf_cmp = decl_name_cmp.rsplit("/", 1)[-1] if is_azure and "/" in decl_name_cmp else decl_name_cmp
+        if decl.get("resolved") is True and decl_name:
+            if decl_name_cmp == target_name_cmp or (is_azure and decl_leaf_cmp == target_leaf_cmp and ("/" in target_name_cmp or "/" in decl_name_cmp)):
+                exact_matches.append(decl)
+                continue
 
         pattern = str(decl.get("name_pattern") or "")
         if pattern:
+            flags = re.IGNORECASE if is_azure else 0
             try:
-                if re.fullmatch(pattern, target_name):
+                if re.fullmatch(pattern, target_name, flags) or (is_azure and "/" in target_name and re.fullmatch(pattern, target_name.rsplit("/", 1)[-1], flags)):
                     pattern_matches.append(decl)
             except re.error:
                 continue
 
-    return exact_matches + pattern_matches
+    return id_matches + exact_matches + pattern_matches

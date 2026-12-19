@@ -131,8 +131,9 @@ def test_registry_triage_and_runtime_policy_evaluation_api(isolated_normalized_s
         assert reg_body["summary"]["total"] == 6
         records_by_id = {r["workload_id"]: r for r in reg_body["records"]}
         target_id = "ca-stealth-shadow-bot"
-        # A fresh registry gives every workload its 72h window, even on an old captured scan.
-        assert records_by_id[target_id]["validation_status"] == "PENDING_REVIEW"
+        # Stealth shadow workload with positive shadow signal and no engineering match is immediately SHADOW_AI.
+        assert records_by_id[target_id]["governance_state"] == "SHADOW"
+        assert records_by_id[target_id]["validation_status"] == "SHADOW_AI"
         initial_overdue = reg_body["summary"]["sla_overdue_count"]
 
         # ASSIGN_OWNER clears SLA overdue flag and assigns owner/team
@@ -149,20 +150,23 @@ def test_registry_triage_and_runtime_policy_evaluation_api(isolated_normalized_s
         assigned = assign_res.json()
         assert assigned["owner"] == "platform-sec@example.com"
         assert assigned["team"] == "ai-platform"
-        assert assigned["is_sla_overdue"] is False
-        assert assigned["hours_unassigned"] == 0.0
+        assert assigned["governance_state"] == "SHADOW"
+        assert assigned["is_sla_overdue"] is True
 
-        after_assign = client.get("/api/registry").json()
-        if records_by_id[target_id]["is_sla_overdue"]:
-            assert after_assign["summary"]["sla_overdue_count"] == initial_overdue - 1
-
-        # APPROVE transitions validation_status to APPROVED_AI
+        # APPROVE transitions validation_status to APPROVED_AI and clears the overdue SLA flag
         approve_res = client.post(
             f"/api/registry/{target_id}/triage",
             json={"action": "APPROVE", "notes": "Approved after instrumentation"},
         )
         assert approve_res.status_code == 200
-        assert approve_res.json()["validation_status"] == "APPROVED_AI"
+        approved = approve_res.json()
+        assert approved["validation_status"] == "APPROVED_AI"
+        assert approved["governance_state"] == "REGISTERED"
+        assert approved["is_sla_overdue"] is False
+
+        after_approve = client.get("/api/registry").json()
+        if records_by_id[target_id]["is_sla_overdue"]:
+            assert after_approve["summary"]["sla_overdue_count"] == initial_overdue - 1
 
         # RETIRE transitions validation_status to RETIRED
         retire_res = client.post(
@@ -415,8 +419,9 @@ def test_registry_triage_and_runtime_policy_evaluation_api_multicloud(isolated_d
         assert reg_body["summary"]["total"] == 6
         records_by_id = {r["workload_id"]: r for r in reg_body["records"]}
         target_id = "ca-stealth-shadow-bot"
-        # A fresh registry gives every workload its 72h window, even on an old captured scan.
-        assert records_by_id[target_id]["validation_status"] == "PENDING_REVIEW"
+        # Stealth shadow workload with positive shadow signal and no engineering match is immediately SHADOW_AI.
+        assert records_by_id[target_id]["governance_state"] == "SHADOW"
+        assert records_by_id[target_id]["validation_status"] == "SHADOW_AI"
         initial_overdue = reg_body["summary"]["sla_overdue_count"]
 
         # ASSIGN_OWNER clears SLA overdue flag and assigns owner/team
@@ -433,20 +438,23 @@ def test_registry_triage_and_runtime_policy_evaluation_api_multicloud(isolated_d
         assigned = assign_res.json()
         assert assigned["owner"] == "platform-sec@example.com"
         assert assigned["team"] == "ai-platform"
-        assert assigned["is_sla_overdue"] is False
-        assert assigned["hours_unassigned"] == 0.0
+        assert assigned["governance_state"] == "SHADOW"
+        assert assigned["is_sla_overdue"] is True
 
-        after_assign = client.get("/api/registry").json()
-        if records_by_id[target_id]["is_sla_overdue"]:
-            assert after_assign["summary"]["sla_overdue_count"] == initial_overdue - 1
-
-        # APPROVE transitions validation_status to APPROVED_AI
+        # APPROVE transitions validation_status to APPROVED_AI and clears the overdue SLA flag
         approve_res = client.post(
             f"/api/registry/{target_id}/triage",
             json={"action": "APPROVE", "notes": "Approved after instrumentation"},
         )
         assert approve_res.status_code == 200
-        assert approve_res.json()["validation_status"] == "APPROVED_AI"
+        approved = approve_res.json()
+        assert approved["validation_status"] == "APPROVED_AI"
+        assert approved["governance_state"] == "REGISTERED"
+        assert approved["is_sla_overdue"] is False
+
+        after_approve = client.get("/api/registry").json()
+        if records_by_id[target_id]["is_sla_overdue"]:
+            assert after_approve["summary"]["sla_overdue_count"] == initial_overdue - 1
 
         # RETIRE transitions validation_status to RETIRED
         retire_res = client.post(

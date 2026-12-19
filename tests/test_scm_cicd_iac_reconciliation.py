@@ -980,14 +980,14 @@ spec:
     assert recs[0].team == "ml-platform"
     assert recs[0].owner_source == "iac"
     assert recs[0].iac_matched is True
-    assert recs[0].governance_state == "REGISTERED"
+    assert recs[0].governance_state == "PROPOSED_APPROVED"
 
     # 2. Omitting extra_declarations preserves stored owner & owner_source == "iac".
     t1 = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc)
     recs = store.reconcile_posture(_make_summary([_make_eks()]), reference_now=t1, extra_declarations=None)
     assert recs[0].owner == "ml-ops@company.com"
     assert recs[0].owner_source == "iac"
-    assert recs[0].governance_state == "REGISTERED"
+    assert recs[0].governance_state == "PROPOSED_APPROVED"
 
     # 3. Updating IaC owner_hint updates stored owner.
     t2 = datetime(2026, 12, 19, 8, 10, 0, tzinfo=timezone.utc)
@@ -1009,7 +1009,7 @@ spec:
     assert recs[0].owner is None
     assert recs[0].owner_source == ""
     assert recs[0].grace_started_at == t3.isoformat()
-    assert recs[0].governance_state == "UNREGISTERED_IN_GRACE"
+    assert recs[0].governance_state == "PROPOSED_APPROVED"
 
     # 5. Precedence: tag > iac, registry > tag, triage > registry.
     t4 = datetime(2026, 12, 19, 9, 5, 0, tzinfo=timezone.utc)
@@ -1151,7 +1151,7 @@ Resources:
     assert by_name["aoai-bicep-owner"].owner == "bicep-team@company.com"
     assert by_name["aoai-bicep-owner"].team == "azure-ai"
     assert by_name["aoai-bicep-owner"].owner_source == "iac"
-    assert by_name["aoai-bicep-owner"].governance_state == "REGISTERED"
+    assert by_name["aoai-bicep-owner"].governance_state == "PROPOSED_APPROVED"
 
     assert by_name["aoai-arm-owner"].owner == "arm-team@company.com"
     assert by_name["aoai-arm-owner"].team == "platform-arm"

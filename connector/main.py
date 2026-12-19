@@ -100,6 +100,7 @@ from eventgrid_handler import (
 from gcp_auth_verifier import verify_gcp_readonly_access
 from gcp_config import GCPConnectorConfig
 from history_store import ScanHistoryStore
+from engineering_matcher import build_scm_coverage_scope, match_engineered_assets
 from models import (
     AssistedRemediationRequest,
     DiscoveredWorkload,
@@ -147,8 +148,14 @@ from registry_store import (
     _workload_cloud,
 )
 from rescan_scheduler import RescanScheduler
+from routers.registry_router import (
+    RegistryRouterHooks,
+    configure_registry_router,
+    router as registry_router,
+)
 from routers.setup_router import (
     configure_setup_router,
+    enforce_loopback_origin,
     require_loopback_or_token,
     require_setup_auth,
     router as setup_router,
@@ -1099,7 +1106,13 @@ def get_identity(cloud: CloudTarget = "azure") -> dict:
 
 @app.post("/api/scan")
 def run_scan(cloud: CloudTarget | None = None) -> dict:
-    return execute_live_scan(cloud=cloud).model_dump()
+    summary = execute_live_scan(cloud=cloud)
+    demo = demo_replay.is_demo_mode()
+    try:
+        (_, reg_records, _, _), _ = _build_normalized_context_with_reconciliation(summary, demo=demo)
+        return _apply_posture_governance_overlay(summary, reg_records)
+    except Exception:
+        return summary.model_dump()
 
 
 def _apply_posture_governance_overlay(
@@ -1315,6 +1328,26 @@ def _require_registry_admin_token(x_registry_admin_token: str | None, *, demo: b
             status_code=403,
             detail="Invalid or missing X-Registry-Admin-Token.",
         )
+
+
+def _require_registry_triage_auth(
+    request: Request,
+    x_registry_admin_token: str | None,
+    *,
+    demo: bool,
+) -> None:
+    """Enforce X-Registry-Admin-Token when configured; otherwise require loopback origin in live mode."""
+    if demo:
+        return
+    expected = get_registry_admin_token()
+    if expected:
+        if not x_registry_admin_token or not hmac.compare_digest(x_registry_admin_token, expected):
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid or missing X-Registry-Admin-Token.",
+            )
+        return
+    enforce_loopback_origin(request)
 
 
 async def _read_bounded_import_body(
@@ -1613,11 +1646,36 @@ def _build_normalized_context_with_reconciliation(
 
     extra_declarations = None if use_demo else _cached_code_cicd_iac_declarations(demo=use_demo)
     drift = _resolve_drift_for_summary(summary, demo=use_demo)
+    snapshots: list[dict[str, Any]] = []
+    cached_cicd_raw: dict[str, Any] | None = None
+    if not use_demo:
+        try:
+            snapshots = reg_store.load_scm_repo_snapshots()
+        except Exception:
+            snapshots = []
+        with _code_cicd_cache_lock:
+            cached_cicd_raw = _get_cached_code_cicd_unlocked()
+            if not snapshots and isinstance(cached_cicd_raw, dict):
+                cached_repos = cached_cicd_raw.get("repositories")
+                if isinstance(cached_repos, list):
+                    snapshots = [
+                        dict(r) for r in cached_repos
+                        if isinstance(r, dict) and not r.get("errors")
+                    ]
+    coverage_by_cloud = build_scm_coverage_scope(cached_cicd_raw, snapshots)
+    hybrid = match_engineered_assets(
+        summary.workloads,
+        asset_id_fn=lambda w: _extract_asset_id(w, summary.subscription_id),
+        snapshots=snapshots,
+        declared_by_asset=declared_by_asset,
+        coverage_by_cloud=coverage_by_cloud,
+    )
     registry_records = reg_store.reconcile_posture(
         summary,
         reference_now=now,
         extra_declarations=extra_declarations,
         declared_by_asset=declared_by_asset,
+        match_outcomes=hybrid.outcomes_by_asset,
     )
 
     gov_by_asset = {r.asset_id: r.governance_state for r in registry_records}
@@ -1630,6 +1688,10 @@ def _build_normalized_context_with_reconciliation(
         "summary": recon["summary"],
         "has_imports": has_imports,
         "items": recon["items"],
+        "scm_coverage": {c: sc.to_dict() for c, sc in coverage_by_cloud.items()},
+        "declared_not_deployed": hybrid.declared_not_deployed,
+        "external_saas_code_only": hybrid.external_saas_code_only,
+        "duplicate_conflicts": hybrid.duplicate_conflicts,
     }
 
     _evaluate_notifications_for_scan(
@@ -1678,13 +1740,21 @@ def _build_normalized_context(
 
 def _summarize_registry_records(records: list[RegistryRecord]) -> dict[str, int]:
     registered_count = sum(1 for r in records if r.governance_state == "REGISTERED")
+    proposed_approved_count = sum(1 for r in records if r.governance_state == "PROPOSED_APPROVED")
+    accepted_shadow_count = sum(1 for r in records if r.governance_state == "ACCEPTED_SHADOW")
+    coverage_gap_count = sum(1 for r in records if r.reconciliation_state == "UNATTRIBUTED_COVERAGE_GAP")
+    change_pending_count = sum(1 for r in records if r.change_pending_flag)
     shadow_agent_count = sum(1 for r in records if r.governance_state == "SHADOW" and r.is_agent)
     shadow_non_agent_count = sum(1 for r in records if r.governance_state == "SHADOW" and not r.is_agent)
     return {
         "total": len(records),
         "registered_count": registered_count,
+        "proposed_approved_count": proposed_approved_count,
         "unregistered_in_grace_count": sum(1 for r in records if r.governance_state == "UNREGISTERED_IN_GRACE"),
         "shadow_count": shadow_agent_count + shadow_non_agent_count,
+        "accepted_shadow_count": accepted_shadow_count,
+        "coverage_gap_count": coverage_gap_count,
+        "change_pending_count": change_pending_count,
         "shadow_agent_count": shadow_agent_count,
         "shadow_non_agent_count": shadow_non_agent_count,
         "rejected_count": sum(1 for r in records if r.governance_state == "REJECTED"),
@@ -2409,32 +2479,6 @@ def export_ai_registry(format: str = Query(default="csv")) -> Response:
     return Response(content=body_text, media_type="application/json")
 
 
-@app.post("/api/registry/{workload_id}/triage")
-def triage_ai_registry_workload(workload_id: str, req: RegistryTriageRequest) -> dict:
-    global _registry_revision
-    demo = demo_replay.is_demo_mode()
-    summary = load_or_scan()
-    _build_normalized_context(summary, demo=demo)
-    try:
-        record = get_registry_store(demo=demo).apply_triage(
-            workload_id,
-            req,
-            summary,
-            reference_now=_utc_now(),
-            extra_declarations=_cached_code_cicd_iac_declarations(demo=demo),
-        )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except AmbiguousWorkloadError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    get_workflow_store(demo=demo).record_triage(summary, workload_id, req.action, req.actor, req.notes)
-    _registry_revision += 1
-    _invalidate_normalized_cache()
-    return record.model_dump()
-
-
 def get_workflow_store(demo: bool | None = None) -> WorkflowStore:
     """Workflow event log lives in the same database as the (demo or live) registry it belongs to."""
     reg = get_registry_store(demo=demo)
@@ -2445,16 +2489,28 @@ def get_workflow_store(demo: bool | None = None) -> WorkflowStore:
     return store
 
 
+def _load_reconciled_records(summary: PostureSummary, *, demo: bool) -> list[RegistryRecord]:
+    """Return cached registry records reconciled with declared entries and SCM/IaC declarations."""
+    (_, registry_records, _, _), _ = _build_normalized_context_with_reconciliation(summary, demo=demo)
+    return registry_records
+
+
 @app.get("/api/workflow/summary")
 def workflow_summary(cloud: str | None = None) -> dict:
     """Governance lifecycle board: workloads per state (all clouds), allowed transitions and SLA breaches."""
-    return get_workflow_store().board(load_or_scan(), cloud)
+    demo = demo_replay.is_demo_mode()
+    summary = load_or_scan()
+    records = _load_reconciled_records(summary, demo=demo)
+    return get_workflow_store(demo=demo).board(summary, cloud, records=records)
 
 
 @app.get("/api/workflow/{workload_id}")
 def workflow_detail(workload_id: str) -> dict:
     try:
-        return get_workflow_store().describe(load_or_scan(), workload_id)
+        demo = demo_replay.is_demo_mode()
+        summary = load_or_scan()
+        _load_reconciled_records(summary, demo=demo)
+        return get_workflow_store(demo=demo).describe(summary, workload_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -2469,10 +2525,19 @@ def workflow_remediation(workload_id: str) -> dict:
 
 
 @app.post("/api/workflow/{workload_id}/transition")
-def workflow_transition(workload_id: str, req: WorkflowTransitionRequest) -> dict:
+def workflow_transition(
+    workload_id: str,
+    req: WorkflowTransitionRequest,
+    request: Request,
+    x_registry_admin_token: str | None = Header(default=None),
+) -> dict:
     global _registry_revision
+    demo = demo_replay.is_demo_mode()
+    _require_registry_triage_auth(request, x_registry_admin_token, demo=demo)
     try:
-        result = get_workflow_store().transition(load_or_scan(), workload_id, req)
+        summary = load_or_scan()
+        _load_reconciled_records(summary, demo=demo)
+        result = get_workflow_store(demo=demo).transition(summary, workload_id, req)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except WorkflowError as exc:
@@ -2718,29 +2783,83 @@ def _get_slim_cached_code_cicd() -> dict[str, Any] | None:
         }
 
 
-def _extract_code_cicd_iac_declarations(cached: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+def _extract_code_cicd_iac_declarations(
+    cached: dict[str, Any] | None,
+    *,
+    stored_snapshots: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
     if not isinstance(cached, dict) or not cached:
+        if stored_snapshots:
+            return _flatten_snapshot_iac_declarations(stored_snapshots)
         return None
     status = str(cached.get("status") or "")
     if status not in ("scanned", "partial"):
+        if stored_snapshots:
+            return _flatten_snapshot_iac_declarations(stored_snapshots)
         return None
     repos = cached.get("repositories")
     if not isinstance(repos, list):
-        return [] if status == "scanned" else None
+        return _flatten_snapshot_iac_declarations(stored_snapshots) if stored_snapshots else ([] if status == "scanned" else None)
+
+    def _repo_has_error(repo: dict[str, Any]) -> bool:
+        errs = repo.get("errors")
+        return bool(repo.get("error")) or (isinstance(errs, list) and len(errs) > 0)
+
     if status == "partial":
         # Preserve previously stored IaC evidence when a partial scan yielded no healthy repos.
         has_healthy_repo = any(
-            isinstance(repo, dict) and not repo.get("error")
+            isinstance(repo, dict) and not _repo_has_error(repo)
             for repo in repos
         )
         if not has_healthy_repo:
+            if stored_snapshots:
+                return _flatten_snapshot_iac_declarations(stored_snapshots)
             return None
+
+    # Merge healthy current repos with last-known-good snapshots for errored repos.
     declarations: list[dict[str, Any]] = []
+    seen_repo_keys: set[str] = set()
     for repo in repos:
-        if not isinstance(repo, dict):
+        if not isinstance(repo, dict) or _repo_has_error(repo):
             continue
+        provider = str(repo.get("provider") or "").strip().lower()
+        full_name = str(repo.get("full_name") or repo.get("name") or "").strip()
+        org = str(repo.get("org") or (full_name.split("/", 1)[0] if "/" in full_name else "")).strip()
+        seen_repo_keys.add(f"{provider}:{org}:{full_name}".lower())
         for key in ("iac_declarations", "compute_iac_declarations"):
             repo_decls = repo.get(key)
+            if isinstance(repo_decls, list):
+                for decl in repo_decls:
+                    if isinstance(decl, dict):
+                        declarations.append(decl)
+
+    if stored_snapshots and status == "partial":
+        for snap in stored_snapshots:
+            if not isinstance(snap, dict):
+                continue
+            if str(snap.get("status") or "").lower() == "removed":
+                continue
+            sk = str(snap.get("snapshot_key") or "").lower()
+            if sk and sk in seen_repo_keys:
+                continue
+            for key in ("iac_declarations", "compute_iac_declarations"):
+                repo_decls = snap.get(key)
+                if isinstance(repo_decls, list):
+                    for decl in repo_decls:
+                        if isinstance(decl, dict):
+                            copy_decl = dict(decl)
+                            copy_decl.setdefault("stale", True)
+                            declarations.append(copy_decl)
+    return declarations
+
+
+def _flatten_snapshot_iac_declarations(snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    declarations: list[dict[str, Any]] = []
+    for snap in snapshots:
+        if not isinstance(snap, dict):
+            continue
+        for key in ("iac_declarations", "compute_iac_declarations"):
+            repo_decls = snap.get(key)
             if isinstance(repo_decls, list):
                 for decl in repo_decls:
                     if isinstance(decl, dict):
@@ -2749,13 +2868,18 @@ def _extract_code_cicd_iac_declarations(cached: dict[str, Any] | None) -> list[d
 
 
 def _cached_code_cicd_iac_declarations(*, demo: bool | None = None) -> list[dict[str, Any]] | None:
-    """Return flattened IaC declarations from cached Code & CI/CD repos (None unless status in ('scanned', 'partial'); never scans)."""
+    """Return flattened IaC declarations from cached Code & CI/CD repos merged with stored snapshots."""
     use_demo = demo_replay.is_demo_mode() if demo is None else demo
     if use_demo:
         return None
+    stored_snapshots: list[dict[str, Any]] = []
+    try:
+        stored_snapshots = get_registry_store(demo=False).load_scm_repo_snapshots()
+    except Exception:
+        stored_snapshots = []
     with _code_cicd_cache_lock:
         raw = _get_cached_code_cicd_unlocked()
-        decls = _extract_code_cicd_iac_declarations(raw)
+        decls = _extract_code_cicd_iac_declarations(raw, stored_snapshots=stored_snapshots or None)
         return [dict(d) for d in decls] if decls is not None else None
 
 
@@ -2860,6 +2984,10 @@ def _run_code_cicd_refresh_worker() -> None:
             _code_cicd_cache = result_copy
             _code_cicd_cache_loaded = True
         _persist_code_cicd_cache(result_copy)
+        try:
+            get_registry_store(demo=False).upsert_scm_repo_snapshots(result_copy)
+        except Exception:
+            logger.debug("Failed to persist SCM repo snapshots", exc_info=True)
         _invalidate_normalized_cache()
         with _store_lock:
             if _live_posture is not None:
@@ -2905,10 +3033,17 @@ def _load_current_registry_records_for_cicd(payload: dict[str, Any]) -> list[Reg
     """Fetch current registry records without triggering a live cloud scan."""
     reg_store = get_registry_store()
     if _live_posture is not None and not demo_replay.is_demo_mode():
+        stored_snapshots: list[dict[str, Any]] = []
+        try:
+            stored_snapshots = reg_store.load_scm_repo_snapshots()
+        except Exception:
+            stored_snapshots = []
         return reg_store.reconcile_posture(
             _live_posture,
             reference_now=_utc_now(),
-            extra_declarations=_extract_code_cicd_iac_declarations(payload),
+            extra_declarations=_extract_code_cicd_iac_declarations(
+                payload, stored_snapshots=stored_snapshots or None
+            ),
         )
     ref_now = _utc_now()
     try:
@@ -2971,7 +3106,7 @@ def _annotate_cicd_posture_registry_matches(payload: dict[str, Any]) -> dict[str
                 continue
             rec_cloud = rec.asset_id.split(":", 1)[0].lower() if ":" in rec.asset_id else "azure"
             rec_type = str(getattr(rec, "resource_type", "") or "").strip().lower()
-            if decl_type and rec_type and decl_type != rec_type:
+            if decl_type and (not rec_type or decl_type != rec_type):
                 continue
             name_ok = bool(
                 (is_resolved and decl_name and decl_name == rec.name)
@@ -2982,7 +3117,7 @@ def _annotate_cicd_posture_registry_matches(payload: dict[str, Any]) -> dict[str
             )
             if src_ok and (name_ok or not decl_name):
                 return rec, None
-            if decl_cloud and rec_cloud == decl_cloud and name_ok:
+            if decl_cloud and rec_cloud == decl_cloud and name_ok and decl_type and rec_type == decl_type:
                 return rec, None
         return None, None
 
@@ -3926,6 +4061,31 @@ def trigger_live_testcases() -> dict:
 def _on_setup_settings_changed() -> None:
     _invalidate_normalized_cache()
 
+
+def _bump_registry_revision_and_invalidate() -> None:
+    global _registry_revision
+    _registry_revision += 1
+    _invalidate_normalized_cache()
+
+
+configure_registry_router(
+    RegistryRouterHooks(
+        is_demo_mode=lambda: demo_replay.is_demo_mode(),
+        load_or_scan=lambda: load_or_scan(),
+        get_registry_store=get_registry_store,
+        build_context_with_reconciliation=_build_normalized_context_with_reconciliation,
+        summarize_records=_summarize_registry_records,
+        cached_iac_declarations=_cached_code_cicd_iac_declarations,
+        require_admin_token=_require_registry_admin_token,
+        require_triage_auth=_require_registry_triage_auth,
+        record_workflow_triage=lambda summary, wid, action, actor, notes: get_workflow_store(
+            demo=demo_replay.is_demo_mode()
+        ).record_triage(summary, wid, action, actor, notes),
+        bump_revision_and_invalidate=_bump_registry_revision_and_invalidate,
+        utc_now=_utc_now,
+    )
+)
+app.include_router(registry_router)
 
 configure_setup_router(
     is_demo_mode=lambda: demo_replay.is_demo_mode(),

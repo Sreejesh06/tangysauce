@@ -24,22 +24,31 @@ from db import adapt_sql
 from models import PostureSummary
 from registry_store import AIRegistryStore, RegistryRecord, RegistryTriageRequest, _extract_asset_id
 
-STATES = ("DISCOVERED", "CLASSIFIED", "OWNER_ASSIGNED", "APPROVED", "REJECTED", "REMEDIATING", "VERIFIED", "RETIRED")
+STATES = ("DISCOVERED", "CLASSIFIED", "OWNER_ASSIGNED", "APPROVED", "SHADOW", "REJECTED", "REMEDIATING", "VERIFIED", "RETIRED")
 ALLOWED: dict[str, tuple[str, ...]] = {
-    "DISCOVERED": ("CLASSIFIED", "OWNER_ASSIGNED", "REJECTED", "RETIRED"),
-    "CLASSIFIED": ("OWNER_ASSIGNED", "APPROVED", "REJECTED", "RETIRED"),
-    "OWNER_ASSIGNED": ("APPROVED", "REJECTED", "REMEDIATING", "RETIRED"),
-    "APPROVED": ("REMEDIATING", "REJECTED", "RETIRED"),
+    "DISCOVERED": ("CLASSIFIED", "OWNER_ASSIGNED", "SHADOW", "REJECTED", "RETIRED"),
+    "CLASSIFIED": ("OWNER_ASSIGNED", "APPROVED", "SHADOW", "REJECTED", "RETIRED"),
+    "OWNER_ASSIGNED": ("APPROVED", "SHADOW", "REJECTED", "REMEDIATING", "RETIRED"),
+    "APPROVED": ("REMEDIATING", "SHADOW", "REJECTED", "RETIRED"),
+    "SHADOW": ("OWNER_ASSIGNED", "APPROVED", "REMEDIATING", "REJECTED", "RETIRED"),
     "REJECTED": ("OWNER_ASSIGNED", "REMEDIATING", "RETIRED"),
-    "REMEDIATING": ("VERIFIED", "REJECTED"),
+    "REMEDIATING": ("VERIFIED", "SHADOW", "REJECTED"),
     "VERIFIED": ("APPROVED", "REMEDIATING", "RETIRED"),
     "RETIRED": ("DISCOVERED",),  # reopen
 }
-_TRIAGE_FOR = {"APPROVED": "APPROVE", "REJECTED": "REJECT", "RETIRED": "RETIRE", "OWNER_ASSIGNED": "ASSIGN_OWNER"}
+_TRIAGE_FOR = {
+    "APPROVED": "APPROVE",
+    "SHADOW": "FLAG_SHADOW",
+    "REJECTED": "REJECT",
+    "RETIRED": "RETIRE",
+    "OWNER_ASSIGNED": "ASSIGN_OWNER",
+}
 _STATE_FOR_TRIAGE = {
     "APPROVE": "APPROVED",
     "REJECT": "REJECTED",
-    "FLAG_SHADOW": "REJECTED",
+    "FLAG_SHADOW": "SHADOW",
+    "ACCEPT_SHADOW": "SHADOW",
+    "REVOKE": "REJECTED",
     "RETIRE": "RETIRED",
     "ASSIGN_OWNER": "OWNER_ASSIGNED",
 }
@@ -61,8 +70,10 @@ def derive_state(record: RegistryRecord, *, classified: bool = True) -> str:
     """State implied by the registry alone (used when no workflow event exists yet)."""
     if record.governance_state == "RETIRED" or record.validation_status == "RETIRED":
         return "RETIRED"
-    if record.governance_state == "REJECTED" or record.triage_action in {"REJECT", "FLAG_SHADOW"}:
+    if record.governance_state == "REJECTED" or record.triage_action in {"REJECT", "REVOKE"}:
         return "REJECTED"
+    if record.governance_state in {"SHADOW", "ACCEPTED_SHADOW"} or record.triage_action in {"FLAG_SHADOW", "ACCEPT_SHADOW"}:
+        return "SHADOW"
     if record.triage_action == "ASSIGN_OWNER" and record.owner:
         return "OWNER_ASSIGNED"
     if record.governance_state == "REGISTERED" or record.validation_status == "APPROVED_AI":
@@ -139,7 +150,17 @@ class WorkflowStore:
         return {"event_id": eid, "seq": seq, "workload_id": workload_id, "at": at, "actor": actor, "from_state": from_state, "to_state": to_state, "note": note[:500]}
 
     # ------------------------------------------------------------------ state
-    def _record(self, summary: PostureSummary, workload_id: str) -> RegistryRecord:
+    def _record(
+        self,
+        summary: PostureSummary,
+        workload_id: str,
+        *,
+        records: list[RegistryRecord] | None = None,
+    ) -> RegistryRecord:
+        if records is not None:
+            for r in records:
+                if r.workload_id == workload_id or r.asset_id == workload_id:
+                    return r
         rec = self.registry.get_record(workload_id)
         if rec is None:
             if not any(
@@ -163,6 +184,8 @@ class WorkflowStore:
         last = ev[-1]["to_state"]
         if (rec.governance_state == "RETIRED" or rec.validation_status == "RETIRED") and last != "RETIRED":
             return "RETIRED"
+        if rec.governance_state in {"SHADOW", "ACCEPTED_SHADOW"} and last not in {"SHADOW", "REMEDIATING", "REJECTED", "RETIRED"}:
+            return "SHADOW"
         return last
 
     def describe(self, summary: PostureSummary, workload_id: str) -> dict[str, Any]:
@@ -218,11 +241,17 @@ class WorkflowStore:
             self._append(rec.asset_id or rec.workload_id, frm, to, actor, note)
 
     # ------------------------------------------------------------------ board
-    def board(self, summary: PostureSummary, cloud: str | None = None) -> dict[str, Any]:
-        records = self.registry.reconcile_posture(summary)
+    def board(
+        self,
+        summary: PostureSummary,
+        cloud: str | None = None,
+        *,
+        records: list[RegistryRecord] | None = None,
+    ) -> dict[str, Any]:
+        resolved_records = records if records is not None else self.registry.reconcile_posture(summary)
         cards: dict[str, list[dict[str, Any]]] = {s: [] for s in STATES}
         counts: dict[str, dict[str, int]] = {}
-        for rec in records:
+        for rec in resolved_records:
             c = cloud_of(rec)
             if cloud and c != cloud.lower():
                 continue

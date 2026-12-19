@@ -25,6 +25,7 @@ from .base import (
     finalize_repo_snapshot,
     is_in_skipped_dir,
     is_relevant_path,
+    prioritize_relevant_paths,
     is_secret_env_file,
     is_valid_scm_base_url,
     make_error,
@@ -477,7 +478,7 @@ def fetch_gitlab_group(
 
             priority_paths: list[str] = []
             regular_paths: list[str] = []
-            for p in sorted(relevant_set):
+            for p in prioritize_relevant_paths(list(relevant_set)):
                 if p in (".gitlab-ci.yml", ".gitlab-ci.yaml") or (custom_ci_path and p == custom_ci_path):
                     priority_paths.append(p)
                 else:
