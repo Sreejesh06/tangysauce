@@ -194,8 +194,16 @@ def _live_cmk_encrypted(meta: dict[str, Any]) -> bool | None:
     encrypted = meta.get("encrypted")
     if isinstance(encrypted, bool):
         return encrypted
-    if "kms_key_id" in meta and meta["kms_key_id"] is not None:
-        return bool(str(meta["kms_key_id"]).strip())
+    for key in ("kms_key_id", "kms_key_name", "kms_key_arn", "customer_encryption_key_arn"):
+        if key in meta and meta[key] is not None:
+            return bool(str(meta[key]).strip())
+    enc_src = meta.get("encryption_key_source")
+    if isinstance(enc_src, str) and enc_src.strip():
+        low = enc_src.strip().lower()
+        if "keyvault" in low or "customermanaged" in low:
+            return True
+        if "microsoft." in low:
+            return False
     return None
 
 
