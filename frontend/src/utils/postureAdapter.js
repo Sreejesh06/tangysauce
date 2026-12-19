@@ -142,9 +142,9 @@ const ACRONYM_MAP = {
 };
 
 export function formatEnumLabel(value) {
-  if (value == null) return '—';
+  if (value == null) return '-';
   const raw = String(value).trim();
-  if (!raw) return '—';
+  if (!raw) return '-';
   const words = raw
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/[_\-/]+/g, ' ')
@@ -215,7 +215,7 @@ export const GOVERNANCE_BADGE_STYLES = {
   PENDING_REVIEW: 'border-[#F2C94C]/35 bg-[#3B2E1D] text-[#F2C94C]',
   REJECTED_AI: 'border-[#FF7369]/30 bg-[#381F20] text-[#FF8A80]',
   SHADOW_AI: 'border-[#FFA344]/30 bg-[#3B271B] text-[#FFB366]',
-  // Neutral fallback — UNKNOWN never receives the orange SHADOW style
+  // Neutral fallback: UNKNOWN never receives the orange SHADOW style
   UNKNOWN: 'border-white/[0.10] bg-[#262626] text-[#9B9A97]',
 };
 
@@ -382,10 +382,279 @@ const DECLARED_STATUS_LABELS = {
   under_review: 'Under review',
 };
 
+export const CICD_RULE_TITLES = {
+  CICD1: {
+    code: 'CICD1',
+    title: 'Direct AI call in pipeline',
+    whyItMatters: 'Unmanaged AI SDK or API calls inside CI/CD bypass central gateway logging, cost caps, and egress policies.',
+  },
+  CICD2: {
+    code: 'CICD2',
+    title: 'Hardcoded AI key in pipeline',
+    whyItMatters: 'Static AI API keys stored in workflow files or scripts can leak in logs, forks, and build artifacts.',
+  },
+  CICD3: {
+    code: 'CICD3',
+    title: 'Unverified model download',
+    whyItMatters: 'Pulling mutable or unsigned model weights exposes builds and deployments to supply-chain tampering.',
+  },
+  CICD4: {
+    code: 'CICD4',
+    title: 'Unprotected AI infra deployment',
+    whyItMatters: 'CI jobs deploying AI infrastructure without approval gates or least-privilege roles raise blast radius.',
+  },
+  CICD5: {
+    code: 'CICD5',
+    title: 'Missing IaC policy gate',
+    whyItMatters: 'Applying AI Terraform, Bicep, or CloudFormation without policy checks allows insecure defaults to ship.',
+  },
+  CICD6: {
+    code: 'CICD6',
+    title: 'Long-lived cloud credentials',
+    whyItMatters: 'Static cloud keys or misconfigured OIDC federation increase the impact of any compromised workflow run.',
+  },
+  CICD7: {
+    code: 'CICD7',
+    title: 'Untrusted PR trigger on AI job',
+    whyItMatters: 'Events from external pull requests can trigger prompt injection or token theft inside privileged CI jobs.',
+  },
+  'CICD1-PIPELINE-AI-CALL': {
+    code: 'CICD1',
+    title: 'Direct AI call in pipeline',
+    whyItMatters: 'Pipeline invokes an AI service directly instead of routing through a governed gateway.',
+  },
+  'CICD1-ACTION': {
+    code: 'CICD1',
+    title: 'AI action called in workflow',
+    whyItMatters: 'Workflow uses a third-party AI action without explicit gateway logging or approval.',
+  },
+  'CICD1-CLI': {
+    code: 'CICD1',
+    title: 'AI CLI invocation in pipeline',
+    whyItMatters: 'Pipeline runs an AI CLI command directly, bypassing centralized prompt and egress controls.',
+  },
+  'CICD1-HOST': {
+    code: 'CICD1',
+    title: 'External AI host in pipeline',
+    whyItMatters: 'Pipeline reaches an external AI API host without verified gateway routing.',
+  },
+  'CICD1-PIPE': {
+    code: 'CICD1',
+    title: 'AI endpoint invoked in pipeline',
+    whyItMatters: 'Pipeline script communicates directly with an AI service endpoint.',
+  },
+  'CICD1-SDK': {
+    code: 'CICD1',
+    title: 'AI SDK used in pipeline',
+    whyItMatters: 'CI script imports an AI SDK directly without documented gateway enforcement.',
+  },
+  'CICD2-AI-SECRET-IN-PIPELINE': {
+    code: 'CICD2',
+    title: 'Hardcoded AI key in pipeline',
+    whyItMatters: 'Static AI API keys stored in workflow files or scripts can leak in logs, forks, and build artifacts.',
+  },
+  'CICD3-UNVERIFIED-MODEL-DOWNLOAD': {
+    code: 'CICD3',
+    title: 'Unverified model download',
+    whyItMatters: 'Model weights downloaded without signature or checksum pinning risk supply-chain tampering.',
+  },
+  'CICD4-AI-INFRA-DEPLOY': {
+    code: 'CICD4',
+    title: 'Unprotected AI infra deployment',
+    whyItMatters: 'Workflow deploys AI infrastructure without environment protection or plan review gates.',
+  },
+  'CICD4-ADO-ARM': {
+    code: 'CICD4',
+    title: 'ARM AI deploy without review gate',
+    whyItMatters: 'Azure DevOps pipeline deploys AI ARM templates without required approval controls.',
+  },
+  'CICD4-ADO-TF': {
+    code: 'CICD4',
+    title: 'Terraform AI deploy without review gate',
+    whyItMatters: 'Azure DevOps pipeline applies AI Terraform changes without required approval controls.',
+  },
+  'CICD4-ARM-ACTION': {
+    code: 'CICD4',
+    title: 'ARM AI deploy action without gate',
+    whyItMatters: 'Workflow action deploys AI resources without scoped environment protections.',
+  },
+  'CICD4-GPU': {
+    code: 'CICD4',
+    title: 'GPU compute deployed in CI',
+    whyItMatters: 'Automated deployment of GPU AI compute increases cost and security exposure without review.',
+  },
+  'CICD4-PIPE': {
+    code: 'CICD4',
+    title: 'AI infra change in pipeline',
+    whyItMatters: 'Pipeline modifies AI infrastructure without an explicit approval gate.',
+  },
+  'CICD5-MISSING-IAC-OPA-GATE': {
+    code: 'CICD5',
+    title: 'Missing IaC policy gate',
+    whyItMatters: 'AI Terraform, Bicep, or CloudFormation applies without an OPA, Checkov, or tfsec policy check.',
+  },
+  'CICD6-LONGLIVED-CLOUD-KEY': {
+    code: 'CICD6',
+    title: 'Long-lived cloud credentials',
+    whyItMatters: 'Static cloud keys in CI should be replaced with short-lived OIDC workload identity federation.',
+  },
+  'CICD6-OIDC-MISCONFIG': {
+    code: 'CICD6',
+    title: 'Misconfigured OIDC trust in CI',
+    whyItMatters: 'Overly broad OIDC trust or missing token permissions let unintended branches assume cloud roles.',
+  },
+  'CICD7-UNTRUSTED-AI-ACTION-TRIGGER': {
+    code: 'CICD7',
+    title: 'Untrusted PR trigger on AI job',
+    whyItMatters: 'External pull requests or comments can trigger AI jobs with write access or secret exposure.',
+  },
+  'CICD7-BB': {
+    code: 'CICD7',
+    title: 'Untrusted PR trigger in Bitbucket',
+    whyItMatters: 'Untrusted pull request events can run AI automation inside privileged Bitbucket pipelines.',
+  },
+};
+
+export function formatCicdRule(ruleId) {
+  const raw = String(ruleId || '').trim().toUpperCase();
+  const prefix = raw.split('-', 1)[0] || raw;
+  const entry = CICD_RULE_TITLES[raw] || CICD_RULE_TITLES[prefix];
+  if (entry) {
+    return {
+      code: entry.code,
+      title: entry.title,
+      whyItMatters: entry.whyItMatters,
+      rawId: raw,
+    };
+  }
+  return {
+    code: prefix || 'CICD',
+    title: formatEnumLabel(raw || 'CI/CD rule'),
+    whyItMatters: '',
+    rawId: raw,
+  };
+}
+
+const IAC_DRIFT_CONTROL_LABELS = {
+  local_auth_disabled: 'Local authentication disabled',
+  public_network_access_disabled: 'Public network access disabled',
+  guardrail_attached: 'Guardrail or safety policy attached',
+  network_isolated: 'Network isolation configured',
+  cmk_encrypted: 'Customer-managed key encryption',
+};
+
+export function formatIacDriftControl(control) {
+  if (!control) return 'Security control';
+  const key = String(control).trim().toLowerCase();
+  return IAC_DRIFT_CONTROL_LABELS[key] || formatEnumLabel(control);
+}
+
+const UNIFIED_STATE_LABELS = {
+  PROPOSED_APPROVED: 'Ready to approve',
+  ACCEPTED_SHADOW: 'Shadow (waived)',
+  SHADOW: 'Shadow AI',
+  SHADOW_AI: 'Shadow AI',
+  REGISTERED: 'Registered',
+  APPROVED_AI: 'Approved AI',
+  UNREGISTERED_IN_GRACE: 'Unregistered (grace period)',
+  AWAITING_APPROVAL: 'Awaiting approval',
+  PENDING_REVIEW: 'Pending review',
+  UNDER_REVIEW: 'Under review',
+  REJECTED: 'Rejected',
+  REJECTED_AI: 'Rejected',
+  RETIRED: 'Retired',
+  PLANNED: 'Planned',
+  UNVALIDATED: 'Unvalidated',
+  UNKNOWN: 'Unknown',
+};
+
+export function formatUnifiedState(state) {
+  if (!state) return 'Unknown';
+  const key = String(state).trim().toUpperCase();
+  return UNIFIED_STATE_LABELS[key] || formatEnumLabel(state);
+}
+
+const UNIFIED_RECONCILIATION_LABELS = {
+  UNATTRIBUTED_COVERAGE_GAP: 'Unmatched (scan incomplete)',
+  SCM_COVERAGE_GAP: 'Coverage gap (scan incomplete)',
+  MATCHED_DECLARED: 'Matched to IaC',
+  MATCHED_ENGINEERED_DETERMINISTIC: 'Exact code match',
+  MATCHED_ENGINEERED_STRUCTURAL: 'Structural code match',
+  IN_SYNC: 'In sync',
+  CONFIG_DRIFTED: 'Config drifted',
+  POLICY_VIOLATION_ACTIVE: 'Active policy violation',
+  SUBSTANTIAL_MODIFICATION: 'Substantial change',
+  IAC_LINK_BROKEN: 'Broken IaC link',
+  PLANNED_IN_IAC: 'Planned in IaC (not deployed)',
+  UNMATCHED_SHADOW: 'Unmatched (shadow risk)',
+  INHERITED_CHILD: 'Inherited child resource',
+  PROVIDER_MANAGED_IMPLICIT: 'Provider-managed',
+  RESURRECTED: 'Reappeared after retirement',
+  STATE_GHOST: 'Missing from cloud scan',
+  WAIVER_EXPIRED: 'Waiver expired',
+  DUPLICATE_CONFLICT: 'Duplicate conflict',
+  MATCHED: 'Matched',
+  MATCHED_WITH_DRIFT: 'Matched with drift',
+  OURS_ONLY: 'Cloud only',
+  THEIRS_ONLY: 'Register only',
+  POSSIBLY_RETIRED: 'Possibly retired',
+  COVERAGE_GAP: 'Coverage gap',
+  DECLARED_EXTERNAL: 'Off-cloud / external',
+  PLANNED: 'Planned',
+  MATCH_CANDIDATE: 'Needs match review',
+};
+
+export function formatReconciliationState(state) {
+  if (!state) return 'Unknown';
+  const key = String(state).trim().toUpperCase();
+  return UNIFIED_RECONCILIATION_LABELS[key] || formatEnumLabel(state);
+}
+
+const AUDIT_EVENT_LABELS = {
+  APPROVE: 'Approved',
+  APPROVED: 'Approved',
+  BULK_APPROVE: 'Bulk approved',
+  REJECT: 'Rejected',
+  REJECTED: 'Rejected',
+  RETIRE: 'Retired',
+  RETIRED: 'Retired',
+  ACCEPT_SHADOW: 'Waiver accepted',
+  WAIVER_ACCEPTED: 'Waiver accepted',
+  WAIVER_EXPIRED: 'Waiver expired',
+  FLAG_SHADOW: 'Flagged as shadow',
+  REVALIDATE_DRIFT: 'Drift re-approved',
+  ASSIGN_OWNER: 'Owner assigned',
+  DISCOVERED: 'Discovered',
+  CREATED: 'Created',
+  UPDATED: 'Updated',
+  IMPORTED: 'Imported',
+};
+
+export function formatAuditEvent(ev) {
+  if (!ev) return 'Status update';
+  if (typeof ev === 'string') {
+    const key = ev.trim().toUpperCase();
+    return AUDIT_EVENT_LABELS[key] || formatEnumLabel(ev);
+  }
+  const typeKey = String(ev.event_type || ev.action || '').trim().toUpperCase();
+  const actionLabel = AUDIT_EVENT_LABELS[typeKey] || formatEnumLabel(ev.event_type || ev.action || 'Updated');
+  const actor = String(ev.actor || '').trim();
+  const fromLabel = ev.from_state ? formatUnifiedState(ev.from_state) : '';
+  const toLabel = ev.to_state ? formatUnifiedState(ev.to_state) : '';
+  const actorPart = actor ? ` by ${actor}` : '';
+  if (fromLabel && toLabel && fromLabel !== toLabel) {
+    return `${actionLabel}${actorPart} (${fromLabel} to ${toLabel})`;
+  }
+  if (toLabel) {
+    return `${actionLabel}${actorPart} (${toLabel})`;
+  }
+  return `${actionLabel}${actorPart}`;
+}
+
 export function formatReconciliationStatus(status) {
   if (!status) return 'Unknown';
   const key = String(status).trim().toUpperCase();
-  return RECONCILIATION_STATUS_META[key]?.label || formatEnumLabel(status);
+  return RECONCILIATION_STATUS_META[key]?.label || formatReconciliationState(status);
 }
 
 export function getReconciliationStatusDescription(status) {
@@ -400,7 +669,7 @@ export function getReconciliationBadgeStyle(status) {
 }
 
 export function formatDeclaredStatus(status) {
-  if (!status) return '—';
+  if (!status) return '-';
   const key = String(status).trim().toLowerCase();
   return DECLARED_STATUS_LABELS[key] || formatEnumLabel(status);
 }
@@ -1247,7 +1516,7 @@ const CONTROL_PLAIN_GUIDE = {
   },
   LLM03: {
     whatItChecks:
-      'Checks whether an AI workload holds excessive agency — combining broad cloud permissions, default compute SAs, unrestricted API keys, public invokers, risky tools, or missing governance labels.',
+      'Checks whether an AI workload holds excessive agency by combining broad cloud permissions, default compute SAs, unrestricted API keys, public invokers, risky tools, or missing governance labels.',
     preferredRules: [
       'PP1-COPILOT-NO-AUTH',
       'PP2-COPILOT-OPEN-ACCESS-POLICY',
@@ -2324,7 +2593,7 @@ export function evaluateWorkloadControlCell(workload, ctrl) {
     return {
       status: 'NO LOGS',
       whatItChecks,
-      shortWhy: `${L.traceShort} OFF — encrypted prompt unverifiable`,
+      shortWhy: `${L.traceShort} OFF: encrypted prompt unverifiable`,
       reason: `${L.trace} telemetry is disabled on this workload (caught only via ${L.networkLog}). Metadata confirms external AI calls, while encrypted prompt payloads remain unverifiable until application logging is enabled.`,
       remedyExplain: L.traceEnableHint,
       remediationCli: blindspotFinding?.remediation_cli || '',
