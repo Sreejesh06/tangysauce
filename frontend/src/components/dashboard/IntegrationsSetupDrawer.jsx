@@ -544,6 +544,12 @@ function ScmDiscoverPanel({
   disabled = false,
 }) {
   const items = Array.isArray(result?.items) ? result.items : []
+  const rawUserLogin =
+    result?.provider === 'github' && typeof result?.user_login === 'string'
+      ? result.user_login.trim()
+      : ''
+  const userLogin = rawUserLogin && !validateSlug(rawUserLogin) ? rawUserLogin : ''
+  const canAddUserLogin = Boolean(userLogin) && !values.includes(userLogin)
   const allSelected = items.length > 0 && items.every((item) => values.includes(item))
 
   const toggleItem = (item) => {
@@ -562,6 +568,11 @@ function ScmDiscoverPanel({
       if (!next.includes(item)) next.push(item)
     }
     onChange(next)
+  }
+
+  const handleAddUserLogin = () => {
+    if (disabled || !canAddUserLogin) return
+    onChange([...values, userLogin])
   }
 
   return (
@@ -649,6 +660,20 @@ function ScmDiscoverPanel({
                   </button>
                 )
               })}
+            </div>
+          )}
+
+          {canAddUserLogin && (
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={handleAddUserLogin}
+                className="inline-flex items-center gap-1 rounded-md border border-[#529CCA]/40 bg-[#1E3244] px-2.5 py-1 font-mono text-[11px] font-medium text-[#E6E6E5] transition hover:border-[#529CCA]/65 hover:bg-[#253D52] disabled:opacity-50"
+              >
+                <Plus className="h-3 w-3 text-[#529CCA]" />
+                <span>Add @{userLogin}</span>
+              </button>
             </div>
           )}
         </div>
@@ -1116,12 +1141,17 @@ export default function IntegrationsSetupDrawer({
         throw new Error(await parseErrorMessage(res))
       }
       const data = await res.json()
+      const userLogin =
+        providerId === 'github' && typeof data?.user_login === 'string'
+          ? data.user_login.trim()
+          : ''
       setScmDiscoverResults((prev) => ({
         ...prev,
         [providerId]: {
           ok: Boolean(data?.ok),
           provider: data?.provider || providerId,
           items: Array.isArray(data?.items) ? data.items : [],
+          ...(userLogin ? { user_login: userLogin } : {}),
           message: data?.message || '',
         },
       }))

@@ -1111,19 +1111,24 @@ def discover_github_orgs(
         )
         user_login = ""
         if user_ok and isinstance(user_body, dict):
-            user_login = scrub_secrets(str(user_body.get("login") or "").strip(), secret_tuple)
+            raw_login = scrub_secrets(str(user_body.get("login") or "").strip(), secret_tuple)
+            if validate_org_name(raw_login) is None:
+                user_login = raw_login
         hint_msg = (
-            f"Authenticated as @{user_login}, but no GitHub organizations were returned "
-            "(ensure read:org / organization membership or enter an org slug manually)."
+            f"Authenticated as @{user_login}, but no GitHub organizations were returned. "
+            f"Add @{user_login} to scan personal repositories, or grant read:org to discover organizations."
             if user_login
             else "Connected, but no GitHub organizations were returned."
         )
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "provider": "github",
             "items": [],
             "message": scrub_secrets(hint_msg, secret_tuple),
         }
+        if user_login:
+            result["user_login"] = user_login
+        return result
 
 
 def discover_gitlab_groups(

@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+from collections import deque
+import posixpath
 import time
 from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
+import yaml
 
 from .base import (
+    CI_DIRS,
     DEADLINE_ERROR_MESSAGE,
     DEFAULT_MAX_REPOS,
     MAX_FILE_BYTES,
     MAX_FILES_PER_REPO,
+    MAX_REPO_TOTAL_BYTES,
     SAFETY_MAX_PAGES,
     WaitBudget,
     borrow_client,
@@ -31,6 +36,7 @@ from .base import (
 )
 
 DEFAULT_GITLAB_BASE_URL = "https://gitlab.com"
+MAX_GITLAB_INCLUDE_DEPTH = 3
 
 
 def _gitlab_headers(token: str) -> dict[str, str]:
@@ -51,6 +57,89 @@ def _resolve_local_ci_config_path(raw: str) -> str:
     if "@" in cleaned or "://" in cleaned:
         return ""
     return normalize_repo_path(cleaned)
+
+
+def _extract_raw_include_paths(spec: Any) -> list[str]:
+    """Collect raw string candidates from a GitLab `include` or `trigger.include` value."""
+    if isinstance(spec, str):
+        return [spec]
+    if isinstance(spec, dict):
+        local = spec.get("local")
+        return [local] if isinstance(local, str) else []
+    if isinstance(spec, list):
+        out: list[str] = []
+        for entry in spec:
+            if isinstance(entry, str):
+                out.append(entry)
+            elif isinstance(entry, dict):
+                local = entry.get("local")
+                if isinstance(local, str):
+                    out.append(local)
+        return out
+    return []
+
+
+def _extract_gitlab_local_includes(content: str) -> list[str]:
+    """Extract normalized repo-local YAML paths from top-level `include:` and job `trigger.include`.
+
+    Rejects empty/dot paths, traversal (`..` / `../`), variable-expanded paths (`$`),
+    URLs, skipped directories, and dotenv files.
+    """
+    if not isinstance(content, str) or not content.strip():
+        return []
+    try:
+        doc = yaml.safe_load(content)
+    except yaml.YAMLError:
+        return []
+    if not isinstance(doc, dict):
+        return []
+
+    raw_paths: list[str] = []
+    if "include" in doc:
+        raw_paths.extend(_extract_raw_include_paths(doc.get("include")))
+
+    for key, val in doc.items():
+        if key == "include" or not isinstance(val, dict):
+            continue
+        trigger = val.get("trigger")
+        if isinstance(trigger, dict) and "include" in trigger:
+            raw_paths.extend(_extract_raw_include_paths(trigger.get("include")))
+
+    results: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        if not isinstance(raw, str):
+            continue
+        candidate = raw.strip().replace("\\", "/")
+        if not candidate or "$" in candidate or "://" in candidate:
+            continue
+        norm = posixpath.normpath(candidate.lstrip("/"))
+        if not norm or norm in (".", "..") or norm.startswith("../"):
+            continue
+        if "$" in norm or not norm.lower().endswith((".yml", ".yaml")):
+            continue
+        if is_in_skipped_dir(norm):
+            continue
+        basename = posixpath.basename(norm)
+        if is_secret_env_file(basename):
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            results.append(norm)
+    return results
+
+
+def _is_gitlab_ci_yaml_path(norm_path: str, custom_ci_path: str) -> bool:
+    if not norm_path.lower().endswith((".yml", ".yaml")):
+        return False
+    parts = norm_path.split("/")
+    fname = parts[-1].lower()
+    dir_parts = [seg.lower() for seg in parts[:-1]]
+    if fname in (".gitlab-ci.yml", ".gitlab-ci.yaml"):
+        return True
+    if custom_ci_path and norm_path == custom_ci_path:
+        return True
+    return any(seg in CI_DIRS for seg in dir_parts)
 
 
 def _list_group_projects(
@@ -386,17 +475,40 @@ def fetch_gitlab_group(
                 ):
                     relevant_set.add(norm_path)
 
-            sorted_paths = sorted(relevant_set)
-            if len(sorted_paths) > MAX_FILES_PER_REPO:
-                skipped_files += len(sorted_paths) - MAX_FILES_PER_REPO
-                sorted_paths = sorted_paths[:MAX_FILES_PER_REPO]
+            priority_paths: list[str] = []
+            regular_paths: list[str] = []
+            for p in sorted(relevant_set):
+                if p in (".gitlab-ci.yml", ".gitlab-ci.yaml") or (custom_ci_path and p == custom_ci_path):
+                    priority_paths.append(p)
+                else:
+                    regular_paths.append(p)
+            selected = priority_paths + regular_paths
+            if len(selected) > MAX_FILES_PER_REPO:
+                skipped_files += len(selected) - MAX_FILES_PER_REPO
+                selected = selected[:MAX_FILES_PER_REPO]
                 repo_truncated = True
 
-            for idx, norm_path in enumerate(sorted_paths):
+            blob_path_set = set(blob_paths)
+            attempted_paths: set[str] = set()
+            total_bytes = 0
+            include_queue: deque[tuple[str, int]] = deque()
+            fetched_text_by_path: dict[str, str] = {}
+
+            def _fetch_one(norm_path: str) -> tuple[str | None, bool]:
+                """Fetch a single raw file enforcing size, total byte, and deadline caps.
+
+                Returns `(decoded_text, should_stop_project)`.
+                """
+                nonlocal skipped_files, repo_truncated, total_bytes
                 if wait_budget.should_stop():
-                    skipped_files += len(sorted_paths) - idx
+                    skipped_files += 1
                     repo_truncated = True
-                    break
+                    return None, True
+                if total_bytes >= MAX_REPO_TOTAL_BYTES:
+                    skipped_files += 1
+                    repo_truncated = True
+                    return None, True
+                attempted_paths.add(norm_path)
                 file_url = (
                     f"{api_base}/projects/{quote(project_id, safe='')}/repository/files/"
                     f"{quote(norm_path, safe='')}/raw"
@@ -414,24 +526,65 @@ def fetch_gitlab_group(
                     now_fn=clock,
                 )
                 if resp is None and wait_budget.stopped:
-                    skipped_files += len(sorted_paths) - idx
+                    skipped_files += 1
                     repo_truncated = True
-                    break
+                    return None, True
                 if resp is None:
                     skipped_files += 1
-                    continue
+                    return None, False
 
                 cl_header = (resp.headers.get("Content-Length") or "").strip()
                 if cl_header.isdigit() and int(cl_header) > MAX_FILE_BYTES:
                     skipped_files += 1
-                    continue
+                    return None, False
 
                 raw_bytes = resp.content
                 if len(raw_bytes) > MAX_FILE_BYTES:
                     skipped_files += 1
-                    continue
+                    return None, False
+                if total_bytes + len(raw_bytes) > MAX_REPO_TOTAL_BYTES:
+                    skipped_files += 1
+                    repo_truncated = True
+                    return None, True
 
-                files.append({"path": norm_path, "text": raw_bytes.decode("utf-8", errors="replace")})
+                text = raw_bytes.decode("utf-8", errors="replace")
+                total_bytes += len(raw_bytes)
+                files.append({"path": norm_path, "text": text})
+                fetched_text_by_path[norm_path] = text
+                return text, False
+
+            for idx, norm_path in enumerate(selected):
+                text, stop = _fetch_one(norm_path)
+                if stop:
+                    remaining = len(selected) - idx - 1
+                    if remaining > 0:
+                        skipped_files += remaining
+                    break
+                if text is not None and _is_gitlab_ci_yaml_path(norm_path, custom_ci_path):
+                    include_queue.append((norm_path, 0))
+
+            # Bounded BFS chasing repo-local GitLab CI includes up to depth 3.
+            while include_queue and not repo_truncated:
+                parent_path, depth = include_queue.popleft()
+                if depth >= MAX_GITLAB_INCLUDE_DEPTH:
+                    continue
+                parent_text = fetched_text_by_path.get(parent_path, "")
+                if not parent_text:
+                    continue
+                for inc_path in _extract_gitlab_local_includes(parent_text):
+                    if inc_path not in blob_path_set or inc_path in attempted_paths:
+                        continue
+                    if len(files) >= MAX_FILES_PER_REPO:
+                        skipped_files += 1
+                        repo_truncated = True
+                        break
+                    text, stop = _fetch_one(inc_path)
+                    if stop:
+                        break
+                    if text is not None:
+                        include_queue.append((inc_path, depth + 1))
+
+            files.sort(key=lambda entry: entry["path"])
 
             truncated = truncated or repo_truncated
             errors.extend(dict(e) for e in repo_errors)
