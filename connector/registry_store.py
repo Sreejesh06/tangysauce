@@ -153,6 +153,7 @@ _GOVERNANCE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("registry_evidence", "TEXT NOT NULL DEFAULT '[]'"),
     ("declared_status", "TEXT NOT NULL DEFAULT ''"),
     ("iac_drift_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("resource_type", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -295,6 +296,7 @@ class RegistryRecord(BaseModel):
     registry_evidence: list[str] = Field(default_factory=list)
     has_iac_drift: bool = False
     iac_drift: list[dict[str, Any]] = Field(default_factory=list)
+    resource_type: str = ""
 
 
 def _parse_utc(ts: str | None) -> datetime | None:
@@ -777,11 +779,6 @@ def match_iac_declaration(
         pattern = decl.get("name_pattern") or _build_bicep_name_pattern(decl.get("template_name", ""))
         if pattern and re.match(pattern, workload_name):
             return decl
-
-    for decl in declarations.values():
-        pattern = decl.get("name_pattern") or ""
-        if pattern and re.match(pattern, workload_name):
-            return decl
     return None
 
 
@@ -961,7 +958,26 @@ class AIRegistryStore:
                     created_by_hint TEXT,
                     registry_evidence TEXT NOT NULL DEFAULT '[]',
                     declared_status TEXT NOT NULL DEFAULT '',
-                    iac_drift_json TEXT NOT NULL DEFAULT '[]'
+                    iac_drift_json TEXT NOT NULL DEFAULT '[]',
+                    resource_type TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS scm_repo_snapshots (
+                    snapshot_key TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL DEFAULT '',
+                    org TEXT NOT NULL DEFAULT '',
+                    repo_full_name TEXT NOT NULL DEFAULT '',
+                    branch TEXT NOT NULL DEFAULT '',
+                    commit_sha TEXT NOT NULL DEFAULT '',
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    scanned_at TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    stale INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -1185,6 +1201,7 @@ class AIRegistryStore:
             registry_evidence=registry_evidence,
             has_iac_drift=bool(iac_drift),
             iac_drift=iac_drift,
+            resource_type=str(_row_get(row, "resource_type", "") or ""),
         )
 
     def _has_bare_id_collision(self, conn: Any, bare_id: str) -> bool:
@@ -1485,6 +1502,7 @@ class AIRegistryStore:
                             evidence_json,
                             declared_status,
                             iac_drift_json,
+                            str(w.resource_type or ""),
                         )
                     )
                 else:
@@ -1507,6 +1525,7 @@ class AIRegistryStore:
                     existing_iac_drift = _parse_iac_drift_json(_row_get(existing, "iac_drift_json", "[]"))
                     existing_iac_drift_json = json.dumps(existing_iac_drift, sort_keys=True)
                     existing_declared_status = str(_row_get(existing, "declared_status", "") or "").strip().lower()
+                    existing_resource_type = str(_row_get(existing, "resource_type", "") or "")
                     sla_hours = int(existing["sla_hours"])
                     notes = str(existing["notes"] or "")
 
@@ -1850,6 +1869,7 @@ class AIRegistryStore:
                         or existing_evidence_json != evidence_json
                         or existing_declared_status != declared_status
                         or existing_iac_drift_json != iac_drift_json
+                        or existing_resource_type != str(w.resource_type or "")
                     )
                     if row_changed:
                         updates.append(
@@ -1872,6 +1892,7 @@ class AIRegistryStore:
                                 evidence_json,
                                 declared_status,
                                 iac_drift_json,
+                                str(w.resource_type or ""),
                                 target_pk,
                             )
                         )
@@ -1906,6 +1927,7 @@ class AIRegistryStore:
                         registry_evidence=registry_evidence,
                         has_iac_drift=has_iac_drift,
                         iac_drift=iac_drift,
+                        resource_type=str(w.resource_type or ""),
                     )
                 )
 
@@ -1923,9 +1945,9 @@ class AIRegistryStore:
                     "owner, team, first_seen_at, updated_at, sla_hours, "
                     "retired_with_active_traffic, notes, actor, "
                     "grace_started_at, owner_source, created_by_hint, registry_evidence, "
-                    "declared_status, iac_drift_json) VALUES "
+                    "declared_status, iac_drift_json, resource_type) VALUES "
                 )
-                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                row_placeholder = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 upsert_sql = (
                     " ON CONFLICT(workload_id) DO UPDATE SET "
                     "asset_id = excluded.asset_id, name = excluded.name, "
@@ -1933,7 +1955,8 @@ class AIRegistryStore:
                     "iac_matched = excluded.iac_matched, iac_source = excluded.iac_source, "
                     "updated_at = excluded.updated_at, "
                     "created_by_hint = excluded.created_by_hint, "
-                    "iac_drift_json = excluded.iac_drift_json"
+                    "iac_drift_json = excluded.iac_drift_json, "
+                    "resource_type = excluded.resource_type"
                 )
                 chunk_size = 50
                 for start in range(0, len(inserts), chunk_size):
@@ -1952,7 +1975,8 @@ class AIRegistryStore:
                         triage_action = ?, owner = ?, team = ?,
                         updated_at = ?, retired_with_active_traffic = ?,
                         grace_started_at = ?, owner_source = ?, created_by_hint = ?,
-                        registry_evidence = ?, declared_status = ?, iac_drift_json = ?
+                        registry_evidence = ?, declared_status = ?, iac_drift_json = ?,
+                        resource_type = ?
                     WHERE workload_id = ?
                     """
                     ),
@@ -1962,6 +1986,148 @@ class AIRegistryStore:
                 conn.commit()
 
         return records
+
+    def upsert_scm_repo_snapshots(self, code_cicd_result: dict[str, Any] | None) -> int:
+        """Persist per-repo SCM scan snapshots, keeping last-known-good snapshots for errored repos."""
+        if not isinstance(code_cicd_result, dict) or not code_cicd_result:
+            return 0
+        status = str(code_cicd_result.get("status") or "").strip().lower()
+        if status not in {"scanned", "partial", "ok"}:
+            return 0
+        repos = code_cicd_result.get("repositories")
+        if not isinstance(repos, list):
+            return 0
+        scanned_at = str(code_cicd_result.get("scanned_at") or datetime.now(timezone.utc).isoformat())
+
+        healthy_keys: set[str] = set()
+        errored_keys: set[str] = set()
+        upserts: list[tuple[Any, ...]] = []
+        for repo in repos:
+            if not isinstance(repo, dict):
+                continue
+            provider = str(repo.get("provider") or "").strip().lower()
+            full_name = str(repo.get("full_name") or repo.get("name") or "").strip()
+            if not full_name:
+                continue
+            org = str(repo.get("org") or (full_name.split("/", 1)[0] if "/" in full_name else "")).strip()
+            snapshot_key = f"{provider}:{org}:{full_name}".lower()
+            errors_val = repo.get("errors")
+            has_error = bool(repo.get("error")) or (isinstance(errors_val, list) and len(errors_val) > 0)
+            if has_error:
+                errored_keys.add(snapshot_key)
+                continue
+            healthy_keys.add(snapshot_key)
+            branch = str(repo.get("default_branch") or repo.get("branch") or "main").strip()
+            commit_sha = str(repo.get("commit_sha") or "").strip()
+            archived = 1 if bool(repo.get("archived")) else 0
+            truncated = 1 if bool(repo.get("truncated")) else 0
+            payload = {
+                "provider": provider,
+                "org": org,
+                "full_name": full_name,
+                "url": str(repo.get("url") or ""),
+                "default_branch": branch,
+                "commit_sha": commit_sha,
+                "archived": bool(archived),
+                "truncated": bool(truncated),
+                "iac_declarations": list(repo.get("iac_declarations") or []),
+                "compute_iac_declarations": list(repo.get("compute_iac_declarations") or []),
+                "mcp_servers": list(repo.get("mcp_servers") or []),
+                "ai_sdks": list(repo.get("ai_sdks") or []),
+                "deploy_targets": list(repo.get("deploy_targets") or []),
+                "pipelines": list(repo.get("pipelines") or []),
+                "external_ai_refs": list(repo.get("external_ai_refs") or []),
+                "is_protected_branch": bool(repo.get("is_protected_branch", True)),
+            }
+            upserts.append(
+                (
+                    snapshot_key,
+                    provider,
+                    org,
+                    full_name,
+                    branch,
+                    commit_sha,
+                    archived,
+                    truncated,
+                    "ok",
+                    scanned_at,
+                    json.dumps(payload, sort_keys=True),
+                    0,
+                )
+            )
+
+        with self._lock, self._connect() as conn:
+            for tup in upserts:
+                conn.execute(
+                    self._sql(
+                        """
+                        INSERT INTO scm_repo_snapshots (
+                            snapshot_key, provider, org, repo_full_name, branch,
+                            commit_sha, archived, truncated, status, scanned_at,
+                            payload_json, stale
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(snapshot_key) DO UPDATE SET
+                            provider = excluded.provider,
+                            org = excluded.org,
+                            repo_full_name = excluded.repo_full_name,
+                            branch = excluded.branch,
+                            commit_sha = excluded.commit_sha,
+                            archived = excluded.archived,
+                            truncated = excluded.truncated,
+                            status = excluded.status,
+                            scanned_at = excluded.scanned_at,
+                            payload_json = excluded.payload_json,
+                            stale = 0
+                        """
+                    ),
+                    tup,
+                )
+            for key in errored_keys:
+                conn.execute(
+                    self._sql("UPDATE scm_repo_snapshots SET stale = 1 WHERE snapshot_key = ?"),
+                    (key,),
+                )
+            if status in {"scanned", "ok"} and not errored_keys and healthy_keys:
+                # Full healthy scan: mark snapshots for removed repos stale rather than deleting silently.
+                rows = conn.execute(self._sql("SELECT snapshot_key FROM scm_repo_snapshots")).fetchall()
+                for r in rows:
+                    sk = str(r["snapshot_key"])
+                    if sk not in healthy_keys:
+                        conn.execute(
+                            self._sql("UPDATE scm_repo_snapshots SET stale = 1 WHERE snapshot_key = ?"),
+                            (sk,),
+                        )
+            conn.commit()
+        return len(upserts)
+
+    def load_scm_repo_snapshots(self) -> list[dict[str, Any]]:
+        """Load all stored per-repo SCM snapshots (healthy and stale)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                self._sql("SELECT * FROM scm_repo_snapshots ORDER BY snapshot_key ASC")
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            raw_json = str(_row_get(r, "payload_json", "{}") or "{}")
+            try:
+                payload = json.loads(raw_json)
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            payload["snapshot_key"] = str(r["snapshot_key"])
+            payload["provider"] = str(r["provider"])
+            payload["org"] = str(r["org"])
+            payload["full_name"] = str(r["repo_full_name"])
+            payload["default_branch"] = str(r["branch"])
+            payload["commit_sha"] = str(r["commit_sha"])
+            payload["archived"] = bool(r["archived"])
+            payload["truncated"] = bool(r["truncated"])
+            payload["status"] = str(r["status"])
+            payload["scanned_at"] = str(r["scanned_at"])
+            payload["stale"] = bool(_row_get(r, "stale", 0))
+            out.append(payload)
+        return out
 
     def apply_triage(
         self,

@@ -173,8 +173,8 @@ class CloudAdapter:
         return ""
 
     def iac_matched(self, raw: dict[str, Any], default: bool) -> bool:
-        """Reconcile live cloud IaC cross-check state with local template matching."""
-        return raw["iac_status"] == "managed" if raw.get("iac_status") else default
+        """Reconcile live cloud IaC cross-check state with local/SCM template matching."""
+        return bool(default) or str(raw.get("iac_status") or "").strip().lower() == "managed"
 
     def extra_activity_timestamps(
         self,

@@ -161,7 +161,7 @@ class AwsAdapter(CloudAdapter):
         return str(meta.get("prompts_ref") or "")
 
     def iac_matched(self, raw: dict[str, Any], default: bool) -> bool:
-        return raw["iac_status"] == "managed" if raw.get("iac_status") else default
+        return bool(default) or str(raw.get("iac_status") or "").strip().lower() == "managed"
 
     def default_model_provider(self, w: DiscoveredWorkload, raw: dict[str, Any]) -> str:
         meta = self.resource_meta(raw)

@@ -399,7 +399,7 @@ export default function CodeCicdPanel({
             {data?.status && (
               <StatusPill
                 state={
-                  data.status === 'ok'
+                  data.status === 'ok' || data.status === 'scanned'
                     ? 'ok'
                     : data.status === 'partial'
                       ? 'partial'
