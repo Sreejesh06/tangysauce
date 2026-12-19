@@ -533,6 +533,99 @@ def test_github_records_real_404_when_both_org_and_user_missing() -> None:
     assert res["errors"][0]["scope"] == "org:nobody-here:repos"
 
 
+def test_github_authenticated_owner_uses_user_repos_for_private_repos() -> None:
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen_paths.append(path)
+        if path == "/orgs/alice-dev/repos":
+            assert request.url.params.get("sort") == "pushed"
+            assert request.url.params.get("direction") == "desc"
+            return httpx.Response(404, json={"message": "Not Found"})
+        if path == "/user":
+            return httpx.Response(200, json={"login": "Alice-Dev"})
+        if path == "/user/repos":
+            assert request.url.params.get("affiliation") == "owner"
+            assert request.url.params.get("sort") == "pushed"
+            assert request.url.params.get("direction") == "desc"
+            assert request.url.params.get("per_page") == "100"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "full_name": "alice-dev/private-agent",
+                        "html_url": "https://github.com/alice-dev/private-agent",
+                        "default_branch": "main",
+                        "private": True,
+                        "archived": False,
+                    }
+                ],
+            )
+        if path == "/repos/alice-dev/private-agent/commits/main":
+            return httpx.Response(200, json={"sha": "c1", "commit": {"tree": {"sha": "t1"}}})
+        if path == "/repos/alice-dev/private-agent/git/trees/t1":
+            return httpx.Response(
+                200,
+                json={"truncated": False, "tree": [{"type": "blob", "path": ".mcp.json", "sha": "m1", "size": 2}]},
+            )
+        if path == "/repos/alice-dev/private-agent/contents/.mcp.json":
+            return httpx.Response(200, json={"size": 2, "encoding": "base64", "content": _b64("{}")})
+        if path == "/repos/alice-dev/private-agent/actions/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = fetch_github_org("alice-dev", "ghp_tok", client=client, sleep_fn=lambda _: None)
+
+    assert res["errors"] == []
+    assert "/users/alice-dev/repos" not in seen_paths
+    assert [r["full_name"] for r in res["repos"]] == ["alice-dev/private-agent"]
+    assert [f["path"] for f in res["repos"][0]["files"]] == [".mcp.json"]
+
+
+def test_github_authenticated_different_user_falls_back_to_public_users_repos() -> None:
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen_paths.append(path)
+        if path == "/orgs/bob-public/repos":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if path == "/user":
+            return httpx.Response(200, json={"login": "alice-dev"})
+        if path == "/users/bob-public/repos":
+            assert request.url.params.get("type") == "owner"
+            assert request.url.params.get("sort") == "pushed"
+            assert request.url.params.get("direction") == "desc"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "full_name": "bob-public/oss-agent",
+                        "html_url": "https://github.com/bob-public/oss-agent",
+                        "default_branch": "main",
+                        "private": False,
+                        "archived": False,
+                    }
+                ],
+            )
+        if path == "/repos/bob-public/oss-agent/commits/main":
+            return httpx.Response(200, json={"sha": "c1", "commit": {"tree": {"sha": "t1"}}})
+        if path == "/repos/bob-public/oss-agent/git/trees/t1":
+            return httpx.Response(200, json={"truncated": False, "tree": []})
+        if path == "/repos/bob-public/oss-agent/actions/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = fetch_github_org("bob-public", "ghp_tok", client=client, sleep_fn=lambda _: None)
+
+    assert res["errors"] == []
+    assert "/user/repos" not in seen_paths
+    assert [r["full_name"] for r in res["repos"]] == ["bob-public/oss-agent"]
+
+
 # ---------------------------------------------------------------------------
 # discover_github_orgs additive user_login & validation
 # ---------------------------------------------------------------------------
