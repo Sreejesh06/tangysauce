@@ -637,8 +637,10 @@ def test_scm_setup_scan_and_cicd_posture_registry_match_and_runtime_scrub(
         assert matched_decl["registry_match"]["workload_name"] == "aoai-prod-01"
         assert matched_decl["registry_match"]["governance_state"] in {
             "REGISTERED",
+            "PROPOSED_APPROVED",
             "UNREGISTERED_IN_GRACE",
             "SHADOW",
+            "ACCEPTED_SHADOW",
             "REJECTED",
             "RETIRED",
         }

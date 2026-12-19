@@ -148,6 +148,11 @@ from registry_store import (
     _workload_cloud,
 )
 from rescan_scheduler import RescanScheduler
+from routers.registry_router import (
+    RegistryRouterHooks,
+    configure_registry_router,
+    router as registry_router,
+)
 from routers.setup_router import (
     configure_setup_router,
     enforce_loopback_origin,
@@ -2474,38 +2479,6 @@ def export_ai_registry(format: str = Query(default="csv")) -> Response:
     return Response(content=body_text, media_type="application/json")
 
 
-@app.post("/api/registry/{workload_id}/triage")
-def triage_ai_registry_workload(
-    workload_id: str,
-    req: RegistryTriageRequest,
-    request: Request,
-    x_registry_admin_token: str | None = Header(default=None),
-) -> dict:
-    global _registry_revision
-    demo = demo_replay.is_demo_mode()
-    _require_registry_triage_auth(request, x_registry_admin_token, demo=demo)
-    summary = load_or_scan()
-    _build_normalized_context(summary, demo=demo)
-    try:
-        record = get_registry_store(demo=demo).apply_triage(
-            workload_id,
-            req,
-            summary,
-            reference_now=_utc_now(),
-            extra_declarations=_cached_code_cicd_iac_declarations(demo=demo),
-        )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except AmbiguousWorkloadError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    get_workflow_store(demo=demo).record_triage(summary, workload_id, req.action, req.actor, req.notes)
-    _registry_revision += 1
-    _invalidate_normalized_cache()
-    return record.model_dump()
-
-
 def get_workflow_store(demo: bool | None = None) -> WorkflowStore:
     """Workflow event log lives in the same database as the (demo or live) registry it belongs to."""
     reg = get_registry_store(demo=demo)
@@ -4088,6 +4061,31 @@ def trigger_live_testcases() -> dict:
 def _on_setup_settings_changed() -> None:
     _invalidate_normalized_cache()
 
+
+def _bump_registry_revision_and_invalidate() -> None:
+    global _registry_revision
+    _registry_revision += 1
+    _invalidate_normalized_cache()
+
+
+configure_registry_router(
+    RegistryRouterHooks(
+        is_demo_mode=lambda: demo_replay.is_demo_mode(),
+        load_or_scan=load_or_scan,
+        get_registry_store=get_registry_store,
+        build_context_with_reconciliation=_build_normalized_context_with_reconciliation,
+        summarize_records=_summarize_registry_records,
+        cached_iac_declarations=_cached_code_cicd_iac_declarations,
+        require_admin_token=_require_registry_admin_token,
+        require_triage_auth=_require_registry_triage_auth,
+        record_workflow_triage=lambda summary, wid, action, actor, notes: get_workflow_store(
+            demo=demo_replay.is_demo_mode()
+        ).record_triage(summary, wid, action, actor, notes),
+        bump_revision_and_invalidate=_bump_registry_revision_and_invalidate,
+        utc_now=_utc_now,
+    )
+)
+app.include_router(registry_router)
 
 configure_setup_router(
     is_demo_mode=lambda: demo_replay.is_demo_mode(),
